@@ -104,6 +104,10 @@ _database_runtime = create_async_database_runtime(DATABASE_URL)
 engine = _database_runtime.engine
 SessionLocal = _database_runtime.session_local
 from app.runtime_dependencies import configure_database as _configure_runtime_database
+from app.api import oauth_routes as _oauth_route_module
+from app.integrations import oauth_provider as _oauth_provider
+from app.services import oauth_identity_service as _oauth_identity_service
+from app.services import oauth_service as _oauth_service
 
 openai_client = GroqClientPool(base_url="https://api.groq.com/openai/v1")
 
@@ -19249,9 +19253,8 @@ def _consume_oauth_state(response: RedirectResponse, provider: str) -> None:
     )
 
 
-@api_router.post("/auth/session/exchange")
 async def exchange_oauth_session(exchange_code: str = Form(...)):
-    return await _consume_oauth_exchange(exchange_code)
+    return await _oauth_route_module.session_exchange(exchange_code, _oauth_route_dependencies())
 
 
 async def _find_or_create_local_candidate(email: str) -> tuple[str, bool]:
@@ -19294,31 +19297,8 @@ async def _find_or_create_local_candidate(email: str) -> tuple[str, bool]:
         return candidate_id, True
 
 
-@api_router.post("/auth/local-development")
 async def local_development_login(email: str = Form(...)):
-    """Issue a normal candidate session for an explicitly allowlisted dev email."""
-    if _runtime_environment() not in _DEVELOPMENT_ENVIRONMENTS:
-        raise HTTPException(status_code=404, detail="Not found.")
-
-    normalized_email = email.strip().casefold()
-    allowed_emails = _local_dev_auth_emails()
-    if not normalized_email or normalized_email not in allowed_emails:
-        raise HTTPException(
-            status_code=403,
-            detail="Local development login is not enabled for this email.",
-        )
-
-    candidate_id, needs_onboarding = await _find_or_create_local_candidate(
-        normalized_email
-    )
-    profile = await _get_candidate_profile_payload(candidate_id)
-    profile["candidate_token"] = _issue_candidate_session_token(candidate_id)
-    return {
-        "candidate_id": candidate_id,
-        "candidate_token": profile.pop("candidate_token"),
-        "profile": profile,
-        "needs_onboarding": needs_onboarding,
-    }
+    return await _oauth_route_module.local_development_login(email, _oauth_route_dependencies())
 
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
@@ -19649,107 +19629,19 @@ async def _find_or_create_linkedin_candidate(
         return candidate_id, True
 
 
-@api_router.get("/auth/linkedin/login")
 async def linkedin_init():
-    _validate_linkedin_configuration()
-    state = secrets.token_urlsafe(32)
-    nonce = secrets.token_urlsafe(32)
-    # This is a confidential web-client flow. Native LinkedIn PKCE uses a
-    # separate authorization endpoint and is not mixed into this request.
-    transaction_secret = json.dumps({"nonce": nonce})
-    await _create_oauth_transaction("linkedin", state, transaction_secret)
-    params = urllib.parse.urlencode(
-        {
-            "response_type": "code",
-            "client_id": LINKEDIN_CLIENT_ID,
-            "redirect_uri": LINKEDIN_REDIRECT_URI,
-            "state": state,
-            "scope": "openid profile email",
-            "nonce": nonce,
-        }
-    )
-    logger.info(
-        "LinkedIn authorization request prepared nonce_parameter_sent=%s scopes=%s",
-        True,
-        "openid profile email",
-    )
-    auth_url = f"{LINKEDIN_AUTHORIZATION_ENDPOINT}?{params}"
-    response = RedirectResponse(url=auth_url, status_code=302)
-    response.set_cookie(
-        key=_oauth_state_cookie_name("linkedin"),
-        value=state,
-        max_age=OAUTH_STATE_TTL_SECONDS,
-        httponly=True,
-        secure=_oauth_cookie_secure(),
-        samesite="lax",
-        path="/api/auth/linkedin",
-    )
-    return response
+    return await _oauth_route_module.linkedin_init(_oauth_route_dependencies())
 
 
-@api_router.get("/auth/linkedin/callback")
 async def linkedin_callback(
-    code: str | None = None,
-    state: str | None = None,
-    error: str | None = None,
-    error_description: str | None = None,
+    code: str | None = None, state: str | None = None,
+    error: str | None = None, error_description: str | None = None,
     linkedin_oauth_state: str | None = Cookie(default=None),
 ):
-    _validate_linkedin_configuration()
-    transaction_id, transaction_secret = await _consume_oauth_transaction(
-        "linkedin", state, linkedin_oauth_state
+    return await _oauth_route_module.linkedin_callback(
+        code, state, error, error_description, linkedin_oauth_state,
+        _oauth_route_dependencies(),
     )
-    error_redirect = f"{FRONTEND_URL}/?auth_error=linkedin_cancelled"
-    if error:
-        logger.info(
-            "LinkedIn authorization declined category=%s",
-            "access_denied" if error == "access_denied" else "provider_error",
-        )
-        response = RedirectResponse(url=error_redirect, status_code=302)
-        _consume_oauth_state(response, "linkedin")
-        return response
-    if not code:
-        raise HTTPException(
-            status_code=400, detail="LinkedIn authorization code is missing."
-        )
-    try:
-        transaction_data = json.loads(transaction_secret)
-        nonce = transaction_data["nonce"]
-    except (TypeError, ValueError, KeyError) as exc:
-        raise HTTPException(status_code=400, detail="Invalid OAuth exchange.") from exc
-    token_payload = await _exchange_linkedin_authorization_code(code)
-    claims = await _validate_linkedin_id_token(token_payload["id_token"], nonce)
-    candidate_id, needs_onboarding = await _find_or_create_linkedin_candidate(claims)
-    profile = _linkedin_profile_from_claims(claims)
-
-    candidate_token = (
-        _issue_candidate_session_token(candidate_id) if candidate_id else ""
-    )
-    exchange_code = await _create_oauth_exchange(
-        transaction_id,
-        {
-            "candidate_id": candidate_id,
-            "candidate_token": candidate_token,
-            "profile": profile,
-            "needs_onboarding": needs_onboarding,
-        },
-    )
-    if candidate_id and not needs_onboarding:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-    elif candidate_id and needs_onboarding:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-    else:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-
-    response = RedirectResponse(url=redirect_url, status_code=302)
-    _consume_oauth_state(response, "linkedin")
-    return response
 
 
 # ---------- Google OAuth ----------
@@ -19814,160 +19706,17 @@ async def _resolve_google_identity(profile: dict[str, Any]) -> tuple[str | None,
         return None, False
 
 
-@api_router.get("/auth/google/init")
 async def google_init(redirect: bool = True):
-    if not GOOGLE_CLIENT_ID:
-        raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
-    state = secrets.token_urlsafe(32)
-    code_verifier = secrets.token_urlsafe(64)
-    code_challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode()).digest())
-        .rstrip(b"=")
-        .decode()
-    )
-    await _create_oauth_transaction("google", state, code_verifier)
-    params = urllib.parse.urlencode(
-        {
-            "response_type": "code",
-            "client_id": GOOGLE_CLIENT_ID,
-            "redirect_uri": GOOGLE_REDIRECT_URI,
-            "state": state,
-            "scope": "openid profile email",
-            "access_type": "online",
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
-        }
-    )
-    auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?{params}"
-    if redirect:
-        response = RedirectResponse(url=auth_url, status_code=302)
-        response.set_cookie(
-            key=_oauth_state_cookie_name("google"),
-            value=state,
-            max_age=OAUTH_STATE_TTL_SECONDS,
-            httponly=True,
-            secure=_oauth_cookie_secure(),
-            samesite="lax",
-            path="/api/auth/google",
-        )
-        return response
-    return _oauth_state_response(
-        "google", state, {"auth_url": auth_url, "state": state}
-    )
+    return await _oauth_route_module.google_init(redirect, _oauth_route_dependencies())
 
 
-@api_router.get("/auth/google/callback")
 async def google_callback(
-    code: str,
-    state: str | None = None,
+    code: str, state: str | None = None,
     google_oauth_state: str | None = Cookie(default=None),
 ):
-    if not GOOGLE_CLIENT_ID:
-        raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
-    transaction_id, code_verifier = await _consume_oauth_transaction(
-        "google", state, google_oauth_state
+    return await _oauth_route_module.google_callback(
+        code, state, google_oauth_state, _oauth_route_dependencies()
     )
-
-    async with httpx.AsyncClient() as client:
-        token_resp = await client.post(
-            "https://oauth2.googleapis.com/token",
-            data={
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": GOOGLE_REDIRECT_URI,
-                "client_id": GOOGLE_CLIENT_ID,
-                "client_secret": GOOGLE_CLIENT_SECRET,
-                "code_verifier": code_verifier,
-            },
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-        )
-        if token_resp.status_code != 200:
-            raise HTTPException(status_code=400, detail="Google token exchange failed.")
-        try:
-            token_payload = token_resp.json()
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(
-                status_code=400, detail="Google token exchange failed."
-            ) from exc
-        access_token = (
-            token_payload.get("access_token")
-            if isinstance(token_payload, dict)
-            else None
-        )
-        if not isinstance(access_token, str) or not access_token:
-            raise HTTPException(status_code=400, detail="Google token exchange failed.")
-
-        userinfo_resp = await client.get(
-            "https://www.googleapis.com/oauth2/v3/userinfo",
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
-        if userinfo_resp.status_code != 200:
-            raise HTTPException(
-                status_code=400, detail="Failed to fetch Google profile."
-            )
-        try:
-            userinfo = userinfo_resp.json()
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(
-                status_code=400, detail="Google identity response is invalid."
-            ) from exc
-
-    profile = _google_profile_from_userinfo(userinfo)
-    candidate_id, account_linking_required = await _resolve_google_identity(profile)
-    registration_blocked = (
-        candidate_id is None
-        and not account_linking_required
-        and not profile.get("email")
-    )
-    needs_onboarding = (
-        candidate_id is None
-        and not account_linking_required
-        and not registration_blocked
-    )
-
-    test_email = os.environ.get("TEST_CANDIDATE_EMAIL", "").strip()
-    if (
-        test_email
-        and (profile.get("email") or "").strip().lower() == test_email.lower()
-    ):
-        needs_onboarding = True
-
-    candidate_token = (
-        _issue_candidate_session_token(candidate_id) if candidate_id else ""
-    )
-    google_registration_token = ""
-    if needs_onboarding and profile.get("email"):
-        google_registration_token = _issue_google_registration_token(
-            profile["google_id"], profile["email"]
-        )
-    exchange_code = await _create_oauth_exchange(
-        transaction_id,
-        {
-            "candidate_id": candidate_id,
-            "candidate_token": candidate_token,
-            "profile": profile,
-            "needs_onboarding": needs_onboarding,
-            "google_registration_token": google_registration_token,
-            "account_linking_required": account_linking_required,
-            "google_registration_blocked": registration_blocked,
-        },
-    )
-    if candidate_id and not needs_onboarding:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-    elif candidate_id and needs_onboarding:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-    else:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-
-    response = RedirectResponse(url=redirect_url, status_code=302)
-    _consume_oauth_state(response, "google")
-    return response
 
 
 # ---------- Service-to-service auth ----------
@@ -20798,6 +20547,87 @@ async def reset_test_candidate(
     }
 
 
+def _oauth_transaction_dependencies():
+    return _oauth_service.OAuthTransactionDependencies(
+        session_local=lambda: SessionLocal(),
+        state_ttl_seconds=lambda: OAUTH_STATE_TTL_SECONDS,
+        exchange_ttl_seconds=lambda: OAUTH_EXCHANGE_TTL_SECONDS,
+        logger=logger,
+        storage_error=_oauth_storage_error,
+        schedule_cleanup=_schedule_oauth_cleanup,
+        uuid_factory=lambda: str(uuid.uuid4()),
+        token_urlsafe=secrets.token_urlsafe,
+    )
+
+
+async def _oauth_create_transaction(provider, state, verifier):
+    return await _oauth_service.create_oauth_transaction(provider, state, verifier, _oauth_transaction_dependencies())
+
+
+async def _oauth_consume_transaction(provider, returned_state, stored_state, request_id=None):
+    return await _oauth_service.consume_oauth_transaction(provider, returned_state, stored_state, _oauth_transaction_dependencies(), request_id)
+
+
+async def _oauth_create_exchange(transaction_id, payload):
+    return await _oauth_service.create_oauth_exchange(transaction_id, payload, _oauth_transaction_dependencies())
+
+
+async def _oauth_consume_exchange(exchange_code):
+    return await _oauth_service.consume_oauth_exchange(exchange_code, _oauth_transaction_dependencies())
+
+
+def _oauth_identity_dependencies():
+    return _oauth_identity_service.OAuthIdentityDependencies(
+        session_local=lambda: SessionLocal(), uuid_factory=lambda: str(uuid.uuid4()),
+        logger=logger, http_exception=HTTPException,
+    )
+
+
+def _oauth_provider_dependencies():
+    return _oauth_provider.OAuthProviderDependencies(
+        linkedin_configuration=lambda: _oauth_provider.LinkedInConfiguration(
+            client_id=LINKEDIN_CLIENT_ID, client_secret=LINKEDIN_CLIENT_SECRET,
+            redirect_uri=LINKEDIN_REDIRECT_URI, discovery_url=LINKEDIN_DISCOVERY_URL,
+            expected_issuer=LINKEDIN_EXPECTED_ISSUER,
+            authorization_endpoint=LINKEDIN_AUTHORIZATION_ENDPOINT,
+            token_endpoint=LINKEDIN_TOKEN_ENDPOINT, jwks_uri=LINKEDIN_JWKS_URI,
+        ),
+        http_client=lambda **kwargs: httpx.AsyncClient(**kwargs),
+        runtime_environment=_runtime_environment,
+        production_environments=frozenset(_PRODUCTION_ENVIRONMENTS), logger=logger,
+    )
+
+
+def _oauth_route_dependencies():
+    return _oauth_route_module.OAuthRouteDependencies(
+        consume_exchange=_consume_oauth_exchange,
+        create_transaction=_create_oauth_transaction,
+        consume_transaction=_consume_oauth_transaction,
+        create_exchange=_create_oauth_exchange,
+        validate_linkedin_configuration=_validate_linkedin_configuration,
+        exchange_linkedin_code=_exchange_linkedin_authorization_code,
+        validate_linkedin_id_token=_validate_linkedin_id_token,
+        linkedin_profile_from_claims=_linkedin_profile_from_claims,
+        find_or_create_linkedin_candidate=_find_or_create_linkedin_candidate,
+        google_profile_from_userinfo=_google_profile_from_userinfo,
+        resolve_google_identity=_resolve_google_identity,
+        find_or_create_local_candidate=_find_or_create_local_candidate,
+        get_candidate_profile_payload=_get_candidate_profile_payload,
+        issue_candidate_session_token=_issue_candidate_session_token,
+        issue_google_registration_token=_issue_google_registration_token,
+        runtime_environment=_runtime_environment,
+        development_environments=frozenset(_DEVELOPMENT_ENVIRONMENTS),
+        local_dev_auth_emails=_local_dev_auth_emails,
+        google_client_id=lambda: GOOGLE_CLIENT_ID, google_client_secret=lambda: GOOGLE_CLIENT_SECRET,
+        google_redirect_uri=lambda: GOOGLE_REDIRECT_URI, linkedin_client_id=lambda: LINKEDIN_CLIENT_ID,
+        linkedin_redirect_uri=lambda: LINKEDIN_REDIRECT_URI, frontend_url=lambda: FRONTEND_URL,
+        oauth_state_ttl_seconds=lambda: OAUTH_STATE_TTL_SECONDS,
+        oauth_cookie_secure=_oauth_cookie_secure, logger=logger,
+        http_client=lambda **kwargs: httpx.AsyncClient(**kwargs),
+    )
+
+
+app.include_router(_oauth_route_module.create_oauth_router(_oauth_route_dependencies()), prefix="/api")
 app.include_router(api_router)
 
 app.add_middleware(
