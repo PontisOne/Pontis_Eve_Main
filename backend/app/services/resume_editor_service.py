@@ -30,6 +30,7 @@ class ResumeEditorDependencies:
     session_local: Callable[..., Any]
     profile_cache: Callable[..., Any]
     http_exception: Callable[..., Exception]
+    candidate_certification_display_sources: Callable[..., list] | None = None
 
 def _resume_editor_pdf_profile(values: dict, raw_data: dict) -> dict:
     """Build the PDF input directly from the canonical Resume Editor save values."""
@@ -62,7 +63,10 @@ def _resume_editor_payload(
     _merge_work_experience = dependencies.merge_work_experience
     _merge_education = dependencies.merge_education
     _merge_projects = dependencies.merge_projects
-    _candidate_certification_sources = dependencies.candidate_certification_sources
+    _candidate_certification_sources = (
+        dependencies.candidate_certification_display_sources
+        or dependencies.candidate_certification_sources
+    )
     parsed = _parse_raw_data(candidate.get("parsed_resume_json"))
     raw = _parse_raw_data(candidate.get("raw_data"))
 

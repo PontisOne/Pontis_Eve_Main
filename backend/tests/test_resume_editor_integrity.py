@@ -55,6 +55,15 @@ def test_resume_editor_empty_collections_are_not_delete_commands():
     assert payload["projects"] == []
 
 
+def test_resume_editor_preserves_certification_labels_but_normalizes_internal_values():
+    candidate = {"raw_data": {"certifications": ["AWS Certification", "AWS"]}}
+
+    payload = server._resume_editor_payload(candidate)
+
+    assert payload["certifications"] == ["AWS Certification"]
+    assert server._normalize_certifications(payload["certifications"]) == ["AWS"]
+
+
 def test_education_merge_handles_none_without_erasing_existing_entries():
     existing = [{"degree": "B.Tech", "institution": "MIT"}]
 

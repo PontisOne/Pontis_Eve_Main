@@ -163,32 +163,6 @@ async def download_application_resume(candidate_id: str, rec_id: str, authorizat
     return FileResponse(str(destination), media_type="application/pdf", filename=filename, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
-async def parse_resume(
-    file: UploadFile = File(...),
-    existing_id: str | None = None,
-    authorization: str | None = Header(default=None),
-    google_registration: str | None = Header(default=None, alias="X-Google-Registration"),
-    deps: ResumeRouteDependencies = None,
-):
-    from app.services import candidate_onboarding_service
-
-    # Direct server-level compatibility callers may invoke the handler without
-    # FastAPI resolving Header defaults.  Treat those sentinel objects as the
-    # omitted optional headers they represent; real HTTP values are strings.
-    if not isinstance(authorization, str):
-        authorization = None
-    if not isinstance(google_registration, str):
-        google_registration = None
-
-    return await candidate_onboarding_service.onboard_resume(
-        file,
-        existing_id,
-        authorization,
-        google_registration,
-        deps.onboarding,
-    )
-
-
 def create_resume_router(deps: ResumeRouteDependencies) -> APIRouter:
     router = APIRouter()
 
@@ -223,5 +197,4 @@ def create_resume_router(deps: ResumeRouteDependencies) -> APIRouter:
     router.add_api_route("/candidate/{candidate_id}/certificates/{cert_id}/replace", bound(replace_certificate), methods=["POST"])
     router.add_api_route("/candidate/{candidate_id}/resume/updated/download", bound(download_updated_resume), methods=["GET"])
     router.add_api_route("/candidate/{candidate_id}/jobs/{rec_id}/resume/download", bound(download_application_resume), methods=["GET"])
-    router.add_api_route("/onboarding/parse-resume", bound(parse_resume), methods=["POST"])
     return router

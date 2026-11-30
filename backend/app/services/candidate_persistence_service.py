@@ -564,4 +564,3 @@ async def upsert_candidate(
 
 
 # ---------- Semantic matching helper ----------
-
