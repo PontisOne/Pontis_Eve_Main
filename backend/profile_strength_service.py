@@ -15,11 +15,401 @@ Architecture:
 from __future__ import annotations
 
 import logging
+import itertools
+import json
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class EffectiveProfileStrengthDependencies:
+    session_local: Callable[[], Any]
+    text: Callable[[str], Any]
+    load_certificates: Callable[[str], Any]
+    parse_raw_data: Callable[[Any], dict]
+    apply_test_override: Callable[[dict, dict], dict]
+
+
+PROFILE_STRENGTH_WEIGHTS = (
+    ("name", 5), ("email", 5), ("photo", 5),
+    ("work_experience", 15), ("skills", 15), ("target_role", 15),
+    ("projects", 15), ("education", 10), ("certifications", 5),
+    ("preferences", 10),
+)
+_FRESHER_ROLE_HINTS = ("student", "intern", "fresher", "graduate", "new grad", "entry level", "junior", "trainee")
+_PROJECT_HINT_PATTERNS = (r"\bproject(?:s)?\b", r"\bportfolio\b", r"\bcase study\b", r"\binitiative(?:s)?\b", r"\bwork sample(?:s)?\b")
+
+
+def experience_sort_values(
+    item: Any,
+    parse_date: Callable[[Any, str], int | None],
+    normalize_text: Callable[[Any], str],
+    is_open_ended: Callable[[Any], bool],
+) -> tuple[bool, int | None, int | None]:
+    if not isinstance(item, dict):
+        return False, None, None
+    raw_start = item.get("start_date") or item.get("startDate")
+    raw_end = item.get("end_date") or item.get("endDate")
+    has_explicit_end = "end_date" in item or "endDate" in item
+    start = parse_date(raw_start, "start")
+    end = parse_date(raw_end, "end")
+    dates_text = normalize_text(item.get("dates") or item.get("duration") or "")
+    open_ended = is_open_ended(raw_end)
+    if not open_ended and has_explicit_end and not normalize_text(raw_end):
+        open_ended = True
+    if dates_text:
+        if re.search(r"\s+[\u2013\u2014-]\s+", dates_text):
+            left, right = [part.strip() for part in re.split(r"\s+[\u2013\u2014-]\s+", dates_text, maxsplit=1)]
+            if start is None:
+                start = parse_date(left, "start")
+            if right:
+                if is_open_ended(right):
+                    open_ended, end = True, None
+                elif end is None:
+                    end = parse_date(right, "end")
+        else:
+            if start is None:
+                start = parse_date(dates_text, "start")
+            if end is None and not open_ended:
+                end = parse_date(dates_text, "end")
+            if is_open_ended(dates_text):
+                open_ended = True
+    return open_ended, start, end
+
+
+def sort_experience_for_display(
+    experience: Any,
+    experience_sort_values: Callable[[Any], tuple[bool, int | None, int | None]],
+) -> list[dict]:
+    if not isinstance(experience, list):
+        return []
+    indexed = []
+    for index, item in enumerate(experience):
+        if isinstance(item, dict):
+            open_ended, start, end = experience_sort_values(item)
+            indexed.append((open_ended, start, end, index, item))
+    indexed.sort(
+        key=lambda entry: (
+            0 if entry[0] else 1,
+            -(entry[1] if entry[1] is not None else entry[2] or 0),
+            -(entry[2] if entry[2] is not None else entry[1] or 0),
+            entry[3],
+        )
+    )
+    return [item for *_rest, item in indexed]
+
+
+def has_work_experience(value: Any) -> bool:
+    if not isinstance(value, list):
+        return False
+    return any(
+        isinstance(item, dict)
+        and any(_has_text(item.get(key)) for key in ("title", "company", "description", "summary"))
+        for item in value
+    )
+
+
+def has_photo(profile: dict, raw_data: dict, photo_url: Callable[[dict, dict], Any]) -> bool:
+    return bool(photo_url(profile, raw_data))
+
+
+def has_target_role(profile: dict, raw_data: dict) -> bool:
+    return any(_has_text(value) for value in (profile.get("headline"), profile.get("current_role"))) or _has_list_items(raw_data.get("preferred_roles"))
+
+
+def has_projects(profile: dict, raw_data: dict) -> bool:
+    if _has_list_items(raw_data.get("projects")) or _has_list_items(profile.get("projects")):
+        return True
+    project_summary = raw_data.get("project_summary") or raw_data.get("projects_summary")
+    if _has_text(project_summary):
+        return True
+    for turn in ((raw_data.get("voice_intake") or {}).get("completed_turns") or []):
+        question = str((turn or {}).get("question") or "").strip()
+        answer = str((turn or {}).get("answer") or "").strip()
+        if answer and (any(re.search(pattern, question, re.I) for pattern in _PROJECT_HINT_PATTERNS) or any(re.search(pattern, answer, re.I) for pattern in _PROJECT_HINT_PATTERNS)):
+            return True
+    return False
+
+
+def has_preferences(profile: dict, raw_data: dict) -> bool:
+    values = [profile.get("location"), raw_data.get("availability"), raw_data.get("location_preferences"), raw_data.get("work_type_preference"), raw_data.get("notice_period"), raw_data.get("salary_expectation"), raw_data.get("career_goals"), raw_data.get("target_industries")]
+    return any(_has_text(value) or _has_list_items(value) for value in values)
+
+
+def is_fresher_profile(profile: dict, raw_data: dict) -> bool:
+    if has_work_experience(profile.get("work_experience") or profile.get("experience")):
+        return False
+    years = profile.get("experience_years")
+    try:
+        if years is not None and float(years) >= 2:
+            return False
+    except (TypeError, ValueError):
+        pass
+    role_text = " ".join(str(value).lower() for value in (profile.get("headline"), profile.get("current_role"), raw_data.get("current_role")) if _has_text(value))
+    if any(hint in role_text for hint in _FRESHER_ROLE_HINTS):
+        return True
+    return not role_text or not any(token in role_text for token in ("senior", "lead", "principal", "manager", "director"))
+
+
+def profile_strength_weights(profile: dict, raw_data: dict) -> dict[str, int]:
+    weights = {name: weight for name, weight in PROFILE_STRENGTH_WEIGHTS}
+    if not is_fresher_profile(profile, raw_data):
+        return weights
+    weights.update({"work_experience": 0, "skills": weights["skills"] + 4, "projects": weights["projects"] + 4, "education": weights["education"] + 2, "certifications": weights["certifications"] + 2, "target_role": weights["target_role"] + 2, "preferences": weights["preferences"] + 1})
+    return weights
+
+
+def prefer_canonical_value(primary: Any, fallback: Any) -> Any:
+    """Prefer populated canonical candidate fields over parsed-resume fallbacks."""
+    if _has_text(primary) or _has_list_items(primary):
+        return primary
+    if isinstance(primary, (int, float)) and primary is not None:
+        return primary
+    if primary is not None and primary != "":
+        return primary
+    return fallback
+
+
+def _has_list_items(value: Any) -> bool:
+    return isinstance(value, list) and any(
+        item not in (None, "", [], {}) for item in value
+    )
+
+
+def build_profile_strength_source(
+    profile: dict,
+    raw_data: dict | None,
+    parse_raw_data: Callable[[Any], dict],
+) -> dict:
+    """Build the profile view used by strength scoring with canonical precedence."""
+    raw = raw_data if isinstance(raw_data, dict) else parse_raw_data(profile.get("raw_data"))
+    parsed_resume = parse_raw_data(profile.get("parsed_resume_json"))
+    strength_profile = dict(profile)
+    strength_profile["raw_data"] = raw
+    fallback_map = {
+        "name": parsed_resume.get("name"),
+        "email": parsed_resume.get("email"),
+        "phone": parsed_resume.get("phone"),
+        "location": parsed_resume.get("location"),
+        "headline": parsed_resume.get("headline"),
+        "current_role": parsed_resume.get("current_role") or parsed_resume.get("headline"),
+        "current_company": parsed_resume.get("current_company"),
+        "summary": parsed_resume.get("summary") or parsed_resume.get("bio"),
+        "experience_years": parsed_resume.get("experience_years"),
+        "skills": parsed_resume.get("skills"),
+        "work_experience": parsed_resume.get("work_experience"),
+        "education": parsed_resume.get("education"),
+        "certifications": parsed_resume.get("certifications"),
+        "photo_url": parsed_resume.get("photo_url"),
+    }
+    for field, fallback in fallback_map.items():
+        strength_profile[field] = prefer_canonical_value(
+            strength_profile.get(field), fallback
+        )
+    strength_profile["candidate_certificates"] = profile.get("candidate_certificates") or []
+    return strength_profile
+
+
+async def effective_profile_strength_percent(
+    candidate_id: str,
+    candidate: dict,
+    dependencies: EffectiveProfileStrengthDependencies,
+) -> int:
+    """Return the effective profile-strength percentage used for eligibility."""
+    scoring_candidate = dict(candidate)
+    scoring_candidate["candidate_certificates"] = await dependencies.load_certificates(candidate_id)
+    raw_data = dependencies.parse_raw_data(scoring_candidate.get("raw_data"))
+    async with dependencies.session_local() as db:
+        row = await db.execute(
+            dependencies.text(
+                "SELECT * FROM candidate_preferences WHERE candidate_id = :cid LIMIT 1"
+            ),
+            {"cid": candidate_id},
+        )
+        prefs_row_result = row.mappings().fetchone()
+    prefs_row = dict(prefs_row_result) if prefs_row_result else None
+    result = calculate_profile_strength_v2(scoring_candidate, raw_data, prefs_row)
+    effective_result = dependencies.apply_test_override(scoring_candidate, result)
+    return effective_result["percent"]
+
+
+def _employment_gap_key(previous, current, previous_end, current_start, normalize_key):
+    return "|".join(
+        (
+            normalize_key(previous.get("company") or previous.get("company_name") or ""),
+            normalize_key(previous.get("title") or previous.get("role") or ""),
+            str(previous_end or ""),
+            normalize_key(current.get("company") or current.get("company_name") or ""),
+            normalize_key(current.get("title") or current.get("role") or ""),
+            str(current_start or ""),
+        )
+    )
+
+
+def detect_employment_gap(
+    profile: dict,
+    *,
+    sort_experience,
+    experience_sort_values,
+    normalize_key,
+    normalize_text,
+    parse_raw_data,
+    clean_text,
+) -> dict | None:
+    """Return the latest unexplained employment gap, if one exists."""
+    experience = profile.get("experience") or profile.get("work_experience") or []
+    if not isinstance(experience, list) or len(experience) < 2:
+        return None
+
+    unique = []
+    seen = set()
+    for item in sort_experience(experience):
+        if not isinstance(item, dict):
+            continue
+        key = normalize_key(
+            f"{item.get('title') or item.get('role') or ''}|"
+            f"{item.get('company') or item.get('company_name') or ''}"
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+
+    periods = []
+    for index, item in enumerate(unique):
+        open_ended, start, end = experience_sort_values(item)
+        if start is not None:
+            periods.append({"item": item, "index": index, "open_ended": open_ended, "start": start, "end": end})
+    if len(periods) < 2:
+        return None
+    periods.sort(key=lambda p: (p["start"] or 0, p["end"] or p["start"] or 0))
+
+    raw_data = profile.get("raw_data") or {}
+    if isinstance(raw_data, str):
+        try:
+            raw_data = json.loads(raw_data)
+        except Exception:
+            raw_data = {}
+    voice_intake = parse_raw_data(raw_data.get("voice_intake"))
+    explained = {
+        normalize_key(entry.get("gap_key"))
+        for entry in (voice_intake.get("employment_gaps") or [])
+        if isinstance(entry, dict) and clean_text(entry.get("answer"))
+    }
+
+    candidates = []
+    for previous, current in itertools.pairwise(periods):
+        previous_end = previous["end"]
+        current_start = current["start"]
+        if previous["open_ended"] or previous_end is None or current_start is None:
+            continue
+        if current_start <= previous_end:
+            continue
+        gap_days = max(0, int((current_start - previous_end) / 86400) - 1)
+        if gap_days < 30:
+            continue
+        previous_item = previous["item"]
+        current_item = current["item"]
+        gap_key = _employment_gap_key(previous_item, current_item, previous_end, current_start, normalize_key)
+        if normalize_key(gap_key) in explained:
+            continue
+        candidates.append({"gap_key": gap_key, "gap_days": gap_days, "previous": previous_item, "current": current_item, "previous_end": previous_end, "current_start": current_start})
+    if not candidates:
+        return None
+
+    gap = candidates[-1]
+    previous_item, current_item = gap["previous"], gap["current"]
+    previous_label = datetime.fromtimestamp(gap["previous_end"], tz=UTC).strftime("%B %Y")
+    current_label = datetime.fromtimestamp(gap["current_start"], tz=UTC).strftime("%B %Y")
+
+    def describe(item):
+        title = normalize_text(item.get("title") or item.get("role") or "")
+        company = normalize_text(item.get("company") or item.get("company_name") or "")
+        return f"{title} at {company}" if title and company else title or company or "your previous role"
+
+    return {
+        "gap_key": gap["gap_key"], "gap_days": gap["gap_days"],
+        "previous_label": describe(previous_item), "current_label": describe(current_item),
+        "previous_end_label": previous_label, "current_start_label": current_label,
+        "question": f"I noticed a gap between {describe(previous_item)} ending in {previous_label} and {describe(current_item)} starting in {current_label}. What should I note for that period?",
+    }
+
+
+def employment_gap_answered(profile: dict, *, detect_gap, parse_raw_data, clean_text) -> dict | None:
+    if detect_gap(profile):
+        return None
+    raw_data = profile.get("raw_data") or {}
+    if isinstance(raw_data, str):
+        try:
+            raw_data = json.loads(raw_data)
+        except Exception:
+            raw_data = {}
+    records = (parse_raw_data(raw_data.get("voice_intake")).get("employment_gaps") or [])
+    for entry in reversed(records):
+        if isinstance(entry, dict) and clean_text(entry.get("answer")):
+            return {"gap_key": clean_text(entry.get("gap_key")), "question": clean_text(entry.get("question")), "answer": clean_text(entry.get("answer"))}
+    return None
+
+_CANONICAL_PREFERENCE_QUESTIONS = {
+    "preferred_roles": "What kinds of roles are you looking for?",
+    "preferred_locations": "Which locations would you prefer to work in?",
+    "remote_preference": "Do you prefer remote, hybrid, on-site, or flexible work?",
+    "notice_period": "What is your notice period or when could you start?",
+    "expected_salary": "What salary range are you targeting?",
+    "employment_types": "Are you looking for full-time, part-time, contract, or freelance work?",
+    "preferred_industries": "Are there any industries you would especially like to work in?",
+    "willing_to_relocate": "Would you be open to relocating for the right role?",
+}
+
+
+def build_profile_completion_guidance(
+    profile: dict,
+    *,
+    missing_preference_fields,
+) -> str:
+    """Build the profile-strength guidance included in the chat system prompt."""
+    raw_data = profile.get("raw_data") or {}
+    if isinstance(raw_data, str):
+        try:
+            import json
+            raw_data = json.loads(raw_data)
+        except Exception:
+            raw_data = {}
+    try:
+        result = profile.get("profile_strength_detail")
+        if not isinstance(result, dict):
+            result = calculate_profile_strength_v2(profile, raw_data, profile.get("_prefs_row"))
+        percent = result.get("percent", 0)
+        if percent >= 90:
+            return f"Profile is at {percent}% (90%+ reached). Do NOT ask any more profile-completion questions."
+        authoritative_questions = [
+            item for item in (profile.get("missing_questions") or [])
+            if str(item.get("status") or "").upper() not in {"ASKED", "ANSWERED"}
+        ]
+        if authoritative_questions:
+            question = " ".join(str(authoritative_questions[0].get("question") or "").split())
+            if question:
+                return f'Profile is at {percent}% (below 90%). Ask this ONE database-selected unanswered question naturally: "{question}"'
+        missing_preferences = missing_preference_fields(profile, profile.get("_prefs_row"))
+        if missing_preferences:
+            question = _CANONICAL_PREFERENCE_QUESTIONS[missing_preferences[0]]
+            return f'Profile is at {percent}% (below 90%). Ask this one work-preference question naturally: "{question}"'
+        next_actions = result.get("recommended_next_actions") or []
+        if next_actions:
+            return f'Profile is at {percent}% (below 90%). Ask this ONE question to help complete the profile: "{next_actions[0]}"'
+        partial_items = (result.get("ninety_percent_guidance") or {}).get("items") or []
+        first_partial = next((item for item in partial_items if isinstance(item, dict) and item.get("question")), None)
+        if first_partial:
+            area = first_partial.get("title") or "profile evidence"
+            return f'Profile is at {percent}% (below 90%). Core required details may already be present, but Profile Strength can still improve in {area}. Do not describe the profile as complete or 100% complete. Ask this ONE strengthening question naturally: "{first_partial["question"]}"'
+        return (f"Profile is at {percent}% (below 90%). Core required details may already be present, "
+                "but do not describe the profile as complete or 100% complete. Explain that meaningful evidence or career-direction detail can still strengthen it.")
+    except Exception:
+        return "No profile completion guidance available."
 
 # ---------------------------------------------------------------------------
 # Evidence quality levels (Phase 6)
