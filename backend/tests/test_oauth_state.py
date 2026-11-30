@@ -45,6 +45,106 @@ async def test_google_init_binds_state_to_http_only_cookie(monkeypatch):
     assert "HttpOnly" in google_response.headers["set-cookie"]
 
 
+def test_google_redirect_uri_defaults_to_backend_callback(monkeypatch):
+    monkeypatch.delenv("GOOGLE_REDIRECT_URI", raising=False)
+    assert server.GOOGLE_REDIRECT_URI == "http://localhost:8000/api/auth/google/callback"
+
+
+def test_oauth_routes_are_registered_once():
+    expected = {
+        ("POST", "/api/auth/session/exchange"),
+        ("POST", "/api/auth/local-development"),
+        ("GET", "/api/auth/linkedin/login"),
+        ("GET", "/api/auth/linkedin/callback"),
+        ("GET", "/api/auth/google/init"),
+        ("GET", "/api/auth/google/callback"),
+    }
+    registered = [
+        (method, route.path)
+        for route in server.app.routes
+        for method in route.methods or ()
+        if route.path.startswith("/api/auth/")
+    ]
+    assert set(registered) == expected
+    assert len(registered) == len(expected)
+
+
+@pytest.mark.asyncio
+async def test_google_init_uses_configured_redirect_uri(monkeypatch):
+    monkeypatch.setattr(server, "GOOGLE_CLIENT_ID", "configured-google-client")
+    monkeypatch.setattr(
+        server, "GOOGLE_REDIRECT_URI", "https://api.example.test/api/auth/google/callback"
+    )
+
+    async def create_transaction(provider, state, verifier):
+        return "transaction-id"
+
+    monkeypatch.setattr(server, "_create_oauth_transaction", create_transaction)
+    response = await server.google_init(redirect=False)
+    query = urllib.parse.parse_qs(
+        urllib.parse.urlparse(json.loads(response.body)["auth_url"]).query
+    )
+    assert query["redirect_uri"] == [
+        "https://api.example.test/api/auth/google/callback"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_google_denial_without_code_consumes_state_and_redirects_safely(monkeypatch):
+    monkeypatch.setattr(server, "GOOGLE_CLIENT_ID", "configured-google-client")
+    monkeypatch.setattr(server, "FRONTEND_URL", "https://app.example.test")
+    consumed = False
+    exchange_created = False
+
+    async def consume_transaction(provider, returned_state, stored_state):
+        nonlocal consumed
+        consumed = True
+        assert provider == "google"
+        return "transaction-id", "verifier"
+
+    async def create_exchange(transaction_id, payload):
+        nonlocal exchange_created
+        exchange_created = True
+        return "exchange-code"
+
+    monkeypatch.setattr(server, "_consume_oauth_transaction", consume_transaction)
+    monkeypatch.setattr(server, "_create_oauth_exchange", create_exchange)
+    response = await server.google_callback(
+        code=None,
+        state="state",
+        error="access_denied",
+        error_description="sensitive provider detail",
+        google_oauth_state="state",
+    )
+
+    assert consumed is True
+    assert exchange_created is False
+    assert response.status_code == 302
+    assert response.headers["location"] == (
+        "https://app.example.test/?auth_error=google_cancelled"
+    )
+    assert "sensitive provider detail" not in response.headers["location"]
+    assert "google_oauth_state=" in response.headers["set-cookie"]
+
+
+@pytest.mark.asyncio
+async def test_google_callback_without_code_or_error_is_rejected(monkeypatch):
+    monkeypatch.setattr(server, "GOOGLE_CLIENT_ID", "configured-google-client")
+
+    async def consume_transaction(provider, returned_state, stored_state):
+        return "transaction-id", "verifier"
+
+    monkeypatch.setattr(server, "_consume_oauth_transaction", consume_transaction)
+    with pytest.raises(HTTPException) as exc:
+        await server.google_callback(
+            code=None,
+            state="state",
+            google_oauth_state="state",
+        )
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Google authorization code is missing."
+
+
 @pytest.mark.asyncio
 async def test_linkedin_top_level_init_redirect_sets_state_cookie(monkeypatch):
     monkeypatch.setattr(server, "LINKEDIN_CLIENT_ID", "configured-linkedin-client")

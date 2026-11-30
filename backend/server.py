@@ -19303,7 +19303,7 @@ async def local_development_login(email: str = Form(...)):
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
 GOOGLE_REDIRECT_URI = os.environ.get(
-    "GOOGLE_REDIRECT_URI", "http://localhost:3000/auth/google/callback"
+    "GOOGLE_REDIRECT_URI", "http://localhost:8000/api/auth/google/callback"
 )
 
 
@@ -19711,11 +19711,17 @@ async def google_init(redirect: bool = True):
 
 
 async def google_callback(
-    code: str, state: str | None = None,
+    code: str | None = None, state: str | None = None,
+    error: str | None = None, error_description: str | None = None,
     google_oauth_state: str | None = Cookie(default=None),
 ):
     return await _oauth_route_module.google_callback(
-        code, state, google_oauth_state, _oauth_route_dependencies()
+        code,
+        state,
+        google_oauth_state,
+        _oauth_route_dependencies(),
+        error,
+        error_description,
     )
 
 

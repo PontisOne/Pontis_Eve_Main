@@ -194,16 +194,30 @@ async def google_init(redirect: bool, deps: OAuthRouteDependencies):
 
 
 async def google_callback(
-    code: str,
+    code: str | None,
     state: str | None,
     google_oauth_state: str | None,
     deps: OAuthRouteDependencies,
+    error: str | None = None,
+    error_description: str | None = None,
 ):
     if not deps.google_client_id():
         raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
     transaction_id, code_verifier = await deps.consume_transaction(
         "google", state, google_oauth_state
     )
+    if error:
+        deps.logger.info(
+            "Google authorization declined category=%s",
+            "access_denied" if error == "access_denied" else "provider_error",
+        )
+        response = RedirectResponse(
+            url=f"{deps.frontend_url()}/?auth_error=google_cancelled", status_code=302
+        )
+        _delete_state_cookie(response, "google", deps)
+        return response
+    if not code:
+        raise HTTPException(status_code=400, detail="Google authorization code is missing.")
     async with deps.http_client() as client:
         token_resp = await client.post(
             "https://oauth2.googleapis.com/token",
@@ -289,9 +303,17 @@ def create_oauth_router(dependencies: OAuthRouteDependencies) -> APIRouter:
 
     @router.get("/auth/google/callback")
     async def google_callback_route(
-        code: str, state: str | None = None,
+        code: str | None = None, state: str | None = None,
+        error: str | None = None, error_description: str | None = None,
         google_oauth_state: str | None = Cookie(default=None),
     ):
-        return await google_callback(code, state, google_oauth_state, dependencies)
+        return await google_callback(
+            code,
+            state,
+            google_oauth_state,
+            dependencies,
+            error,
+            error_description,
+        )
 
     return router
