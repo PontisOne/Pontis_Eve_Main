@@ -46,7 +46,7 @@ from openai import RateLimitError as OpenAIRateLimitError
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from app.database_config import create_async_database_runtime
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request as StarletteRequest
 
@@ -58,6 +58,17 @@ from profile_extraction_schemas import ExtractionResult
 from profile_extraction_service import extract_profile_field
 from skill_normalization import canonical_skill_key
 from vapi_config import vapi_configuration_status
+from app.api import voice_intake_routes as _voice_route_module
+from app.integrations import voice_provider as _voice_provider_module
+from app.services.voice_dependency_contracts import (
+    VoiceDependencyContract,
+    VoiceHttpDependencies,
+    VoiceMatchingDependencies,
+    VoicePersistenceDependencies,
+    VoiceProcessingDependencies,
+    VoiceRuntimeDependencies,
+    VoiceStateDependencies,
+)
 
 try:  # pragma: no cover - optional dependency
     from reportlab.lib import colors
@@ -99,13 +110,16 @@ except (
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
-DATABASE_URL = os.environ["DATABASE_URL"]
-engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
-SessionLocal = async_sessionmaker(bind=engine, expire_on_commit=False)
+DATABASE_URL = os.environ.get("DATABASE_URL")
+_database_runtime = create_async_database_runtime(DATABASE_URL)
+engine = _database_runtime.engine
+SessionLocal = _database_runtime.session_local
+from app.runtime_dependencies import configure_database as _configure_runtime_database
 
 openai_client = GroqClientPool(base_url="https://api.groq.com/openai/v1")
 
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+_configure_runtime_database(SessionLocal, engine)
 
 # Deployments should set EVE_DOCS_DIR to a mounted/persistent document volume.
 # Keep the development default outside the OS temporary directory as well: the
@@ -13267,6 +13281,7 @@ async def on_shutdown():
     from app.job_ingestion.scheduler import stop_scheduler
 
     stop_scheduler()
+    await engine.dispose()
 
 
 # ---------- Voice extraction prompt ----------
@@ -15798,7 +15813,6 @@ def _voice_intake_timing(
     logger.info("[voice-intake-timing] %s", json.dumps(fields, sort_keys=True))
 
 
-@api_router.post("/voice/candidate-intake")
 async def candidate_voice_intake(
     request: VoiceCandidateIntakeRequest,
     authorization: str | None = Header(default=None),
@@ -16084,7 +16098,6 @@ async def candidate_voice_intake(
     }
 
 
-@api_router.post("/voice/candidate-intake/progress")
 async def candidate_voice_intake_progress(
     request: VoiceCandidateIntakeProgressRequest,
     authorization: str | None = Header(default=None),
@@ -18908,7 +18921,6 @@ async def apply_job(
 # ---------- Vapi browser config endpoint ----------
 
 
-@api_router.get("/config/vapi")
 async def get_vapi_config():
     """Return browser-safe Vapi configuration. Never exposes private keys."""
     public_key = os.environ.get("VAPI_PUBLIC_KEY", "")
@@ -20171,7 +20183,6 @@ async def mark_notification_read(
     return {"status": "ok"}
 
 
-@api_router.post("/webhooks/vapi")
 async def vapi_webhook(request: StarletteRequest):
     """Authenticate and idempotently process Vapi's authoritative terminal report."""
     webhook_secret = os.environ.get("VAPI_WEBHOOK_SECRET", "").strip()
@@ -20794,6 +20805,95 @@ async def reset_test_candidate(
     }
 
 
+async def _handle_vapi_intake(**kwargs):
+    request = VoiceCandidateIntakeRequest(
+        transcript=kwargs["transcript"],
+        candidate_id=kwargs["candidate_id"],
+        vapi_call_id=kwargs.get("vapi_call_id"),
+        provider_event_id=kwargs.get("provider_event_id"),
+    )
+    return await candidate_voice_intake(
+        request,
+        kwargs.get("authorization"),
+        None,
+    )
+
+
+def _voice_dependency_contract() -> VoiceDependencyContract:
+    return VoiceDependencyContract(
+        http=VoiceHttpDependencies(
+            final_request_model=VoiceCandidateIntakeRequest,
+            progress_request_model=VoiceCandidateIntakeProgressRequest,
+            http_exception=HTTPException,
+            authorize_candidate=_authorize_candidate,
+            get_candidate_row=_get_candidate_row,
+            load_candidate_certificates=_load_candidate_certificates,
+        ),
+        runtime=VoiceRuntimeDependencies(
+            session_factory=lambda: SessionLocal(),
+            sql_text=text,
+            new_intake_id=lambda: str(uuid.uuid4()),
+            uuid_validator=uuid.UUID,
+            monotonic=time.monotonic,
+            json_dumps=json.dumps,
+            logger_provider=lambda: logger,
+            schedule_task=asyncio.ensure_future,
+        ),
+        state=VoiceStateDependencies(
+            parse_raw_data=_parse_raw_data,
+            normalize_voice_notes=_normalize_voice_notes,
+            voice_intake_turn_pairs=_voice_intake_turn_pairs,
+            analyze_intake=_llm_analyze_intake,
+            build_resume=_build_voice_intake_resume_from_notes,
+            turns_to_transcript=_voice_intake_turns_to_transcript,
+            clean_text=_clean_str,
+        ),
+        persistence=VoicePersistenceDependencies(
+            persist_profile_state=_persist_voice_intake_profile_state,
+            save_voice_intake_resume=_save_voice_intake_resume,
+            sync_voice_ledger=_sync_voice_ledger,
+            sync_profile_updates_to_ledger=_sync_profile_updates_to_ledger,
+        ),
+        processing=VoiceProcessingDependencies(
+            safe_request_id=_safe_voice_request_id,
+            safe_vapi_call_id=_safe_voice_vapi_call_id,
+            safe_transcript_revision=_safe_voice_transcript_revision,
+            record_timing=_voice_intake_timing,
+            extract_voice_info=_extract_voice_info,
+            validate_current_employment=_validate_voice_current_employment,
+            normalize_for_frontend=_normalize_for_frontend,
+        ),
+        matching=VoiceMatchingDependencies(
+            schedule_matching=_schedule_voice_intake_matching,
+            trigger_matching=_trigger_matching,
+        ),
+    )
+
+
+_voice_provider_dependencies = _voice_provider_module.VoiceProviderDependencies(
+    configuration_status=vapi_configuration_status,
+    session_local=lambda: SessionLocal(),
+    intake_handler=_handle_vapi_intake,
+    issue_candidate_token=_issue_candidate_session_token,
+    get_bearer_token=_get_bearer_token,
+    logger=logger,
+    public_key=os.environ.get("VAPI_PUBLIC_KEY", ""),
+    assistant_id=os.environ.get("EVE_VAPI_ASSISTANT_ID", ""),
+    webhook_secret=os.environ.get("VAPI_WEBHOOK_SECRET", ""),
+)
+
+app.include_router(
+    _voice_provider_module.create_voice_provider_router(_voice_provider_dependencies),
+    prefix="/api",
+)
+app.include_router(
+    _voice_route_module.create_voice_intake_router(
+        VoiceCandidateIntakeRequest,
+        VoiceCandidateIntakeProgressRequest,
+        _voice_dependency_contract,
+    ),
+    prefix="/api",
+)
 app.include_router(api_router)
 
 app.add_middleware(

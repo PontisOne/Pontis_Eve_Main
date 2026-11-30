@@ -17,7 +17,7 @@ from app.services.voice_dependency_contracts import (
 
 
 async def handle_candidate_voice_intake(
-    request: VoiceCandidateIntakeRequest,
+    request: BaseModel,
     authorization: str | None = Header(default=None),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
     dependencies: VoiceDependencyContract | None = None,
@@ -342,7 +342,7 @@ async def handle_candidate_voice_intake(
 
 
 async def handle_candidate_voice_intake_progress(
-    request: VoiceCandidateIntakeProgressRequest,
+    request: BaseModel,
     authorization: str | None = Header(default=None),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
     dependencies: VoiceDependencyContract | None = None,
