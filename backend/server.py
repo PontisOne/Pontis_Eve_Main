@@ -104,6 +104,17 @@ _database_runtime = create_async_database_runtime(DATABASE_URL)
 engine = _database_runtime.engine
 SessionLocal = _database_runtime.session_local
 from app.runtime_dependencies import configure_database as _configure_runtime_database
+from app.api import resume_routes as _resume_routes
+from app.services import (
+    application_service as _application_service,
+    candidate_document_service as _candidate_document_service,
+    candidate_onboarding_service as _candidate_onboarding_service,
+    candidate_persistence_service as _candidate_persistence_service,
+    document_storage as _document_storage,
+    resume_management_service as _resume_management_service,
+    resume_editor_service as _resume_editor_service,
+    resume_text_service as _resume_text_service,
+)
 
 openai_client = GroqClientPool(base_url="https://api.groq.com/openai/v1")
 
@@ -5924,107 +5935,21 @@ async def root():
     return {"message": "Pontis / Eve API is running"}
 
 
-@api_router.post("/onboarding/parse-resume")
 async def parse_resume(
-    file: UploadFile = File(...),  # noqa: B008
+    file: UploadFile = File(...),
     existing_id: str | None = None,
     authorization: str | None = Header(default=None),
     google_registration: str | None = Header(
         default=None, alias="X-Google-Registration"
     ),
 ):
-    # Public onboarding may create a new candidate, but an existing-candidate
-    # continuation must prove ownership before any upload or processing work.
-    google_identity = None
-    if existing_id:
-        _verify_candidate_session_token(_get_bearer_token(authorization), existing_id)
-    elif google_registration:
-        google_identity = _verify_google_registration_token(google_registration)
-
-    filename = (file.filename or "").lower()
-    extension = Path(filename).suffix
-    if extension not in {".pdf", ".doc", ".docx"}:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported resume type. Please upload a PDF, DOC, or DOCX file.",
-        )
-
-    file_bytes = await _read_upload_limited(file, MAX_RESUME_BYTES)
-    if extension == ".pdf" and not file_bytes.startswith(b"%PDF"):
-        raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
-    resume_text, used_ocr = _extract_resume_text(file_bytes, extension)
-
-    if len(resume_text.strip()) < 50:
-        raise HTTPException(
-            status_code=400,
-            detail="Resume appears empty or unreadable. Please upload a te"
-            "xt-based PDF or a clearer scan.",
-        )
-
-    resume_request_id = str(uuid.uuid4())
-    parsed = await _parse_resume_with_llm(
-        resume_text,
-        candidate_id=existing_id,
-        request_id=resume_request_id,
+    return await _resume_routes.parse_resume(
+        file,
+        existing_id,
+        authorization,
+        google_registration,
+        deps=_build_resume_route_dependencies(),
     )
-    if google_identity:
-        _, verified_google_email = google_identity
-        parsed_email = parsed.get("email")
-        if (
-            not isinstance(parsed_email, str)
-            or parsed_email.strip().casefold() != verified_google_email.casefold()
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="Resume email must match the verified Google account.",
-            )
-    fingerprint = hashlib.sha256(file_bytes).hexdigest()
-
-    # Reject duplicate resume when creating a new candidate (force_new path).
-    if not existing_id:
-        async with SessionLocal() as _db:
-            _dup = await _db.execute(
-                text(
-                    "SELECT candidate_id FROM internal_candidate_resumes WHERE "
-                    "resume_fingerprint = :fp LIMIT 1"
-                ),
-                {"fp": fingerprint},
-            )
-            if _dup.fetchone():
-                raise HTTPException(status_code=409, detail="Duplicate resume")
-
-    # If existing_id is provided (e.g. test candidate re-onboarding), update
-    # that record.
-    # Otherwise force_new=True to create a fresh record for a genuinely new candidate.
-    if existing_id:
-        cid = await _upsert_candidate(
-            parsed,
-            fingerprint,
-            file_bytes,
-            file.filename or "resume.pdf",
-            resume_text=resume_text,
-            existing_id=existing_id,
-            telemetry_request_id=resume_request_id,
-        )
-    else:
-        cid = await _upsert_candidate(
-            parsed,
-            fingerprint,
-            file_bytes,
-            file.filename or "resume.pdf",
-            resume_text=resume_text,
-            force_new=True,
-            telemetry_request_id=resume_request_id,
-            google_identity=google_identity,
-        )
-
-    asyncio.ensure_future(_trigger_matching(cid))
-    asyncio.ensure_future(_seed_employment_gaps_after_parse(cid, parsed))
-
-    profile = _normalize_for_frontend({**parsed, "id": cid})
-    profile["_meta"] = {"used_ocr": used_ocr}
-    profile["candidate_token"] = _issue_candidate_session_token(cid)
-    return profile
 
 
 async def _seed_employment_gaps_after_parse(candidate_id: str, parsed: dict) -> None:
@@ -6566,99 +6491,31 @@ async def download_candidate_profile(
     )
 
 
-@api_router.get("/candidate/{candidate_id}/documents")
 async def get_candidate_documents(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        resume_row = await db.execute(
-            text(
-                "SELECT source_filename, resume_fingerprint FROM "
-                "internal_candidate_resumes WHERE candidate_id = :cid ORDER BY "
-                "created_at DESC LIMIT 1"
-            ),
-            {"cid": candidate_id},
-        )
-        resume = resume_row.fetchone()
-        certs_rows = await db.execute(
-            text(
-                "SELECT id, file_name FROM candidate_certificates WHERE candidate_id "
-                "= :cid ORDER BY created_at ASC"
-            ),
-            {"cid": candidate_id},
-        )
-        certs = certs_rows.fetchall()
-        application_rows = await db.execute(
-            text(
-                "SELECT id, file_name, company_name, recommendation_id FROM "
-                "candidate_application_resumes WHERE candidate_id = :cid ORDER BY "
-                "created_at DESC"
-            ),
-            {"cid": candidate_id},
-        )
-        application_resumes = application_rows.fetchall()
-    return {
-        "resume": {"filename": resume[0], "fingerprint": resume[1]} if resume else None,
-        "certificates": [{"id": str(r[0]), "filename": r[1]} for r in certs],
-        "application_resumes": [
-            {
-                "id": str(r[0]),
-                "filename": r[1],
-                "company": r[2],
-                "recommendation_id": str(r[3]),
-            }
-            for r in application_resumes
-        ],
-    }
+    return await _resume_routes.get_candidate_documents(
+        candidate_id,
+        authorization,
+        deps=_build_resume_route_dependencies(),
+    )
 
 
-@api_router.get("/candidate/{candidate_id}/resume/view")
-@api_router.post("/candidate/{candidate_id}/resume/view")
 async def view_resume(
     candidate_id: str,
     download: bool = False,
     authorization: str | None = Header(default=None),
     candidate_token: str | None = Form(default=None),
 ):
-    _verify_document_view_session(candidate_id, authorization, candidate_token)
-    candidate = await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT source_filename, source_path FROM internal_candidate_resumes "
-                "WHERE candidate_id = :cid ORDER BY created_at DESC LIMIT 1"
-            ),
-            {"cid": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="No resume found.")
-    filename = result[0]
-    persisted_path = candidate.get("resume_file_path")
-    file_path = _resolve_candidate_document_path(candidate_id, "resume", result[1])
-    if not file_path or not file_path.exists():
-        file_path = _resolve_candidate_document_path(
-            candidate_id, "resume", persisted_path
-        )
-    if not file_path or not file_path.exists():
-        raise HTTPException(
-            status_code=404,
-            detail="Resume file is referenced in your profile but is unava"
-            "ilable in document storage.",
-        )
-    disposition = "attachment" if download else "inline"
-    return FileResponse(
-        str(file_path),
-        media_type=_document_media_type(file_path),
-        filename=filename,
-        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    return await _resume_routes.view_resume(
+        candidate_id,
+        download,
+        authorization,
+        candidate_token,
+        deps=_build_resume_route_dependencies(),
     )
 
 
-@api_router.get("/candidate/{candidate_id}/application-resumes/{resume_id}/view")
-@api_router.post("/candidate/{candidate_id}/application-resumes/{resume_id}/view")
 async def view_application_resume(
     candidate_id: str,
     resume_id: str,
@@ -6666,225 +6523,52 @@ async def view_application_resume(
     authorization: str | None = Header(default=None),
     candidate_token: str | None = Form(default=None),
 ):
-    _verify_document_view_session(candidate_id, authorization, candidate_token)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT file_name, file_path, recommendation_id, company_name FROM "
-                "candidate_application_resumes WHERE id = :id AND candidate_id = :cid "
-                "LIMIT 1"
-            ),
-            {"id": resume_id, "cid": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        logger.info(
-            (
-                "[application-resume-view] candidate_id=%s application_resume_id=%s "
-                "db_record_exists=false"
-            ),
-            candidate_id,
-            resume_id,
-        )
-        raise HTTPException(status_code=404, detail="Application resume not found.")
-    filename, storage_key, recommendation_id = result[0], result[1], str(result[2])
-    company_name = str(result[3] or "") if len(result) > 3 else ""
-    diagnostics: dict[str, Any] = {}
-    # Always resolve the DB's canonical relative key beneath the candidate's
-    # persistent application-resume volume.  The recovery branch only supports
-    # deterministic legacy names; it never follows an old host/browser path.
-    path = _resolve_application_resume_path(
-        candidate_id,
-        storage_key,
-        recommendation_id=recommendation_id,
-        resume_id=resume_id,
-        filename=filename,
-        recover_legacy=True,
-        diagnostics=diagnostics,
-    )
-    exists = bool(path and path.exists())
-    size = path.stat().st_size if exists and path.is_file() else None
-    logger.info(
-        "[application-resume-view] candidate_id=%s application_resume_id=%s "
-        "db_record_exists=true "
-        "db_file_path=%r db_filename=%r recommendation_id=%s company_name=%r "
-        "canonical_relative_path=%r persistent_root=%s final_absolute_path=%s "
-        "exists=%s bytes=%s legacy_fallbacks=%s selected_path=%s",
-        candidate_id,
-        resume_id,
-        storage_key,
-        filename,
-        recommendation_id,
-        company_name,
-        diagnostics.get("canonical_relative_path"),
-        diagnostics.get("persistent_root"),
-        path,
-        exists,
-        size,
-        diagnostics.get("legacy_fallbacks", []),
-        diagnostics.get("selected_path"),
-    )
-    if not exists:
-        raise HTTPException(
-            status_code=404, detail="Application resume file is not available."
-        )
-    disposition = "attachment" if download else "inline"
-    return FileResponse(
-        str(path),
-        media_type="application/pdf",
-        filename=filename,
-        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    return await _resume_routes.view_application_resume(
+        candidate_id, resume_id, download, authorization, candidate_token,
+        deps=_build_resume_route_dependencies(),
     )
 
 
-@api_router.delete("/candidate/{candidate_id}/resume")
 async def delete_resume(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id, source_path FROM internal_candidate_resumes WHERE "
-                "candidate_id = :cid ORDER BY created_at DESC LIMIT 1"
-            ),
-            {"cid": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="No resume found.")
-    resume_id, source_path = result[0], result[1]
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "DELETE FROM internal_candidate_resumes WHERE id = :rid AND "
-                "candidate_id = :cid"
-            ),
-            {"rid": resume_id, "cid": candidate_id},
-        )
-        await db.commit()
-        await profile_cache.invalidate(candidate_id)
-    stored_file_path = _resolve_candidate_document_path(
-        candidate_id, "resume", source_path
+    return await _resume_routes.delete_resume(
+        candidate_id,
+        authorization,
+        deps=_build_resume_route_dependencies(),
     )
-    if stored_file_path:
-        try:
-            stored_file_path.unlink(missing_ok=True)
-        except Exception as e:
-            logger.warning("Could not delete resume file %s: %s", source_path, e)
-    return {"status": "deleted"}
 
 
-@api_router.post("/candidate/{candidate_id}/resume/verify")
 async def verify_resume_identity(
     candidate_id: str,
-    file: UploadFile = File(...),  # noqa: B008
+    file: UploadFile = File(...),
     authorization: str | None = Header(default=None),
 ):
-    """Extract name and email from a resume PDF for identity pre-check."""
-    _authorize_candidate(candidate_id, authorization)
-    if not (file.filename or "").lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
-    file_bytes = await _read_upload_limited(file, MAX_RESUME_BYTES)
-    resume_text, _ = _extract_pdf_text(file_bytes)
-    if len(resume_text.strip()) < 50:
-        raise HTTPException(
-            status_code=400, detail="Resume appears empty or unreadable."
-        )
-    parsed = await _parse_resume_with_llm(
-        resume_text,
-        candidate_id=candidate_id,
-        endpoint=f"/api/candidate/{candidate_id}/resume/verify",
+    return await _resume_routes.verify_resume_identity(
+        candidate_id, file, authorization, deps=_build_resume_route_dependencies()
     )
-    return {"name": parsed.get("name") or "", "email": parsed.get("email") or ""}
 
 
-@api_router.post("/candidate/{candidate_id}/resume/replace")
 async def replace_resume(
     candidate_id: str,
-    file: UploadFile = File(...),  # noqa: B008
+    file: UploadFile = File(...),
     authorization: str | None = Header(default=None),
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    if not (file.filename or "").lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
-
-    file_bytes = await file.read()
-    resume_text, _ = _extract_pdf_text(file_bytes)
-
-    if len(resume_text.strip()) < 50:
-        raise HTTPException(
-            status_code=400, detail="Resume appears empty or unreadable."
-        )
-
-    parsed = await _parse_resume_with_llm(
-        resume_text,
-        candidate_id=candidate_id,
-        endpoint=f"/api/candidate/{candidate_id}/resume/replace",
-    )
-    fingerprint = hashlib.sha256(file_bytes).hexdigest()
-
-    await _upsert_candidate(
-        parsed,
-        fingerprint,
-        file_bytes,
-        file.filename or "resume.pdf",
-        resume_text=resume_text,
-        existing_id=candidate_id,
+    return await _resume_routes.replace_resume(
+        candidate_id, file, authorization, deps=_build_resume_route_dependencies()
     )
 
-    asyncio.ensure_future(_trigger_matching(candidate_id))
 
-    profile_row = {**parsed, "id": candidate_id}
-    profile_row["candidate_certificates"] = await _load_candidate_certificates(
-        candidate_id
-    )
-    profile = _normalize_for_frontend(profile_row)
-    return {"status": "replaced", "filename": file.filename, "profile": profile}
-
-
-@api_router.post("/candidate/{candidate_id}/certificates/upload")
 async def upload_certificate(
     candidate_id: str,
-    file: UploadFile = File(...),  # noqa: B008
+    file: UploadFile = File(...),
     authorization: str | None = Header(default=None),
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    allowed = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg")
-    if not any((file.filename or "").lower().endswith(ext) for ext in allowed):
-        raise HTTPException(status_code=400, detail="Unsupported file type.")
-
-    file_bytes = await file.read()
-    dest_dir = DOCS_DIR / candidate_id / "certificates"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    ext = Path(file.filename or "cert").suffix
-    dest_path = dest_dir / f"{uuid.uuid4()}{ext}"
-    dest_path.write_bytes(file_bytes)
-
-    cert_id = str(uuid.uuid4())
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "INSERT INTO candidate_certificates (id, candidate_id, file_name, "
-                "file_path, created_at) VALUES (:id, :cid, :fn, :fp, now())"
-            ),
-            {
-                "id": cert_id,
-                "cid": candidate_id,
-                "fn": file.filename,
-                "fp": dest_path.name,
-            },
-        )
-        await db.commit()
-    return {"id": cert_id, "filename": file.filename}
+    return await _resume_routes.upload_certificate(
+        candidate_id, file, authorization, deps=_build_resume_route_dependencies()
+    )
 
 
-@api_router.get("/candidate/{candidate_id}/certificates/{cert_id}/view")
-@api_router.post("/candidate/{candidate_id}/certificates/{cert_id}/view")
 async def view_certificate(
     candidate_id: str,
     cert_id: str,
@@ -6892,121 +6576,32 @@ async def view_certificate(
     authorization: str | None = Header(default=None),
     candidate_token: str | None = Form(default=None),
 ):
-    _verify_document_view_session(candidate_id, authorization, candidate_token)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT file_name, file_path FROM candidate_certificates WHERE id = "
-                ":cid AND candidate_id = :owner LIMIT 1"
-            ),
-            {"cid": cert_id, "owner": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="Certificate not found.")
-    filename, file_path = result[0], result[1]
-    path = _resolve_candidate_document_path(candidate_id, "certificates", file_path)
-    if not path or not path.exists():
-        raise HTTPException(status_code=404, detail="Certificate file not available.")
-    disposition = "attachment" if download else "inline"
-    return FileResponse(
-        str(path),
-        media_type=_document_media_type(path),
-        filename=filename,
-        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    return await _resume_routes.view_certificate(
+        candidate_id, cert_id, download, authorization, candidate_token,
+        deps=_build_resume_route_dependencies(),
     )
 
 
-@api_router.delete("/candidate/{candidate_id}/certificates/{cert_id}")
 async def delete_certificate(
-    candidate_id: str, cert_id: str, authorization: str | None = Header(default=None)
+    candidate_id: str,
+    cert_id: str,
+    authorization: str | None = Header(default=None),
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT file_path FROM candidate_certificates WHERE id = :cid AND "
-                "candidate_id = :owner LIMIT 1"
-            ),
-            {"cid": cert_id, "owner": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="Certificate not found.")
-    file_path = result[0]
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "DELETE FROM candidate_certificates WHERE id = :cid AND candidate_id "
-                "= :owner"
-            ),
-            {"cid": cert_id, "owner": candidate_id},
-        )
-        await db.commit()
-    stored_file_path = _resolve_candidate_document_path(
-        candidate_id, "certificates", file_path
+    return await _resume_routes.delete_certificate(
+        candidate_id, cert_id, authorization, deps=_build_resume_route_dependencies()
     )
-    if stored_file_path:
-        try:
-            stored_file_path.unlink(missing_ok=True)
-        except Exception as e:
-            logger.warning("Could not delete certificate file %s: %s", file_path, e)
-    return {"status": "deleted"}
 
 
-@api_router.post("/candidate/{candidate_id}/certificates/{cert_id}/replace")
 async def replace_certificate(
     candidate_id: str,
     cert_id: str,
-    file: UploadFile = File(...),  # noqa: B008
+    file: UploadFile = File(...),
     authorization: str | None = Header(default=None),
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    allowed = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg")
-    if not any((file.filename or "").lower().endswith(ext) for ext in allowed):
-        raise HTTPException(status_code=400, detail="Unsupported file type.")
-
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT file_path FROM candidate_certificates WHERE id = :cid AND "
-                "candidate_id = :owner LIMIT 1"
-            ),
-            {"cid": cert_id, "owner": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="Certificate not found.")
-
-    old_path = _resolve_candidate_document_path(candidate_id, "certificates", result[0])
-    if old_path and old_path.exists():
-        old_path.unlink(missing_ok=True)
-
-    file_bytes = await file.read()
-    dest_dir = DOCS_DIR / candidate_id / "certificates"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    ext = Path(file.filename or "cert").suffix
-    dest_path = dest_dir / f"{uuid.uuid4()}{ext}"
-    dest_path.write_bytes(file_bytes)
-
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "UPDATE candidate_certificates SET file_name=:fn, file_path=:fp WHERE "
-                "id=:cid AND candidate_id=:owner"
-            ),
-            {
-                "fn": file.filename,
-                "fp": dest_path.name,
-                "cid": cert_id,
-                "owner": candidate_id,
-            },
-        )
-        await db.commit()
-    return {"id": cert_id, "filename": file.filename}
+    return await _resume_routes.replace_certificate(
+        candidate_id, cert_id, file, authorization,
+        deps=_build_resume_route_dependencies(),
+    )
 
 
 # ---------- Chat session persistence ----------
@@ -15558,154 +15153,22 @@ def _application_resume_path(
 
 
 def _resume_editor_pdf_profile(values: dict, raw_data: dict) -> dict:
-    """Build the PDF input directly from the canonical Resume Editor save values."""
-    return {
-        "name": values.get("name", ""),
-        "email": values.get("email", ""),
-        "phone": values.get("phone", ""),
-        "location": values.get("location", ""),
-        "headline": values.get("headline", ""),
-        "bio": values.get("bio", ""),
-        "keySkills": values.get("skills", []),
-        "work_experience": values.get("work_experience", []),
-        "education": values.get("education", []),
-        "certifications": values.get("certifications", []),
-        "projects": values.get("projects", []),
-        "raw_data": raw_data,
-    }
+    return _resume_editor_service.resume_editor_pdf_profile(values, raw_data)
 
 
-@api_router.get("/candidate/{candidate_id}/resume/updated/download")
 async def download_updated_resume(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
-    _authorize_candidate(candidate_id, authorization)
-    """Download the PDF generated by the most recent Resume Editor save."""
-    candidate = await _get_candidate_row(candidate_id)
-    raw_data = _parse_raw_data(candidate.get("raw_data"))
-    stored_path = raw_data.get("updated_resume_file_path")
-    file_path = (
-        Path(stored_path).resolve()
-        if isinstance(stored_path, str) and stored_path
-        else None
-    )
-    if not _is_candidate_resume_path(candidate_id, file_path) or not file_path.exists():
-        raise HTTPException(status_code=404, detail="Updated resume PDF not found.")
-    from profile_strength_service import _backfill_demonstrated_skill_evidence
-
-    backfilled_raw = _backfill_demonstrated_skill_evidence(candidate, raw_data)
-    normalized_skills = _normalize_skills(candidate.get("skills") or [])
-    if backfilled_raw != raw_data or normalized_skills != (
-        candidate.get("skills") or []
-    ):
-        async with SessionLocal() as db:
-            await db.execute(
-                text(
-                    "UPDATE candidates SET skills = CAST(:skills AS jsonb), raw_data = "
-                    "CAST(:raw_data AS jsonb), updated_at = now() WHERE id = :cid"
-                ),
-                {
-                    "skills": json.dumps(normalized_skills),
-                    "raw_data": json.dumps(backfilled_raw),
-                    "cid": candidate_id,
-                },
-            )
-            await db.commit()
-        candidate["skills"], raw_data = normalized_skills, backfilled_raw
-    filename = _pdf_filename(
-        _pdf_safe_text(candidate.get("name")) or f"candidate_{candidate_id}",
-        candidate_id,
-    )
-    return FileResponse(
-        str(file_path),
-        media_type=_document_media_type(file_path),
-        filename=filename,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    return await _resume_routes.download_updated_resume(
+        candidate_id, authorization, deps=_build_resume_route_dependencies()
     )
 
 
-@api_router.get("/candidate/{candidate_id}/jobs/{rec_id}/resume/download")
 async def download_application_resume(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
-    _authorize_candidate(candidate_id, authorization)
-    """Persist and download the edited PDF for the selected application."""
-    candidate = await _get_candidate_row(candidate_id)
-    # Ownership and job/company lookup are server-authoritative; never trust a
-    # company name supplied by the browser for a persisted document.
-    job = await _get_job_match_improvement_row(candidate_id, rec_id)
-    raw_data = _parse_raw_data(candidate.get("raw_data"))
-    source = raw_data.get("updated_resume_file_path")
-    source_path = Path(source).resolve() if isinstance(source, str) and source else None
-    if (
-        not _is_candidate_resume_path(candidate_id, source_path)
-        or not source_path.exists()
-    ):
-        raise HTTPException(status_code=404, detail="Updated resume PDF not found.")
-    # The ownership-checked JOIN returns job_descriptions.company_name.  Do
-    # not read a presentation alias: it was the route by which valid jobs were
-    # previously persisted as generic ``company_<candidate>.pdf`` artifacts.
-    company_name = str(job.get("company_name") or "").strip() or "Company"
-    filename = _application_resume_filename(
-        company_name, str(candidate.get("name") or "Candidate")
-    )
-    storage_key = _application_resume_storage_key(rec_id, filename)
-    destination = _application_resume_path(candidate_id, rec_id, filename)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    # Persist the exact generated artifact before returning its download.  A
-    # same-volume replace prevents View from ever observing a partial PDF.
-    generated_pdf = source_path.read_bytes()
-    temporary_destination = destination.with_name(
-        f".{destination.name}.{uuid.uuid4().hex}.tmp"
-    )
-    try:
-        temporary_destination.write_bytes(generated_pdf)
-        os.replace(temporary_destination, destination)
-    finally:
-        if temporary_destination.exists():
-            temporary_destination.unlink()
-    logger.info(
-        "[application-resume-save] candidate_id=%s recommendation_id=%s "
-        "company_name=%r "
-        "generated_pdf_written_to=%s canonical_relative_path=%r persistent_root=%s "
-        "final_absolute_path=%s exists_after_write=%s bytes=%s",
-        candidate_id,
-        rec_id,
-        company_name,
-        destination,
-        storage_key,
-        (_candidate_storage_dir(candidate_id) / "application_resumes").resolve(),
-        destination,
-        destination.exists(),
-        destination.stat().st_size if destination.exists() else None,
-    )
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "\n            INSERT INTO candidate_application_resumes\n       "
-                "         (candidate_id, recommendation_id, job_id, company_nam"
-                "e, file_name, file_path)\n            VALUES (:cid, :rid, :jid,"
-                " :company, :filename, :path)\n            ON CONFLICT (candidat"
-                "e_id, recommendation_id) DO UPDATE SET\n                company"
-                "_name=EXCLUDED.company_name, file_name=EXCLUDED.file_name,\n   "
-                "             file_path=EXCLUDED.file_path, updated_at=now()\n  "
-                "      "
-            ),
-            {
-                "cid": candidate_id,
-                "rid": rec_id,
-                "jid": str(job.get("job_id") or "") or None,
-                "company": company_name,
-                "filename": filename,
-                "path": storage_key,
-            },
-        )
-        await db.commit()
-    return FileResponse(
-        str(destination),
-        media_type="application/pdf",
-        filename=filename,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    return await _resume_routes.download_application_resume(
+        candidate_id, rec_id, authorization, deps=_build_resume_route_dependencies()
     )
 
 
@@ -18152,302 +17615,17 @@ async def _get_job_match_improvement_row(candidate_id: str, rec_id: str) -> dict
 
 
 def _resume_editor_payload(candidate: dict) -> dict:
-    """The editable representation of the candidate's uploaded resume.
-
-    parsed_resume_json is the persisted parse of the uploaded file.  The
-    canonical columns are used as fallbacks for older resumes that predate a
-    particular parser field, so this endpoint never invents a second profile.
-    """
-    parsed = _parse_raw_data(candidate.get("parsed_resume_json"))
-    raw = _parse_raw_data(candidate.get("raw_data"))
-
-    def value(resume_key: str, candidate_key: str, default=""):
-        return (
-            candidate.get(candidate_key)
-            if candidate.get(candidate_key) not in (None, "")
-            else parsed.get(resume_key, default)
-        )
-
-    skills = _merge_skills(
-        _merge_skills(candidate.get("skills") or [], raw.get("skills") or []),
-        parsed.get("skills") or [],
+    return _resume_editor_service.resume_editor_payload(
+        candidate, _build_resume_editor_dependencies()
     )
-    work_experience = _merge_work_experience(
-        _merge_work_experience(
-            candidate.get("work_experience") or [], raw.get("work_experience") or []
-        ),
-        parsed.get("work_experience") or [],
-    )
-    education = _merge_education(
-        _merge_education(candidate.get("education") or [], raw.get("education") or []),
-        parsed.get("education") or [],
-    )
-    certifications = _candidate_certification_sources(candidate)
-    projects = _merge_projects(
-        _merge_projects(candidate.get("projects") or [], raw.get("projects") or []),
-        parsed.get("projects") or [],
-    )
-    return {
-        "name": value("name", "name"),
-        "email": value("email", "email"),
-        "phone": value("phone", "phone"),
-        "location": value("location", "location"),
-        "headline": value("headline", "current_role"),
-        "bio": value("bio", "summary") or value("summary", "summary"),
-        # Skills have historically been enriched after the resume was parsed
-        # (chat, voice intake, etc.).  The editable document must therefore
-        # start with the union, not let an old parse hide canonical skills.
-        "skills": skills,
-        "work_experience": work_experience,
-        "education": education,
-        "certifications": certifications,
-        "projects": projects,
-        "experience_years": value("experience_years", "experience_years", None),
-    }
 
 
-async def _save_resume_editor_updates(candidate_id: str, updates: dict) -> dict:
-    """Synchronize one edited resume into the canonical Eve profile.
-
-    The same values are persisted to parsed_resume_json. Skills are merged
-    with the canonical list so an older parsed-resume snapshot cannot erase
-    skills added elsewhere in the Eve profile.
-    """
-    if not isinstance(updates, dict):
-        return {"updated": False, "changed": []}
-    candidate = await _get_candidate_row(candidate_id)
-    editable = {
-        "name",
-        "email",
-        "phone",
-        "location",
-        "headline",
-        "bio",
-        "skills",
-        "work_experience",
-        "education",
-        "certifications",
-        "projects",
-        "experience_years",
-    }
-    supplied = {key: value for key, value in updates.items() if key in editable}
-    if not supplied:
-        raise HTTPException(status_code=422, detail="No resume changes were provided.")
-    parsed = _parse_raw_data(candidate.get("parsed_resume_json"))
-    raw = _parse_raw_data(candidate.get("raw_data"))
-    existing_values = _resume_editor_payload(candidate)
-    next_values = dict(existing_values)
-    next_values.update(supplied)
-    for field in ("name", "email", "phone", "location", "headline", "bio"):
-        next_values[field] = str(next_values.get(field) or "").strip()
-    # Partial/stale editor payloads may contain null for untouched collections
-    # (notably the missing-skills Save Changes flow).  Null is not a deletion
-    # command; retain the complete current profile before validating/merging.
-    for field in (
-        "skills",
-        "work_experience",
-        "education",
-        "certifications",
-        "projects",
-    ):
-        if next_values.get(field) is None:
-            next_values[field] = existing_values[field]
-        if not isinstance(next_values.get(field), list):
-            raise HTTPException(status_code=422, detail=f"{field} must be a list.")
-    # Resume Editor payloads are partial or stale snapshots by design. Empty
-    # collections are not deletion commands, and all supplied collections are
-    # additive merges with the complete current canonical profile.
-    for field, merger in (
-        ("skills", _merge_skills),
-        ("work_experience", _merge_work_experience),
-        ("education", _merge_education),
-        ("projects", _merge_projects),
-    ):
-        if field in supplied and supplied[field]:
-            # The editor's skills list is an authoritative replacement.  A
-            # stale legacy skills column must not be resurrected when the
-            # editor intentionally omitted those entries.  Other collections
-            # remain additive for backward-compatible partial editor payloads.
-            if field == "skills":
-                next_values[field] = merger([], supplied[field])
-            else:
-                next_values[field] = merger(existing_values[field], supplied[field])
-        else:
-            next_values[field] = existing_values[field]
-    if "certifications" in supplied and supplied["certifications"]:
-        next_values["certifications"] = _merge_certifications(
-            existing_values["certifications"], supplied["certifications"]
-        )
-    else:
-        next_values["certifications"] = existing_values["certifications"]
-    next_values["skills"] = _normalize_skills(
-        next_values["skills"], certifications=next_values["certifications"]
+async def _save_resume_editor_updates(
+    candidate_id: str, updates: dict
+) -> dict:
+    return await _resume_editor_service.save_resume_editor_updates(
+        candidate_id, updates, _build_resume_editor_dependencies()
     )
-    next_values["certifications"] = _normalize_certifications(
-        next_values["certifications"]
-    )
-    next_values["projects"] = _normalize_projects(next_values["projects"])
-    try:
-        next_values["experience_years"] = (
-            float(next_values["experience_years"])
-            if next_values["experience_years"] not in (None, "")
-            else None
-        )
-    except (TypeError, ValueError):
-        raise HTTPException(
-            status_code=422, detail="experience_years must be numeric."
-        ) from None
-    parsed.update(
-        {
-            "name": next_values["name"],
-            "email": next_values["email"],
-            "phone": next_values["phone"],
-            "location": next_values["location"],
-            "headline": next_values["headline"],
-            "current_role": next_values["headline"],
-            "bio": next_values["bio"],
-            "summary": next_values["bio"],
-            "skills": next_values["skills"],
-            "work_experience": next_values["work_experience"],
-            "education": next_values["education"],
-            "certifications": next_values["certifications"],
-            "projects": next_values["projects"],
-            "experience_years": next_values["experience_years"],
-        }
-    )
-    raw["certifications"] = _merge_certifications(
-        raw.get("certifications"), next_values["certifications"]
-    )
-    raw["projects"] = _merge_projects(raw.get("projects"), next_values["projects"])
-    raw["skills"] = _normalize_skills(
-        [raw.get("skills") or [], next_values["skills"]],
-        certifications=raw["certifications"],
-    )
-    raw["work_experience"] = _merge_work_experience(
-        raw.get("work_experience"), next_values["work_experience"]
-    )
-    raw["education"] = _merge_education(raw.get("education"), next_values["education"])
-    # Persist the generated bytes through the same candidate-owned resume
-    # store used by uploads and replacements.  The database record is updated
-    # only after the complete file has been atomically installed.
-    pdf_bytes = _build_candidate_profile_pdf(
-        _resume_editor_pdf_profile(next_values, raw)
-    )
-    resume_dir = _candidate_storage_dir(candidate_id) / "resume"
-    resume_dir.mkdir(parents=True, exist_ok=True)
-    stored_name = f"{uuid.uuid4()}.pdf"
-    updated_resume_path = (resume_dir / stored_name).resolve()
-    temporary_path = updated_resume_path.with_name(
-        f".{stored_name}.{uuid.uuid4().hex}.tmp"
-    )
-    try:
-        temporary_path.write_bytes(pdf_bytes)
-        os.replace(temporary_path, updated_resume_path)
-    except Exception as exc:
-        temporary_path.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=500, detail="Could not save the updated resume document."
-        ) from exc
-    raw["updated_resume_file_path"] = str(updated_resume_path)
-    changed = [
-        key for key in supplied if next_values.get(key) != existing_values.get(key)
-    ]
-    logger.info(
-        (
-            "[profile-integrity] candidate=%s source=resume_editor changed=%s "
-            "added_only=true"
-        ),
-        candidate_id,
-        changed,
-    )
-    source_filename = f"updated_resume_{uuid.uuid4().hex[:8]}.pdf"
-    fingerprint = hashlib.sha256(pdf_bytes).hexdigest()
-    try:
-        async with SessionLocal() as db:
-            try:
-                await db.execute(
-                    text(
-                        "\n                UPDATE candidates SET name=:name, e"
-                        "mail=:emai"
-                        "l, phone=:phone, location=:location,\n               "
-                        '   "curren'
-                        't_role"=:headline, summary=:bio, skills=CAST(:skills AS json),'
-                        "\n                  work_experience=CAST(:work_experi"
-                        "ence AS js"
-                        "on), education=CAST(:education AS json),\n           "
-                        "       exp"
-                        "erience_years=:experience_years, raw_data=CAST(:raw_data AS js"
-                        "onb),\n                  parsed_resume_json=CAST(:par"
-                        "sed_resume"
-                        "_json AS jsonb), resume_file_path=:resume_file_path,"
-                        "\n         "
-                        "         updated_at=now(), updated_by_source='resume"
-                        "_editor'\n "
-                        "               WHERE id=:cid\n                "
-                    ),
-                    {
-                        **next_values,
-                        "skills": json.dumps(next_values["skills"]),
-                        "work_experience": json.dumps(next_values["work_experience"]),
-                        "education": json.dumps(next_values["education"]),
-                        "raw_data": json.dumps(raw),
-                        "parsed_resume_json": json.dumps(parsed),
-                        "resume_file_path": stored_name,
-                        "cid": candidate_id,
-                    },
-                )
-                existing_resume = await db.execute(
-                    text(
-                        "SELECT id FROM internal_candidate_resumes WHERE cand"
-                        "idate_id=:cid "
-                        "LIMIT 1"
-                    ),
-                    {"cid": candidate_id},
-                )
-                if existing_resume.fetchone():
-                    await db.execute(
-                        text(
-                            "\n                    UPDATE internal_candidate_resumes"
-                            " SET source_filename=:filename, source_path=:path,\n   "
-                            "                   resume_fingerprint=:fingerprint, up"
-                            "dated_at=now() WHERE candidate_id=:cid\n               "
-                            "     "
-                        ),
-                        {
-                            "filename": source_filename,
-                            "path": stored_name,
-                            "fingerprint": fingerprint,
-                            "cid": candidate_id,
-                        },
-                    )
-                else:
-                    await db.execute(
-                        text(
-                            "\n                    INSERT INTO internal_candidate_re"
-                            "sumes\n                      (id, candidate_id, source_"
-                            "filename, source_path, resume_fingerprint, created_at,"
-                            " updated_at)\n                    VALUES (:id, :cid, :f"
-                            "ilename, :path, :fingerprint, now(), now())\n          "
-                            "          "
-                        ),
-                        {
-                            "id": str(uuid.uuid4()),
-                            "cid": candidate_id,
-                            "filename": source_filename,
-                            "path": stored_name,
-                            "fingerprint": fingerprint,
-                        },
-                    )
-                await db.commit()
-            except Exception:
-                await db.rollback()
-                raise
-    except Exception:
-        # A failed metadata transaction must not leave a selectable resume.
-        updated_resume_path.unlink(missing_ok=True)
-        raise
-    await profile_cache.invalidate(candidate_id)
-    return {"updated": bool(changed), "changed": changed}
 
 
 @api_router.get("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")
@@ -20798,6 +19976,169 @@ async def reset_test_candidate(
     }
 
 
+def _build_resume_route_dependencies() -> _resume_routes.ResumeRouteDependencies:
+    """Build the extracted Resume/Documents dependency contract.
+
+    This factory intentionally does not register the router.  Stage 2 only
+    connects the existing runtime collaborators; route replacement remains a
+    later, separately validated extraction step.
+    """
+    resume_text_dependencies = _resume_text_service.ResumeTextDependencies(
+        pdf_reader=pypdf.PdfReader,
+        max_pages=MAX_RESUME_PAGES,
+        http_exception=HTTPException,
+        logger=logger,
+        llm_client=lambda: openai_client,
+        model=lambda: GROQ_MODEL,
+        prompt=lambda: PARSE_SYSTEM if "PARSE_SYSTEM" in globals() else "",
+        sanitize_profile=lambda value: _sanitize_profile_field_mapping(value),
+        uuid_factory=uuid.uuid4,
+        log_exception=_log_groq_chat_exception,
+        bad_request_error=BadRequestError,
+        rate_limit_errors=(OpenAIRateLimitError, AllKeysRateLimitedError),
+    )
+
+    persistence_dependencies = _candidate_persistence_service.CandidatePersistenceDependencies(
+        session_local=lambda: SessionLocal(),
+        documents_dir=lambda: DOCS_DIR,
+        profile_cache=lambda: profile_cache,
+        normalize_certifications=_normalize_certifications,
+        normalize_skills=_normalize_skills,
+        normalize_resume_opportunity_type=_resume_candidate_opportunity_type,
+        candidate_certification_sources=_candidate_certification_sources,
+        merge_projects=_merge_projects,
+        projects_explicitly_named_in_work_experience=_projects_explicitly_named_in_work_experience,
+        normalize_profile_text=_normalize_profile_text,
+        append_demonstrated_skill_evidence=_append_demonstrated_skill_evidence,
+        merge_resume_into_existing_profile=_merge_resume_into_existing_profile,
+        is_actual_job_role=_is_actual_job_role,
+        resolve_google_identity=_create_google_identity_or_resolve_winner,
+        logger=logger,
+        http_exception_type=HTTPException,
+    )
+
+    async def upsert_candidate(*args, **kwargs):
+        return await _candidate_persistence_service.upsert_candidate(
+            *args, dependencies=persistence_dependencies, **kwargs
+        )
+
+    async def seed_employment_gaps(candidate_id: str, parsed: dict):
+        return await _candidate_persistence_service.seed_employment_gaps_after_parse(
+            candidate_id,
+            parsed,
+            _candidate_persistence_service.EmploymentGapSeedDependencies(
+                session_local=lambda: SessionLocal(),
+                detect_employment_gap=_detect_employment_gap,
+                parse_raw_data=_parse_raw_data,
+                normalize_profile_key=_normalize_profile_key,
+                profile_cache=lambda: profile_cache,
+                logger=logger,
+            ),
+        )
+
+    resume_management_dependencies = _resume_management_service.ResumeManagementDependencies(
+        session_local=lambda: SessionLocal(),
+        parse_raw_data=_parse_raw_data,
+        resolve_document_path=_resolve_candidate_document_path,
+        candidate_storage_dir=_candidate_storage_dir,
+        document_media_type=_document_media_type,
+        read_pdf_text=lambda data: _resume_text_service.extract_pdf_text(data, resume_text_dependencies),
+        parse_resume=lambda *args, **kwargs: _resume_text_service.parse_resume_with_llm(
+            *args, dependencies=resume_text_dependencies, **kwargs
+        ),
+        upsert_candidate=upsert_candidate,
+        load_candidate_certificates=_load_candidate_certificates,
+        normalize_frontend=_normalize_for_frontend,
+        get_candidate_row=_get_candidate_row,
+        profile_cache=lambda: profile_cache,
+        http_exception=HTTPException,
+        is_candidate_resume_path=_is_candidate_resume_path,
+        backfill_skill_evidence=lambda candidate, raw: __import__(
+            "profile_strength_service", fromlist=["_backfill_demonstrated_skill_evidence"]
+        )._backfill_demonstrated_skill_evidence(candidate, raw),
+        normalize_skills=_normalize_skills,
+        pdf_filename=_pdf_filename,
+        pdf_safe_text=_pdf_safe_text,
+    )
+
+    application_dependencies = _application_service.ApplicationDependencies(
+        session_local=lambda: SessionLocal(),
+        application_filename=_application_resume_filename,
+        application_storage_key=_application_resume_storage_key,
+        application_path=_application_resume_path,
+        candidate_storage_dir=_candidate_storage_dir,
+        candidate_resume_path=_is_candidate_resume_path,
+        parse_raw_data=_parse_raw_data,
+        http_exception=HTTPException,
+        logger=logger,
+    )
+
+    onboarding_dependencies = _candidate_onboarding_service.CandidateOnboardingDependencies(
+        verify_candidate_session=_verify_candidate_session_token,
+        get_bearer_token=_get_bearer_token,
+        verify_google_registration=_verify_google_registration_token,
+        read_upload_limited=_read_upload_limited,
+        extract_resume_text=lambda data, extension: _resume_text_service.extract_resume_text(
+            data, extension, resume_text_dependencies
+        ),
+        parse_resume=lambda *parse_args, **parse_kwargs: _resume_text_service.parse_resume_with_llm(
+            *parse_args, dependencies=resume_text_dependencies, **parse_kwargs
+        ),
+        session_local=lambda: SessionLocal(),
+        upsert_candidate=upsert_candidate,
+        trigger_matching=_trigger_matching,
+        seed_employment_gaps=seed_employment_gaps,
+        normalize_frontend=_normalize_for_frontend,
+        issue_session_token=_issue_candidate_session_token,
+        http_exception=HTTPException,
+        max_resume_bytes=MAX_RESUME_BYTES,
+    )
+
+    return _resume_routes.ResumeRouteDependencies(
+        resume_management=resume_management_dependencies,
+        onboarding=onboarding_dependencies,
+        application_resume_path=_resolve_application_resume_path,
+        application_service=_application_service,
+        application_dependencies=application_dependencies,
+        get_candidate_row=_get_candidate_row,
+        get_job_match_improvement_row=_get_job_match_improvement_row,
+        authorize_candidate=_authorize_candidate,
+        verify_candidate_session=_verify_candidate_session_token,
+        get_bearer_token=_get_bearer_token,
+        verify_document_view_session=_verify_document_view_session,
+        read_upload_limited=_read_upload_limited,
+        document_media_type=_document_media_type,
+        trigger_matching=_trigger_matching,
+        max_resume_bytes=MAX_RESUME_BYTES,
+    )
+
+
+def _build_resume_editor_dependencies() -> _resume_editor_service.ResumeEditorDependencies:
+    return _resume_editor_service.ResumeEditorDependencies(
+        parse_raw_data=_parse_raw_data,
+        merge_skills=_merge_skills,
+        merge_work_experience=_merge_work_experience,
+        merge_education=_merge_education,
+        candidate_certification_sources=_candidate_certification_sources,
+        merge_certifications=_merge_certifications,
+        merge_projects=_merge_projects,
+        normalize_skills=_normalize_skills,
+        normalize_certifications=_normalize_certifications,
+        normalize_projects=_normalize_projects,
+        get_candidate_row=_get_candidate_row,
+        build_candidate_profile_pdf=_build_candidate_profile_pdf,
+        candidate_storage_dir=_candidate_storage_dir,
+        session_local=lambda: SessionLocal(),
+        profile_cache=lambda: profile_cache,
+        http_exception=HTTPException,
+    )
+
+
+_resume_route_dependencies = _build_resume_route_dependencies()
+
+app.include_router(
+    _resume_routes.create_resume_router(_resume_route_dependencies), prefix="/api"
+)
 app.include_router(api_router)
 
 app.add_middleware(
