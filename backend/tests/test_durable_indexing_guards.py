@@ -200,6 +200,29 @@ def test_qdrant_executor_shutdown_delegates_to_executor(monkeypatch):
     monkeypatch.setattr(durable_indexing, "_QDRANT_EXECUTOR", executor)
     durable_indexing.shutdown_qdrant_executor()
     assert executor.calls == [{"wait": True, "cancel_futures": False}]
+    assert durable_indexing._QDRANT_EXECUTOR is None
+
+
+def test_qdrant_executor_shutdown_is_idempotent(monkeypatch):
+    class Executor:
+        def __init__(self):
+            self.calls = 0
+
+        def shutdown(self, **kwargs):
+            self.calls += 1
+
+    executor = Executor()
+    monkeypatch.setattr(durable_indexing, "_QDRANT_EXECUTOR", executor)
+
+    durable_indexing.shutdown_qdrant_executor()
+    durable_indexing.shutdown_qdrant_executor()
+
+    assert executor.calls == 1
+
+
+def test_qdrant_executor_shutdown_handles_uninitialized_executor(monkeypatch):
+    monkeypatch.setattr(durable_indexing, "_QDRANT_EXECUTOR", None)
+    durable_indexing.shutdown_qdrant_executor()
 
 
 @pytest.mark.asyncio
@@ -515,7 +538,7 @@ async def test_durable_backfill_enqueues_without_any_qdrant_work(monkeypatch, ca
     def fail_if_called(*_args, **_kwargs):
         raise AssertionError("durable backfill must not call Qdrant or embedding code")
 
-    monkeypatch.setattr(backfill_embeddings, "SessionLocal", session_factory)
+    monkeypatch.setattr(backfill_embeddings, "session_local", lambda: session_factory)
     monkeypatch.setattr(backfill_embeddings, "enqueue_indexing_work", fake_enqueue)
     monkeypatch.setattr(backfill_embeddings, "ensure_collection", fail_if_called)
     monkeypatch.setattr(backfill_embeddings, "generate_job_embedding", fail_if_called)

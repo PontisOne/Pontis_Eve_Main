@@ -13302,8 +13302,14 @@ async def on_shutdown():
         except asyncio.CancelledError:
             pass
         _retry_worker_task = None
-    stop_scheduler()
-    await engine.dispose()
+    from app.job_ingestion.durable_indexing import shutdown_qdrant_executor
+    from app.job_ingestion.shutdown import shutdown_job_ingestion_runtime
+
+    await shutdown_job_ingestion_runtime(
+        stop_scheduler,
+        shutdown_qdrant_executor,
+        engine.dispose,
+    )
 
 
 # ---------- Voice extraction prompt ----------

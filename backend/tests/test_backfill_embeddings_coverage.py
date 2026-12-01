@@ -79,6 +79,7 @@ def test_backfill_selects_candidate_visible_non_ats_jobs(monkeypatch):
         raise AssertionError("Unable to load backfill module")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "session_local", lambda: server.SessionLocal)
 
     asyncio.run(module.backfill())
     assert len(embedded) == 1
@@ -126,6 +127,7 @@ def test_backfill_deletes_ineligible_points_and_does_not_embed_them(monkeypatch)
         raise AssertionError("Unable to load backfill module")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "session_local", lambda: server.SessionLocal)
 
     asyncio.run(module.backfill(reindex=True))
 
@@ -175,6 +177,7 @@ def test_backfill_deletion_failure_is_counted_without_aborting(monkeypatch, capl
         raise AssertionError("Unable to load backfill module")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "session_local", lambda: server.SessionLocal)
 
     with caplog.at_level("ERROR"):
         asyncio.run(module.backfill())

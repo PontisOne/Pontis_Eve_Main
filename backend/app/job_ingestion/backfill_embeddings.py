@@ -10,11 +10,6 @@ Usage (from backend/):
 import argparse
 import asyncio
 import logging
-import os
-import sys
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
-
 from sqlalchemy import text
 
 from app.job_ingestion.embedding_service import generate_job_embedding
@@ -30,7 +25,7 @@ from app.job_ingestion.durable_indexing import (
     durable_indexing_enabled,
     enqueue_indexing_work,
 )
-from server import SessionLocal
+from app.runtime_dependencies import session_local
 
 BATCH_SIZE = 100
 logger = logging.getLogger(__name__)
@@ -44,6 +39,7 @@ ACTIVE_JOB_WHERE = """
 
 
 async def backfill(*, reindex: bool = False):
+    SessionLocal = session_local()
     if not durable_indexing_enabled():
         ensure_collection()
     async with SessionLocal() as db:
@@ -113,4 +109,10 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(backfill(reindex=args.reindex))
+    from app.job_ingestion.cli_runtime import database_runtime
+
+    async def _run_cli() -> None:
+        async with database_runtime():
+            await backfill(reindex=args.reindex)
+
+    asyncio.run(_run_cli())
