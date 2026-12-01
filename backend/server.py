@@ -47,6 +47,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from app.database_config import create_async_database_runtime
+from app.llm_runtime import (
+    LLMRuntime,
+    activate_legacy_runtime_provider,
+    get_llm_runtime,
+)
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request as StarletteRequest
 
@@ -54,8 +59,8 @@ import profile_cache
 from app.job_ingestion.lifecycle import candidate_visible_where
 from groq_client import AllKeysRateLimitedError, GroqClientPool
 from location_matching import country_code, country_eligible
-from profile_extraction_schemas import ExtractionResult
-from profile_extraction_service import extract_profile_field
+from profile_extraction_schemas import ExtractionResult, TargetField
+from profile_extraction_service import extract_profile_field as _extract_profile_field
 from skill_normalization import canonical_skill_key
 from vapi_config import vapi_configuration_status
 from app.api import matching_routes as _matching_route_module
@@ -132,6 +137,9 @@ from app.runtime_dependencies import configure_database as _configure_runtime_da
 openai_client = GroqClientPool(base_url="https://api.groq.com/openai/v1")
 
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+activate_legacy_runtime_provider(
+    lambda: LLMRuntime(client=openai_client, model=GROQ_MODEL)
+)
 _configure_runtime_database(SessionLocal, engine)
 
 # Deployments should set EVE_DOCS_DIR to a mounted/persistent document volume.
@@ -240,6 +248,30 @@ api_router = APIRouter(prefix="/api")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
+
+
+async def extract_profile_field(
+    *,
+    target_field: TargetField,
+    candidate_response: str,
+    suggested_question: str | None = None,
+    relevant_context: dict[str, Any] | None = None,
+    client: Any = None,
+    model: str | None = None,
+    candidate_id: str | None = None,
+    session_id: str | None = None,
+) -> ExtractionResult:
+    """Resolve explicit arguments against the shared active runtime."""
+    return await _extract_profile_field(
+        target_field=target_field,
+        candidate_response=candidate_response,
+        suggested_question=suggested_question,
+        relevant_context=relevant_context,
+        client=client,
+        model=model,
+        candidate_id=candidate_id,
+        session_id=session_id,
+    )
 
 
 def _safe_http_error_detail(status_code: int, detail: Any = None) -> str:
@@ -358,104 +390,32 @@ def _log_groq_chat_exception(exc: Exception, request_id: str) -> None:
     )
 
 
+from app import http_middleware as _http_middleware
+
+_middleware_dependencies = _http_middleware.MiddlewareDependencies(
+    rate_limited=lambda client: _resume_rate_limited(client),
+    semaphore=lambda: _resume_processing_semaphore,
+    timeout=lambda: RESUME_PROCESSING_TIMEOUT_SECONDS,
+    bearer_token=lambda header: _get_bearer_token(header),
+    verify_session=lambda token, candidate: _verify_candidate_session_token(token, candidate),
+    is_production=lambda: _runtime_environment() in _PRODUCTION_ENVIRONMENTS,
+)
+
 @app.middleware("http")
 async def reject_empty_voice_transcript_early(request: StarletteRequest, call_next):
-    """Reject empty intake bodies before route dependencies or handler work."""
-    if request.method == "POST" and request.url.path == "/api/voice/candidate-intake":
-        body = await request.body()
-        try:
-            payload = json.loads(body or b"{}")
-        except (TypeError, ValueError):
-            payload = {}
-        transcript = payload.get("transcript") if isinstance(payload, dict) else None
-        if not isinstance(transcript, str) or not transcript.strip():
-            return JSONResponse(
-                status_code=400, content={"detail": "Transcript is empty."}
-            )
-
-        # Replay the body because Starlette request bodies are normally consumed once.
-        async def replay_body():
-            return {"type": "http.request", "body": body, "more_body": False}
-
-        request = StarletteRequest(request.scope, receive=replay_body)
-    return await call_next(request)
-
+    return await _http_middleware.reject_empty_voice_transcript_early(request, call_next, _middleware_dependencies)
 
 @app.middleware("http")
 async def protect_resume_processing(request: StarletteRequest, call_next):
-    resume_route = request.method == "POST" and (
-        request.url.path == "/api/onboarding/parse-resume"
-        or bool(
-            re.match(
-                r"^/api/candidate/[0-9a-fA-F-]{36}/resume/replace$", request.url.path
-            )
-        )
-    )
-    if resume_route and request.url.path == "/api/onboarding/parse-resume":
-        client_key = request.client.host if request.client else "unknown"
-        if _resume_rate_limited(client_key):
-            return JSONResponse(
-                status_code=429,
-                content={
-                    "detail": (
-                        "Too many resume-processing requests. Please try again later."
-                    )
-                },
-            )
-    if not resume_route:
-        return await call_next(request)
-    try:
-        await asyncio.wait_for(_resume_processing_semaphore.acquire(), timeout=1)
-    except TimeoutError:
-        return JSONResponse(
-            status_code=503,
-            content={"detail": "Resume processing is busy. Please retry shortly."},
-        )
-    try:
-        return await asyncio.wait_for(
-            call_next(request), timeout=RESUME_PROCESSING_TIMEOUT_SECONDS
-        )
-    except TimeoutError:
-        return JSONResponse(
-            status_code=504,
-            content={"detail": "Resume processing timed out. Please retry."},
-        )
-    finally:
-        _resume_processing_semaphore.release()
-
+    return await _http_middleware.protect_resume_processing(request, call_next, _middleware_dependencies)
 
 @app.middleware("http")
 async def enforce_candidate_route_ownership(request: StarletteRequest, call_next):
-    """Protect every /candidate/{id}/ resource, including newly added routes.
-
-    Document/image view routes retain their existing form-token handling because
-    browser navigation cannot attach an Authorization header.
-    """
-    match = re.match(r"^/api/candidate/([0-9a-fA-F-]{36})(?:/|$)", request.url.path)
-    view_route = request.url.path.endswith("/view")
-    if match and not view_route:
-        try:
-            _verify_candidate_session_token(
-                _get_bearer_token(request.headers.get("authorization")), match.group(1)
-            )
-        except HTTPException as exc:
-            return JSONResponse(
-                status_code=exc.status_code, content={"detail": exc.detail}
-            )
-    return await call_next(request)
-
+    return await _http_middleware.enforce_candidate_route_ownership(request, call_next, _middleware_dependencies)
 
 @app.middleware("http")
 async def add_security_headers(request: StarletteRequest, call_next):
-    response = await call_next(request)
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Referrer-Policy", "same-origin")
-    if _runtime_environment() in _PRODUCTION_ENVIRONMENTS:
-        response.headers.setdefault(
-            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
-        )
-    return response
+    return await _http_middleware.add_security_headers(request, call_next, _middleware_dependencies)
 
 
 # ---------- Pydantic models ----------

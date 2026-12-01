@@ -11,6 +11,7 @@ from typing import Any
 from pydantic import ValidationError
 
 import profile_extraction_cache
+from app.llm_runtime import LLMRuntimeConfigurationError, get_llm_runtime
 from profile_extraction_schemas import (
     CertificationExtraction,
     EducationExtraction,
@@ -25,17 +26,16 @@ _SCHEMA_VERSION = "profile-extraction-v1"
 
 
 def _client_and_model(client: Any = None, model: str | None = None) -> tuple[Any, str]:
-    """Use the application's shared client lazily, avoiding a second LLM client."""
-    if client is not None and model:
+    """Use the configured shared client without importing the application entrypoint."""
+    if client is None:
+        runtime = get_llm_runtime()
+        return runtime.client, model or runtime.model
+    if model is not None:
         return client, model
-    if client is not None:
-        raise ValueError("model is required when client is supplied")
-
-    # Importing lazily keeps this module independently testable and avoids
-    # importing server.py during schema/unit-test collection.
-    from server import GROQ_MODEL, openai_client
-
-    return openai_client, model or GROQ_MODEL
+    try:
+        return client, get_llm_runtime().model
+    except RuntimeError:
+        return client, os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
 
 
 def _instructions(target_field: TargetField) -> str:
@@ -139,7 +139,18 @@ async def extract_profile_field(
     if not isinstance(candidate_response, str) or not candidate_response.strip():
         return ExtractionResult(status="empty", target_field=target_field, value=None)
 
-    selected_model = model or os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+    resolved_client = client
+    selected_model = model
+    if not selected_model:
+        try:
+            resolved_client, selected_model = _client_and_model(client, model)
+        except LLMRuntimeConfigurationError:
+            # A cache hit needs a model key but not an initialized client.
+            # Resolve the missing client after the cache lookup on a miss.
+            selected_model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+        except Exception:
+            logger.exception("[profile-extraction] client initialization failed")
+            return ExtractionResult(status="invalid", target_field=target_field, value=None)
     key = profile_extraction_cache.cache_key(
         target_field=target_field,
         candidate_response=candidate_response.strip(),
@@ -158,8 +169,8 @@ async def extract_profile_field(
     started = time.monotonic()
     logger.info("[profile-extraction] cache_miss field=%s", target_field)
     try:
-        shared_client, selected_model = _client_and_model(client, selected_model)
-        response = await shared_client.chat.completions.create(
+        resolved_client, selected_model = _client_and_model(resolved_client, selected_model)
+        response = await resolved_client.chat.completions.create(
             model=selected_model,
             messages=[
                 {"role": "system", "content": _instructions(target_field)},
@@ -198,6 +209,8 @@ async def extract_profile_field(
             (time.monotonic() - started) * 1000,
         )
         return result
+    except LLMRuntimeConfigurationError:
+        raise
     except (
         json.JSONDecodeError,
         IndexError,
