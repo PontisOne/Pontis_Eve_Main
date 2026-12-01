@@ -106,7 +106,7 @@ def test_server_uses_eve_internal_token_for_inbound():
     """EVE_INTERNAL_TOKEN must be the env var used to verify Adam → Eve requests."""
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
+    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text(encoding="utf-8")
     assert "EVE_INTERNAL_TOKEN" in src
     # Old single-token variable must not be used for auth verification
     assert "_verify_eve_token" in src
@@ -116,7 +116,7 @@ def test_server_uses_adam_internal_token_for_outbound():
     """ADAM_INTERNAL_TOKEN must be the env var used when Eve calls Adam."""
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
+    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text(encoding="utf-8")
     assert "ADAM_INTERNAL_TOKEN" in src
     # The delivery function must use ADAM_INTERNAL_TOKEN, not a shared token
     assert 'f"Bearer {ADAM_INTERNAL_TOKEN}"' in src
@@ -468,24 +468,25 @@ def test_respond_to_opportunity_inserts_eve_outbound_events():
     """respond_to_opportunity must INSERT into eve_outbound_events."""
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
-    # The respond endpoint must reference eve_outbound_events
-    assert "eve_outbound_events" in src
-    # It must generate a new eve_event_id
-    assert "eve_event_id" in src
-    # It must call _attempt_delivery
-    assert "_attempt_delivery" in src
+    service = (pathlib.Path(__file__).parent.parent / "app/services/opportunity_service.py").read_text(encoding="utf-8")
+    server = (pathlib.Path(__file__).parent.parent / "server.py").read_text(encoding="utf-8")
+    assert "eve_outbound_events" in service
+    assert "eve_event_id" in service
+    assert "schedule_delivery" in service
+    assert "_attempt_delivery" in server
 
 
 def test_outbound_event_uses_adam_event_id_from_rir():
     """The outbound event must read adam_event_id from recruiter_interest_requests."""
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
+    service = (pathlib.Path(__file__).parent.parent / "app/services/opportunity_service.py").read_text(encoding="utf-8")
+    notification_service = (pathlib.Path(__file__).parent.parent / "app/services/notification_service.py").read_text(encoding="utf-8")
     # respond_to_opportunity must select adam_event_id from the RIR row
-    assert "adam_event_id" in src
+    assert "adam_event_id" in service
+    assert "adam_event_id" in notification_service
     # Must not use email for candidate identity in the internal path
-    assert "WHERE id = :cid" in src  # candidate validated by UUID PK
+    assert "WHERE id = :cid" in notification_service
 
 
 def test_no_email_lookup_in_internal_endpoints():
@@ -493,19 +494,25 @@ def test_no_email_lookup_in_internal_endpoints():
     import ast
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
-    # Parse the internal_recruiter_interest and respond_to_opportunity functions
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in (
-            "internal_recruiter_interest",
-            "respond_to_opportunity",
-            "_attempt_delivery",
-        ):
-            func_src = ast.get_source_segment(src, node) or ""
-            assert "email" not in func_src.lower() or "WHERE id" in func_src, (
-                f"{node.name} must not use email for candidate lookup"
-            )
+    paths = [
+        pathlib.Path(__file__).parent.parent / "server.py",
+        pathlib.Path(__file__).parent.parent / "app/services/notification_service.py",
+    ]
+    # Parse the compatibility wrappers and extracted internal persistence service.
+    trees = [(path, ast.parse(path.read_text(encoding="utf-8"))) for path in paths]
+    for path, tree in trees:
+        source = path.read_text(encoding="utf-8")
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in (
+                "internal_recruiter_interest",
+                "create_recruiter_interest",
+                "persist_candidate_response",
+                "_attempt_delivery",
+            ):
+                func_src = ast.get_source_segment(source, node) or ""
+                assert "email" not in func_src.lower() or "WHERE id" in func_src, (
+                    f"{node.name} must not use email for candidate lookup"
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -544,7 +551,7 @@ def test_retry_delays_schedule():
     import pathlib
 
     src = pathlib.Path(__file__).parent.parent / "server.py"
-    tree = ast.parse(src.read_text())
+    tree = ast.parse(src.read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for t in node.targets:
@@ -560,7 +567,7 @@ def test_max_attempts_is_five():
     import pathlib
 
     src = pathlib.Path(__file__).parent.parent / "server.py"
-    tree = ast.parse(src.read_text())
+    tree = ast.parse(src.read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for t in node.targets:
@@ -573,7 +580,7 @@ def test_max_attempts_is_five():
 def test_retry_worker_started_on_startup():
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
+    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text(encoding="utf-8")
     assert "_retry_worker" in src
     assert "on_startup" in src
 
@@ -582,7 +589,7 @@ def test_outbound_payload_fields():
     """Eve → Adam payload must contain all required fields and use adam_event_id."""
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
+    src = (pathlib.Path(__file__).parent.parent / "app/services/notification_service.py").read_text(encoding="utf-8")
     for field in (
         '"eve_event_id"',
         '"adam_event_id"',
@@ -601,9 +608,10 @@ def test_outbound_event_persisted_before_delivery():
     """
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
-    insert_pos = src.find("INSERT INTO eve_outbound_events")
-    delivery_pos = src.find("await _attempt_delivery")
+    service = (pathlib.Path(__file__).parent.parent / "app/services/notification_service.py").read_text(encoding="utf-8")
+    route = (pathlib.Path(__file__).parent.parent / "app/api/notification_routes.py").read_text(encoding="utf-8")
+    insert_pos = service.find("INSERT INTO eve_outbound_events")
+    delivery_pos = route.find("await dependencies.attempt_delivery")
     assert insert_pos != -1, "INSERT INTO eve_outbound_events not found"
     assert delivery_pos != -1, "_attempt_delivery call not found"
     assert insert_pos < delivery_pos, (
@@ -778,7 +786,7 @@ def test_candidate_notification_uses_candidates_id():
     """Test 4: candidate_id is candidates.id (UUID PK, not email)"""
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
+    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text(encoding="utf-8")
     assert "candidates WHERE id = :cid" in src
 
 
