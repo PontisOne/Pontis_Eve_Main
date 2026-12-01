@@ -59,10 +59,12 @@ from profile_extraction_service import extract_profile_field
 from skill_normalization import canonical_skill_key
 from vapi_config import vapi_configuration_status
 from app.api import matching_routes as _matching_route_module
+from app.api import billing_routes as _billing_route_module
 from app.api import notification_routes as _notification_route_module
 from app.api import opportunity_routes as _opportunity_route_module
 from app.api import voice_intake_routes as _voice_route_module
 from app.integrations import voice_provider as _voice_provider_module
+from app.integrations import billing_provider as _billing_provider
 from app.services.voice_dependency_contracts import (
     VoiceDependencyContract,
     VoiceHttpDependencies,
@@ -73,11 +75,13 @@ from app.services.voice_dependency_contracts import (
     VoiceStateDependencies,
 )
 from app.services import candidate_recommendation_service as _candidate_recommendation_service
+from app.services import billing_service as _billing_service
 from app.services import daily_job_access_service as _daily_job_access_service
 from app.services import job_match_improvement_service as _job_match_improvement_service
 from app.services import matching_trigger_service as _matching_trigger_service
 from app.services import notification_service as _notification_service
 from app.services import opportunity_service as _opportunity_service
+from app.services import resume_fix_credit_service as _resume_fix_credit_service
 
 try:  # pragma: no cover - optional dependency
     from reportlab.lib import colors
@@ -16353,166 +16357,17 @@ def _product_current_date():
 
 
 def _has_active_subscription(candidate: dict) -> bool:
-    """Read subscription state from the existing candidate record/profile payload."""
-    raw_data = _parse_raw_data(candidate.get("raw_data"))
-    subscription = _parse_raw_data(raw_data.get("subscription"))
-    sources = (candidate, raw_data, subscription)
-    if any(
-        source.get(key) is True
-        for source in sources
-        for key in ("subscription_active", "is_subscribed", "is_active")
-    ):
-        return True
-    statuses = [
-        candidate.get("subscription_status"),
-        raw_data.get("subscription_status"),
-        subscription.get("status"),
-    ]
-    return any(
-        str(status).lower() in {"active", "trialing", "trial"}
-        for status in statuses
-        if status is not None
-    )
+    return _billing_service.has_active_subscription(candidate)
 
 
 def _daily_job_limit_reached(used: int, request_more: bool) -> bool:
-    return request_more and used >= FREE_DAILY_JOB_LIMIT
+    return _daily_job_access_service.daily_job_limit_reached(
+        used, request_more, _daily_job_access_dependencies
+    )
 
 
-async def _claim_resume_fix_credits(
-    candidate_id: str, candidate: dict, usage_date=None
-) -> dict:
-    """Atomically reserve three credits for one free-plan resume-fix click."""
-    if _has_active_subscription(candidate):
-        return {"claim_id": None, "remaining_credits": None, "is_subscribed": True}
-
-    usage_date = usage_date or _product_current_date()
-    async with SessionLocal() as db:
-        # A candidate can have several browser tabs open, so all balance reads
-        # and deductions happen under one lock rather than trusting the UI.
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
-            {"lock_key": f"resume-fix-credits:{candidate_id}"},
-        )
-        # The row is created lazily so candidates created before this feature
-        # receive the same starter grant exactly once.
-        await db.execute(
-            text(
-                "\n            INSERT INTO candidate_resume_fix_credit_balances "
-                "(candidate_id, starter_credits_remaining)\n            VALUES ("
-                ":cid, :starter_credits)\n            ON CONFLICT (candidate_id)"
-                " DO NOTHING\n        "
-            ),
-            {"cid": candidate_id, "starter_credits": INITIAL_RESUME_FIX_CREDITS},
-        )
-        starter_result = await db.execute(
-            text(
-                "\n            SELECT starter_credits_remaining\n            FROM"
-                " candidate_resume_fix_credit_balances\n            WHERE candid"
-                "ate_id = :cid\n        "
-            ),
-            {"cid": candidate_id},
-        )
-        starter_remaining = starter_result.scalar() or 0
-
-        if starter_remaining >= RESUME_FIX_CREDIT_COST:
-            updated = await db.execute(
-                text("""
-                UPDATE candidate_resume_fix_credit_balances
-                SET starter_credits_remaining = starter_credits_remaining - :cost
-                WHERE candidate_id = :cid
-                  AND starter_credits_remaining >= :cost
-                RETURNING starter_credits_remaining
-            """),
-                {"cid": candidate_id, "cost": RESUME_FIX_CREDIT_COST},
-            )
-            remaining = updated.scalar()
-            if remaining is None:
-                # Defensive recheck for a non-standard database isolation mode.
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "resume_fix_credits_insufficient",
-                        "message": "Upgrade your plan to keep using Fix My Resume.",
-                        "remaining_credits": 0,
-                    },
-                )
-            inserted = await db.execute(
-                text(
-                    "\n                INSERT INTO candidate_resume_fix_credit_claim"
-                    "s (candidate_id, usage_date, credit_source)\n                VA"
-                    "LUES (:cid, :usage_date, 'starter') RETURNING id\n            "
-                ),
-                {"cid": candidate_id, "usage_date": usage_date},
-            )
-            claim_id = str(inserted.scalar())
-            # Surface the newly active daily balance immediately after the
-            # last usable starter action, rather than showing an unusable 1–2.
-            if remaining < RESUME_FIX_CREDIT_COST:
-                daily_result = await db.execute(
-                    text(
-                        "\n                    SELECT COUNT(*) FROM candidate_resume"
-                        "_fix_credit_claims\n                    WHERE candidate_id "
-                        "= :cid AND usage_date = :usage_date AND credit_source = 'd"
-                        "aily'\n                "
-                    ),
-                    {"cid": candidate_id, "usage_date": usage_date},
-                )
-                daily_used = (daily_result.scalar() or 0) * RESUME_FIX_CREDIT_COST
-                await db.commit()
-                return {
-                    "claim_id": claim_id,
-                    "remaining_credits": max(
-                        0, FREE_DAILY_RESUME_FIX_CREDITS - daily_used
-                    ),
-                    "credit_phase": "daily",
-                    "is_subscribed": False,
-                }
-            await db.commit()
-            return {
-                "claim_id": claim_id,
-                "remaining_credits": remaining,
-                "credit_phase": "starter",
-                "is_subscribed": False,
-            }
-
-        # A leftover one or two starter credits cannot fund a 3-credit action.
-        # At that point the non-carrying daily allowance becomes the usable pool.
-        result = await db.execute(
-            text(
-                "\n            SELECT COUNT(*) FROM candidate_resume_fix_cre"
-                "dit_claims\n            WHERE candidate_id = :cid AND usage"
-                "_date = :usage_date AND credit_source = 'daily'\n        "
-            ),
-            {"cid": candidate_id, "usage_date": usage_date},
-        )
-        used_credits = (result.scalar() or 0) * RESUME_FIX_CREDIT_COST
-        remaining = max(0, FREE_DAILY_RESUME_FIX_CREDITS - used_credits)
-        if remaining < RESUME_FIX_CREDIT_COST:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "resume_fix_credits_insufficient",
-                    "message": "Upgrade your plan to keep using Fix My Resume.",
-                    "remaining_credits": remaining,
-                },
-            )
-        inserted = await db.execute(
-            text(
-                "\n            INSERT INTO candidate_resume_fix_credit_claims (c"
-                "andidate_id, usage_date, credit_source)\n            VALUES (:c"
-                "id, :usage_date, 'daily') RETURNING id\n        "
-            ),
-            {"cid": candidate_id, "usage_date": usage_date},
-        )
-        claim_id = inserted.scalar()
-        await db.commit()
-    return {
-        "claim_id": str(claim_id),
-        "remaining_credits": remaining - RESUME_FIX_CREDIT_COST,
-        "credit_phase": "daily",
-        "is_subscribed": False,
-    }
+async def _claim_resume_fix_credits(candidate_id: str, candidate: dict, usage_date=None) -> dict:
+    return await _resume_fix_credit_service.claim_resume_fix_credits(candidate_id, candidate, usage_date, _resume_fix_credit_dependencies())
 
 
 RAZORPAY_PLAN_AMOUNT_PAISE = 300000
@@ -16521,140 +16376,21 @@ RAZORPAY_PLAN_ID = "candidate_3_month"
 
 
 async def _ensure_candidate_billing_tables() -> None:
-    """Keep the candidate payment ledger separate from recruiter subscriptions."""
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "\n            CREATE TABLE IF NOT EXISTS candidate_subscription"
-                "s (\n              id uuid PRIMARY KEY, candidate_id uuid NOT N"
-                "ULL, plan_name text NOT NULL,\n              amount_paise integ"
-                "er NOT NULL, status text NOT NULL, starts_at timestamptz,\n    "
-                "          expires_at timestamptz, razorpay_order_id text UNIQU"
-                "E, razorpay_payment_id text UNIQUE,\n              created_at t"
-                "imestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT "
-                "NULL DEFAULT now()\n            )\n        "
-            )
-        )
-        await db.execute(
-            text(
-                "\n            CREATE TABLE IF NOT EXISTS candidate_payment_atte"
-                "mpts (\n              id uuid PRIMARY KEY, candidate_id uuid NO"
-                "T NULL, subscription_id uuid NOT NULL,\n              amount_pa"
-                "ise integer NOT NULL, currency text NOT NULL DEFAULT 'INR', st"
-                "atus text NOT NULL,\n              razorpay_order_id text UNIQU"
-                "E NOT NULL, razorpay_payment_id text UNIQUE,\n              raz"
-                "orpay_signature text, receipt text, provider_payload jsonb,\n  "
-                "            created_at timestamptz NOT NULL DEFAULT now(), upd"
-                "ated_at timestamptz NOT NULL DEFAULT now()\n            )\n     "
-                "   "
-            )
-        )
-        await db.execute(
-            text(
-                "CREATE TABLE IF NOT EXISTS subscription_coupons (\n          id"
-                " uuid PRIMARY KEY, code text UNIQUE NOT NULL, active boolean N"
-                "OT NULL DEFAULT true,\n          price_paise integer NOT NULL, "
-                "duration_months integer NOT NULL, plan_id text NOT NULL,\n     "
-                "     per_candidate_usage integer NOT NULL DEFAULT 1, starts_at"
-                " timestamptz, ends_at timestamptz,\n          created_at timest"
-                "amptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL "
-                "DEFAULT now())"
-            )
-        )
-        await db.execute(
-            text(
-                "CREATE TABLE IF NOT EXISTS subscription_coupon_redemptions (\n "
-                "         id uuid PRIMARY KEY, coupon_id uuid NOT NULL REFERENC"
-                "ES subscription_coupons(id), candidate_id uuid NOT NULL,\n     "
-                "     payment_attempt_id uuid UNIQUE, created_at timestamptz NO"
-                "T NULL DEFAULT now(), UNIQUE(coupon_id, candidate_id))"
-            )
-        )
-        await db.execute(
-            text(
-                "INSERT INTO subscription_coupons (id, code, price_paise, durat"
-                "ion_months, plan_id)\n          VALUES (:id, 'NEWUSER', 59900, "
-                "2, :plan) ON CONFLICT (code) DO NOTHING"
-            ),
-            {"id": str(uuid.uuid4()), "plan": RAZORPAY_PLAN_ID},
-        )
-        await db.commit()
+    return await _billing_service.ensure_tables(_billing_dependencies)
 
 
 def _razorpay_credentials() -> tuple[str, str]:
-    key_id, key_secret = os.getenv("RAZORPAY_KEY_ID"), os.getenv("RAZORPAY_KEY_SECRET")
-    if not key_id or not key_secret:
-        raise HTTPException(status_code=503, detail="Payments are not configured.")
-    return key_id, key_secret
+    return _billing_provider.credentials()
 
 
 async def _activate_candidate_subscription(
     candidate_id: str, order_id: str, payment_id: str, signature: str, payload: dict
 ) -> dict:
-    """Idempotently activate only after a server-side signature check."""
-    now = datetime.now(UTC)
-    expires = now + timedelta(days=90)
-    async with SessionLocal() as db:
-        attempt = await db.execute(
-            text(
-                "\n            UPDATE candidate_payment_attempts SET status "
-                "= 'paid', razorpay_payment_id = :payment_id,\n             "
-                " razorpay_signature = :signature, provider_payload = CAST("
-                ":payload AS jsonb), updated_at = now()\n            WHERE c"
-                "andidate_id = :cid AND razorpay_order_id = :order_id\n     "
-                "       RETURNING subscription_id, amount_paise\n        "
-            ),
-            {
-                "cid": candidate_id,
-                "order_id": order_id,
-                "payment_id": payment_id,
-                "signature": signature,
-                "payload": json.dumps(payload, default=str),
-            },
-        )
-        attempt_row = attempt.mappings().first()
-        subscription_id = attempt_row["subscription_id"] if attempt_row else None
-        if not subscription_id:
-            raise HTTPException(status_code=400, detail="Unknown payment order.")
-        if attempt_row and attempt_row["amount_paise"] == 59900:
-            expires = now + timedelta(days=60)
-        await db.execute(
-            text(
-                "\n            UPDATE candidate_subscriptions SET status = 'acti"
-                "ve', starts_at = COALESCE(starts_at, :starts_at),\n            "
-                "  expires_at = GREATEST(COALESCE(expires_at, :starts_at), :exp"
-                "ires_at),\n              razorpay_payment_id = :payment_id, upd"
-                "ated_at = now()\n            WHERE id = :subscription_id\n      "
-                "  "
-            ),
-            {
-                "subscription_id": subscription_id,
-                "starts_at": now,
-                "expires_at": expires,
-                "payment_id": payment_id,
-            },
-        )
-        if attempt_row and attempt_row["amount_paise"] == 59900:
-            await db.execute(
-                text(
-                    "INSERT INTO subscription_coupon_redemptions (id, coupon_id, ca"
-                    "ndidate_id, payment_attempt_id)\n              SELECT :id, c.id"
-                    ", :cid, a.id FROM subscription_coupons c JOIN candidate_paymen"
-                    "t_attempts a ON a.razorpay_order_id=:order\n              WHERE"
-                    " c.code='NEWUSER' ON CONFLICT (coupon_id, candidate_id) DO NOT"
-                    "HING"
-                ),
-                {"id": str(uuid.uuid4()), "cid": candidate_id, "order": order_id},
-            )
-        await db.commit()
-    return {
-        "status": "active",
-        "starts_at": now.isoformat(),
-        "expires_at": expires.isoformat(),
-    }
+    return await _billing_service.activate_subscription(
+        candidate_id, order_id, payment_id, signature, payload, _billing_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/billing/coupons/apply")
 async def apply_candidate_coupon(
     candidate_id: str,
     body: CouponApplyRequest,
@@ -16662,682 +16398,67 @@ async def apply_candidate_coupon(
 ):
     _authorize_candidate(candidate_id, authorization)
     await _get_candidate_row(candidate_id)
-    await _ensure_candidate_billing_tables()
-    async with SessionLocal() as db:
-        coupon = (
-            (
-                await db.execute(
-                    text(
-                        (
-                            "SELECT * FROM subscription_coupons WHERE code=:code AND "
-                            "plan_id=:plan AND active AND (starts_at IS NULL OR s"
-                            "tarts_at<=now()) "
-                            "AND (ends_at IS NULL OR ends_at>=now())"
-                        )
-                    ),
-                    {"code": body.coupon_code.strip().upper(), "plan": body.plan_id},
-                )
-            )
-            .mappings()
-            .first()
-        )
-        used = (
-            coupon
-            and (
-                await db.execute(
-                    text(
-                        "SELECT 1 FROM subscription_coupon_redemptions WHERE "
-                        "coupon_id=:coupon AND candidate_id=:cid"
-                    ),
-                    {"coupon": coupon["id"], "cid": candidate_id},
-                )
-            ).first()
-        )
-    if not coupon:
-        raise HTTPException(status_code=400, detail="Invalid coupon code.")
-    if used:
-        raise HTTPException(
-            status_code=400, detail="This coupon has already been used."
-        )
-    return {
-        "valid": True,
-        "coupon_code": coupon["code"],
-        "original_price": 3000,
-        "discounted_price": coupon["price_paise"] / 100,
-        "original_duration_months": 3,
-        "discounted_duration_months": coupon["duration_months"],
-    }
+    return await _billing_service.apply_coupon(
+        candidate_id, body.coupon_code, body.plan_id, _billing_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/billing/orders")
 async def create_candidate_billing_order(
     candidate_id: str,
-    body: CouponApplyRequest = CouponApplyRequest(),  # noqa: B008
+    body: CouponApplyRequest = CouponApplyRequest(),
     authorization: str | None = Header(default=None),
 ):
     _authorize_candidate(candidate_id, authorization)
     candidate = await _get_candidate_row(candidate_id)
-    if _has_active_subscription(candidate):
-        raise HTTPException(
-            status_code=409, detail="An active subscription already exists."
-        )
-    await _ensure_candidate_billing_tables()
-    key_id, key_secret = _razorpay_credentials()
-    amount = RAZORPAY_PLAN_AMOUNT_PAISE
-    duration = 3
-    if body.coupon_code:
-        async with SessionLocal() as db:
-            coupon = (
-                (
-                    await db.execute(
-                        text(
-                            (
-                                "SELECT * FROM subscription_coupons WHERE code=:code "
-                                "AND "
-                                "plan_id=:plan AND active"
-                            )
-                        ),
-                        {
-                            "code": body.coupon_code.strip().upper(),
-                            "plan": body.plan_id,
-                        },
-                    )
-                )
-                .mappings()
-                .first()
-            )
-            used = (
-                coupon
-                and (
-                    await db.execute(
-                        text(
-                            "SELECT 1 FROM subscription_coupon_redemptions WHERE "
-                            "coupon_id=:coupon AND candidate_id=:cid"
-                        ),
-                        {"coupon": coupon["id"], "cid": candidate_id},
-                    )
-                ).first()
-            )
-        if not coupon or used:
-            raise HTTPException(
-                status_code=400, detail="Coupon is not available for this account."
-            )
-        amount, duration = coupon["price_paise"], coupon["duration_months"]
-    receipt = f"eve_{candidate_id.replace('-', '')[:18]}_{uuid.uuid4().hex[:10]}"
-    async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.post(
-            "https://api.razorpay.com/v1/orders",
-            auth=(key_id, key_secret),
-            json={
-                "amount": amount,
-                "currency": "INR",
-                "receipt": receipt,
-                "notes": {
-                    "candidate_id": candidate_id,
-                    "plan": RAZORPAY_PLAN_ID,
-                    "coupon": body.coupon_code or "",
-                },
-            },
-        )
-    if response.is_error:
-        logger.error(
-            "Razorpay order creation failed with status %s", response.status_code
-        )
-        raise HTTPException(
-            status_code=502, detail="Unable to start payment. Please try again."
-        )
-    order = response.json()
-    subscription_id = str(uuid.uuid4())
-    async with SessionLocal() as db:
-        await db.execute(
-            text("""INSERT INTO candidate_subscriptions
-            (id, candidate_id, plan_name, amount_paise, status, razorpay_order_id)
-            VALUES (:id, :cid, :plan, :amount, 'pending', :order_id)"""),
-            {
-                "id": subscription_id,
-                "cid": candidate_id,
-                "plan": RAZORPAY_PLAN_NAME,
-                "amount": amount,
-                "order_id": order["id"],
-            },
-        )
-        await db.execute(
-            text(
-                "INSERT INTO candidate_payment_attempts\n            (id, candid"
-                "ate_id, subscription_id, amount_paise, status, razorpay_order_"
-                "id, receipt, provider_payload)\n            VALUES (:id, :cid, "
-                ":subscription_id, :amount, 'created', :order_id, :receipt, CAS"
-                "T(:payload AS jsonb))"
-            ),
-            {
-                "id": str(uuid.uuid4()),
-                "cid": candidate_id,
-                "subscription_id": subscription_id,
-                "amount": amount,
-                "order_id": order["id"],
-                "receipt": receipt,
-                "payload": json.dumps(order),
-            },
-        )
-        await db.commit()
-    return {
-        "key_id": key_id,
-        "order_id": order["id"],
-        "amount": amount,
-        "currency": "INR",
-        "name": "Eve",
-        "description": f"₹{amount / 100:,.0f} / {duration} months",
-        "prefill": {
-            "name": candidate.get("name") or "",
-            "email": candidate.get("email") or "",
-        },
-    }
+    return await _billing_service.create_order(
+        candidate_id, candidate, body.coupon_code, body.plan_id, _billing_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/billing/verify")
 async def verify_candidate_billing_payment(
     candidate_id: str,
     body: RazorpayVerificationRequest,
     authorization: str | None = Header(default=None),
 ):
     _authorize_candidate(candidate_id, authorization)
-    await _ensure_candidate_billing_tables()
-    key_id, secret = _razorpay_credentials()
-    expected = hmac.new(
-        secret.encode(),
-        f"{body.razorpay_order_id}|{body.razorpay_payment_id}".encode(),
-        hashlib.sha256,
-    ).hexdigest()
-    if not hmac.compare_digest(expected, body.razorpay_signature):
-        raise HTTPException(status_code=400, detail="Invalid payment signature.")
-    async with httpx.AsyncClient(timeout=15) as client:
-        payment_response = await client.get(
-            f"https://api.razorpay.com/v1/payments/{body.razorpay_payment_id}",
-            auth=(key_id, secret),
-        )
-    if payment_response.is_error:
-        raise HTTPException(status_code=502, detail="Unable to confirm payment status.")
-    payment = payment_response.json()
-    async with SessionLocal() as db:
-        expected_amount = (
-            await db.execute(
-                text(
-                    "SELECT amount_paise FROM candidate_payment_attempts WHERE "
-                    "candidate_id=:cid AND razorpay_order_id=:order"
-                ),
-                {"cid": candidate_id, "order": body.razorpay_order_id},
-            )
-        ).scalar()
-    if (
-        payment.get("order_id") != body.razorpay_order_id
-        or payment.get("status") != "captured"
-        or payment.get("amount") != expected_amount
-        or payment.get("currency") != "INR"
-    ):
-        raise HTTPException(
-            status_code=400, detail="Payment is not captured for this subscription."
-        )
-    return await _activate_candidate_subscription(
+    await _get_candidate_row(candidate_id)
+    return await _billing_service.verify_payment(
         candidate_id,
         body.razorpay_order_id,
         body.razorpay_payment_id,
         body.razorpay_signature,
-        payment,
+        _billing_dependencies,
     )
 
 
-@api_router.post("/webhooks/razorpay")
 async def razorpay_webhook(request: StarletteRequest):
-    raw_body = await request.body()
-    signature = request.headers.get("X-Razorpay-Signature", "")
-    webhook_secret = os.getenv("RAZORPAY_WEBHOOK_SECRET")
-    if not webhook_secret or not hmac.compare_digest(
-        hmac.new(webhook_secret.encode(), raw_body, hashlib.sha256).hexdigest(),
-        signature,
-    ):
-        raise HTTPException(status_code=400, detail="Invalid webhook signature.")
-    event = json.loads(raw_body)
-    payment = event.get("payload", {}).get("payment", {}).get("entity", {})
-    await _ensure_candidate_billing_tables()
-    if event.get("event") == "payment.failed" and payment.get("order_id"):
-        async with SessionLocal() as db:
-            await db.execute(
-                text(
-                    "UPDATE candidate_payment_attempts SET status = 'failed', "
-                    "provider_payload = CAST(:payload AS jsonb), updated_"
-                    "at = now() WHERE "
-                    "razorpay_order_id = :order_id"
-                ),
-                {"order_id": payment["order_id"], "payload": json.dumps(event)},
-            )
-            await db.commit()
-    elif (
-        event.get("event") == "payment.captured"
-        and payment.get("order_id")
-        and payment.get("id")
-    ):
-        async with SessionLocal() as db:
-            owner = await db.execute(
-                text(
-                    "SELECT candidate_id FROM candidate_payment_attempts WHERE "
-                    "razorpay_order_id = :order_id"
-                ),
-                {"order_id": payment["order_id"]},
-            )
-            candidate_id = owner.scalar()
-        if candidate_id:
-            await _activate_candidate_subscription(
-                str(candidate_id), payment["order_id"], payment["id"], "webhook", event
-            )
-    return {"ok": True}
+    return await _billing_service.handle_webhook(
+        await request.body(),
+        request.headers.get("X-Razorpay-Signature", ""),
+        _billing_dependencies,
+    )
 
 
-@api_router.get("/candidate/{candidate_id}/billing")
 async def get_candidate_billing(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
     await _get_candidate_row(candidate_id)
-    await _ensure_candidate_billing_tables()
-    async with SessionLocal() as db:
-        sub = (
-            (
-                await db.execute(
-                    text(
-                        (
-                            "SELECT plan_name, status, starts_at, expires_at, raz"
-                            "orpay_paym"
-                            "ent_id\n            FROM candidate_subscriptions WHER"
-                            "E candidat"
-                            "e_id = :cid ORDER BY created_at DESC LIMIT 1"
-                        )
-                    ),
-                    {"cid": candidate_id},
-                )
-            )
-            .mappings()
-            .fetchone()
-        )
-        history = (
-            (
-                await db.execute(
-                    text(
-                        (
-                            "SELECT status, amount_paise, razorpay_order_id, razo"
-                            "rpay_payme"
-                            "nt_id, receipt, created_at\n            FROM candidat"
-                            "e_payment_"
-                            "attempts WHERE candidate_id = :cid ORDER BY created_"
-                            "at DESC"
-                        )
-                    ),
-                    {"cid": candidate_id},
-                )
-            )
-            .mappings()
-            .fetchall()
-        )
-    active = bool(
-        sub
-        and sub["status"] == "active"
-        and sub["expires_at"]
-        and sub["expires_at"] > datetime.now(UTC)
+    return await _billing_service.get_billing_status(
+        candidate_id, _billing_dependencies
     )
-    return {
-        "status": "Active" if active else "Free",
-        "plan": "₹3,000 / 3 months" if active else "Free",
-        "subscription_start": sub["starts_at"].isoformat()
-        if active and sub["starts_at"]
-        else None,
-        "subscription_expiry": sub["expires_at"].isoformat()
-        if active and sub["expires_at"]
-        else None,
-        "payment_status": "paid"
-        if active
-        else (sub["status"] if sub else "not_started"),
-        "payment_id": sub["razorpay_payment_id"] if sub else None,
-        "history": [dict(row) for row in history],
-    }
 
 
-async def _get_resume_fix_credit_balance(
-    candidate_id: str, candidate: dict, usage_date=None
-) -> dict:
-    """Return the backend-authoritative starter or current daily balance."""
-    if _has_active_subscription(candidate):
-        return {"remaining_credits": None, "is_subscribed": True}
-
-    usage_date = usage_date or _product_current_date()
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "\n            INSERT INTO candidate_resume_fix_credit_balances "
-                "(candidate_id, starter_credits_remaining)\n            VALUES ("
-                ":cid, :starter_credits)\n            ON CONFLICT (candidate_id)"
-                " DO NOTHING\n        "
-            ),
-            {"cid": candidate_id, "starter_credits": INITIAL_RESUME_FIX_CREDITS},
-        )
-        starter_result = await db.execute(
-            text("""
-            SELECT starter_credits_remaining
-            FROM candidate_resume_fix_credit_balances
-            WHERE candidate_id = :cid
-        """),
-            {"cid": candidate_id},
-        )
-        starter_remaining = starter_result.scalar() or 0
-        if starter_remaining >= RESUME_FIX_CREDIT_COST:
-            await db.commit()
-            return {
-                "remaining_credits": starter_remaining,
-                "credit_phase": "starter",
-                "is_subscribed": False,
-            }
-        result = await db.execute(
-            text(
-                "\n            SELECT COUNT(*) FROM candidate_resume_fix_cre"
-                "dit_claims\n            WHERE candidate_id = :cid AND usage"
-                "_date = :usage_date AND credit_source = 'daily'\n        "
-            ),
-            {"cid": candidate_id, "usage_date": usage_date},
-        )
-        used_credits = (result.scalar() or 0) * RESUME_FIX_CREDIT_COST
-        await db.commit()
-    return {
-        "remaining_credits": max(0, FREE_DAILY_RESUME_FIX_CREDITS - used_credits),
-        "credit_phase": "daily",
-        "is_subscribed": False,
-    }
+async def _get_resume_fix_credit_balance(candidate_id: str, candidate: dict, usage_date=None) -> dict:
+    return await _resume_fix_credit_service.get_resume_fix_credit_balance(candidate_id, candidate, usage_date, _resume_fix_credit_dependencies())
 
 
-async def _validate_resume_fix_credit_claim(
-    candidate_id: str, candidate: dict, claim_id: str | None, rec_id: str | None = None
-) -> None:
-    """Ensure free-plan saves came from a charged Fix My Resume click."""
-    if _has_active_subscription(candidate):
-        return
-    claim_present = bool(claim_id)
-    claim_format_valid = False
-    candidate_match = False
-    already_consumed = False
-
-    if claim_present:
-        try:
-            uuid.UUID(str(claim_id))
-            claim_format_valid = True
-        except (ValueError, TypeError, AttributeError):
-            pass
-
-    if claim_format_valid:
-        async with SessionLocal() as db:
-            if rec_id:
-                inspected = await db.execute(
-                    text("""
-                    SELECT c.id, c.candidate_id, c.consumed_at,
-                           c.entitlement_id, e.candidate_id AS entitlement_candidate_id,
-                           e.job_id, cjr.job_id AS canonical_job_id
-                    FROM candidate_resume_fix_credit_claims c
-                    JOIN candidate_resume_fix_entitlements e ON e.id = c.entitlement_id
-                    JOIN candidate_job_recommendations cjr ON cjr.id = :rid
-                    WHERE c.id = :claim_id
-                """),
-                    {"claim_id": claim_id, "rid": rec_id},
-                )
-            else:
-                inspected = await db.execute(
-                    text("""
-                    SELECT candidate_id, consumed_at
-                    FROM candidate_resume_fix_credit_claims
-                    WHERE id = :claim_id
-                """),
-                    {"claim_id": claim_id},
-                )
-            row = inspected.first()
-            if row is not None:
-                row_candidate_id = row[0] if not rec_id else row[1]
-                consumed_at = row[1] if not rec_id else row[2]
-                candidate_match = str(row_candidate_id) == str(candidate_id)
-                already_consumed = consumed_at is not None
-
-    def log_diagnostic(result: str) -> None:
-        logger.info(
-            "resume_fix_claim_diagnostic candidate_id=%s claim_present=%s "
-            "claim_format_valid=%s "
-            "candidate_match=%s already_consumed=%s validation_result=%s",
-            candidate_id,
-            str(claim_present).lower(),
-            str(claim_format_valid).lower(),
-            str(candidate_match).lower(),
-            str(already_consumed).lower(),
-            result,
-        )
-
-    if not claim_format_valid:
-        log_diagnostic("failure")
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "resume_fix_credits_insufficient",
-                "message": "Upgrade your plan to keep using Fix My Resume.",
-            },
-        )
-    recommendation_validation = ""
-    if rec_id:
-        recommendation_validation = """
-              AND EXISTS (
-                SELECT 1
-                FROM candidate_resume_fix_entitlements AS e
-                INNER JOIN candidate_job_recommendations AS cjr
-                    ON cjr.id = :rec_id
-                WHERE e.id = c.entitlement_id
-                  AND e.candidate_id = :cid
-                  AND e.job_id = cjr.job_id
-                  AND cjr.candidate_id = :cid
-              )
-        """
-    async with SessionLocal() as db:
-        result = await db.execute(
-            text(f"""
-            UPDATE candidate_resume_fix_credit_claims c SET consumed_at = now()
-            WHERE c.id = :claim_id AND c.candidate_id = :cid AND c.consumed_at IS NULL
-              {recommendation_validation}
-            RETURNING id
-        """),
-            {"claim_id": claim_id, "cid": candidate_id, "rec_id": rec_id},
-        )
-        if result.scalar() is None:
-            log_diagnostic("failure")
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "resume_fix_credits_insufficient",
-                    "message": "Upgrade your plan to keep using Fix My Resume.",
-                },
-            )
-        await db.commit()
-    log_diagnostic("success")
+async def _validate_resume_fix_credit_claim(candidate_id: str, candidate: dict, claim_id: str | None, rec_id: str | None = None) -> None:
+    return await _resume_fix_credit_service.validate_resume_fix_credit_claim(candidate_id, candidate, claim_id, rec_id, _resume_fix_credit_dependencies())
 
 
-async def _claim_resume_fix_entitlement(
-    candidate_id: str, candidate: dict, rec_id: str, usage_date=None
-) -> dict:
-    """Authorize one editor for the canonical job, charging only its first use."""
-    if _has_active_subscription(candidate):
-        return {"claim_id": None, "remaining_credits": None, "is_subscribed": True}
-    usage_date = usage_date or _product_current_date()
-    async with SessionLocal() as db:
-        canonical = await db.execute(
-            text("""
-            SELECT cjr.id AS recommendation_id, cjr.job_id
-            FROM candidate_job_recommendations cjr
-            JOIN job_descriptions jd ON jd.id = cjr.job_id
-            WHERE cjr.id = :rid AND cjr.candidate_id = :cid
-            LIMIT 1
-        """),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        job = canonical.mappings().first()
-        if not job:
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
-        job_id, recommendation_id = job["job_id"], job["recommendation_id"]
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
-            {"lock_key": f"resume-fix-entitlement:{candidate_id}:{job_id}"},
-        )
-        entitlement = (
-            await db.execute(
-                text("""
-            SELECT id FROM candidate_resume_fix_entitlements
-            WHERE candidate_id = :cid AND job_id = :jid
-            FOR UPDATE
-        """),
-                {"cid": candidate_id, "jid": job_id},
-            )
-        ).scalar()
-        if entitlement:
-            unused = (
-                await db.execute(
-                    text(
-                        "\n                SELECT id FROM candidate_resume_fix_credi"
-                        "t_claims\n                WHERE entitlement_id = :eid AND c"
-                        "andidate_id = :cid AND consumed_at IS NULL\n               "
-                        " ORDER BY created_at LIMIT 1\n            "
-                    ),
-                    {"eid": entitlement, "cid": candidate_id},
-                )
-            ).scalar()
-            if unused:
-                await db.commit()
-                return {
-                    "claim_id": str(unused),
-                    "remaining_credits": None,
-                    "is_subscribed": False,
-                }
-            inserted = await db.execute(
-                text(
-                    "\n                INSERT INTO candidate_resume_fix_credit_claim"
-                    "s\n                    (candidate_id, usage_date, credit_source"
-                    ", entitlement_id, claim_kind, credit_cost)\n                VAL"
-                    "UES (:cid, :usage_date, 'entitlement_repeat', :eid, 'editor_re"
-                    "peat', 0)\n                RETURNING id\n            "
-                ),
-                {"cid": candidate_id, "usage_date": usage_date, "eid": entitlement},
-            )
-            claim_id = inserted.scalar()
-            await db.commit()
-            return {
-                "claim_id": str(claim_id),
-                "remaining_credits": None,
-                "is_subscribed": False,
-            }
-
-        # Keep the existing candidate-level balance semantics, inside this same transaction.
-        await db.execute(
-            text(
-                "\n            INSERT INTO candidate_resume_fix_credit_balan"
-                "ces (candidate_id, starter_credits_remaining)\n            "
-                "VALUES (:cid, :starter) ON CONFLICT (candidate_id) DO NOTH"
-                "ING\n        "
-            ),
-            {"cid": candidate_id, "starter": INITIAL_RESUME_FIX_CREDITS},
-        )
-        starter = (
-            await db.execute(
-                text(
-                    "SELECT starter_credits_remaining\n            FROM candidat"
-                    "e_resume_fix_credit_balances WHERE candidate_id = :cid FOR"
-                    " UPDATE"
-                ),
-                {"cid": candidate_id},
-            )
-        ).scalar() or 0
-        source = "starter"
-        remaining = starter
-        if starter >= RESUME_FIX_CREDIT_COST:
-            remaining = (
-                await db.execute(
-                    text("""UPDATE candidate_resume_fix_credit_balances
-                SET starter_credits_remaining = starter_credits_remaining - :cost
-                WHERE candidate_id = :cid AND starter_credits_remaining >= :cost
-                RETURNING starter_credits_remaining"""),
-                    {"cid": candidate_id, "cost": RESUME_FIX_CREDIT_COST},
-                )
-            ).scalar()
-        else:
-            used = (
-                await db.execute(
-                    text(
-                        "SELECT COUNT(*) FROM candidate_resume_fix_credit_claims\n  "
-                        "              WHERE candidate_id = :cid AND usage_date = :"
-                        "usage_date AND credit_source = 'daily'"
-                    ),
-                    {"cid": candidate_id, "usage_date": usage_date},
-                )
-            ).scalar() or 0
-            remaining = FREE_DAILY_RESUME_FIX_CREDITS - used * RESUME_FIX_CREDIT_COST
-            if remaining < RESUME_FIX_CREDIT_COST:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "resume_fix_credits_insufficient",
-                        "message": "Upgrade your plan to keep using Fix My Resume.",
-                        "remaining_credits": max(0, remaining),
-                    },
-                )
-            source = "daily"
-        if remaining is None:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "resume_fix_credits_insufficient",
-                    "message": "Upgrade your plan to keep using Fix My Resume.",
-                    "remaining_credits": 0,
-                },
-            )
-        entitlement = (
-            await db.execute(
-                text(
-                    "INSERT INTO candidate_resume_fix_entitlements\n            (can"
-                    "didate_id, job_id, recommendation_id) VALUES (:cid, :jid, :rid"
-                    ") RETURNING id"
-                ),
-                {"cid": candidate_id, "jid": job_id, "rid": recommendation_id},
-            )
-        ).scalar()
-        claim_id = (
-            await db.execute(
-                text(
-                    "INSERT INTO candidate_resume_fix_credit_claims\n       "
-                    "     (candidate_id, usage_date, credit_source, entitle"
-                    "ment_id, claim_kind, credit_cost)\n            VALUES ("
-                    ":cid, :usage_date, :source, :eid, 'charged', 3) RETURN"
-                    "ING id"
-                ),
-                {
-                    "cid": candidate_id,
-                    "usage_date": usage_date,
-                    "source": source,
-                    "eid": entitlement,
-                },
-            )
-        ).scalar()
-        await db.execute(
-            text(
-                "UPDATE candidate_resume_fix_entitlements SET first_claim_id = :claim "
-                "WHERE id = :eid"
-            ),
-            {"claim": claim_id, "eid": entitlement},
-        )
-        await db.commit()
-    return {
-        "claim_id": str(claim_id),
-        "remaining_credits": remaining - RESUME_FIX_CREDIT_COST
-        if source == "daily"
-        else remaining,
-        "credit_phase": source,
-        "is_subscribed": False,
-    }
+async def _claim_resume_fix_entitlement(candidate_id: str, candidate: dict, rec_id: str, usage_date=None) -> dict:
+    return await _resume_fix_credit_service.claim_resume_fix_entitlement(candidate_id, candidate, rec_id, usage_date, _resume_fix_credit_dependencies())
 
 
 @api_router.post("/candidate/{candidate_id}/jobs/{rec_id}/resume-fix-credit-claim")
@@ -19893,6 +19014,18 @@ _job_match_improvement_dependencies = _job_match_improvement_service.JobMatchImp
     logger=logger,
 )
 
+def _resume_fix_credit_dependencies():
+    return _resume_fix_credit_service.ResumeFixCreditDependencies(
+        session_local=lambda: SessionLocal(),
+        product_current_date=lambda: _product_current_date(),
+        has_active_subscription=lambda candidate: _has_active_subscription(candidate),
+        free_daily_credits=FREE_DAILY_RESUME_FIX_CREDITS,
+        initial_credits=INITIAL_RESUME_FIX_CREDITS,
+        credit_cost=RESUME_FIX_CREDIT_COST,
+        http_exception=HTTPException,
+        logger=logger,
+    )
+
 def _notification_dependencies() -> _notification_service.NotificationDependencies:
     return _notification_service.NotificationDependencies(
         session_local=lambda: SessionLocal(),
@@ -19952,6 +19085,16 @@ _notification_compat_endpoints = {
 api_router.include_router(_notification_router)
 
 
+_billing_dependencies = _billing_service.BillingDependencies(
+    session_local=lambda: SessionLocal(),
+    provider=_billing_provider.RazorpayDependencies(
+        key_id=os.environ.get("RAZORPAY_KEY_ID", ""),
+        key_secret=os.environ.get("RAZORPAY_KEY_SECRET", ""),
+        webhook_secret=os.environ.get("RAZORPAY_WEBHOOK_SECRET", ""),
+    ),
+    logger=logger,
+)
+
 _opportunity_service_dependencies = _opportunity_service.OpportunityDependencies(
     session_local=lambda: SessionLocal(),
     effective_profile_strength=lambda candidate_id, candidate: _effective_profile_strength_percent(
@@ -19982,6 +19125,17 @@ app.include_router(
     prefix="/api",
 )
 
+
+app.include_router(
+    _billing_route_module.create_billing_router(
+        _billing_route_module.BillingRouteDependencies(
+            billing=_billing_dependencies,
+            authorize_candidate=_authorize_candidate,
+            get_candidate_row=_get_candidate_row,
+        )
+    ),
+    prefix="/api",
+)
 
 def _voice_dependency_contract() -> VoiceDependencyContract:
     return VoiceDependencyContract(
