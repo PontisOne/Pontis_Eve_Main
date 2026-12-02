@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from fastapi import HTTPException
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 
 @dataclass(frozen=True)
