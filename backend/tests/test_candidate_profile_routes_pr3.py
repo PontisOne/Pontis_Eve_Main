@@ -108,3 +108,31 @@ def test_profile_handlers_delegate_to_candidate_profile_service(monkeypatch):
     get_profile.assert_awaited_once_with("candidate-2", deps.profile_read)
     update_profile.assert_awaited_once_with("candidate-2", body, deps.profile_update)
     strength.assert_awaited_once_with("candidate-2", deps.profile_read)
+
+
+def test_profile_download_uses_injected_extracted_pdf_owner(monkeypatch):
+    deps = _dependencies()
+    deps.profile_read.get_profile_payload = AsyncMock(return_value={"name": "Ada"})
+    builder = lambda profile: b"extracted-pdf:" + profile["name"].encode()
+    deps = routes.CandidateRouteDependencies(
+        **{**deps.__dict__, "build_candidate_profile_pdf": builder}
+    )
+
+    response = asyncio.run(routes.download_candidate_profile("candidate-2", deps=deps))
+
+    assert response.body == b"extracted-pdf:Ada"
+    assert response.media_type == "application/pdf"
+
+
+def test_resume_route_uses_injected_onboarding_service(monkeypatch):
+    deps = _dependencies()
+    onboard = AsyncMock(return_value={"candidate_id": "candidate-2"})
+    monkeypatch.setattr(routes.candidate_onboarding_service, "onboard_resume", onboard)
+    upload = object()
+
+    result = asyncio.run(routes.parse_resume(upload, "candidate-2", "Bearer token", deps=deps))
+
+    assert result == {"candidate_id": "candidate-2"}
+    args = onboard.await_args.args
+    assert args[:3] == (upload, "candidate-2", "Bearer token")
+    assert args[4] is deps.onboarding

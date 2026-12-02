@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+
+from app.services import profile_readiness_service
 from app.services.candidate_profile_merge_service import (
     ProfileMergeDependencies,
     merge_resume_into_existing_profile,
@@ -124,3 +127,35 @@ def test_profile_strength_is_zero_for_empty_profile_and_increases_with_evidence(
     )
     assert empty["profile_strength"]["percent"] == 0
     assert populated["profile_strength"]["percent"] > empty["profile_strength"]["percent"]
+
+
+def test_profile_readiness_owner_preserves_topic_priority():
+    async def empty_ledger(_candidate_id):
+        return []
+
+    dependencies = profile_readiness_service.ProfileReadinessDependencies(
+        clean_str=lambda value: str(value or "").strip(),
+        parse_raw_data=lambda value: value if isinstance(value, dict) else {},
+        normalize_profile_text=lambda value: str(value or "").strip(),
+        get_canonical_preferences=lambda _candidate, _prefs: {},
+        classify_preferences=lambda *_args: {},
+        detect_employment_gap=lambda _profile: None,
+        employment_gap_answered=lambda _profile: None,
+        load_intake_ledger=empty_ledger,
+        session_local=lambda: None,
+        sql_text=lambda value: value,
+        voice_turn_pairs=lambda _turns, _transcript: ([], None),
+        logger=None,
+        topic_questions={"name": "What name?", "skills": "What skills?"},
+        topic_priority=("name", "skills"),
+    )
+
+    questions = asyncio.run(
+        profile_readiness_service.build_authoritative_missing_questions(
+            {"raw_data": {}, "parsed_resume_json": {}},
+            None,
+            dependencies,
+        )
+    )
+
+    assert [item["topic_id"] for item in questions] == ["name", "skills"]
