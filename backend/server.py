@@ -49,10 +49,7 @@ from sqlalchemy.exc import IntegrityError
 from app.database_config import create_async_database_runtime
 from app.api import candidate_routes as _candidate_deps
 from app.services import account_service
-from app.services import candidate_onboarding_service
-from app.services import candidate_persistence_service
 from app.services import candidate_profile_service
-from app.services import profile_pdf
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request as StarletteRequest
 
@@ -113,10 +110,12 @@ from app.runtime_dependencies import configure_database as _configure_runtime_da
 from app.api import resume_routes as _resume_routes
 from app.services import (
     application_service as _application_service,
+    candidate_profile_merge_service as _candidate_profile_merge_service,
     candidate_document_service as _candidate_document_service,
     candidate_onboarding_service as _candidate_onboarding_service,
     candidate_persistence_service as _candidate_persistence_service,
     document_storage as _document_storage,
+    profile_normalization_service as _profile_normalization_service,
     resume_management_service as _resume_management_service,
     resume_editor_service as _resume_editor_service,
     resume_text_service as _resume_text_service,
@@ -5941,24 +5940,104 @@ async def root():
     return {"message": "Pontis / Eve API is running"}
 
 
-_candidate_persistence_dependencies = candidate_persistence_service.CandidatePersistenceDependencies(
-    session_local=lambda: SessionLocal(),
-    documents_dir=lambda: DOCS_DIR,
-    profile_cache=lambda: profile_cache,
-    normalize_certifications=lambda *args, **kwargs: _normalize_certifications(*args, **kwargs),
-    normalize_skills=lambda *args, **kwargs: _normalize_skills(*args, **kwargs),
-    normalize_resume_opportunity_type=lambda value: _resume_candidate_opportunity_type(value),
-    candidate_certification_sources=lambda *args, **kwargs: _candidate_certification_sources(*args, **kwargs),
-    merge_projects=lambda *args, **kwargs: _merge_projects(*args, **kwargs),
-    projects_explicitly_named_in_work_experience=lambda value: _projects_explicitly_named_in_work_experience(value),
-    normalize_profile_text=lambda value: _normalize_profile_text(value),
-    append_demonstrated_skill_evidence=lambda *args, **kwargs: _append_demonstrated_skill_evidence(*args, **kwargs),
-    merge_resume_into_existing_profile=lambda existing, parsed: _merge_resume_into_existing_profile(existing, parsed),
+def _build_extracted_resume_text_dependencies() -> _resume_text_service.ResumeTextDependencies:
+    return _resume_text_service.ResumeTextDependencies(
+        pdf_reader=pypdf.PdfReader,
+        max_pages=MAX_RESUME_PAGES,
+        http_exception=HTTPException,
+        logger=logger,
+        llm_client=lambda: openai_client,
+        model=lambda: GROQ_MODEL,
+        prompt=lambda: PARSE_SYSTEM,
+        sanitize_profile=lambda value: _sanitize_profile_field_mapping(value),
+        uuid_factory=uuid.uuid4,
+        log_exception=_log_groq_chat_exception,
+        bad_request_error=BadRequestError,
+        rate_limit_errors=(OpenAIRateLimitError, AllKeysRateLimitedError),
+    )
+
+
+_resume_profile_merge_dependencies = _candidate_profile_merge_service.ProfileMergeDependencies(
+    sanitize_profile_field_mapping=lambda value: _sanitize_profile_field_mapping(value),
     is_actual_job_role=lambda value: _is_actual_job_role(value),
-    resolve_google_identity=lambda db, **kwargs: _create_google_identity_or_resolve_winner(db, **kwargs),
-    logger=logger,
-    http_exception_type=HTTPException,
+    is_actual_location=lambda value: _is_actual_location(value),
+    merge_skills=_candidate_profile_merge_service.merge_skills,
+    merge_work_experience=_candidate_profile_merge_service._merge_work_experience,
+    merge_education=_candidate_profile_merge_service._merge_education,
 )
+
+
+def _build_extracted_persistence_dependencies() -> _candidate_persistence_service.CandidatePersistenceDependencies:
+    return _candidate_persistence_service.CandidatePersistenceDependencies(
+        session_local=lambda: SessionLocal(),
+        documents_dir=lambda: DOCS_DIR,
+        profile_cache=lambda: profile_cache,
+        normalize_certifications=_profile_normalization_service._normalize_certifications,
+        normalize_skills=_profile_normalization_service._normalize_skills,
+        normalize_resume_opportunity_type=lambda value: _resume_candidate_opportunity_type(value),
+        candidate_certification_sources=_profile_normalization_service._candidate_certification_sources,
+        merge_projects=_candidate_profile_merge_service._merge_projects,
+        projects_explicitly_named_in_work_experience=(
+            _candidate_profile_merge_service._projects_explicitly_named_in_work_experience
+        ),
+        normalize_profile_text=_profile_normalization_service._normalize_profile_text,
+        append_demonstrated_skill_evidence=lambda *args, **kwargs: _append_demonstrated_skill_evidence(*args, **kwargs),
+        merge_resume_into_existing_profile=(
+            lambda existing, parsed: _candidate_profile_merge_service.merge_resume_into_existing_profile(
+                existing, parsed, _resume_profile_merge_dependencies
+            )
+        ),
+        is_actual_job_role=_profile_normalization_service._is_actual_job_role,
+        resolve_google_identity=_create_google_identity_or_resolve_winner,
+        logger=logger,
+        http_exception_type=HTTPException,
+    )
+
+
+def _build_extracted_resume_onboarding_dependencies() -> _candidate_onboarding_service.CandidateOnboardingDependencies:
+    resume_text_dependencies = _build_extracted_resume_text_dependencies()
+    persistence_dependencies = _build_extracted_persistence_dependencies()
+
+    async def upsert_candidate(*args, **kwargs):
+        return await _candidate_persistence_service.upsert_candidate(
+            *args, dependencies=persistence_dependencies, **kwargs
+        )
+
+    async def seed_employment_gaps(candidate_id: str, parsed: dict):
+        return await _candidate_persistence_service.seed_employment_gaps_after_parse(
+            candidate_id,
+            parsed,
+            _candidate_persistence_service.EmploymentGapSeedDependencies(
+                session_local=lambda: SessionLocal(),
+                detect_employment_gap=lambda profile: _detect_employment_gap(profile),
+                parse_raw_data=_parse_raw_data,
+                normalize_profile_key=lambda value: _normalize_profile_key(value),
+                profile_cache=lambda: profile_cache,
+                logger=logger,
+            ),
+        )
+
+    return _candidate_onboarding_service.CandidateOnboardingDependencies(
+        verify_candidate_session=_verify_candidate_session_token,
+        get_bearer_token=_get_bearer_token,
+        verify_google_registration=_verify_google_registration_token,
+        read_upload_limited=_read_upload_limited,
+        extract_resume_text=lambda data, extension: _resume_text_service.extract_resume_text(
+            data, extension, resume_text_dependencies
+        ),
+        parse_resume=lambda *args, **kwargs: _resume_text_service.parse_resume_with_llm(
+            *args, dependencies=resume_text_dependencies, **kwargs
+        ),
+        session_local=lambda: SessionLocal(),
+        upsert_candidate=upsert_candidate,
+        trigger_matching=_trigger_matching,
+        seed_employment_gaps=seed_employment_gaps,
+        normalize_frontend=_normalize_for_frontend,
+        issue_session_token=_issue_candidate_session_token,
+        http_exception=HTTPException,
+        max_resume_bytes=MAX_RESUME_BYTES,
+    )
+
 
 _candidate_profile_dependencies = candidate_profile_service.CandidateProfileDependencies(
     parse_raw_data=lambda value: _parse_raw_data(value),
@@ -5995,24 +6074,7 @@ _candidate_route_dependencies = _candidate_deps.CandidateRouteDependencies(
         get_profile_payload=lambda candidate_id: _get_candidate_profile_payload(candidate_id),
         trigger_matching=lambda candidate_id: _trigger_matching(candidate_id),
     ),
-    onboarding=candidate_onboarding_service.CandidateOnboardingDependencies(
-        verify_candidate_session=lambda token, candidate_id: _verify_candidate_session_token(token, candidate_id),
-        get_bearer_token=lambda authorization: _get_bearer_token(authorization),
-        verify_google_registration=lambda token: _verify_google_registration_token(token),
-        read_upload_limited=lambda file, max_bytes: _read_upload_limited(file, max_bytes),
-        extract_resume_text=lambda file_bytes, extension: _extract_resume_text(file_bytes, extension),
-        parse_resume=lambda *args, **kwargs: _parse_resume_with_llm(*args, **kwargs),
-        session_local=lambda: SessionLocal(),
-        upsert_candidate=lambda *args, **kwargs: candidate_persistence_service.upsert_candidate(
-            *args, dependencies=_candidate_persistence_dependencies, **kwargs
-        ),
-        trigger_matching=lambda candidate_id: _trigger_matching(candidate_id),
-        seed_employment_gaps=lambda candidate_id, parsed: _seed_employment_gaps_after_parse(candidate_id, parsed),
-        normalize_frontend=lambda profile: _normalize_for_frontend(profile),
-        issue_session_token=lambda candidate_id: _issue_candidate_session_token(candidate_id),
-        http_exception=HTTPException,
-        max_resume_bytes=MAX_RESUME_BYTES,
-    ),
+    onboarding=_build_extracted_resume_onboarding_dependencies(),
     account=account_service.AccountDependencies(
         session_local=lambda: SessionLocal(),
         parse_raw_data=lambda value: _parse_raw_data(value),
@@ -20123,39 +20185,8 @@ def _build_resume_route_dependencies() -> _resume_routes.ResumeRouteDependencies
     connects the existing runtime collaborators; route replacement remains a
     later, separately validated extraction step.
     """
-    resume_text_dependencies = _resume_text_service.ResumeTextDependencies(
-        pdf_reader=pypdf.PdfReader,
-        max_pages=MAX_RESUME_PAGES,
-        http_exception=HTTPException,
-        logger=logger,
-        llm_client=lambda: openai_client,
-        model=lambda: GROQ_MODEL,
-        prompt=lambda: PARSE_SYSTEM if "PARSE_SYSTEM" in globals() else "",
-        sanitize_profile=lambda value: _sanitize_profile_field_mapping(value),
-        uuid_factory=uuid.uuid4,
-        log_exception=_log_groq_chat_exception,
-        bad_request_error=BadRequestError,
-        rate_limit_errors=(OpenAIRateLimitError, AllKeysRateLimitedError),
-    )
-
-    persistence_dependencies = _candidate_persistence_service.CandidatePersistenceDependencies(
-        session_local=lambda: SessionLocal(),
-        documents_dir=lambda: DOCS_DIR,
-        profile_cache=lambda: profile_cache,
-        normalize_certifications=_normalize_certifications,
-        normalize_skills=_normalize_skills,
-        normalize_resume_opportunity_type=_resume_candidate_opportunity_type,
-        candidate_certification_sources=_candidate_certification_sources,
-        merge_projects=_merge_projects,
-        projects_explicitly_named_in_work_experience=_projects_explicitly_named_in_work_experience,
-        normalize_profile_text=_normalize_profile_text,
-        append_demonstrated_skill_evidence=_append_demonstrated_skill_evidence,
-        merge_resume_into_existing_profile=_merge_resume_into_existing_profile,
-        is_actual_job_role=_is_actual_job_role,
-        resolve_google_identity=_create_google_identity_or_resolve_winner,
-        logger=logger,
-        http_exception_type=HTTPException,
-    )
+    resume_text_dependencies = _build_extracted_resume_text_dependencies()
+    persistence_dependencies = _build_extracted_persistence_dependencies()
 
     async def upsert_candidate(*args, **kwargs):
         return await _candidate_persistence_service.upsert_candidate(
@@ -20176,12 +20207,38 @@ def _build_resume_route_dependencies() -> _resume_routes.ResumeRouteDependencies
             ),
         )
 
+    storage_dependencies = _candidate_document_service.ApplicationResumeDependencies(
+        candidate_storage_dir=lambda candidate_id: _document_storage.candidate_storage_dir(
+            DOCS_DIR, candidate_id
+        ),
+        application_resume_storage_key=_resume_management_service.application_resume_storage_key,
+        resolve_candidate_document_path=lambda candidate_id, document_type, reference: _document_storage.resolve_candidate_document_path(
+            DOCS_DIR, candidate_id, document_type, reference
+        ),
+    )
+
+    def application_resume_path(candidate_id: str, recommendation_id: str, filename: str) -> Path:
+        path = _candidate_document_service.resolve_application_resume_storage_key(
+            candidate_id,
+            _resume_management_service.application_resume_storage_key(
+                recommendation_id, filename
+            ),
+            storage_dependencies,
+        )
+        if not path:
+            raise ValueError("Invalid application resume storage key")
+        return path
+
     resume_management_dependencies = _resume_management_service.ResumeManagementDependencies(
         session_local=lambda: SessionLocal(),
         parse_raw_data=_parse_raw_data,
-        resolve_document_path=_resolve_candidate_document_path,
-        candidate_storage_dir=_candidate_storage_dir,
-        document_media_type=_document_media_type,
+        resolve_document_path=lambda candidate_id, document_type, reference: _document_storage.resolve_candidate_document_path(
+            DOCS_DIR, candidate_id, document_type, reference
+        ),
+        candidate_storage_dir=lambda candidate_id: _document_storage.candidate_storage_dir(
+            DOCS_DIR, candidate_id
+        ),
+        document_media_type=_document_storage.document_media_type,
         read_pdf_text=lambda data: _resume_text_service.extract_pdf_text(data, resume_text_dependencies),
         parse_resume=lambda *args, **kwargs: _resume_text_service.parse_resume_with_llm(
             *args, dependencies=resume_text_dependencies, **kwargs
@@ -20203,10 +20260,12 @@ def _build_resume_route_dependencies() -> _resume_routes.ResumeRouteDependencies
 
     application_dependencies = _application_service.ApplicationDependencies(
         session_local=lambda: SessionLocal(),
-        application_filename=_application_resume_filename,
-        application_storage_key=_application_resume_storage_key,
-        application_path=_application_resume_path,
-        candidate_storage_dir=_candidate_storage_dir,
+        application_filename=_resume_management_service.application_resume_filename,
+        application_storage_key=_resume_management_service.application_resume_storage_key,
+        application_path=application_resume_path,
+        candidate_storage_dir=lambda candidate_id: _document_storage.candidate_storage_dir(
+            DOCS_DIR, candidate_id
+        ),
         candidate_resume_path=_is_candidate_resume_path,
         parse_raw_data=_parse_raw_data,
         http_exception=HTTPException,
@@ -20237,7 +20296,12 @@ def _build_resume_route_dependencies() -> _resume_routes.ResumeRouteDependencies
     return _resume_routes.ResumeRouteDependencies(
         resume_management=resume_management_dependencies,
         onboarding=onboarding_dependencies,
-        application_resume_path=_resolve_application_resume_path,
+        application_resume_path=lambda candidate_id, storage_key, **kwargs: _candidate_document_service.resolve_application_resume_path(
+            candidate_id,
+            storage_key,
+            dependencies=storage_dependencies,
+            **kwargs,
+        ),
         application_service=_application_service,
         application_dependencies=application_dependencies,
         get_candidate_row=_get_candidate_row,
@@ -20247,7 +20311,7 @@ def _build_resume_route_dependencies() -> _resume_routes.ResumeRouteDependencies
         get_bearer_token=_get_bearer_token,
         verify_document_view_session=_verify_document_view_session,
         read_upload_limited=_read_upload_limited,
-        document_media_type=_document_media_type,
+        document_media_type=_document_storage.document_media_type,
         trigger_matching=_trigger_matching,
         max_resume_bytes=MAX_RESUME_BYTES,
     )
@@ -20268,7 +20332,9 @@ def _build_resume_editor_dependencies() -> _resume_editor_service.ResumeEditorDe
         normalize_projects=_normalize_projects,
         get_candidate_row=_get_candidate_row,
         build_candidate_profile_pdf=_build_candidate_profile_pdf,
-        candidate_storage_dir=_candidate_storage_dir,
+        candidate_storage_dir=lambda candidate_id: _document_storage.candidate_storage_dir(
+            DOCS_DIR, candidate_id
+        ),
         session_local=lambda: SessionLocal(),
         profile_cache=lambda: profile_cache,
         http_exception=HTTPException,

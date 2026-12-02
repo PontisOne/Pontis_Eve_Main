@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import mimetypes
 import re
 from pathlib import Path
 from typing import Any
@@ -7,6 +8,10 @@ from typing import Any
 
 def candidate_storage_dir(docs_dir: Path, candidate_id: str) -> Path:
     return (docs_dir / candidate_id).resolve()
+
+
+def document_media_type(path: Path) -> str:
+    return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
 
 
 def resolve_candidate_document_path(
