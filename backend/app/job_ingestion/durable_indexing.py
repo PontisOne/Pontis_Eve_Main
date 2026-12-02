@@ -191,9 +191,9 @@ async def _release_lock(connection, job_id: str) -> None:
 @asynccontextmanager
 async def job_advisory_lock(job_id: str):
     """Hold the per-job session lock on a dedicated connection."""
-    from server import engine
+    from app.runtime_dependencies import engine
 
-    async with engine.connect() as connection:
+    async with engine().connect() as connection:
         acquired = await _acquire_lock(connection, job_id)
         if not acquired:
             raise TimeoutError(f"Timed out acquiring job indexing lock: {job_id}")
@@ -343,9 +343,9 @@ async def process_one_work(SessionLocal) -> bool:
         return False
     job_id = str(work["target_job_id"])
     token = work["claim_token"]
-    from server import engine
+    from app.runtime_dependencies import engine
 
-    async with engine.connect() as lock_connection:
+    async with engine().connect() as lock_connection:
         if not await _acquire_lock(lock_connection, job_id):
             async with SessionLocal() as db:
                 await db.execute(
@@ -586,8 +586,8 @@ async def run_worker_once(SessionLocal=None) -> int:
     if not worker_enabled():
         return 0
     if SessionLocal is None:
-        from server import SessionLocal as default_session
-        SessionLocal = default_session
+        from app.runtime_dependencies import session_local
+        SessionLocal = session_local()
     processed = 0
     while await process_one_work(SessionLocal):
         processed += 1
@@ -599,8 +599,8 @@ async def replay_dead_letter(
 ) -> bool:
     """Return one dead-letter operation to the normal worker queue."""
     if SessionLocal is None:
-        from server import SessionLocal as default_session
-        SessionLocal = default_session
+        from app.runtime_dependencies import session_local
+        SessionLocal = session_local()
     async with job_advisory_lock(str(job_id)):
         async with SessionLocal() as db:
             result = await db.execute(text("""
