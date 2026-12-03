@@ -15344,9 +15344,7 @@ def _has_active_subscription(candidate: dict) -> bool:
 
 
 def _daily_job_limit_reached(used: int, request_more: bool) -> bool:
-    return _daily_job_access_service.daily_job_limit_reached(
-        used, request_more, _daily_job_access_dependencies
-    )
+    return request_more and used >= FREE_DAILY_JOB_LIMIT
 
 
 async def _claim_resume_fix_credits(candidate_id: str, candidate: dict, usage_date=None) -> dict:
