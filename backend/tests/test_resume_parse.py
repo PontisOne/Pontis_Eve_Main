@@ -302,6 +302,7 @@ def _build_image_pdf(text):
 
 
 # --- Rejects unsupported files ---
+@pytest.mark.live_service
 def test_reject_unsupported_extension():
     files = {"file": ("resume.txt", b"just some text", "text/plain")}
     r = requests.post(PARSE_URL, files=files, timeout=30)
@@ -345,6 +346,7 @@ def test_extract_doc_text_uses_legacy_word_reader():
 
 
 # --- Rejects empty PDFs with updated error message ---
+@pytest.mark.live_service
 def test_empty_pdf_rejected_with_updated_message():
     pdf_bytes = _build_empty_pdf()
     files = {"file": ("empty.pdf", pdf_bytes, "application/pdf")}
@@ -356,6 +358,7 @@ def test_empty_pdf_rejected_with_updated_message():
 
 
 # --- Happy path: real text-based PDF, used_ocr must be False ---
+@pytest.mark.live_service
 def test_parse_text_pdf_used_ocr_false():
     lines = [
         "Jane Doe",
@@ -389,6 +392,7 @@ def test_parse_text_pdf_used_ocr_false():
 
 
 # --- OCR fallback: image-based PDF ---
+@pytest.mark.live_service
 def test_image_pdf_triggers_ocr_fallback():
     pdf_bytes = _build_image_pdf("Alice Smith - Product Designer")
 
