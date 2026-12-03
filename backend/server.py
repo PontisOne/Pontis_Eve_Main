@@ -47,6 +47,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from app.database_config import create_async_database_runtime
+from app.database_schema import (
+    ensure_application_schema,
+    ensure_candidate_billing_tables,
+    ensure_chat_sessions_table,
+    ensure_voice_intake_tables,
+)
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request as StarletteRequest
 
@@ -74,7 +80,6 @@ from app.services.voice_intake_schema import (
     CREATE_VAPI_EVENTS_TABLE,
     CREATE_VOICE_INTAKES_INDEX,
     CREATE_VOICE_INTAKES_TABLE,
-    ensure_voice_intake_schema,
 )
 from app.services.voice_intake_persistence_service import (
     VoiceIntakePersistenceDependencies,
@@ -7061,10 +7066,9 @@ CHAT_PRUNE_KEEP = 10  # messages retained after pruning
 
 
 async def _ensure_chat_sessions_table():
-    async with SessionLocal() as db:
-        await db.execute(text(CREATE_CHAT_SESSIONS_TABLE))
-        await db.execute(text(CREATE_CHAT_SESSIONS_IDX))
-        await db.commit()
+    await ensure_chat_sessions_table(
+        SessionLocal, CREATE_CHAT_SESSIONS_TABLE, CREATE_CHAT_SESSIONS_IDX
+    )
 
 
 async def _load_chat_window(candidate_id: str) -> list[dict]:
@@ -13159,29 +13163,47 @@ CREATE_APPLICATION_RESUMES_INDEX = (
 
 
 async def _ensure_voice_intake_table():
-    await ensure_voice_intake_schema(SessionLocal, text)
+    await ensure_voice_intake_tables(
+        SessionLocal,
+        (
+            CREATE_VOICE_INTAKES_TABLE,
+            CREATE_VOICE_INTAKES_INDEX,
+            CREATE_CANDIDATE_INTAKE_LEDGER,
+            CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX,
+            CREATE_VAPI_EVENTS_TABLE,
+            CREATE_VAPI_EVENTS_CALL_INDEX,
+        ),
+    )
 
 
 async def _ensure_schema():
-    async with SessionLocal() as db:
-        await db.execute(text(ALTER_CANDIDATE_JOB_RECS_ADD_REASON))
-        await db.execute(text(CREATE_DAILY_JOB_ACCESS_TABLE))
-        await db.execute(text(CREATE_DAILY_JOB_ACCESS_INDEX))
-        await db.execute(text(CREATE_RESUME_FIX_CREDITS_TABLE))
-        await db.execute(text(CREATE_RESUME_FIX_CREDIT_BALANCES_TABLE))
-        await db.execute(text(ALTER_RESUME_FIX_CREDITS_ADD_CONSUMED_AT))
-        await db.execute(text(ALTER_RESUME_FIX_CREDITS_ADD_SOURCE))
-        await db.execute(text(CREATE_RESUME_FIX_ENTITLEMENTS_TABLE))
-        await db.execute(text(ALTER_RESUME_FIX_CLAIMS_ADD_ENTITLEMENT))
-        await db.execute(text(ALTER_RESUME_FIX_CLAIMS_ADD_KIND))
-        await db.execute(text(ALTER_RESUME_FIX_CLAIMS_ADD_COST))
-        await db.execute(text(CREATE_RESUME_FIX_CREDITS_INDEX))
-        await db.execute(text(CREATE_APPLICATION_RESUMES_TABLE))
-        await db.execute(text(CREATE_APPLICATION_RESUMES_INDEX))
-        await db.execute(text(CREATE_CHAT_SESSIONS_TABLE))
-        await db.execute(text(CREATE_CHAT_SESSIONS_IDX))
-        await db.commit()
-    await ensure_voice_intake_schema(SessionLocal, text)
+    await ensure_application_schema(
+        SessionLocal,
+        (
+            CREATE_VOICE_INTAKES_TABLE,
+            CREATE_VOICE_INTAKES_INDEX,
+            CREATE_CANDIDATE_INTAKE_LEDGER,
+            CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX,
+            CREATE_VAPI_EVENTS_TABLE,
+            CREATE_VAPI_EVENTS_CALL_INDEX,
+            ALTER_CANDIDATE_JOB_RECS_ADD_REASON,
+            CREATE_DAILY_JOB_ACCESS_TABLE,
+            CREATE_DAILY_JOB_ACCESS_INDEX,
+            CREATE_RESUME_FIX_CREDITS_TABLE,
+            CREATE_RESUME_FIX_CREDIT_BALANCES_TABLE,
+            ALTER_RESUME_FIX_CREDITS_ADD_CONSUMED_AT,
+            ALTER_RESUME_FIX_CREDITS_ADD_SOURCE,
+            CREATE_RESUME_FIX_ENTITLEMENTS_TABLE,
+            ALTER_RESUME_FIX_CLAIMS_ADD_ENTITLEMENT,
+            ALTER_RESUME_FIX_CLAIMS_ADD_KIND,
+            ALTER_RESUME_FIX_CLAIMS_ADD_COST,
+            CREATE_RESUME_FIX_CREDITS_INDEX,
+            CREATE_APPLICATION_RESUMES_TABLE,
+            CREATE_APPLICATION_RESUMES_INDEX,
+            CREATE_CHAT_SESSIONS_TABLE,
+            CREATE_CHAT_SESSIONS_IDX,
+        ),
+    )
 
 
 @app.on_event("startup")
@@ -16489,63 +16511,45 @@ RAZORPAY_PLAN_ID = "candidate_3_month"
 
 async def _ensure_candidate_billing_tables() -> None:
     """Keep the candidate payment ledger separate from recruiter subscriptions."""
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "\n            CREATE TABLE IF NOT EXISTS candidate_subscription"
-                "s (\n              id uuid PRIMARY KEY, candidate_id uuid NOT N"
-                "ULL, plan_name text NOT NULL,\n              amount_paise integ"
-                "er NOT NULL, status text NOT NULL, starts_at timestamptz,\n    "
-                "          expires_at timestamptz, razorpay_order_id text UNIQU"
-                "E, razorpay_payment_id text UNIQUE,\n              created_at t"
-                "imestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT "
-                "NULL DEFAULT now()\n            )\n        "
-            )
-        )
-        await db.execute(
-            text(
-                "\n            CREATE TABLE IF NOT EXISTS candidate_payment_atte"
-                "mpts (\n              id uuid PRIMARY KEY, candidate_id uuid NO"
-                "T NULL, subscription_id uuid NOT NULL,\n              amount_pa"
-                "ise integer NOT NULL, currency text NOT NULL DEFAULT 'INR', st"
-                "atus text NOT NULL,\n              razorpay_order_id text UNIQU"
-                "E NOT NULL, razorpay_payment_id text UNIQUE,\n              raz"
-                "orpay_signature text, receipt text, provider_payload jsonb,\n  "
-                "            created_at timestamptz NOT NULL DEFAULT now(), upd"
-                "ated_at timestamptz NOT NULL DEFAULT now()\n            )\n     "
-                "   "
-            )
-        )
-        await db.execute(
-            text(
-                "CREATE TABLE IF NOT EXISTS subscription_coupons (\n          id"
-                " uuid PRIMARY KEY, code text UNIQUE NOT NULL, active boolean N"
-                "OT NULL DEFAULT true,\n          price_paise integer NOT NULL, "
-                "duration_months integer NOT NULL, plan_id text NOT NULL,\n     "
-                "     per_candidate_usage integer NOT NULL DEFAULT 1, starts_at"
-                " timestamptz, ends_at timestamptz,\n          created_at timest"
-                "amptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL "
-                "DEFAULT now())"
-            )
-        )
-        await db.execute(
-            text(
-                "CREATE TABLE IF NOT EXISTS subscription_coupon_redemptions (\n "
-                "         id uuid PRIMARY KEY, coupon_id uuid NOT NULL REFERENC"
-                "ES subscription_coupons(id), candidate_id uuid NOT NULL,\n     "
-                "     payment_attempt_id uuid UNIQUE, created_at timestamptz NO"
-                "T NULL DEFAULT now(), UNIQUE(coupon_id, candidate_id))"
-            )
-        )
-        await db.execute(
-            text(
-                "INSERT INTO subscription_coupons (id, code, price_paise, durat"
-                "ion_months, plan_id)\n          VALUES (:id, 'NEWUSER', 59900, "
-                "2, :plan) ON CONFLICT (code) DO NOTHING"
+    await ensure_candidate_billing_tables(
+        SessionLocal,
+        (
+            """CREATE TABLE IF NOT EXISTS candidate_subscriptions (
+                id uuid PRIMARY KEY, candidate_id uuid NOT NULL, plan_name text NOT NULL,
+                amount_paise integer NOT NULL, status text NOT NULL, starts_at timestamptz,
+                expires_at timestamptz, razorpay_order_id text UNIQUE,
+                razorpay_payment_id text UNIQUE, created_at timestamptz NOT NULL DEFAULT now(),
+                updated_at timestamptz NOT NULL DEFAULT now()
+            )""",
+            """CREATE TABLE IF NOT EXISTS candidate_payment_attempts (
+                id uuid PRIMARY KEY, candidate_id uuid NOT NULL, subscription_id uuid NOT NULL,
+                amount_paise integer NOT NULL, currency text NOT NULL DEFAULT 'INR',
+                status text NOT NULL, razorpay_order_id text UNIQUE NOT NULL,
+                razorpay_payment_id text UNIQUE, razorpay_signature text, receipt text,
+                provider_payload jsonb, created_at timestamptz NOT NULL DEFAULT now(),
+                updated_at timestamptz NOT NULL DEFAULT now()
+            )""",
+            """CREATE TABLE IF NOT EXISTS subscription_coupons (
+                id uuid PRIMARY KEY, code text UNIQUE NOT NULL, active boolean NOT NULL DEFAULT true,
+                price_paise integer NOT NULL, duration_months integer NOT NULL, plan_id text NOT NULL,
+                per_candidate_usage integer NOT NULL DEFAULT 1, starts_at timestamptz,
+                ends_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(),
+                updated_at timestamptz NOT NULL DEFAULT now()
+            )""",
+            """CREATE TABLE IF NOT EXISTS subscription_coupon_redemptions (
+                id uuid PRIMARY KEY, coupon_id uuid NOT NULL REFERENCES subscription_coupons(id),
+                candidate_id uuid NOT NULL, payment_attempt_id uuid UNIQUE, created_at timestamptz NOT NULL DEFAULT now(),
+                UNIQUE(coupon_id, candidate_id)
+            )""",
+            (
+                """INSERT INTO subscription_coupons
+                (id, code, price_paise, duration_months, plan_id)
+                VALUES (:id, 'NEWUSER', 59900, 2, :plan)
+                ON CONFLICT (code) DO NOTHING""",
+                {"id": str(uuid.uuid4()), "plan": RAZORPAY_PLAN_ID},
             ),
-            {"id": str(uuid.uuid4()), "plan": RAZORPAY_PLAN_ID},
-        )
-        await db.commit()
+        ),
+    )
 
 
 def _razorpay_credentials() -> tuple[str, str]:
