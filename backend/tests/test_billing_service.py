@@ -53,6 +53,44 @@ def test_billing_router_registers_each_route_once():
     assert len(paths) == len(set(paths))
 
 
+@pytest.mark.asyncio
+async def test_billing_verification_route_delegates_to_billing_service(monkeypatch):
+    calls = []
+
+    async def fake_verify(candidate_id, order_id, payment_id, signature, dependencies):
+        calls.append((candidate_id, order_id, payment_id, signature, dependencies))
+        return {"status": "active"}
+
+    async def get_candidate(_candidate_id):
+        return {"id": "candidate-1"}
+
+    monkeypatch.setattr(billing_service, "verify_payment", fake_verify)
+    dependencies = billing_routes.BillingRouteDependencies(
+        billing=object(),
+        authorize_candidate=lambda *_args: None,
+        get_candidate_row=get_candidate,
+    )
+    router = billing_routes.create_billing_router(dependencies)
+    body = billing_routes.RazorpayVerificationRequest(
+        razorpay_order_id="order-1",
+        razorpay_payment_id="payment-1",
+        razorpay_signature="signature-1",
+    )
+
+    result = await router.routes[2].endpoint("candidate-1", body, "Bearer token")
+
+    assert result == {"status": "active"}
+    assert calls == [
+        (
+            "candidate-1",
+            "order-1",
+            "payment-1",
+            "signature-1",
+            dependencies.billing,
+        )
+    ]
+
+
 class _Result:
     def __init__(self, row=None, scalar=None):
         self._row = row

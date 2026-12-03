@@ -4,11 +4,9 @@ import json
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, Request
 from pydantic import BaseModel
-from sqlalchemy import text
 
-from app.integrations import billing_provider
 from app.services import billing_service
 
 
@@ -49,15 +47,13 @@ def create_billing_router(deps: BillingRouteDependencies) -> APIRouter:
     async def verify_candidate_billing_payment(candidate_id: str, body: RazorpayVerificationRequest, authorization: str | None = Header(default=None)):
         deps.authorize_candidate(candidate_id, authorization)
         await deps.get_candidate_row(candidate_id)
-        billing_provider.verify_payment_signature(body.razorpay_order_id, body.razorpay_payment_id, body.razorpay_signature, deps.billing.provider.key_secret)
-        payment = await billing_provider.fetch_payment(body.razorpay_payment_id, deps.billing.provider)
-        if payment.get("order_id") != body.razorpay_order_id or payment.get("status") != "captured" or payment.get("currency") != "INR":
-            raise HTTPException(status_code=400, detail="Payment is not captured for this subscription.")
-        async with deps.billing.session_local() as db:
-            expected_amount = (await db.execute(text("SELECT amount_paise FROM candidate_payment_attempts WHERE candidate_id=:cid AND razorpay_order_id=:order"), {"cid": candidate_id, "order": body.razorpay_order_id})).scalar()
-        if payment.get("amount") != expected_amount:
-            raise HTTPException(status_code=400, detail="Payment is not captured for this subscription.")
-        return await billing_service.activate_subscription(candidate_id, body.razorpay_order_id, body.razorpay_payment_id, body.razorpay_signature, payment, deps.billing)
+        return await billing_service.verify_payment(
+            candidate_id,
+            body.razorpay_order_id,
+            body.razorpay_payment_id,
+            body.razorpay_signature,
+            deps.billing,
+        )
 
     @router.post("/webhooks/razorpay")
     async def razorpay_webhook(request: Request):
