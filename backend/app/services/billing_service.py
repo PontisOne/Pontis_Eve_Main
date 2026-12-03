@@ -35,7 +35,13 @@ def has_active_subscription(candidate: dict) -> bool:
         except (TypeError, ValueError):
             raw = {}
     raw = raw if isinstance(raw, dict) else {}
-    subscription = raw.get("subscription") if isinstance(raw.get("subscription"), dict) else {}
+    subscription = raw.get("subscription")
+    if isinstance(subscription, str):
+        try:
+            subscription = json.loads(subscription)
+        except (TypeError, ValueError):
+            subscription = {}
+    subscription = subscription if isinstance(subscription, dict) else {}
     sources = (candidate, raw, subscription)
     if any(source.get(key) is True for source in sources for key in ("subscription_active", "is_subscribed", "is_active")):
         return True
