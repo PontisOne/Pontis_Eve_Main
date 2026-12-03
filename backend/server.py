@@ -47,6 +47,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from app.database_config import create_async_database_runtime
+from app.api import chat_routes as _chat_routes
+from app.services import chat_schemas as _chat_schemas
+from app.services import chat_service as _chat_service
+from app.services import chat_context_service as _chat_context
+from app.services import chat_repository as _chat_repository
+from app.services import chat_profile_service as _chat_profile
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request as StarletteRequest
 
@@ -437,21 +443,9 @@ async def add_security_headers(request: StarletteRequest, call_next):
 # ---------- Pydantic models ----------
 
 
-class ChatMessageIn(BaseModel):
-    role: Literal["user", "assistant"]
-    content: str
-
-
-class ChatRequest(BaseModel):
-    messages: list[ChatMessageIn]
-    session_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    candidate_id: str | None = None
-
-
-class ChatResponse(BaseModel):
-    reply: str
-    session_id: str
-    profile_updates: dict[str, Any] | None = None
+ChatMessageIn = _chat_schemas.ChatMessageIn
+ChatRequest = _chat_schemas.ChatRequest
+ChatResponse = _chat_schemas.ChatResponse
 
 
 class CandidateAuthPayload(BaseModel):
@@ -4651,68 +4645,19 @@ def _authoritative_chat_topic(
     history: list[dict],
     voice_resume: dict | None = None,
 ) -> str | None:
-    """Return the topic of the newest unanswered assistant question.
-
-    This is intentionally resolved before any broad LLM extraction.  Persisted
-    intake state is authoritative when present; the latest assistant question
-    in the request is the fallback for ordinary chat.  Old ledger/missing-field
-    values are planning hints and must not rebind a newer answer.
-    """
-    for message in reversed(history[:-1]):
-        if message.get("role") != "assistant":
-            continue
-        question = _clean_str(message.get("content"))
-        if "?" in question:
-            return _stable_intake_topic(question)
-    if voice_resume:
-        current = _clean_str(voice_resume.get("current_question"))
-        if current:
-            return _stable_intake_topic(current)
-    return None
+    return _chat_context._authoritative_chat_topic(history, voice_resume)
 
 
 def _route_authoritative_chat_answer(topic: str | None, answer: str) -> dict | None:
-    """Constrain an answer that belongs to an active intake question."""
-    value = _clean_str(answer).strip(" .;:")
-    if not topic or not value:
-        return None
-    if topic == "certifications":
-        # A certification is a credential even when its name contains a role
-        # word (Architect, Engineer, Developer, Professional, ...).  Never
-        # let generic role extraction reinterpret this answer as employment.
-        return {"certifications": _split_update_list(value) or [value]}
-    if topic == "willing_to_relocate":
-        if re.search(
-            r"\b(?:yes|yeah|yep|sure|absolutely|of course|i am|open to)\b", value, re.I
-        ):
-            return {"willing_to_relocate": True}
-        if re.search(
-            r"\b(?:no|nope|not|cannot|can't|unable|rather not)\b", value, re.I
-        ):
-            return {"willing_to_relocate": False}
-    return None
+    return _chat_context._route_authoritative_chat_answer(topic, answer)
 
 
 def _certification_question(history: list[dict]) -> str | None:
-    """Return the active certification question used to bind an answer."""
-    for message in reversed(history[:-1]):
-        if message.get("role") != "assistant":
-            continue
-        content = _clean_str(message.get("content"))
-        if "?" in content and _stable_intake_topic(content) == "certifications":
-            return content
-    return None
+    return _chat_context._certification_question(history)
 
 
 def _certification_extraction_updates(result: ExtractionResult) -> dict | None:
-    """Convert a valid extraction result to the existing persistence shape."""
-    if result.status != "ok" or result.target_field != "certifications":
-        return None
-    value = result.value if isinstance(result.value, dict) else {}
-    name = value.get("name")
-    if not isinstance(name, str) or not name.strip():
-        return None
-    return {"certifications": [name.strip()]}
+    return _chat_profile.certification_extraction_updates(result)
 
 
 def _obvious_certification_duplicate(candidate: dict, answer: str) -> str | None:
@@ -4728,28 +4673,11 @@ def _obvious_certification_duplicate(candidate: dict, answer: str) -> str | None
 
 
 def _skills_question(history: list[dict]) -> str | None:
-    """Return the active skills question used to bind an answer."""
-    for message in reversed(history[:-1]):
-        if message.get("role") != "assistant":
-            continue
-        content = _clean_str(message.get("content"))
-        if "?" in content and _stable_intake_topic(content) == "skills":
-            return content
-    return None
+    return _chat_context._skills_question(history)
 
 
 def _skills_extraction_updates(result: ExtractionResult) -> dict | None:
-    """Convert a valid skills extraction to the existing persistence shape."""
-    if result.status != "ok" or result.target_field != "skills":
-        return None
-    if not isinstance(result.value, list):
-        return None
-    skills = [
-        item.strip() for item in result.value if isinstance(item, str) and item.strip()
-    ]
-    if not skills:
-        return None
-    return {"skills": _merge_skills([], skills)}
+    return _chat_profile.skills_extraction_updates(result, _merge_skills)
 
 
 def _obvious_skill_duplicate(candidate: dict, answer: str) -> str | None:
@@ -4768,47 +4696,11 @@ def _obvious_skill_duplicate(candidate: dict, answer: str) -> str | None:
 
 
 def _education_question(history: list[dict]) -> str | None:
-    """Return the active education question used to bind an answer."""
-    for message in reversed(history[:-1]):
-        if message.get("role") != "assistant":
-            continue
-        content = _clean_str(message.get("content"))
-        if "?" in content and _stable_intake_topic(content) == "education":
-            return content
-    return None
+    return _chat_context._education_question(history)
 
 
 def _education_extraction_updates(result: ExtractionResult) -> dict | None:
-    """Map extraction output to the existing education JSON contract."""
-    if result.status != "ok" or result.target_field != "education":
-        return None
-    if not isinstance(result.value, list):
-        return None
-    records = []
-    for value in result.value:
-        if not isinstance(value, dict):
-            continue
-        degree = _normalize_profile_text(value.get("degree"))
-        institution = _normalize_profile_text(value.get("institution"))
-        if not degree or not institution:
-            continue
-        record = {"degree": degree, "institution": institution}
-        specialization = _normalize_profile_text(value.get("specialization"))
-        if specialization:
-            # ``field_of_study`` is already supported by the education merge
-            # and display compatibility code; no new schema field is needed.
-            record["field_of_study"] = specialization
-        end_date = _normalize_profile_text(value.get("end_date"))
-        graduation_year = value.get("graduation_year")
-        if not end_date and graduation_year is not None:
-            end_date = str(graduation_year)
-        if end_date:
-            record["end_date"] = end_date
-        start_date = _normalize_profile_text(value.get("start_date"))
-        if start_date:
-            record["start_date"] = start_date
-        records.append(record)
-    return {"education": records} if records else None
+    return _chat_profile.education_extraction_updates(result, _normalize_profile_text)
 
 
 def _education_duplicate(candidate: dict, incoming: dict) -> dict | None:
@@ -6363,7 +6255,6 @@ async def candidate_help(
     return {"status": "sent"}
 
 
-@api_router.get("/candidate/{candidate_id}/chat")
 async def get_candidate_chat(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
@@ -7011,93 +6902,28 @@ async def replace_certificate(
 
 # ---------- Chat session persistence ----------
 
-CREATE_CHAT_SESSIONS_TABLE = """
-CREATE TABLE IF NOT EXISTS candidate_chat_sessions (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    candidate_id    UUID NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
-    session_id      TEXT NOT NULL,
-    messages        JSONB NOT NULL DEFAULT '[]',
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
-)
-"""
-CREATE_CHAT_SESSIONS_IDX = """
-CREATE INDEX IF NOT EXISTS idx_ccs_candidate ON candidate_chat_sessions(candidate_id)
-"""
-
-CHAT_WINDOW_SIZE = 20  # messages kept in DB per candidate
-CHAT_PRUNE_KEEP = 10  # messages retained after pruning
+CHAT_WINDOW_SIZE = _chat_repository.CHAT_WINDOW_SIZE
+CHAT_PRUNE_KEEP = _chat_repository.CHAT_PRUNE_KEEP
 
 
 async def _ensure_chat_sessions_table():
-    async with SessionLocal() as db:
-        await db.execute(text(CREATE_CHAT_SESSIONS_TABLE))
-        await db.execute(text(CREATE_CHAT_SESSIONS_IDX))
-        await db.commit()
+    await _chat_repository.ensure_chat_sessions_table(SessionLocal)
 
 
 async def _load_chat_window(candidate_id: str) -> list[dict]:
-    """Return the persisted short-term message window for a candidate."""
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT messages FROM candidate_chat_sessions WHERE candidate_id = "
-                ":cid ORDER BY updated_at DESC LIMIT 1"
-            ),
-            {"cid": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        return []
-    msgs = result[0]
-    if isinstance(msgs, str):
-        try:
-            msgs = json.loads(msgs)
-        except Exception:
-            msgs = []
-    return msgs if isinstance(msgs, list) else []
+    return await _chat_repository.load_chat_window(candidate_id, SessionLocal)
 
 
 async def _save_chat_window(
     candidate_id: str, session_id: str, messages: list[dict]
 ) -> None:
-    """Persist the message window and prune it after fact extraction."""
-    if len(messages) > CHAT_WINDOW_SIZE:
-        overflow = messages[: len(messages) - CHAT_PRUNE_KEEP]
-        messages = messages[len(messages) - CHAT_PRUNE_KEEP :]
-        # Complete compaction before dropping the source turns. This avoids an
-        # untracked fire-and-forget task losing candidate facts on shutdown.
-        await _extract_and_merge_chat_facts(candidate_id, overflow, session_id)
-
-    async with SessionLocal() as db:
-        existing = await db.execute(
-            text(
-                "SELECT id FROM candidate_chat_sessions WHERE candidate_id = :cid "
-                "LIMIT 1"
-            ),
-            {"cid": candidate_id},
-        )
-        row = existing.fetchone()
-        if row:
-            await db.execute(
-                text(
-                    "UPDATE candidate_chat_sessions SET messages = CAST(:ms"
-                    "gs AS jsonb), "
-                    "session_id = :sid, updated_at = now() WHERE candidate_id = :cid"
-                ),
-                {"msgs": json.dumps(messages), "sid": session_id, "cid": candidate_id},
-            )
-        else:
-            await db.execute(
-                text(
-                    "INSERT INTO candidate_chat_sessions (id, candidate_id,"
-                    " session_id, "
-                    "messages) VALUES (gen_random_uuid(), :cid, :sid, CAST(:msgs AS "
-                    "jsonb))"
-                ),
-                {"cid": candidate_id, "sid": session_id, "msgs": json.dumps(messages)},
-            )
-        await db.commit()
+    await _chat_repository.save_chat_window(
+        candidate_id,
+        session_id,
+        messages,
+        SessionLocal,
+        _extract_and_merge_chat_facts,
+    )
 
 
 CHAT_FACTS_EXTRACT_SYSTEM = (
@@ -12212,812 +12038,54 @@ async def _persist_chat_profile_update_background(
         raise
 
 
-@api_router.post("/chat", response_model=ChatResponse)
+async def _chat_legacy_impl(request: ChatRequest, authorization: str | None = Header(default=None)):
+    """Compatibility symbol; production orchestration lives in chat_service."""
+    return await chat(request, authorization)
+
+
+class _ServerChatProfilePort:
+    """Temporary boundary for profile-owned behavior still exposed by server.
+
+    Chat orchestration consumes this contract; the methods remain compatibility
+    implementations until the Candidate Profile extraction owns their bodies.
+    """
+
+    def infer_updates(self, message: str) -> dict[str, Any]:
+        return _infer_profile_updates_from_message(message)
+
+    def extract_updates(self, reply: str, candidate_message: str = "") -> tuple[str, dict | None]:
+        return _extract_profile_updates(reply, candidate_message)
+
+    def preflight(self, message: str, candidate: dict, history: list[dict]) -> dict | None:
+        return _chat_profile_preflight(message, candidate, history)
+
+    def cache_decision(self, preflight: dict | None, candidate: dict | None, topic: str | None) -> dict:
+        return _chat_cache_decision(preflight, candidate, topic)
+
+    def incomplete_experience(self, updates: dict | None, candidate: dict | None) -> list[str]:
+        return _incomplete_new_chat_experience(updates, candidate)
+
+    def duplicate_update(self, candidate: dict, updates: dict | None) -> tuple[str, str] | None:
+        return _duplicate_profile_update(candidate, updates)
+
+
+profile = _chat_profile.ChatProfileService(_ServerChatProfilePort())
+
+
 async def chat(request: ChatRequest, authorization: str | None = Header(default=None)):
-    if not request.messages:
-        raise HTTPException(status_code=400, detail="messages is empty")
-    if request.candidate_id:
-        _authorize_candidate(request.candidate_id, authorization)
-
-    last_user = next((m for m in reversed(request.messages) if m.role == "user"), None)
-    if not last_user:
-        raise HTTPException(status_code=400, detail="No user message provided")
-
-    # Build full candidate context
-    profile_context = "No profile loaded yet."
-    missing_fields: list = []
-    persisted_window: list[dict] = []
-    voice_resume: dict | None = None
-    frontend_profile: dict | None = None
-    candidate_row_for_edit: dict | None = None
-    missing_preference_fields: list[str] = []
-    current_eligible_questions: list[dict] = []
-    if request.candidate_id:
-        try:
-            row = await _get_candidate_row(request.candidate_id)
-            candidate_row_for_edit = row
-            raw_data = row.get("raw_data") or {}
-            if isinstance(raw_data, str):
-                try:
-                    raw_data = json.loads(raw_data)
-                except Exception:
-                    raw_data = {}
-            frontend_profile = _normalize_for_frontend(row)
-            frontend_profile["raw_data"] = raw_data
-            # candidate_preferences is authoritative for canonical work
-            # preferences. Load it before generating either chat guidance or
-            # the multi-field extraction target list.
-            async with SessionLocal() as db:
-                prefs_result = await db.execute(
-                    text(
-                        "SELECT * FROM candidate_preferences WHERE candidate_"
-                        "id = :cid LIMIT "
-                        "1"
-                    ),
-                    {"cid": request.candidate_id},
-                )
-                prefs_row = prefs_result.mappings().fetchone()
-            # Keep the canonical preference row on the edit snapshot too.
-            # Duplicate preflight must compare against the same authoritative
-            # values that are shown in the profile and used for scoring.
-            candidate_row_for_edit["_prefs_row"] = (
-                dict(prefs_row) if prefs_row else None
-            )
-            frontend_profile["_prefs_row"] = dict(prefs_row) if prefs_row else None
-            frontend_profile[
-                "missing_questions"
-            ] = await _build_authoritative_missing_questions(
-                row, frontend_profile["_prefs_row"]
-            )
-            current_eligible_questions = list(frontend_profile["missing_questions"])
-            profile_context, missing_fields = _build_profile_context(frontend_profile)
-            missing_preference_fields = _missing_canonical_preference_fields(
-                row, frontend_profile["_prefs_row"]
-            )
-            missing_fields.extend(
-                _CANONICAL_PREFERENCE_LABELS[field]
-                for field in missing_preference_fields
-            )
-            voice_resume = frontend_profile.get(
-                "voice_intake_resume"
-            ) or _build_voice_intake_resume(frontend_profile)
-            if voice_resume:
-                profile_context += (
-                    "\n\nVOICE INTAKE RESUME:\n"
-                    + _format_voice_intake_resume_context(voice_resume)
-                )
-            ledger = await _load_intake_ledger(request.candidate_id)
-            if ledger:
-                answered = [
-                    item["topic_id"] for item in ledger if item["status"] == "ANSWERED"
-                ]
-                partial = [
-                    item["topic_id"]
-                    for item in ledger
-                    if item["status"] == "PARTIALLY_ANSWERED"
-                ]
-                pending = [
-                    item["topic_id"] for item in ledger if item["status"] == "ASKED"
-                ]
-                profile_context += (
-                    "\n\nAUTHORITATIVE INTAKE LEDGER:"
-                    f"\n- Answered topics: {', '.join(answered) or 'None'}"
-                    f"\n- Partially answered topics: {', '.join(partial) or 'None'}"
-                    f"\n- Pending topics: {', '.join(pending) or 'None'}"
-                    "\nNever ask an ANSWERED topic again. A PARTIALLY_ANSW"
-                    "ERED topic may only receive a targeted follow-up."
-                    " Never re-ask a PENDING topic; wait for the candidat"
-                    "e to answer it."
-                )
-            persisted_window = await _load_chat_window(request.candidate_id)
-        except HTTPException:
-            pass
-
-    # Resolve profile mutations before the LLM sees them.  The model is useful
-    # for extraction, but it must never choose an ambiguous database target.
-    incoming = [{"role": m.role, "content": m.content} for m in request.messages]
-    if persisted_window and incoming:
-        incoming_set = {(m["role"], m["content"]) for m in incoming}
-        combined = [
-            m for m in persisted_window if (m["role"], m["content"]) not in incoming_set
-        ] + incoming
-    else:
-        combined = incoming
-    authoritative_topic = _authoritative_chat_topic(combined, voice_resume)
-    authoritative_updates = _route_authoritative_chat_answer(
-        authoritative_topic,
-        last_user.content,
-    )
-    certification_extraction_updates: dict | None = None
-    certification_duplicate_existing: str | None = None
-    skills_extraction_updates: dict | None = None
-    skills_duplicate_existing: str | None = None
-    education_extraction_updates: dict | None = None
-    education_duplicate_existing: str | None = None
-    if request.candidate_id and candidate_row_for_edit:
-        if authoritative_topic == "certifications":
-            existing_certification = _obvious_certification_duplicate(
-                candidate_row_for_edit,
-                last_user.content,
-            )
-            if existing_certification:
-                certification_duplicate_existing = existing_certification
-                authoritative_updates = None
-            else:
-                certification_question = _certification_question(combined)
-                try:
-                    extraction = await extract_profile_field(
-                        target_field="certifications",
-                        candidate_response=last_user.content,
-                        suggested_question=certification_question,
-                        relevant_context={
-                            "existing_certifications": _existing_profile_list(
-                                candidate_row_for_edit,
-                                "certifications",
-                            ),
-                        },
-                        candidate_id=request.candidate_id,
-                        session_id=request.session_id,
-                    )
-                    certification_extraction_updates = (
-                        _certification_extraction_updates(
-                            extraction,
-                        )
-                    )
-                except Exception:
-                    logger.exception("[chat-certification] extraction failed")
-                    certification_extraction_updates = None
-                authoritative_updates = None
-
-        if authoritative_topic == "skills":
-            existing_skill = _obvious_skill_duplicate(
-                candidate_row_for_edit,
-                last_user.content,
-            )
-            if existing_skill:
-                skills_duplicate_existing = existing_skill
-            else:
-                skills_question = _skills_question(combined)
-                try:
-                    extraction = await extract_profile_field(
-                        target_field="skills",
-                        candidate_response=last_user.content,
-                        suggested_question=skills_question,
-                        relevant_context={
-                            "existing_skills": _existing_profile_list(
-                                candidate_row_for_edit,
-                                "skills",
-                            ),
-                        },
-                        candidate_id=request.candidate_id,
-                        session_id=request.session_id,
-                    )
-                    skills_extraction_updates = _skills_extraction_updates(extraction)
-                except Exception:
-                    logger.exception("[chat-skills] extraction failed")
-                    skills_extraction_updates = None
-                authoritative_updates = None
-
-        if authoritative_topic == "education":
-            education_duplicate_existing = _obvious_education_duplicate(
-                candidate_row_for_edit,
-                last_user.content,
-            )
-            if not education_duplicate_existing:
-                education_question = _education_question(combined)
-                try:
-                    extraction = await extract_profile_field(
-                        target_field="education",
-                        candidate_response=last_user.content,
-                        suggested_question=education_question,
-                        relevant_context={
-                            "existing_education": candidate_row_for_edit.get(
-                                "education"
-                            )
-                            or [],
-                        },
-                        candidate_id=request.candidate_id,
-                        session_id=request.session_id,
-                    )
-                    education_extraction_updates = _education_extraction_updates(
-                        extraction
-                    )
-                except Exception:
-                    logger.exception("[chat-education] extraction failed")
-                    education_extraction_updates = None
-            authoritative_updates = None
-
-        logger.info(
-            (
-                "[eve-cache-flow] candidate=%s cache_checked=true "
-                "evaluating_profile_update=true"
-            ),
-            request.candidate_id,
-        )
-        preflight = _chat_profile_preflight(
-            last_user.content, candidate_row_for_edit, combined
-        )
-        cache_decision = _chat_cache_decision(
-            preflight, candidate_row_for_edit, authoritative_topic
-        )
-        if cache_decision[
-            "status"
-        ] == "HANDLED_DETERMINISTICALLY" and authoritative_topic not in {
-            "certifications",
-            "skills",
-            "education",
-        }:
-            updates = cache_decision["updates"]
-            persistence_failed = False
-            if updates:
-                try:
-                    await _persist_chat_profile_update_background(
-                        request.candidate_id, updates
-                    )
-                except Exception:
-                    persistence_failed = True
-            reply = _acknowledge_candidate_reply(
-                last_user.content, cache_decision["reply"]
-            )
-            if updates and not persistence_failed:
-                reply += " I’ve saved that to your profile."
-            elif persistence_failed:
-                reply += " I couldn’t save that update yet, so your profile is unchanged. Please try again."
-            logger.info(
-                (
-                    "[eve-cache-flow] candidate=%s decision=handled_before_llm "
-                    "confidence=high updates=%s"
-                ),
-                request.candidate_id,
-                bool(updates),
-            )
-            try:
-                await _save_chat_window(
-                    request.candidate_id,
-                    request.session_id,
-                    combined + [{"role": "assistant", "content": reply}],
-                )
-            except Exception as e:
-                logger.warning(
-                    "Chat history persistence failed for candidate %s: %s",
-                    request.candidate_id,
-                    e,
-                )
-            return ChatResponse(
-                reply=reply, session_id=request.session_id, profile_updates=updates
-            )
-
-        if cache_decision["status"] == "SEND_TO_LLM":
-            logger.info(
-                (
-                    "[eve-cache-flow] candidate=%s decision=%s confidence"
-                    "=%.2f topic=%s "
-                    "reasons=%s"
-                ),
-                request.candidate_id,
-                cache_decision["status"],
-                cache_decision["confidence"],
-                cache_decision["topic"],
-                ",".join(cache_decision["confidence_reasons"]),
-            )
-
-        # This is a deterministic profile-state question. Do not send it to
-        # the LLM, because the answer must come from the same authoritative
-        # missing-question list shown in the dashboard/sidebar.
-        if re.search(
-            r"\b(?:what|which)\s+(?:else\s+)?(?:is|are)\s+(?:still\s+)?missing\b|"
-            r"\b(?:ask|show|tell)\s+me\s+(?:the\s+)?(?:missing|remaining|unanswered)\b|"
-            r"\bbring\s+my\s+profile\s+to\s+100%\b",
-            last_user.content,
-            re.IGNORECASE,
-        ):
-            questions = [
-                item.get("question")
-                for item in current_eligible_questions
-                if item.get("question")
-            ]
-            if questions:
-                if len(questions) == 1:
-                    reply = f"Sure — the next detail I need is: {questions[0]}"
-                else:
-                    reply = (
-                        "Sure — here are the remaining details I need:\n"
-                        + "\n".join(
-                            f"{index}. {question}"
-                            for index, question in enumerate(questions, 1)
-                        )
-                    )
-                await _save_chat_window(
-                    request.candidate_id,
-                    request.session_id,
-                    combined + [{"role": "assistant", "content": reply}],
-                )
-                logger.info(
-                    (
-                        "[eve-cache-flow] candidate=%s "
-                        "decision=answered_from_missing_questions count=%d"
-                    ),
-                    request.candidate_id,
-                    len(questions),
-                )
-                return ChatResponse(reply=reply, session_id=request.session_id)
-            reply = "You’ve covered the details I currently need for your profile. If you’d like, we can refine any section or add more context."
-            await _save_chat_window(
-                request.candidate_id,
-                request.session_id,
-                combined + [{"role": "assistant", "content": reply}],
-            )
-            return ChatResponse(reply=reply, session_id=request.session_id)
-
-    # If the user is explicitly asking for job matches, retrieve real jobs first
-    job_context = ""
-    if request.candidate_id and _is_job_search_request(last_user.content):
-        try:
-            candidate_row = await _get_candidate_row(request.candidate_id)
-            if not _voice_intake_completed_for_matching(candidate_row):
-                job_context = (
-                    "\n\nPersonalized job recommendations are unavailable until "
-                    "you complete Voice Intake."
-                )
-                raise HTTPException(
-                    status_code=409,
-                    detail="Voice Intake must be completed before personalized r"
-                    "ecommendations are available.",
-                )
-            # Check if this is a preference update + job search — refresh matching with new prefs
-            if _is_preference_update_with_job_search(last_user.content):
-                new_roles = await _extract_preferred_roles_from_message(
-                    last_user.content, request.candidate_id, request.session_id
-                )
-                if new_roles:
-                    await _update_preferred_roles(request.candidate_id, new_roles)
-                    # Reload candidate row with updated preferences before matching
-                    candidate_row = await _get_candidate_row(request.candidate_id)
-                    from candidate_job_matching_service import (
-                        refresh_candidate_job_matches,
-                    )
-
-                    await refresh_candidate_job_matches(
-                        request.candidate_id, candidate_row, SessionLocal
-                    )
-                    logger.info(
-                        "[chat] Re-ran matching after preference update for c"
-                        "andidate %s",
-                        request.candidate_id,
-                    )
-                else:
-                    candidate_row = await _get_candidate_row(request.candidate_id)
-            else:
-                candidate_row = await _get_candidate_row(request.candidate_id)
-
-            if (
-                await _effective_profile_strength_percent(
-                    request.candidate_id, candidate_row
-                )
-                < 90
-            ):
-                job_context = "\n\nJob matches are unavailable until Profile Strength reaches 90%."
-                raise HTTPException(
-                    status_code=403,
-                    detail="Profile Strength below job visibility threshold",
-                )
-
-            # Ensure recommendations exist (runs matching if none yet)
-            async with SessionLocal() as db:
-                count_row = await db.execute(
-                    text(
-                        "SELECT COUNT(*) FROM candidate_job_recommendations WHERE "
-                        "candidate_id = :cid"
-                    ),
-                    {"cid": request.candidate_id},
-                )
-                rec_count = count_row.scalar() or 0
-            if rec_count == 0:
-                from candidate_job_matching_service import refresh_candidate_job_matches
-
-                await refresh_candidate_job_matches(
-                    request.candidate_id, candidate_row, SessionLocal
-                )
-            # Fetch top recommendations joined with job details
-            from candidate_job_matching_service import (
-                stored_recommendation_experience_eligibility,
-            )
-
-            async with SessionLocal() as db:
-                rows = await db.execute(
-                    text(f"""
-                        SELECT
-                            cjr.match_score,
-                            jd.title,
-                            jd.company_name,
-                            jd.location,
-                            jd.salary_range,
-                            jd.description
-                        FROM candidate_job_recommendations cjr
-                        LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
-                        WHERE cjr.candidate_id = :cid
-                          AND cjr.hidden_at IS NULL
-                          AND cjr.id = ANY(CAST(:eligible_ids AS uuid[]))
-                          AND {candidate_visible_where("jd")}
-                        ORDER BY cjr.recommendation_rank ASC NULLS LAST, cjr.match_score DESC NULLS LAST
-                        LIMIT 10
-                    """),
-                    {
-                        "cid": request.candidate_id,
-                        "eligible_ids": [
-                            str(row[0])
-                            for row in (
-                                await db.execute(
-                                    text(f"""
-                            SELECT cjr.id, jd.title, jd.description, jd.requirements,
-                                   jd.skills, jd.skills_required, jd.experience_required
-                            FROM candidate_job_recommendations cjr
-                            JOIN job_descriptions jd ON jd.id = cjr.job_id
-                            WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
-                              AND {candidate_visible_where("jd")}
-                        """),
-                                    {"cid": request.candidate_id},
-                                )
-                            ).fetchall()
-                            if stored_recommendation_experience_eligibility(
-                                candidate_row,
-                                {
-                                    "title": row[1],
-                                    "description": row[2],
-                                    "requirements": row[3],
-                                    "skills": row[4],
-                                    "skills_required": row[5],
-                                    "experience_required": row[6],
-                                },
-                            )["eligible"]
-                        ],
-                    },
-                )
-                job_rows = rows.mappings().fetchall()
-            jobs = [
-                {
-                    "title": r["title"] or "",
-                    "company": r["company_name"] or "",
-                    "location": r["location"] or "",
-                    "salary": r["salary_range"] or "",
-                    "description": r["description"] or "",
-                    "match_score": float(r["match_score"])
-                    if r["match_score"] is not None
-                    else None,
-                }
-                for r in job_rows
-            ]
-            job_context = (
-                "\n\nREAL JOB MATCHES FROM DATABASE:\n" + _format_jobs_for_context(jobs)
-            )
-            logger.info(
-                "[chat] Injected %d real job matches for candidate %s",
-                len(jobs),
-                request.candidate_id,
-            )
-        except HTTPException as e:
-            if e.status_code not in (403, 409):
-                logger.warning(
-                    "[chat] Job retrieval failed for candidate %s: %s",
-                    request.candidate_id,
-                    e,
-                )
-                job_context = "\n\nJob search attempted but no results could be retrieved at this time."
-        except Exception as e:
-            logger.warning(
-                "[chat] Job retrieval/matching failed for candidate %s: %s",
-                request.candidate_id,
-                e,
-            )
-            job_context = "\n\nJob search attempted but no results could be retrieved at this time."
-
-    system_prompt = EVE_SYSTEM_TEMPLATE.format(
-        profile_context=profile_context + job_context,
-        missing_fields=", ".join(missing_fields) if missing_fields else "None",
-        profile_completion_guidance=_build_profile_completion_guidance(frontend_profile)
-        if frontend_profile
-        else "No profile loaded.",
-    )
-
-    # Build message list: use the incoming request messages as the source of truth for the
-    # current conversation turn. The persisted window is only used to backfill history that
-    # the frontend did not send (i.e. messages older than the current request window).
-    messages = [{"role": "system", "content": system_prompt}] + combined[
-        -CHAT_WINDOW_SIZE:
-    ]
-
-    groq_diagnostic_request_id = str(uuid.uuid4())
-    groq_request_kwargs = {
-        "model": GROQ_MODEL,
-        "messages": messages,
-        # Keep candidate-profile updates deterministic and grounded in the
-        # supplied profile/chat context. Structured extractors already use 0.
-        "temperature": 0.2,
-        "_telemetry": {
-            "workflow": "chat_generation",
-            "function_name": "chat",
-            "candidate_id": request.candidate_id,
-            "endpoint": "/api/chat",
-            "session_id": request.session_id,
-            "request_id": groq_diagnostic_request_id,
-        },
+    """Compatibility entry point delegating to the extracted Chat service."""
+    values = {
+        name: globals()[name]
+        for name in _chat_service.REQUIRED_RUNTIME_NAMES
+        if name in globals()
     }
-    _log_groq_chat_diagnostic(groq_diagnostic_request_id, groq_request_kwargs)
-    logger.info(
-        (
-            "[eve-cache-flow] candidate=%s decision=send_to_llm "
-            "reason=no_deterministic_preflight"
-        ),
-        request.candidate_id or "anonymous",
-    )
-    try:
-        resp = await openai_client.chat.completions.create(**groq_request_kwargs)
-        raw_reply = resp.choices[0].message.content or ""
-    except Exception as e:
-        _log_groq_chat_exception(e, groq_diagnostic_request_id)
-        logger.exception("LLM chat failure")
-        clarification = "I’m unable to determine the right profile section safely right now. Which section should I update?"
-        if request.candidate_id:
-            try:
-                await _save_chat_window(
-                    request.candidate_id,
-                    request.session_id,
-                    combined + [{"role": "assistant", "content": clarification}],
-                )
-            except Exception as history_error:
-                logger.warning(
-                    "Chat history persistence failed for candidate %s: %s",
-                    request.candidate_id,
-                    history_error,
-                )
-        logger.info(
-            (
-                "[eve-cache-flow] candidate=%s decision=ASK_CLARIFICATION "
-                "confidence=0.00 source=llm_unavailable"
-            ),
-            request.candidate_id or "anonymous",
-        )
-        return ChatResponse(reply=clarification, session_id=request.session_id)
-
-    clean_reply, profile_updates = _extract_profile_updates(
-        raw_reply, last_user.content
-    )
-
-    # Certification answers are normalized by the field-specific extractor.
-    # Never allow raw authoritative or generic fallback values to persist.
-    if authoritative_topic == "certifications":
-        if certification_duplicate_existing:
-            clean_reply = (
-                f"I already have {certification_duplicate_existing} in your certifications. "
-                "Would you like me to update it or keep it and add a separate entry?"
-            )
-            profile_updates = None
-        elif certification_extraction_updates:
-            # The authoritative field extractor owns this answer. Do not carry
-            # generic fallback guesses (for example an issuer misclassified as
-            # a location) into persistence.
-            profile_updates = certification_extraction_updates
-        else:
-            profile_updates = dict(profile_updates or {})
-            profile_updates.pop("certifications", None)
-            profile_updates = profile_updates or None
-
-    if authoritative_topic == "skills":
-        if skills_duplicate_existing:
-            clean_reply = (
-                f"I already have {skills_duplicate_existing} in your skills. "
-                "Would you like me to update it or keep it as it is?"
-            )
-            profile_updates = None
-        elif skills_extraction_updates:
-            profile_updates = skills_extraction_updates
-        else:
-            profile_updates = dict(profile_updates or {})
-            profile_updates.pop("skills", None)
-            profile_updates = profile_updates or None
-
-    if authoritative_topic == "education":
-        if education_duplicate_existing:
-            clean_reply = (
-                f"I already have your {education_duplicate_existing} in your education profile. "
-                "Would you like me to update it or add a separate qualification?"
-            )
-            profile_updates = None
-        elif education_extraction_updates:
-            profile_updates = education_extraction_updates
-        else:
-            profile_updates = dict(profile_updates or {})
-            profile_updates.pop("education", None)
-            profile_updates = profile_updates or None
-
-    # Bind the newest answer to the active question before broad extraction.
-    # This prevents stale work-experience prompts and model guesses from
-    # reclassifying credentials or relocation preferences.
-    if authoritative_updates:
-        profile_updates = authoritative_updates
-
-    # An acknowledgement is conversational state, not new profile evidence.
-    # Apply this backend guard before the optional multi-field extractor so an
-    # accidental LLM update cannot reach persistence or ledger synchronization.
-    acknowledgement_only = _is_acknowledgement_only(last_user.content)
-    if acknowledgement_only:
-        profile_updates = None
-
-    # Scan the candidate's answer against ALL missing fields, not just the one asked.
-    # This ensures a single answer that covers multiple questions saves all of them.
-    if (
-        (not acknowledgement_only)
-        and not authoritative_updates
-        and authoritative_topic not in {"certifications", "skills", "education"}
-        and request.candidate_id
-        and (missing_fields or missing_preference_fields)
-        and last_user.content.strip()
-    ):
-        # Skip [PROFILE_QUESTION] instructions — they are not candidate answers
-        candidate_text = last_user.content
-        if not candidate_text.startswith("[PROFILE_QUESTION]"):
-            try:
-                multi_updates = await _extract_multi_field_updates_from_answer(
-                    candidate_text,
-                    missing_fields + missing_preference_fields,
-                    request.candidate_id,
-                    request.session_id,
-                )
-                if multi_updates:
-                    profile_updates = (
-                        _merge_profile_updates(profile_updates or {}, multi_updates)
-                        or None
-                    )
-            except Exception as _e:
-                logger.warning("[chat-multi-field] merge failed: %s", _e)
-
-    profile_updates, input_problems = _validate_chat_profile_updates(profile_updates)
-    if input_problems:
-        clean_reply = (
-            "I can help with that, but I need a little more detail: "
-            + " ".join(dict.fromkeys(input_problems))
-        )
-
-    # Final persistence safety belt. Even if the LLM or multi-field extractor
-    # missed the duplicate during conversation planning, never append it
-    # blindly. Ask the candidate to choose before any database write.
-    duplicate_update = None
-    if authoritative_topic == "education" and profile_updates:
-        for entry in profile_updates.get("education") or []:
-            if isinstance(entry, dict) and _education_duplicate(
-                candidate_row_for_edit or {}, entry
-            ):
-                duplicate_update = (
-                    "education",
-                    str(entry.get("degree") or "education"),
-                )
-                break
-    else:
-        duplicate_update = _duplicate_profile_update(
-            candidate_row_for_edit or {}, profile_updates
-        )
-    if duplicate_update:
-        section, existing_value = duplicate_update
-        clean_reply = (
-            f"Thanks for sharing that. I already have {existing_value} in your {section}. "
-            "Would you like me to update/replace the existing information, "
-            "or keep it and add this as a separate entry?"
-        )
-        profile_updates = None
-
-    incomplete_experience = _incomplete_new_chat_experience(
-        profile_updates, candidate_row_for_edit
-    )
-    if incomplete_experience:
-        profile_updates = dict(profile_updates or {})
-        profile_updates.pop("work_experience", None)
-        profile_updates = profile_updates or None
-        clean_reply = (
-            "Before I add that work experience, please share the "
-            + ", ".join(incomplete_experience[:-1])
-            + (" and " if len(incomplete_experience) > 1 else "")
-            + incomplete_experience[-1]
-            + "."
-        )
-
-    # Apply profile updates to PostgreSQL
-    if profile_updates and request.candidate_id:
-        try:
-            await _persist_chat_profile_update_background(
-                request.candidate_id, profile_updates
-            )
-            clean_reply += " I’ve saved that to your profile."
-        except Exception:
-            logger.exception(
-                "[chat-update] synchronous persistence failed for candidate=%s",
-                request.candidate_id,
-            )
-            clean_reply += " I couldn’t save that update yet, so your profile is unchanged. Please try again."
-
-    # Do not show an empty model-generated profile heading after a successful
-    # update; confirm the exact fields that survived persistence instead.
-    clean_reply = _replace_generic_profile_update_reply(clean_reply, profile_updates)
-
-    # The LLM may still ask an out-of-band profile question despite the
-    # authoritative eligibility context. Validate the final text before it is
-    # returned; ordinary conversational questions remain untouched.
-    if frontend_profile is not None:
-        clean_reply = _validate_profile_question_reply(
-            clean_reply,
-            current_eligible_questions,
-        )
-
-    # A direct candidate statement can demonstrate a skill already on their
-    # profile even when it does not produce a normal profile field update.
-    # Use the pre-turn profile so an LLM-extracted new skill cannot qualify.
-    if request.candidate_id and frontend_profile:
-        try:
-            await _record_demonstrated_skill_usage(
-                request.candidate_id,
-                frontend_profile.get("skills")
-                or frontend_profile.get("keySkills")
-                or [],
-                last_user.content,
-                "eve_chat",
-            )
-        except Exception as e:
-            logger.warning("Chat demonstrated-skill persistence failed: %s", e)
-
-    if request.candidate_id:
-        try:
-            await _advance_voice_intake_from_chat(
-                request.candidate_id, last_user.content, request.session_id
-            )
-        except Exception as e:
-            logger.warning("Chat voice intake advance failed: %s", e)
-
-    # Enforce consistency only when the model makes a clear completion claim.
-    # Load the post-update profile so a turn that genuinely crosses 90% is not
-    # rewritten using the pre-turn score.
-    if request.candidate_id and _CONTRADICTORY_PROFILE_COMPLETION_RE.search(
-        clean_reply
-    ):
-        try:
-            authoritative_profile = await _get_candidate_profile_payload(
-                request.candidate_id
-            )
-            clean_reply = _sanitize_profile_completion_claim(
-                clean_reply,
-                authoritative_profile.get("profile_strength_detail"),
-            )
-        except Exception as e:
-            logger.warning("Chat completion-claim consistency check failed: %s", e)
-
-    # Persist the exact completed turn synchronously.  Deferred saves could
-    # finish out of order and let a later request load/replay a stale assistant
-    # response as the current conversation state.
-    if request.candidate_id:
-        clean_combined = [
-            m
-            for m in combined
-            if not (
-                m.get("role") == "user"
-                and m.get("content", "").startswith("[PROFILE_QUESTION]")
-            )
-        ]
-        updated_window = clean_combined + [
-            {"role": "assistant", "content": clean_reply}
-        ]
-        try:
-            await _save_chat_window(
-                request.candidate_id, request.session_id, updated_window
-            )
-        except Exception as e:
-            logger.warning(
-                "Chat history persistence failed for candidate %s: %s",
-                request.candidate_id,
-                e,
-            )
-
-    return ChatResponse(
-        reply=clean_reply,
-        session_id=request.session_id,
-        profile_updates=profile_updates,
+    missing = _chat_service.REQUIRED_RUNTIME_NAMES - values.keys()
+    if missing:
+        raise RuntimeError(f"Chat runtime is missing dependencies: {sorted(missing)}")
+    return await _chat_service.handle_chat(
+        request,
+        authorization,
+        _chat_service.ChatRuntime(values),
     )
 
 
@@ -20798,6 +19866,15 @@ async def reset_test_candidate(
     }
 
 
+app.include_router(
+    _chat_routes.create_chat_router(
+        _chat_routes.ChatRouteDependencies(
+            chat=chat,
+            get_chat_history=get_candidate_chat,
+        )
+    ),
+    prefix="/api",
+)
 app.include_router(api_router)
 
 app.add_middleware(
