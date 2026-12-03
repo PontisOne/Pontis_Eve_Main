@@ -149,7 +149,11 @@ class _JobsEndpointSession:
                 if entry[0] == params["cid"] and entry[2] == params["access_date"]
             ]
             return _EndpointResult(scalar_value=len(used))
-        if "SELECT cjr.id" in query and "candidate_job_recommendations cjr" in query:
+        if (
+            "SELECT cjr.id" in query
+            and "candidate_job_recommendations cjr" in query
+            and "cjr.id AS rec_id" not in query
+        ):
             if "jd.title, jd.description" in query:
                 return _EndpointResult(
                     rows=[
