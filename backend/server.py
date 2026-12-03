@@ -66,7 +66,6 @@ from skill_normalization import canonical_skill_key
 from vapi_config import vapi_configuration_status
 from app.api import matching_routes as _matching_route_module
 from app.api import billing_routes as _billing_route_module
-from app.api import notification_routes as _notification_route_module
 from app.api import opportunity_routes as _opportunity_route_module
 from app.api import voice_intake_routes as _voice_route_module
 from app.api.voice_intake_routes import (
@@ -17625,65 +17624,6 @@ def _resume_fix_credit_dependencies():
         http_exception=HTTPException,
         logger=logger,
     )
-
-def _notification_dependencies() -> _notification_service.NotificationDependencies:
-    return _notification_service.NotificationDependencies(
-        session_local=lambda: SessionLocal(),
-        http_client=lambda **kwargs: httpx.AsyncClient(**kwargs),
-        adam_url=lambda: ADAM_URL,
-        adam_internal_token=lambda: ADAM_INTERNAL_TOKEN,
-        retry_delays=lambda: list(_RETRY_DELAYS),
-        max_attempts=lambda: _MAX_ATTEMPTS,
-        logger=logger,
-    )
-
-
-def _notification_route_dependencies() -> _notification_route_module.NotificationRouteDependencies:
-    return _notification_route_module.NotificationRouteDependencies(
-        session_local=lambda: SessionLocal(),
-        authorize_candidate=lambda candidate_id, authorization: _authorize_candidate(
-            candidate_id, authorization
-        ),
-        get_candidate_row=lambda candidate_id: _get_candidate_row(candidate_id),
-        verify_eve_token=lambda token: _verify_eve_token(token),
-        create_recruiter_interest=lambda body: _notification_service.create_recruiter_interest(
-            body,
-            _notification_service.RecruiterInterestDependencies(
-                session_local=lambda: SessionLocal(),
-                new_id=lambda: str(uuid.uuid4()),
-                logger=logger,
-                http_exception=HTTPException,
-            ),
-        ),
-        create_candidate_notification=lambda body: _notification_service.create_candidate_notification(
-            body,
-            _notification_service.CandidateNotificationDependencies(
-                session_local=lambda: SessionLocal(),
-                new_id=lambda: str(uuid.uuid4()),
-                logger=logger,
-                http_exception=HTTPException,
-            ),
-        ),
-        candidate_response_model=CandidateResponseIn,
-        persist_candidate_response=lambda body: _notification_service.persist_candidate_response(
-            body,
-            _notification_service.CandidateResponseDependencies(
-                session_local=lambda: SessionLocal(),
-                http_exception=HTTPException,
-            ),
-        ),
-        attempt_delivery=lambda event_id: _attempt_delivery(event_id),
-    )
-
-
-_notification_router = _notification_route_module.create_notification_router(
-    _notification_route_dependencies()
-)
-_notification_compat_endpoints = {
-    route.path: route.endpoint for route in _notification_router.routes
-}
-api_router.include_router(_notification_router)
-
 
 _billing_dependencies = _billing_service.BillingDependencies(
     session_local=lambda: SessionLocal(),
