@@ -12003,61 +12003,14 @@ async def _apply_profile_updates_in_transaction(
     }
 
 
-_JOB_SEARCH_PHRASES = (
-    "find me jobs",
-    "show me jobs",
-    "get me jobs",
-    "give me jobs",
-    "show me matches",
-    "find matches",
-    "job matches",
-    "matching jobs",
-    "jobs that match",
-    "match my profile",
-    "roles that suit",
-    "suitable roles",
-    "what jobs",
-    "any jobs",
-    "search jobs",
-    "look for jobs",
-    "recommend jobs",
-    "job recommendations",
-    "show roles",
-    "find roles",
-)
-
-_PREFERENCE_UPDATE_PHRASES = (
-    "interested in",
-    "looking for",
-    "want to work",
-    "want a",
-    "want to be",
-    "prefer",
-    "mainly interested",
-    "mostly interested",
-    "focus on",
-    "focused on",
-    "switch to",
-    "move into",
-    "transition to",
-    "targeting",
-    "seeking",
-)
-
-
 def _is_job_search_request(text: str) -> bool:
-    t = text.lower()
-    return any(phrase in t for phrase in _JOB_SEARCH_PHRASES)
+    """Compatibility wrapper for the matching-owned chat classifier."""
+    return _candidate_recommendation_service.is_job_search_request(text)
 
 
 def _is_preference_update_with_job_search(text: str) -> bool:
-    """Return whether the message updates role preferences and requests matches."""
-    t = text.lower()
-    has_preference = any(phrase in t for phrase in _PREFERENCE_UPDATE_PHRASES)
-    has_job_search = _is_job_search_request(t) or any(
-        w in t for w in ("show me", "matching", "matches", "jobs", "roles")
-    )
-    return has_preference and has_job_search
+    """Compatibility wrapper for the matching-owned chat classifier."""
+    return _candidate_recommendation_service.is_preference_update_with_job_search(text)
 
 
 async def _extract_preferred_roles_from_message(
@@ -12127,17 +12080,8 @@ async def _update_preferred_roles(candidate_id: str, new_roles: list[str]) -> No
 
 
 def _format_jobs_for_context(jobs: list) -> str:
-    if not jobs:
-        return "No matching jobs found in the database at this time."
-    lines = [f"Found {len(jobs)} matching job(s) from the database:\n"]
-    for i, j in enumerate(jobs[:10], 1):  # cap at 10 for context length
-        score = f"{j['match_score']:.0%}" if j.get("match_score") is not None else "N/A"
-        lines.append(
-            f"{i}. {j['title']} at {j['company']} — {j['location'] or 'Location not specified'}\n"
-            f"   Salary: {j['salary'] or 'Not specified'} | Match: {score}\n"
-            f"   {(j['description'] or '')[:200].strip()}"
-        )
-    return "\n".join(lines)
+    """Compatibility wrapper for the matching-owned chat formatter."""
+    return _candidate_recommendation_service.format_jobs_for_context(jobs)
 
 
 def _format_voice_intake_resume_context(resume: dict) -> str:
@@ -12602,24 +12546,6 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                     detail="Profile Strength below job visibility threshold",
                 )
 
-            # Ensure recommendations exist (runs matching if none yet)
-            async with SessionLocal() as db:
-                count_row = await db.execute(
-                    text(
-                        "SELECT COUNT(*) FROM candidate_job_recommendations WHERE "
-                        "candidate_id = :cid"
-                    ),
-                    {"cid": request.candidate_id},
-                )
-                rec_count = count_row.scalar() or 0
-            if rec_count == 0:
-                from candidate_job_matching_service import refresh_candidate_job_matches
-
-                await refresh_candidate_job_matches(
-                    request.candidate_id, candidate_row, SessionLocal
-                )
-            # Fetch top recommendations joined with job details
-            from candidate_job_matching_service import stored_recommendation_relevance
             from profile_strength_service import get_canonical_preferences
 
             opportunity_type = (
@@ -12632,78 +12558,12 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                 or "jobs"
             )
 
-            async with SessionLocal() as db:
-                rows = await db.execute(
-                    text(f"""
-                        SELECT
-                            cjr.match_score,
-                            jd.title,
-                            jd.company_name,
-                            jd.location,
-                            jd.salary_range,
-                            jd.description
-                        FROM candidate_job_recommendations cjr
-                        LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
-                        WHERE cjr.candidate_id = :cid
-                          AND cjr.hidden_at IS NULL
-                          AND cjr.id = ANY(CAST(:eligible_ids AS uuid[]))
-                          AND {candidate_visible_where("jd")}
-                          AND jd.is_active IS TRUE
-                          AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
-                        ORDER BY cjr.recommendation_rank ASC NULLS LAST, cjr.match_score DESC NULLS LAST
-                        LIMIT 10
-                    """),
-                    {
-                        "cid": request.candidate_id,
-                        "opportunity_type": opportunity_type,
-                        "eligible_ids": [
-                            str(row[0])
-                            for row in (
-                                await db.execute(
-                                    text(f"""
-                            SELECT cjr.id, jd.title, jd.description, jd.requirements,
-                                   jd.skills, jd.skills_required, jd.experience_required
-                            FROM candidate_job_recommendations cjr
-                            JOIN job_descriptions jd ON jd.id = cjr.job_id
-                            WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
-                              AND {candidate_visible_where("jd")}
-                              AND jd.is_active IS TRUE
-                              AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
-                        """),
-                                    {
-                                        "cid": request.candidate_id,
-                                        "opportunity_type": opportunity_type,
-                                    },
-                                )
-                            ).fetchall()
-                            if stored_recommendation_relevance(
-                                candidate_row,
-                                {
-                                    "title": row[1],
-                                    "description": row[2],
-                                    "requirements": row[3],
-                                    "skills": row[4],
-                                    "skills_required": row[5],
-                                    "experience_required": row[6],
-                                },
-                            )["eligible"]
-                        ],
-                    },
-                )
-                job_rows = rows.mappings().fetchall()
-            jobs = [
-                {
-                    "title": r["title"] or "",
-                    "company": r["company_name"] or "",
-                    "location": r["location"] or "",
-                    "salary": r["salary_range"] or "",
-                    "description": r["description"] or "",
-                    "match_score": float(r["match_score"])
-                    if r["match_score"] is not None
-                    else None,
-                }
-                for r in job_rows
-            ]
+            jobs = await _candidate_recommendation_service.retrieve_chat_matches(
+                request.candidate_id,
+                candidate_row,
+                opportunity_type,
+                _candidate_recommendation_dependencies,
+            )
             job_context = (
                 "\n\nREAL JOB MATCHES FROM DATABASE:\n" + _format_jobs_for_context(jobs)
             )
