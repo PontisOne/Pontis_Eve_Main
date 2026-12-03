@@ -1,11 +1,15 @@
 import asyncio
 
+import pytest
+
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.job_ingestion.collect_jobs import JobCollector
 from app.job_ingestion.job_ingestion_service import upsert_ats_job
 from server import DATABASE_URL
+
+pytestmark = [pytest.mark.live_service, pytest.mark.postgres]
 
 engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = async_sessionmaker(bind=engine, expire_on_commit=False)

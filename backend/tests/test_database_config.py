@@ -93,10 +93,14 @@ def test_runtime_construction_uses_validated_url_and_expected_options():
 
 
 def test_runtime_dependency_registry_returns_configured_bindings(monkeypatch):
+    import server
+
     session_factory = object()
     engine = object()
     monkeypatch.setattr(runtime_dependencies, "_session_local", None)
     monkeypatch.setattr(runtime_dependencies, "_engine", None)
+    monkeypatch.setattr(server, "SessionLocal", session_factory)
+    monkeypatch.setattr(server, "engine", engine)
 
     runtime_dependencies.configure_database(session_factory, engine)
 
