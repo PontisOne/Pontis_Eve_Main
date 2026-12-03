@@ -59,7 +59,27 @@ from profile_extraction_service import extract_profile_field
 from skill_normalization import canonical_skill_key
 from vapi_config import vapi_configuration_status
 from app.api import voice_intake_routes as _voice_route_module
+from app.api.voice_intake_routes import (
+    VoiceCandidateIntakeProgressRequest,
+    VoiceCandidateIntakeRequest,
+    VoiceNote,
+)
 from app.integrations import voice_provider as _voice_provider_module
+from app.services import voice_intake_service as _voice_intake_service
+from app.services import voice_intake_observability as _voice_observability
+from app.services.voice_intake_schema import (
+    CREATE_CANDIDATE_INTAKE_LEDGER,
+    CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX,
+    CREATE_VAPI_EVENTS_CALL_INDEX,
+    CREATE_VAPI_EVENTS_TABLE,
+    CREATE_VOICE_INTAKES_INDEX,
+    CREATE_VOICE_INTAKES_TABLE,
+    ensure_voice_intake_schema,
+)
+from app.services.voice_intake_persistence_service import (
+    VoiceIntakePersistenceDependencies,
+    VoiceIntakePersistenceService,
+)
 from app.services.voice_dependency_contracts import (
     VoiceDependencyContract,
     VoiceHttpDependencies,
@@ -2209,7 +2229,7 @@ async def _load_candidate_certificates(candidate_id: str) -> list[dict]:
             ),
             {"cid": candidate_id},
         )
-        result = rows.fetchall()
+        result = rows.fetchall() if hasattr(rows, "fetchall") else []
     return [
         {
             "id": str(row[0]),
@@ -13032,97 +13052,7 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
     )
 
 
-# ---------- Voice intake models ----------
-
-
-class VoiceNote(BaseModel):
-    role: str  # "assistant" | "user"
-    text: str
-    final: bool = True
-
-
-class VoiceCandidateIntakeRequest(BaseModel):
-    transcript: str
-    voice_notes: list[VoiceNote] | None = None
-    candidate_id: str  # validated server-side against DB
-    vapi_call_id: str | None = None
-    provider_event_id: str | None = None
-    termination_reason: str | None = None
-    transcript_revision: str | None = None
-
-
-class VoiceCandidateIntakeProgressRequest(BaseModel):
-    transcript: str | None = None
-    voice_notes: list[VoiceNote] | None = None
-    candidate_id: str
-    vapi_call_id: str | None = None
-    transcript_revision: str | None = None
-    termination_reason: str | None = None
-
-
 # ---------- Voice intake migration (idempotent) ----------
-
-CREATE_VOICE_INTAKES_TABLE = """
-CREATE TABLE IF NOT EXISTS candidate_voice_intakes (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    candidate_id    UUID NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
-    transcript      TEXT NOT NULL,
-    voice_notes     JSONB,
-    status          TEXT NOT NULL DEFAULT 'pending',
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    completed_at    TIMESTAMPTZ
-)
-"""
-
-CREATE_VOICE_INTAKES_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_cvi_candidate ON candidate_voice_intakes(candidate_id)
-"""
-
-# Stable, cross-channel state.  A row is the latest state for one semantic
-# profile topic; wording and channel may change without creating a new topic.
-CREATE_CANDIDATE_INTAKE_LEDGER = """
-CREATE TABLE IF NOT EXISTS candidate_intake_ledger (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    candidate_id UUID NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
-    topic_id TEXT NOT NULL,
-    question_id TEXT NOT NULL,
-    channel TEXT NOT NULL CHECK (channel IN ('vapi', 'chat', 'system')),
-    question_text TEXT,
-    answer_text TEXT,
-    status TEXT NOT NULL CHECK (status IN
-        ('NOT_ASKED','ASKED','ANSWERED','PARTIALLY_ANSWERED','SKIPPED','INVALIDATED')),
-    source_event_id TEXT,
-    evidence_reference TEXT,
-    asked_at TIMESTAMPTZ,
-    answered_at TIMESTAMPTZ,
-    supersedes UUID REFERENCES candidate_intake_ledger(id) ON DELETE SET NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (candidate_id, topic_id)
-)
-"""
-CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_cil_source_event
-ON candidate_intake_ledger(candidate_id, source_event_id)
-WHERE source_event_id IS NOT NULL
-"""
-CREATE_VAPI_EVENTS_TABLE = """
-CREATE TABLE IF NOT EXISTS candidate_voice_provider_events (
-    provider_event_id TEXT PRIMARY KEY,
-    candidate_id UUID NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
-    vapi_call_id TEXT,
-    transcript_hash TEXT NOT NULL,
-    event_type TEXT NOT NULL,
-    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-    status TEXT NOT NULL DEFAULT 'processing',
-    processed_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-)
-"""
-CREATE_VAPI_EVENTS_CALL_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_cvpe_candidate_call
-ON candidate_voice_provider_events(candidate_id, vapi_call_id)
-"""
 
 ALTER_CANDIDATE_JOB_RECS_ADD_REASON = """
 ALTER TABLE candidate_job_recommendations
@@ -13229,24 +13159,11 @@ CREATE_APPLICATION_RESUMES_INDEX = (
 
 
 async def _ensure_voice_intake_table():
-    async with SessionLocal() as db:
-        await db.execute(text(CREATE_VOICE_INTAKES_TABLE))
-        await db.execute(text(CREATE_VOICE_INTAKES_INDEX))
-        await db.execute(text(CREATE_CANDIDATE_INTAKE_LEDGER))
-        await db.execute(text(CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX))
-        await db.execute(text(CREATE_VAPI_EVENTS_TABLE))
-        await db.execute(text(CREATE_VAPI_EVENTS_CALL_INDEX))
-        await db.commit()
+    await ensure_voice_intake_schema(SessionLocal, text)
 
 
 async def _ensure_schema():
     async with SessionLocal() as db:
-        await db.execute(text(CREATE_VOICE_INTAKES_TABLE))
-        await db.execute(text(CREATE_VOICE_INTAKES_INDEX))
-        await db.execute(text(CREATE_CANDIDATE_INTAKE_LEDGER))
-        await db.execute(text(CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX))
-        await db.execute(text(CREATE_VAPI_EVENTS_TABLE))
-        await db.execute(text(CREATE_VAPI_EVENTS_CALL_INDEX))
         await db.execute(text(ALTER_CANDIDATE_JOB_RECS_ADD_REASON))
         await db.execute(text(CREATE_DAILY_JOB_ACCESS_TABLE))
         await db.execute(text(CREATE_DAILY_JOB_ACCESS_INDEX))
@@ -13264,6 +13181,7 @@ async def _ensure_schema():
         await db.execute(text(CREATE_CHAT_SESSIONS_TABLE))
         await db.execute(text(CREATE_CHAT_SESSIONS_IDX))
         await db.commit()
+    await ensure_voice_intake_schema(SessionLocal, text)
 
 
 @app.on_event("startup")
@@ -13353,29 +13271,25 @@ async def _extract_voice_info(
     endpoint: str = "/api/voice/candidate-intake",
     request_id: str | None = None,
 ) -> dict:
-    """Use LLM to extract structured candidate info from voice transcript."""
-    try:
-        resp = await openai_client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[
-                {"role": "system", "content": VOICE_EXTRACT_SYSTEM},
-                {"role": "user", "content": transcript[:8000]},
-            ],
-            temperature=0,
-            response_format={"type": "json_object"},
-            _telemetry={
-                "workflow": "voice_info_extraction",
-                "function_name": "_extract_voice_info",
-                "endpoint": endpoint,
-                "vapi_call_id": vapi_call_id,
-                "request_id": request_id,
-            },
-        )
-        raw = resp.choices[0].message.content or "{}"
-        return _sanitize_profile_field_mapping(json.loads(raw))
-    except Exception as e:
-        logger.warning("Voice extraction LLM failed: %s", e)
-        return {}
+    return await _voice_intake_service.extract_voice_info(
+        transcript,
+        candidate_id,
+        vapi_call_id,
+        endpoint,
+        request_id,
+        _voice_extraction_dependencies(),
+    )
+
+
+def _voice_extraction_dependencies():
+    return _voice_intake_service.VoiceExtractionDependencies(
+        llm_client=openai_client,
+        model=GROQ_MODEL,
+        system_prompt=_voice_intake_service.VOICE_EXTRACT_SYSTEM,
+        sanitize_profile=_sanitize_profile_field_mapping,
+        normalize_profile_text=_normalize_profile_text,
+        logger=logger,
+    )
 
 
 def _validate_voice_current_employment(voice_data: dict, transcript: str) -> dict:
@@ -13385,48 +13299,11 @@ def _validate_voice_current_employment(voice_data: dict, transcript: str) -> dic
     override a valid resume current role merely because the extractor returned a
     role/company pair.
     """
-    cleaned = dict(voice_data or {})
-    if not (cleaned.get("current_role") or cleaned.get("current_company")):
-        return cleaned
-
-    evidence = _normalize_profile_text(transcript).lower()
-    current_evidence = bool(
-        re.search(
-            "\\b(?:current(?:ly)?|present(?:ly)?|right now|working"
-            " at|work at|employed at|current (?:role|job|position"
-            "|company|employer))\\b",
-            evidence,
-        )
+    return _voice_intake_service.validate_voice_current_employment(
+        voice_data,
+        transcript,
+        _voice_extraction_dependencies(),
     )
-    historical_evidence = bool(
-        re.search(
-            "\\b(?:previously|formerly|used to|worked at|had worke"
-            "d at|past role|previous role)\\b",
-            evidence,
-        )
-    )
-    candidate_segments = (
-        " ".join(
-            re.findall(
-                r"(?:candidate|user|answer)\s*:\s*([^\n]+)",
-                evidence,
-                flags=re.I,
-            )
-        )
-        or evidence
-    )
-    candidate_current_evidence = bool(
-        re.search(
-            "\\b(?:current(?:ly)?|present(?:ly)?|right now|working"
-            " at|work at|employed at)\\b",
-            candidate_segments,
-        )
-    )
-    historical_only = historical_evidence and not candidate_current_evidence
-    if historical_only or not current_evidence:
-        cleaned.pop("current_role", None)
-        cleaned.pop("current_company", None)
-    return cleaned
 
 
 # ---------- Safe profile merge ----------
@@ -15745,31 +15622,15 @@ _VOICE_TRANSCRIPT_REVISION_RE = re.compile(r"[0-9]{1,9}")
 
 
 def _safe_voice_request_id(value: Any) -> str:
-    """Accept only canonical UUID request IDs; otherwise create an opaque server ID."""
-    if isinstance(value, str) and len(value) <= 36:
-        try:
-            return str(uuid.UUID(value))
-        except (ValueError, AttributeError, TypeError):
-            pass
-    return str(uuid.uuid4())
+    return _voice_observability.safe_request_id(value)
 
 
 def _safe_voice_vapi_call_id(value: Any) -> str | None:
-    if isinstance(value, str) and _VOICE_VAPI_CALL_ID_RE.fullmatch(value):
-        return value
-    return None
+    return _voice_observability.safe_vapi_call_id(value)
 
 
 def _safe_voice_transcript_revision(value: Any) -> str | None:
-    if isinstance(value, str) and _VOICE_TRANSCRIPT_REVISION_RE.fullmatch(value):
-        return value
-    if (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and 0 <= value <= 999_999_999
-    ):
-        return str(value)
-    return None
+    return _voice_observability.safe_transcript_revision(value)
 
 
 def _voice_intake_timing(
@@ -15784,33 +15645,18 @@ def _voice_intake_timing(
     outcome: str | None = None,
     intake_status: str | None = None,
 ) -> None:
-    """Emit fixed, metadata-only Voice Intake timing fields."""
-    if event not in _VOICE_TIMING_EVENTS or endpoint not in _VOICE_TIMING_ENDPOINTS:
-        return
-    fields = {
-        "event": event,
-        "request_id": _safe_voice_request_id(request_id),
-        "endpoint": endpoint,
-    }
-    safe_call_id = _safe_voice_vapi_call_id(vapi_call_id)
-    safe_revision = _safe_voice_transcript_revision(transcript_revision)
-    if safe_call_id is not None:
-        fields["vapi_call_id"] = safe_call_id
-    if safe_revision is not None:
-        fields["transcript_revision"] = safe_revision
-    if source in _VOICE_TIMING_SOURCES:
-        fields["source"] = source
-    if outcome in _VOICE_TIMING_OUTCOMES:
-        fields["outcome"] = outcome
-    if intake_status in _VOICE_TIMING_STATUSES:
-        fields["intake_status"] = intake_status
-    if (
-        isinstance(duration_ms, (int, float))
-        and not isinstance(duration_ms, bool)
-        and duration_ms >= 0
-    ):
-        fields["duration_ms"] = round(duration_ms, 1)
-    logger.info("[voice-intake-timing] %s", json.dumps(fields, sort_keys=True))
+    return _voice_observability.record_timing(
+        event,
+        request_id=request_id,
+        vapi_call_id=vapi_call_id,
+        transcript_revision=transcript_revision,
+        endpoint=endpoint,
+        duration_ms=duration_ms,
+        source=source,
+        outcome=outcome,
+        intake_status=intake_status,
+        logger=logger,
+    )
 
 
 async def candidate_voice_intake(
@@ -20805,6 +20651,34 @@ async def reset_test_candidate(
     }
 
 
+# Compatibility wrappers keep legacy imports working while all production
+# voice intake traffic is handled by the extracted route module.
+async def candidate_voice_intake(
+    request: VoiceCandidateIntakeRequest,
+    authorization: str | None = Header(default=None),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    return await _voice_route_module.handle_candidate_voice_intake(
+        request,
+        authorization,
+        x_request_id,
+        _voice_dependency_contract(),
+    )
+
+
+async def candidate_voice_intake_progress(
+    request: VoiceCandidateIntakeProgressRequest,
+    authorization: str | None = Header(default=None),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    return await _voice_route_module.handle_candidate_voice_intake_progress(
+        request,
+        authorization,
+        x_request_id,
+        _voice_dependency_contract(),
+    )
+
+
 async def _handle_vapi_intake(**kwargs):
     request = VoiceCandidateIntakeRequest(
         transcript=kwargs["transcript"],
@@ -20816,6 +20690,56 @@ async def _handle_vapi_intake(**kwargs):
         request,
         kwargs.get("authorization"),
         None,
+    )
+
+
+_voice_persistence_service = VoiceIntakePersistenceService(
+    VoiceIntakePersistenceDependencies(
+        session_local=lambda: SessionLocal(),
+        parse_raw_data=_parse_raw_data,
+        logger=logger,
+        sanitize_profile_field_mapping=_sanitize_profile_field_mapping,
+        merge_voice_into_profile=_merge_voice_into_profile,
+        normalize_candidate_opportunity_type=_normalize_candidate_opportunity_type,
+        normalize_profile_text=_normalize_profile_text,
+        append_demonstrated_skill_evidence=_append_demonstrated_skill_evidence,
+        profile_cache=lambda: profile_cache,
+        upsert_candidate_preferences=_upsert_candidate_preferences,
+        clean_text=_clean_str,
+        stable_topic=_stable_intake_topic,
+        intake_answer_status=_intake_answer_status,
+    )
+)
+
+
+async def _save_voice_intake_resume(candidate_id: str, resume: dict) -> None:
+    return await _voice_persistence_service.save_voice_intake_resume(candidate_id, resume)
+
+
+async def _persist_voice_intake_profile_state(
+    candidate_id: str,
+    candidate: dict,
+    voice_data: dict,
+    voice_intake_state: dict,
+) -> dict:
+    return await _voice_persistence_service.persist_profile_state(
+        candidate_id, candidate, voice_data, voice_intake_state
+    )
+
+
+async def _sync_voice_ledger(
+    candidate_id: str, resume: dict, source_event_id: str | None = None
+) -> None:
+    return await _voice_persistence_service.sync_voice_ledger(
+        candidate_id, resume, source_event_id
+    )
+
+
+async def _sync_profile_updates_to_ledger(
+    candidate_id: str, updates: dict, channel: str = "chat"
+) -> None:
+    return await _voice_persistence_service.sync_profile_updates_to_ledger(
+        candidate_id, updates, channel
     )
 
 

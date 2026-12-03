@@ -27,6 +27,66 @@ class VoiceExtractionDependencies:
     logger: Any
 
 
+VOICE_EXTRACT_SYSTEM = (
+    "You are an expert recruiter assistant. Extract structured cand"
+    "idate information from this voice intake transcript.\nReturn ON"
+    "LY valid JSON with these exact keys (omit keys where no inform"
+    'ation was provided):\n{\n  "summary": "",\n  "role_preference_bio'
+    '": "",\n  "skills": [],\n  "experience_years": null,\n  "availabi'
+    'lity": "",\n  "remote_preference": "",\n  "preferred_industries"'
+    ': [],\n  "employment_types": [],\n  "preferred_locations": [],\n '
+    ' "expected_salary": "",\n  "willing_to_relocate": null,\n  "loca'
+    'tion": "",\n  "country": "",\n  "country_code": "",\n  "preferred'
+    '_roles": [],\n  "current_role": "",\n  "current_company": "",\n  '
+    '"work_experience": [{"title":"","company":"","start_date":"",'
+    '"end_date":"","description":""}],\n  "projects": [{"title":"","d'
+    'escription":"","technologies":[]}],\n  "education": [{"degree":'
+    '"","institution":""}],\n  "certifications": [],\n  "additional_i'
+    'nformation": "",\n  "confidence": 0.0\n}\nOnly include fields whe'
+    "re the candidate actually provided information. Extract countr"
+    "y and country_code only when the candidate explicitly states t"
+    "heir country; never infer country from a city or state.\nDo NOT"
+    ' invent or hallucinate information.\nFor "remote_preference", u'
+    'se exactly one of "Remote", "Hybrid", "On-site", or "Flexible"'
+    ' when stated. For "employment_types" use a list such as ["Full'
+    '-time"] or ["Contract"]. "willing_to_relocate" must be true or'
+    " false only when the candidate explicitly states it; otherwise"
+    ' omit it.\nFor "opportunity_type", use "intern" only when the c'
+    "andidate explicitly says they want an internship/internships. "
+    'Use "jobs" when they explicitly say they want jobs or full-tim'
+    "e work. Omit the key when they did not express this preference"
+    "; never infer internship from being a fresher or from unrelate"
+    "d context.\nFor work_experience start_date and end_date: extrac"
+    't the exact month and year the candidate states (e.g. "January'
+    ' 2025"). Use "Present" for end_date when the candidate says "t'
+    'o present", "currently", or "till now". Leave start_date/end_d'
+    'ate empty only when the candidate did not mention dates.\nFor "'
+    'role_preference_bio": if the candidate mentions the type of ro'
+    "les they are looking for or their career preferences, write a "
+    'concise bio sentence capturing that preference (e.g. "Looking '
+    'for Python Backend roles involving FastAPI and AI"). Do NOT in'
+    "clude specific company names. Leave empty if no role preferenc"
+    'e was mentioned.\nFor "certifications": extract ALL certificati'
+    "on names the candidate mentions anywhere in the transcript, ev"
+    'en if mentioned incidentally (e.g. "I have AWS certification",'
+    ' "I am certified in PMP", "I hold a Google Cloud cert"). Each '
+    "certification must be a separate string in the list. Do NOT om"
+    'it certifications mentioned in passing.\nFor "education": a deg'
+    "ree at/from a university or college is always Education. Captu"
+    "re the degree and institution; never place it in certification"
+    "s unless the candidate also explicitly states a certification."
+    '\n"current_role" must be an actual job title, never a skill, te'
+    'chnology, database, company, or date range. "location" must be'
+    ' an actual geographic location or "Remote", never an education'
+    '/employment date or timeline.\nFor "projects", extract only pro'
+    "jects the candidate explicitly says they worked on or built. P"
+    "reserve the stated project/product name, responsibilities, and"
+    " technologies. Do not infer projects from general role duties,"
+    " and do not create a title when none was stated.\nReturn only t"
+    "he JSON object."
+)
+
+
 async def extract_voice_info(
     transcript: str,
     candidate_id: str | None = None,
