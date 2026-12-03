@@ -1,5 +1,7 @@
 import asyncio
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from app import runtime_dependencies
 
@@ -223,6 +225,88 @@ def test_qdrant_executor_shutdown_is_idempotent(monkeypatch):
 def test_qdrant_executor_shutdown_handles_uninitialized_executor(monkeypatch):
     monkeypatch.setattr(durable_indexing, "_QDRANT_EXECUTOR", None)
     durable_indexing.shutdown_qdrant_executor()
+
+
+def test_qdrant_executor_is_created_on_first_access(monkeypatch):
+    created = []
+
+    class Executor:
+        pass
+
+    monkeypatch.setattr(durable_indexing, "_QDRANT_EXECUTOR", None)
+    monkeypatch.setattr(
+        durable_indexing,
+        "_create_qdrant_executor",
+        lambda: created.append(Executor()) or created[-1],
+    )
+
+    executor = durable_indexing._get_qdrant_executor()
+
+    assert executor is created[0]
+    assert durable_indexing._get_qdrant_executor() is executor
+    assert len(created) == 1
+
+
+def test_qdrant_executor_recreates_after_shutdown(monkeypatch):
+    created = []
+
+    class Executor:
+        def __init__(self):
+            self.shutdown_calls = 0
+
+        def shutdown(self, **kwargs):
+            self.shutdown_calls += 1
+
+    monkeypatch.setattr(
+        durable_indexing,
+        "_create_qdrant_executor",
+        lambda: created.append(Executor()) or created[-1],
+    )
+    monkeypatch.setattr(durable_indexing, "_QDRANT_EXECUTOR", None)
+    first = durable_indexing._get_qdrant_executor()
+    durable_indexing.shutdown_qdrant_executor()
+    second = durable_indexing._get_qdrant_executor()
+
+    assert first is not second
+    assert first.shutdown_calls == 1
+    assert len(created) == 2
+
+
+@pytest.mark.asyncio
+async def test_indexing_submission_recreates_executor_after_shutdown(monkeypatch):
+    monkeypatch.setattr(durable_indexing, "_QDRANT_EXECUTOR", None)
+
+    result = await durable_indexing._run_sync_safely(lambda value: value + 1, 41)
+
+    assert result == 42
+    durable_indexing.shutdown_qdrant_executor()
+
+
+def test_concurrent_executor_access_creates_one_executor(monkeypatch):
+    created = []
+    barrier = threading.Barrier(8)
+
+    class Executor:
+        pass
+
+    monkeypatch.setattr(durable_indexing, "_QDRANT_EXECUTOR", None)
+
+    def create():
+        executor = Executor()
+        created.append(executor)
+        return executor
+
+    monkeypatch.setattr(durable_indexing, "_create_qdrant_executor", create)
+
+    def access(_):
+        barrier.wait()
+        return durable_indexing._get_qdrant_executor()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        executors = list(pool.map(access, range(8)))
+
+    assert len(created) == 1
+    assert all(executor is created[0] for executor in executors)
 
 
 @pytest.mark.asyncio
