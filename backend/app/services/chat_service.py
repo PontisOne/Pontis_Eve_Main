@@ -6,7 +6,20 @@ from dataclasses import dataclass
 from typing import Any
 from app.services import chat_context_service as _chat_context
 
-REQUIRED_RUNTIME_NAMES = frozenset(['CHAT_WINDOW_SIZE', 'ChatRequest', 'ChatResponse', 'EVE_SYSTEM_TEMPLATE', 'GROQ_MODEL', 'HTTPException', 'Header', 'SessionLocal', 'profile', '_CANONICAL_PREFERENCE_LABELS', '_CONTRADICTORY_PROFILE_COMPLETION_RE', '_acknowledge_candidate_reply', '_advance_voice_intake_from_chat', '_authoritative_chat_topic', '_authorize_candidate', '_build_authoritative_missing_questions', '_build_profile_completion_guidance', '_build_profile_context', '_build_voice_intake_resume', '_certification_extraction_updates', '_certification_question', '_chat_cache_decision', '_chat_profile_preflight', '_duplicate_profile_update', '_education_duplicate', '_education_extraction_updates', '_education_question', '_effective_profile_strength_percent', '_existing_profile_list', '_extract_multi_field_updates_from_answer', '_extract_preferred_roles_from_message', '_extract_profile_updates', '_format_jobs_for_context', '_format_voice_intake_resume_context', '_get_candidate_profile_payload', '_get_candidate_row', '_incomplete_new_chat_experience', '_is_acknowledgement_only', '_is_job_search_request', '_is_preference_update_with_job_search', '_load_chat_window', '_load_intake_ledger', '_log_groq_chat_diagnostic', '_log_groq_chat_exception', '_merge_profile_updates', '_missing_canonical_preference_fields', '_normalize_for_frontend', '_obvious_certification_duplicate', '_obvious_education_duplicate', '_obvious_skill_duplicate', '_persist_chat_profile_update_background', '_record_demonstrated_skill_usage', '_replace_generic_profile_update_reply', '_route_authoritative_chat_answer', '_sanitize_profile_completion_claim', '_save_chat_window', '_skills_extraction_updates', '_skills_question', '_update_preferred_roles', '_validate_chat_profile_updates', '_validate_profile_question_reply', '_voice_intake_completed_for_matching', 'candidate_visible_where', 'extract_profile_field', 'json', 'logger', 'openai_client', 're', 'text', 'uuid'])
+
+def _authoritative_opportunity_type(candidate: dict, normalize: Any) -> str:
+    """Use stored candidate data, never chat-text inference, for filtering."""
+    preferences = candidate.get("_prefs_row") or {}
+    value = candidate.get("opportunity_type") or preferences.get("opportunity_type")
+    if not value:
+        from profile_strength_service import get_canonical_preferences
+
+        value = get_canonical_preferences(candidate, candidate.get("_prefs_row")).get(
+            "opportunity_type"
+        )
+    return normalize(value) or "jobs"
+
+REQUIRED_RUNTIME_NAMES = frozenset(['CHAT_WINDOW_SIZE', 'ChatRequest', 'ChatResponse', 'EVE_SYSTEM_TEMPLATE', 'GROQ_MODEL', 'HTTPException', 'Header', 'SessionLocal', 'profile', '_CANONICAL_PREFERENCE_LABELS', '_CONTRADICTORY_PROFILE_COMPLETION_RE', '_acknowledge_candidate_reply', '_advance_voice_intake_from_chat', '_authoritative_chat_topic', '_authorize_candidate', '_build_authoritative_missing_questions', '_build_profile_completion_guidance', '_build_profile_context', '_build_voice_intake_resume', '_certification_extraction_updates', '_certification_question', '_chat_cache_decision', '_chat_profile_preflight', '_duplicate_profile_update', '_education_duplicate', '_education_extraction_updates', '_education_question', '_effective_profile_strength_percent', '_existing_profile_list', '_extract_multi_field_updates_from_answer', '_extract_preferred_roles_from_message', '_extract_profile_updates', '_format_jobs_for_context', '_format_voice_intake_resume_context', '_get_candidate_profile_payload', '_get_candidate_row', '_incomplete_new_chat_experience', '_is_acknowledgement_only', '_is_job_search_request', '_is_preference_update_with_job_search', '_load_chat_window', '_load_intake_ledger', '_log_groq_chat_diagnostic', '_log_groq_chat_exception', '_merge_profile_updates', '_missing_canonical_preference_fields', '_normalize_for_frontend', '_normalize_opportunity_type', '_obvious_certification_duplicate', '_obvious_education_duplicate', '_obvious_skill_duplicate', '_persist_chat_profile_update_background', '_record_demonstrated_skill_usage', '_replace_generic_profile_update_reply', '_route_authoritative_chat_answer', '_sanitize_profile_completion_claim', '_save_chat_window', '_skills_extraction_updates', '_skills_question', '_update_preferred_roles', '_validate_chat_profile_updates', '_validate_profile_question_reply', '_voice_intake_completed_for_matching', 'candidate_visible_where', 'extract_profile_field', 'json', 'logger', 'openai_client', 're', 'text', 'uuid'])
 REQUIRED_RUNTIME_NAMES -= frozenset({'_authoritative_chat_topic', '_route_authoritative_chat_answer', '_certification_question', '_skills_question', '_education_question', '_validate_chat_profile_updates', '_replace_generic_profile_update_reply', '_validate_profile_question_reply', '_sanitize_profile_completion_claim', '_CONTRADICTORY_PROFILE_COMPLETION_RE'})
 
 @dataclass(frozen=True)
@@ -186,6 +199,20 @@ async def _handle_chat_impl(request: Any, authorization: str | None, runtime: Ch
             if await runtime._effective_profile_strength_percent(request.candidate_id, candidate_row) < 90:
                 job_context = '\n\nJob matches are unavailable until Profile Strength reaches 90%.'
                 raise runtime.HTTPException(status_code=403, detail='Profile Strength below job visibility threshold')
+            opportunity_type = _authoritative_opportunity_type(
+                candidate_row,
+                runtime._normalize_opportunity_type,
+            )
+            from candidate_job_matching_service import (
+                refresh_stale_candidate_job_scores,
+            )
+
+            await refresh_stale_candidate_job_scores(
+                request.candidate_id,
+                candidate_row,
+                runtime.SessionLocal,
+                opportunity_type=opportunity_type,
+            )
             async with runtime.SessionLocal() as db:
                 count_row = await db.execute(runtime.text('SELECT COUNT(*) FROM candidate_job_recommendations WHERE candidate_id = :cid'), {'cid': request.candidate_id})
                 rec_count = count_row.scalar() or 0
@@ -194,7 +221,63 @@ async def _handle_chat_impl(request: Any, authorization: str | None, runtime: Ch
                 await refresh_candidate_job_matches(request.candidate_id, candidate_row, runtime.SessionLocal)
             from candidate_job_matching_service import stored_recommendation_experience_eligibility
             async with runtime.SessionLocal() as db:
-                rows = await db.execute(runtime.text(f"\n                        SELECT\n                            cjr.match_score,\n                            jd.title,\n                            jd.company_name,\n                            jd.location,\n                            jd.salary_range,\n                            jd.description\n                        FROM candidate_job_recommendations cjr\n                        LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id\n                        WHERE cjr.candidate_id = :cid\n                          AND cjr.hidden_at IS NULL\n                          AND cjr.id = ANY(CAST(:eligible_ids AS uuid[]))\n                          AND {runtime.candidate_visible_where('jd')}\n                        ORDER BY cjr.recommendation_rank ASC NULLS LAST, cjr.match_score DESC NULLS LAST\n                        LIMIT 10\n                    "), {'cid': request.candidate_id, 'eligible_ids': [str(row[0]) for row in (await db.execute(runtime.text(f"\n                            SELECT cjr.id, jd.title, jd.description, jd.requirements,\n                                   jd.skills, jd.skills_required, jd.experience_required\n                            FROM candidate_job_recommendations cjr\n                            JOIN job_descriptions jd ON jd.id = cjr.job_id\n                            WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL\n                              AND {runtime.candidate_visible_where('jd')}\n                        "), {'cid': request.candidate_id})).fetchall() if stored_recommendation_experience_eligibility(candidate_row, {'title': row[1], 'description': row[2], 'requirements': row[3], 'skills': row[4], 'skills_required': row[5], 'experience_required': row[6]})['eligible']]})
+                eligible_ids = [
+                    str(row[0])
+                    for row in (
+                        await db.execute(
+                            runtime.text(
+                                f"""
+                                SELECT cjr.id, jd.title, jd.description, jd.requirements,
+                                       jd.skills, jd.skills_required, jd.experience_required
+                                FROM candidate_job_recommendations cjr
+                                JOIN job_descriptions jd ON jd.id = cjr.job_id
+                                WHERE cjr.candidate_id = :cid
+                                  AND cjr.hidden_at IS NULL
+                                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+                                  AND {runtime.candidate_visible_where('jd')}
+                                """
+                            ),
+                            {
+                                'cid': request.candidate_id,
+                                'opportunity_type': opportunity_type,
+                            },
+                        )
+                    ).fetchall()
+                    if stored_recommendation_experience_eligibility(
+                        candidate_row,
+                        {
+                            'title': row[1],
+                            'description': row[2],
+                            'requirements': row[3],
+                            'skills': row[4],
+                            'skills_required': row[5],
+                            'experience_required': row[6],
+                        },
+                    )['eligible']
+                ]
+                rows = await db.execute(
+                    runtime.text(
+                        f"""
+                        SELECT cjr.match_score, jd.title, jd.company_name,
+                               jd.location, jd.salary_range, jd.description
+                        FROM candidate_job_recommendations cjr
+                        LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
+                        WHERE cjr.candidate_id = :cid
+                          AND cjr.hidden_at IS NULL
+                          AND cjr.id = ANY(CAST(:eligible_ids AS uuid[]))
+                          AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+                          AND {runtime.candidate_visible_where('jd')}
+                        ORDER BY cjr.recommendation_rank ASC NULLS LAST,
+                                 cjr.match_score DESC NULLS LAST
+                        LIMIT 10
+                        """
+                    ),
+                    {
+                        'cid': request.candidate_id,
+                        'eligible_ids': eligible_ids,
+                        'opportunity_type': opportunity_type,
+                    },
+                )
                 job_rows = rows.mappings().fetchall()
             jobs = [{'title': r['title'] or '', 'company': r['company_name'] or '', 'location': r['location'] or '', 'salary': r['salary_range'] or '', 'description': r['description'] or '', 'match_score': float(r['match_score']) if r['match_score'] is not None else None} for r in job_rows]
             job_context = '\n\nREAL JOB MATCHES FROM DATABASE:\n' + runtime._format_jobs_for_context(jobs)
