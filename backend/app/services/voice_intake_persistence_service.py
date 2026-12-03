@@ -33,12 +33,56 @@ class VoiceIntakePersistenceDependencies:
     stable_topic: Callable[[str], str] = lambda value: value
     intake_answer_status: Callable[[str, str], str] = lambda _topic, _answer: "ANSWERED"
 
+
+_dependencies: VoiceIntakePersistenceDependencies | None = None
+SessionLocal = None
+_parse_raw_data = lambda value: value if isinstance(value, dict) else {}
+_logger = None
+_sanitize_profile_field_mapping = lambda value: value
+_merge_voice_into_profile = lambda candidate, voice: {**candidate, **voice}
+_normalize_candidate_opportunity_type = lambda value: value or ""
+_normalize_profile_text = lambda value: str(value or "")
+_append_demonstrated_skill_evidence = lambda raw, *args: raw
+profile_cache = None
+_upsert_candidate_preferences = lambda *args, **kwargs: None
+_clean_str = lambda value: " ".join(str(value).split()) if value is not None else ""
+_stable_intake_topic = lambda value: value
+_intake_answer_status = lambda _topic, _answer: "ANSWERED"
+
+
+def _configured_dependencies() -> VoiceIntakePersistenceDependencies:
+    if _dependencies is None:
+        raise RuntimeError("Voice intake persistence dependencies are not configured")
+    return _dependencies
+
+
+def configure_voice_intake_persistence(dependencies: VoiceIntakePersistenceDependencies) -> None:
+    global _dependencies, SessionLocal, _parse_raw_data, _voice_intake_turn_pairs, _build_voice_intake_resume_from_notes, _voice_intake_turns_to_transcript, _logger, _sanitize_profile_field_mapping, _merge_voice_into_profile, _normalize_candidate_opportunity_type, _normalize_profile_text, _append_demonstrated_skill_evidence, profile_cache, _upsert_candidate_preferences, _clean_str, _stable_intake_topic, _intake_answer_status
+    _dependencies = dependencies
+    SessionLocal = dependencies.session_local
+    _parse_raw_data = dependencies.parse_raw_data
+    _voice_intake_turn_pairs = dependencies.voice_intake_turn_pairs
+    _build_voice_intake_resume_from_notes = dependencies.build_voice_intake_resume
+    _voice_intake_turns_to_transcript = dependencies.voice_intake_turns_to_transcript
+    _logger = dependencies.logger
+    _sanitize_profile_field_mapping = dependencies.sanitize_profile_field_mapping
+    _merge_voice_into_profile = dependencies.merge_voice_into_profile
+    _normalize_candidate_opportunity_type = dependencies.normalize_candidate_opportunity_type
+    _normalize_profile_text = dependencies.normalize_profile_text
+    _append_demonstrated_skill_evidence = dependencies.append_demonstrated_skill_evidence
+    profile_cache = dependencies.profile_cache()
+    _upsert_candidate_preferences = dependencies.upsert_candidate_preferences
+    _clean_str = dependencies.clean_text
+    _stable_intake_topic = dependencies.stable_topic
+    _intake_answer_status = dependencies.intake_answer_status
 async def _save_voice_intake_resume(
-    dependencies: VoiceIntakePersistenceDependencies,
     candidate_id: str,
     resume: dict,
+    *,
+    dependencies: VoiceIntakePersistenceDependencies | None = None,
 ) -> None:
-    async with dependencies.session_local() as db:
+    deps = dependencies or _configured_dependencies()
+    async with deps.session_local() as db:
         await db.execute(
             text("""
                 UPDATE candidates
@@ -55,7 +99,7 @@ async def _save_voice_intake_resume(
             {"voice_intake": json.dumps(resume), "cid": candidate_id},
         )
         await db.commit()
-    cache = dependencies.profile_cache()
+    cache = deps.profile_cache()
     if cache is not None:
         await cache.invalidate(candidate_id)
 
@@ -98,7 +142,6 @@ _PROFILE_FIELD_TOPICS = {
 }
 
 async def _upsert_intake_ledger(
-    dependencies: VoiceIntakePersistenceDependencies,
     candidate_id: str,
     topic_id: str,
     channel: str,
@@ -107,10 +150,13 @@ async def _upsert_intake_ledger(
     source_event_id: str | None = None,
     status: str | None = None,
     evidence_reference: str | None = None,
+    *,
+    dependencies: VoiceIntakePersistenceDependencies | None = None,
 ) -> None:
-    final_status = status or dependencies.intake_answer_status(topic_id, answer_text)
+    deps = dependencies or _configured_dependencies()
+    final_status = status or deps.intake_answer_status(topic_id, answer_text)
     question_id = f"{topic_id}:canonical"
-    async with dependencies.session_local() as db:
+    async with deps.session_local() as db:
         await db.execute(
             text(
                 "\n            INSERT INTO candidate_intake_ledger\n             "
@@ -153,63 +199,72 @@ async def _upsert_intake_ledger(
         await db.commit()
 
 async def _sync_voice_ledger(
-    dependencies: VoiceIntakePersistenceDependencies,
-    candidate_id: str, resume: dict, source_event_id: str | None = None
+    candidate_id: str,
+    resume: dict,
+    source_event_id: str | None = None,
+    *,
+    dependencies: VoiceIntakePersistenceDependencies | None = None,
 ) -> None:
+    deps = dependencies or _configured_dependencies()
     for turn in resume.get("completed_turns") or []:
         question, answer = (
-            dependencies.clean_text(turn.get("question")),
-            dependencies.clean_text(turn.get("answer")),
+            deps.clean_text(turn.get("question")),
+            deps.clean_text(turn.get("answer")),
         )
         if question:
             await _upsert_intake_ledger(
-                dependencies,
                 candidate_id,
-                dependencies.stable_topic(question),
+                deps.stable_topic(question),
                 "vapi",
                 question,
                 answer,
                 source_event_id,
                 evidence_reference="raw_data.voice_intake.completed_turns",
+                dependencies=deps,
             )
-    pending = dependencies.clean_text(
-        resume.get("current_question") or resume.get("next_question")
-    )
+    pending = deps.clean_text(resume.get("current_question") or resume.get("next_question"))
     if pending:
         await _upsert_intake_ledger(
-            dependencies,
             candidate_id,
-            dependencies.stable_topic(pending),
+            deps.stable_topic(pending),
             "vapi",
             pending,
             "",
             source_event_id,
             status="ASKED",
+            dependencies=deps,
         )
 
 async def _sync_profile_updates_to_ledger(
-    dependencies: VoiceIntakePersistenceDependencies,
-    candidate_id: str, updates: dict, channel: str = "chat"
+    candidate_id: str,
+    updates: dict,
+    channel: str = "chat",
+    *,
+    dependencies: VoiceIntakePersistenceDependencies | None = None,
 ) -> None:
+    deps = dependencies or _configured_dependencies()
     for field, value in (updates or {}).items():
         topic = _PROFILE_FIELD_TOPICS.get(field)
         if not topic or value in (None, "", []):
             continue
         answer = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
         await _upsert_intake_ledger(
-            dependencies,
             candidate_id,
             topic,
             channel,
             answer_text=answer,
             status="ANSWERED",
             evidence_reference=f"candidate_profile.{field}",
+            dependencies=deps,
         )
 
 async def _load_intake_ledger(
-    dependencies: VoiceIntakePersistenceDependencies, candidate_id: str
+    candidate_id: str,
+    *,
+    dependencies: VoiceIntakePersistenceDependencies | None = None,
 ) -> list[dict]:
-    async with dependencies.session_local() as db:
+    deps = dependencies or _configured_dependencies()
+    async with deps.session_local() as db:
         result = await db.execute(
             text("""
             SELECT topic_id, question_id, channel, question_text, answer_text, status
@@ -248,11 +303,12 @@ _INTAKE_TOPIC_QUESTIONS = {
 }
 
 async def _persist_voice_intake_profile_state(
-    dependencies: VoiceIntakePersistenceDependencies,
     candidate_id: str,
     candidate: dict,
     voice_data: dict,
     voice_intake_state: dict,
+    *,
+    dependencies: VoiceIntakePersistenceDependencies | None = None,
 ) -> dict:
     """
     Persist the canonical profile, preferences, and voice intake resume in sync.
@@ -262,9 +318,10 @@ async def _persist_voice_intake_profile_state(
     """
     # A missing profile payload means there is nothing canonical to merge yet.
     # Keep the save path valid and let the voice data establish the profile.
+    deps = dependencies or _configured_dependencies()
     candidate = candidate if isinstance(candidate, dict) else {}
-    voice_data = dependencies.sanitize_profile_field_mapping(voice_data)
-    merged = dependencies.merge_voice_into_profile(candidate, voice_data)
+    voice_data = deps.sanitize_profile_field_mapping(voice_data)
+    merged = deps.merge_voice_into_profile(candidate, voice_data)
 
     update_params: dict[str, Any] = {"cid": candidate_id}
     set_clauses: list[str] = []
@@ -288,10 +345,10 @@ async def _persist_voice_intake_profile_state(
             set_clauses.append(f"{field} = CAST(:{field} AS json)")
             update_params[field] = json.dumps(merged.get(field) or [])
 
-    candidate_opportunity_type = dependencies.normalize_candidate_opportunity_type(
+    candidate_opportunity_type = deps.normalize_candidate_opportunity_type(
         merged.get("opportunity_type")
     )
-    existing_candidate_opportunity_type = dependencies.normalize_candidate_opportunity_type(
+    existing_candidate_opportunity_type = deps.normalize_candidate_opportunity_type(
         candidate.get("opportunity_type")
     )
     if (
@@ -314,11 +371,11 @@ async def _persist_voice_intake_profile_state(
     # already present before this intake.  The extracted voice skills and
     # project technology lists remain claimed/corroborated evidence.
     voice_usage_text = "\n".join(
-        dependencies.normalize_profile_text(turn.get("answer"))
+        deps.normalize_profile_text(turn.get("answer"))
         for turn in (voice_intake_state.get("completed_turns") or [])
         if isinstance(turn, dict)
     )
-    merged_raw = dependencies.append_demonstrated_skill_evidence(
+    merged_raw = deps.append_demonstrated_skill_evidence(
         merged_raw, candidate.get("skills") or [], voice_usage_text, "eve_voice"
     )
     set_clauses.append("raw_data = CAST(:raw_data AS jsonb)")
@@ -326,29 +383,31 @@ async def _persist_voice_intake_profile_state(
 
     set_clauses.append("updated_at = now()")
     set_clauses.append("updated_by_source = 'eve_voice'")
-    async with dependencies.session_local() as db:
+    async with deps.session_local() as db:
         await db.execute(
             text(f"UPDATE candidates SET {', '.join(set_clauses)} WHERE id = :cid"),
             update_params,
         )
         await db.commit()
 
-    cache = dependencies.profile_cache()
+    cache = deps.profile_cache()
     if cache is not None:
         await cache.invalidate(candidate_id)
 
-    await dependencies.upsert_candidate_preferences(candidate_id, voice_data)
+    await deps.upsert_candidate_preferences(candidate_id, voice_data)
     return merged
 
 
 @dataclass(frozen=True)
 class VoiceIntakePersistenceService:
-    """State-free persistence facade bound to one immutable dependency set."""
+    """Dependency-bound facade over the extracted persistence workflows."""
 
     dependencies: VoiceIntakePersistenceDependencies
 
     async def save_voice_intake_resume(self, candidate_id: str, resume: dict) -> None:
-        await _save_voice_intake_resume(self.dependencies, candidate_id, resume)
+        await _save_voice_intake_resume(
+            candidate_id, resume, dependencies=self.dependencies
+        )
 
     async def upsert_intake_ledger(
         self,
@@ -362,7 +421,6 @@ class VoiceIntakePersistenceService:
         evidence_reference: str | None = None,
     ) -> None:
         await _upsert_intake_ledger(
-            self.dependencies,
             candidate_id,
             topic_id,
             channel,
@@ -371,24 +429,33 @@ class VoiceIntakePersistenceService:
             source_event_id,
             status,
             evidence_reference,
+            dependencies=self.dependencies,
         )
 
     async def sync_voice_ledger(
         self, candidate_id: str, resume: dict, source_event_id: str | None = None
     ) -> None:
         await _sync_voice_ledger(
-            self.dependencies, candidate_id, resume, source_event_id
+            candidate_id,
+            resume,
+            source_event_id,
+            dependencies=self.dependencies,
         )
 
     async def sync_profile_updates_to_ledger(
         self, candidate_id: str, updates: dict, channel: str = "chat"
     ) -> None:
         await _sync_profile_updates_to_ledger(
-            self.dependencies, candidate_id, updates, channel
+            candidate_id,
+            updates,
+            channel,
+            dependencies=self.dependencies,
         )
 
     async def load_intake_ledger(self, candidate_id: str) -> list[dict]:
-        return await _load_intake_ledger(self.dependencies, candidate_id)
+        return await _load_intake_ledger(
+            candidate_id, dependencies=self.dependencies
+        )
 
     async def persist_profile_state(
         self,
@@ -398,5 +465,9 @@ class VoiceIntakePersistenceService:
         voice_intake_state: dict,
     ) -> dict:
         return await _persist_voice_intake_profile_state(
-            self.dependencies, candidate_id, candidate, voice_data, voice_intake_state
+            candidate_id,
+            candidate,
+            voice_data,
+            voice_intake_state,
+            dependencies=self.dependencies,
         )

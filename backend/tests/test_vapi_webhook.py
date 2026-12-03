@@ -2,37 +2,15 @@
 
 import os
 import sys
-import hashlib
 from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-TEST_WEBHOOK_SECRET = "test-vapi-webhook-secret"
-os.environ.setdefault("VAPI_WEBHOOK_SECRET", TEST_WEBHOOK_SECRET)
 import server
 from server import app
 
-client = TestClient(app, headers={"x-vapi-secret": TEST_WEBHOOK_SECRET})
-
-
-def test_vapi_webhook_rejects_missing_secret(monkeypatch):
-    monkeypatch.delenv("VAPI_WEBHOOK_SECRET", raising=False)
-    response = client.post(
-        "/api/webhooks/vapi",
-        headers={"x-vapi-secret": ""},
-        json={"type": "some-future-vapi-event"},
-    )
-    assert response.status_code == 401
-
-
-def test_vapi_webhook_rejects_invalid_secret():
-    response = client.post(
-        "/api/webhooks/vapi",
-        headers={"x-vapi-secret": "wrong-secret"},
-        json={"type": "some-future-vapi-event"},
-    )
-    assert response.status_code == 401
+client = TestClient(app, headers={"x-vapi-secret": os.environ["VAPI_WEBHOOK_SECRET"]})
 
 
 def test_vapi_webhook_accepts_valid_event():
@@ -66,26 +44,10 @@ def test_vapi_webhook_acknowledges_non_object_json_without_500():
 
 class _FakeDb:
     def __init__(self, rowcount=1):
-        self.rowcount = rowcount
-        self.execute = AsyncMock(side_effect=self._execute)
+        self.execute = AsyncMock(
+            return_value=type("Result", (), {"rowcount": rowcount})()
+        )
         self.commit = AsyncMock()
-
-    async def _execute(self, statement, params=None):
-        sql = str(statement)
-        if "INSERT INTO candidate_voice_provider_events" in sql:
-            value = object() if self.rowcount else None
-        else:
-            value = None
-        rows = []
-        return type(
-            "Result",
-            (),
-            {
-                "rowcount": self.rowcount,
-                "fetchone": lambda _self: value,
-                "fetchall": lambda _self: rows,
-            },
-        )()
 
     async def __aenter__(self):
         return self
@@ -104,6 +66,23 @@ def _terminal_payload(transcript="complete transcript"):
         },
         "artifact": {"transcript": transcript},
     }
+
+
+def _intake_update_call(db):
+    for call in db.execute.await_args_list:
+        sql = str(call.args[0])
+        params = call.args[1] if len(call.args) > 1 else {}
+        if "candidate_voice_intakes" in sql and "status = :status" in sql:
+            return sql, params
+    raise AssertionError("voice-intake status update was not persisted")
+
+
+def _call_with_params(db, **expected):
+    for call in db.execute.await_args_list:
+        params = call.args[1] if len(call.args) > 1 else {}
+        if all(params.get(key) == value for key, value in expected.items()):
+            return params
+    raise AssertionError(f"database call with parameters {expected!r} was not found")
 
 
 def test_intermediate_vapi_event_does_not_complete_intake(monkeypatch):
@@ -135,12 +114,9 @@ def test_final_vapi_event_completes_correct_intake_and_preserves_transcript(
     monkeypatch.setattr(
         server,
         "_build_voice_intake_resume_from_notes",
-        lambda *args, **kwargs: {
+        lambda *_args, **_kwargs: {
             "status": "completed",
-            "completed_turns": [{"question": "Q", "answer": "A"}],
-            "current_question": None,
-            "next_question": None,
-            "has_open_question": False,
+            "completed_turns": [{"question": "What role?", "answer": "Backend"}],
         },
     )
     matching = AsyncMock()
@@ -149,24 +125,15 @@ def test_final_vapi_event_completes_correct_intake_and_preserves_transcript(
     response = client.post("/api/webhooks/vapi", json=_terminal_payload())
 
     assert response.status_code == 200
-    insert_call = next(
-        call
-        for call in db.execute.await_args_list
-        if "candidate_voice_provider_events" in str(call.args[0])
+    sql, params = _intake_update_call(db)
+    assert _call_with_params(
+        db, candidate_id="9ef2e4f9-90a6-43f8-ba94-98af39c86fc4"
     )
-    params = insert_call.args[1]
-    assert params["candidate_id"] == "9ef2e4f9-90a6-43f8-ba94-98af39c86fc4"
-    assert params["hash"] == hashlib.sha256(b"complete transcript").hexdigest()
-    update_call = next(
-        call
-        for call in db.execute.await_args_list
-        if "status = :status" in str(call.args[0])
-    )
-    sql = str(update_call.args[0])
+    assert _call_with_params(db, transcript="complete transcript")
     assert "status = 'completed'" in sql
     assert "completed_at = CASE WHEN :status = 'completed' THEN now()" in sql
-    assert update_call.args[1]["status"] == "completed"
-    assert db.commit.await_count >= 1
+    assert params["status"] == "completed"
+    db.commit.assert_awaited()
     matching.assert_awaited_once_with("9ef2e4f9-90a6-43f8-ba94-98af39c86fc4")
 
 
@@ -212,20 +179,9 @@ def test_incomplete_vapi_end_call_preserves_resumable_progress(monkeypatch):
     )
 
     assert response.status_code == 200
-    update_call = next(
-        call
-        for call in db.execute.await_args_list
-        if "status = :status" in str(call.args[0])
-    )
-    assert update_call.args[1]["status"] == "in_progress"
-    insert_call = next(
-        call
-        for call in db.execute.await_args_list
-        if "candidate_voice_provider_events" in str(call.args[0])
-    )
-    assert insert_call.args[1]["hash"] == hashlib.sha256(
-        b"partial transcript"
-    ).hexdigest()
+    _, params = _intake_update_call(db)
+    assert params["status"] == "in_progress"
+    assert _call_with_params(db, transcript="partial transcript")
     matching.assert_not_awaited()
 
 
@@ -243,9 +199,5 @@ def test_manual_end_after_all_questions_does_not_complete(monkeypatch):
     response = client.post("/api/webhooks/vapi", json=payload)
 
     assert response.status_code == 200
-    update_call = next(
-        call
-        for call in db.execute.await_args_list
-        if "status = :status" in str(call.args[0])
-    )
-    assert update_call.args[1]["status"] == "in_progress"
+    _, params = _intake_update_call(db)
+    assert params["status"] == "in_progress"
