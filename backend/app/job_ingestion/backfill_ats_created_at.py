@@ -37,9 +37,9 @@ NO_ORIGINAL_TIMESTAMP_PROVIDER = "greenhouse"
 
 
 def _get_session_local():
-    from server import SessionLocal  # noqa: PLC0415
+    from app.runtime_dependencies import session_local
 
-    return SessionLocal
+    return session_local()
 
 
 async def _target_rows(SessionLocal) -> list[dict[str, Any]]:
