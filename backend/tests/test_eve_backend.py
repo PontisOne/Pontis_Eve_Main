@@ -16,6 +16,8 @@ import uuid
 import pytest
 import requests
 
+pytestmark = pytest.mark.live_service
+
 BASE_URL = os.environ.get(
     "REACT_APP_BACKEND_URL",
     "http://127.0.0.1:8001",
