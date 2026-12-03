@@ -17035,149 +17035,46 @@ async def improve_job_match(
     )
 
 
-@api_router.get("/candidate/{candidate_id}/tracked-jobs")
 async def get_tracked_jobs(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Return only jobs the candidate has explicitly tracked."""
     candidate = await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        rows = await db.execute(
-            text(f"""
-                SELECT
-                    cjr.id AS rec_id,
-                    cjr.job_id,
-                    cjr.match_score,
-                    cjr.tracked_at,
-                    jd.title,
-                    jd.company_name,
-                    jd.location,
-                    jd.salary_range,
-                    jd.description,
-                    jd.requirements,
-                    jd.skills,
-                    jd.company_logo_url
-                FROM candidate_job_recommendations cjr
-                LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
-                WHERE cjr.candidate_id = :cid
-                  AND cjr.tracked_at IS NOT NULL
-                  AND cjr.hidden_at IS NULL
-                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
-                  AND {candidate_visible_where("jd")}
-                ORDER BY cjr.tracked_at DESC
-            """),
-            {"cid": candidate_id, "opportunity_type": "jobs"},
-        )
-        results = rows.mappings().fetchall()
-    matcher = __import__(
-        "candidate_job_matching_service", fromlist=["stored_recommendation_relevance"]
-    ).stored_recommendation_relevance
-    return [
-        {
-            "id": str(r["rec_id"]),
-            "job_id": str(r["job_id"]) if r["job_id"] else None,
-            "title": r["title"] or "",
-            "company": r["company_name"] or "",
-            "location": r["location"] or "",
-            "salary": r["salary_range"] or "",
-            "description": r["description"] or "",
-            "logo": r["company_logo_url"] or None,
-            "match_score": float(r["match_score"])
-            if r["match_score"] is not None
-            else None,
-            "tracked": True,
-        }
-        for r in results
-        if matcher(candidate, dict(r)).get("eligible")
-    ]
+    return await _opportunity_service.list_tracked_jobs(
+        candidate_id, candidate, _opportunity_service_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/jobs/{rec_id}/track")
 async def track_job(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Mark a recommendation as tracked by this candidate."""
     await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id FROM candidate_job_recommendations WHERE id = :rid AND "
-                "candidate_id = :cid LIMIT 1"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        if not row.fetchone():
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
-        await db.execute(
-            text(
-                "UPDATE candidate_job_recommendations SET tracked_at = now() WHERE id "
-                "= :rid AND candidate_id = :cid"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        await db.commit()
-    return {"status": "tracked"}
+    return await _opportunity_service.update_job_state(
+        candidate_id, rec_id, "track", None, _opportunity_service_dependencies
+    )
 
 
-@api_router.delete("/candidate/{candidate_id}/jobs/{rec_id}/track")
 async def untrack_job(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Remove tracking for a recommendation."""
     await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id FROM candidate_job_recommendations WHERE id = :rid AND "
-                "candidate_id = :cid LIMIT 1"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        if not row.fetchone():
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
-        await db.execute(
-            text(
-                "UPDATE candidate_job_recommendations SET tracked_at = NULL WHERE id "
-                "= :rid AND candidate_id = :cid"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        await db.commit()
-    return {"status": "untracked"}
+    return await _opportunity_service.update_job_state(
+        candidate_id, rec_id, "untrack", None, _opportunity_service_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/jobs/{rec_id}/view")
 async def view_job(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Mark a recommendation as viewed by this candidate."""
     await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id FROM candidate_job_recommendations WHERE id = :rid AND "
-                "candidate_id = :cid LIMIT 1"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        if not row.fetchone():
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
-        await db.execute(
-            text(
-                "UPDATE candidate_job_recommendations SET viewed_at = "
-                "COALESCE(viewed_at, now()) WHERE id = :rid AND candidate_id = :cid"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        await db.commit()
-    return {"status": "viewed"}
+    return await _opportunity_service.update_job_state(
+        candidate_id, rec_id, "view", None, _opportunity_service_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/jobs/{rec_id}/dismiss")
 async def dismiss_job(
     candidate_id: str,
     rec_id: str,
@@ -17185,90 +17082,22 @@ async def dismiss_job(
     authorization: str | None = Header(default=None),
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Hide a recommendation (Not for me)."""
     await _get_candidate_row(candidate_id)
-    hidden_reason = _clean_str(body.reason) if body else ""
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id FROM candidate_job_recommendations WHERE id = :rid AND "
-                "candidate_id = :cid LIMIT 1"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        if not row.fetchone():
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
-        await db.execute(
-            text("""
-                UPDATE candidate_job_recommendations
-                SET hidden_at = now(),
-                    hidden_reason = COALESCE(:reason, hidden_reason)
-                WHERE id = :rid AND candidate_id = :cid
-            """),
-            {"rid": rec_id, "cid": candidate_id, "reason": hidden_reason or None},
-        )
-        await db.commit()
-    return {"status": "dismissed"}
+    reason = _clean_str(body.reason) if body else ""
+    return await _opportunity_service.update_job_state(
+        candidate_id, rec_id, "dismiss", reason, _opportunity_service_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/jobs/{rec_id}/apply")
 async def apply_job(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Record application and update its timestamps, status, agency, and role on this
-    recommendation row only. Never touches candidates.job_id / agency_id / stage.
-    One candidate may apply to many jobs; each row is independent.
-    """
     await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id, job_id FROM candidate_job_recommendations WHERE id = :rid "
-                "AND candidate_id = :cid LIMIT 1"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        rec = row.mappings().fetchone()
-        if not rec:
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
+    return await _opportunity_service.apply_job(candidate_id, rec_id, _opportunity_service_dependencies)
 
         # Fetch agency_id and title from the job — never from the candidate row
-        job_agency_id = None
-        job_role = None
-        if rec["job_id"]:
-            jd_row = await db.execute(
-                text(
-                    "SELECT agency_id, title FROM job_descriptions WHERE id = :jid LIMIT "
-                    "1"
-                ),
-                {"jid": str(rec["job_id"])},
-            )
-            jd = jd_row.mappings().fetchone()
-            if jd:
-                job_agency_id = str(jd["agency_id"]) if jd["agency_id"] else None
-                job_role = jd["title"]
 
-        await db.execute(
-            text("""
-                UPDATE candidate_job_recommendations
-                SET applied_at  = COALESCE(applied_at, now()),
-                    tracked_at  = COALESCE(tracked_at, now()),
-                    status      = 'applied',
-                    agency_id   = COALESCE(agency_id, :agency_id),
-                    job_role    = COALESCE(job_role, :job_role),
-                    updated_at  = now()
-                WHERE id = :rid AND candidate_id = :cid
-            """),
-            {
-                "rid": rec_id,
-                "cid": candidate_id,
-                "agency_id": job_agency_id,
-                "job_role": job_role,
-            },
-        )
-        await db.commit()
-    return {"status": "applied"}
 
 
 # ---------- Vapi browser config endpoint ----------
@@ -18652,6 +18481,11 @@ _opportunity_service_dependencies = _opportunity_service.OpportunityDependencies
     ),
     country_eligible=lambda candidate, job: country_eligible(candidate, job),
     schedule_delivery=lambda event_id: asyncio.ensure_future(_attempt_delivery(event_id)),
+    candidate_visible_where=candidate_visible_where,
+    stored_relevance=lambda candidate, job: __import__(
+        "candidate_job_matching_service", fromlist=["stored_recommendation_relevance"]
+    ).stored_recommendation_relevance(candidate, job),
+    clean_text=_clean_str,
 )
 
 app.include_router(
