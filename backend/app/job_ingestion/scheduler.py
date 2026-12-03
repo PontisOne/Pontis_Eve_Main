@@ -356,11 +356,10 @@ def _complete_board_payload(jobs) -> tuple[bool, set[str]]:
 
 
 def _get_session_local():
-    """Import SessionLocal from server to reuse the existing DB setup."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from server import SessionLocal  # noqa: PLC0415
+    """Return the application-configured async session factory."""
+    from app.runtime_dependencies import session_local
 
-    return SessionLocal
+    return session_local()
 
 
 async def sync_jobs() -> None:
