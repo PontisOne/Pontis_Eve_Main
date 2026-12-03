@@ -49,9 +49,9 @@ SUMMARY_COLUMNS = (
 
 
 def _get_session_local():
-    from server import SessionLocal  # noqa: PLC0415
+    from app.runtime_dependencies import session_local
 
-    return SessionLocal
+    return session_local()
 
 
 def _normal(value: Any) -> str:

@@ -19,6 +19,8 @@ from sqlalchemy.pool import NullPool
 
 import server
 
+pytestmark = pytest.mark.postgres
+
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 RUN_POSTGRES_INTEGRATION = os.environ.get("RUN_POSTGRES_INTEGRATION") == "1"
 
