@@ -1,6 +1,8 @@
 import asyncio
 import time
 
+from app import runtime_dependencies
+
 import pytest
 from app.job_ingestion import durable_indexing
 
@@ -79,9 +81,7 @@ async def _run_worker_failure(monkeypatch, *, fail_persistence=False, fail_relea
             raise RuntimeError("lock release failed")
 
     monkeypatch.setattr(durable_indexing, "_release_lock", release)
-    monkeypatch.setattr(
-        "server.engine", _WorkerEngine(), raising=False
-    )
+    monkeypatch.setattr(runtime_dependencies, "_engine", _WorkerEngine())
     db = _WorkerDB(fail_persistence=fail_persistence)
     return await durable_indexing.process_one_work(lambda: db), release_calls
 
@@ -157,7 +157,7 @@ async def test_ownership_loss_never_finalizes_stale_claim(monkeypatch):
     monkeypatch.setattr(durable_indexing, "_heartbeat", heartbeat)
     monkeypatch.setattr(durable_indexing, "_run_sync_safely", processing)
     monkeypatch.setattr(durable_indexing, "_release_lock", release)
-    monkeypatch.setattr("server.engine", _WorkerEngine(), raising=False)
+    monkeypatch.setattr(runtime_dependencies, "_engine", _WorkerEngine())
 
     result = await durable_indexing.process_one_work(lambda: db)
 
