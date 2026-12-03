@@ -3,11 +3,57 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 import httpx
 from sqlalchemy import text
+
+
+def build_support_email_text(message: str) -> str:
+    return message.strip()
+
+
+async def send_support_email(
+    subject: str,
+    message: str,
+    candidate_email: str = "",
+    *,
+    provider: Any,
+    support_email_to: str,
+    http_exception: Callable[..., Exception],
+    http_exception_type: type[Exception] | None = None,
+    logger: logging.Logger,
+) -> None:
+    """Deliver a candidate support request through the configured email provider."""
+    api_key = os.environ.get("RESEND_API_KEY", "").strip()
+    from_email = os.environ.get("RESEND_FROM_EMAIL", "").strip()
+    if not api_key or not from_email:
+        raise http_exception(status_code=503, detail="Support email is not configured.")
+    if provider is None or not hasattr(provider, "Emails"):
+        raise http_exception(status_code=503, detail="Support email is unavailable.")
+
+    params: dict[str, Any] = {
+        "from": from_email,
+        "to": [support_email_to],
+        "subject": subject.strip(),
+        "text": build_support_email_text(message),
+    }
+    if candidate_email.strip():
+        params["reply_to"] = candidate_email.strip()
+
+    def deliver() -> Any:
+        provider.api_key = api_key
+        return provider.Emails.send(params)
+
+    try:
+        await asyncio.to_thread(deliver)
+    except Exception as exc:
+        if http_exception_type is not None and isinstance(exc, http_exception_type):
+            raise
+        logger.exception("Failed to send candidate help email via Resend: %s", exc)
+        raise http_exception(status_code=502, detail="Failed to send support email.") from exc
 
 
 @dataclass(frozen=True)

@@ -2367,7 +2367,7 @@ def _verify_document_view_session(
 
 
 def _build_support_email_text(message: str) -> str:
-    return message.strip()
+    return _notification_service.build_support_email_text(message)
 
 
 async def _send_support_email(
@@ -2375,35 +2375,16 @@ async def _send_support_email(
     message: str,
     candidate_email: str = "",
 ) -> None:
-    api_key = os.environ.get("RESEND_API_KEY", "").strip()
-    from_email = os.environ.get("RESEND_FROM_EMAIL", "").strip()
-    if not api_key or not from_email:
-        raise HTTPException(status_code=503, detail="Support email is not configured.")
-    if resend is None or not hasattr(resend, "Emails"):
-        raise HTTPException(status_code=503, detail="Support email is unavailable.")
-
-    params: dict[str, Any] = {
-        "from": from_email,
-        "to": [SUPPORT_EMAIL_TO],
-        "subject": subject.strip(),
-        "text": _build_support_email_text(message=message),
-    }
-    if candidate_email.strip():
-        params["reply_to"] = candidate_email.strip()
-
-    def _deliver() -> Any:
-        resend.api_key = api_key
-        return resend.Emails.send(params)
-
-    try:
-        await asyncio.to_thread(_deliver)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("Failed to send candidate help email via Resend: %s", exc)
-        raise HTTPException(
-            status_code=502, detail="Failed to send support email."
-        ) from exc
+    await _notification_service.send_support_email(
+        subject,
+        message,
+        candidate_email,
+        provider=resend,
+        support_email_to=SUPPORT_EMAIL_TO,
+        http_exception=HTTPException,
+        http_exception_type=HTTPException,
+        logger=logger,
+    )
 
 
 def _candidate_photo_dir(candidate_id: str) -> Path:
@@ -6204,10 +6185,15 @@ async def candidate_help(
     if len(message) > 5000:
         raise HTTPException(status_code=400, detail="Message is too long.")
 
-    await _send_support_email(
+    await _notification_service.send_support_email(
         subject=subject,
         message=message,
         candidate_email=str(candidate.get("email") or ""),
+        provider=resend,
+        support_email_to=SUPPORT_EMAIL_TO,
+        http_exception=HTTPException,
+        http_exception_type=HTTPException,
+        logger=logger,
     )
     return {"status": "sent"}
 
