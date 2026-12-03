@@ -65,6 +65,7 @@ from profile_extraction_service import extract_profile_field
 from skill_normalization import canonical_skill_key
 from vapi_config import vapi_configuration_status
 from app.api import matching_routes as _matching_route_module
+from app.api import notification_routes as _notification_route_module
 from app.api import opportunity_routes as _opportunity_route_module
 from app.api import voice_intake_routes as _voice_route_module
 from app.api.voice_intake_routes import (
@@ -100,6 +101,7 @@ from app.services import candidate_recommendation_service as _candidate_recommen
 from app.services import daily_job_access_service as _daily_job_access_service
 from app.services import job_match_improvement_service as _job_match_improvement_service
 from app.services import matching_trigger_service as _matching_trigger_service
+from app.services import notification_service as _notification_service
 from app.services import opportunity_service as _opportunity_service
 
 try:  # pragma: no cover - optional dependency
@@ -2365,7 +2367,7 @@ def _verify_document_view_session(
 
 
 def _build_support_email_text(message: str) -> str:
-    return message.strip()
+    return _notification_service.build_support_email_text(message)
 
 
 async def _send_support_email(
@@ -2373,35 +2375,16 @@ async def _send_support_email(
     message: str,
     candidate_email: str = "",
 ) -> None:
-    api_key = os.environ.get("RESEND_API_KEY", "").strip()
-    from_email = os.environ.get("RESEND_FROM_EMAIL", "").strip()
-    if not api_key or not from_email:
-        raise HTTPException(status_code=503, detail="Support email is not configured.")
-    if resend is None or not hasattr(resend, "Emails"):
-        raise HTTPException(status_code=503, detail="Support email is unavailable.")
-
-    params: dict[str, Any] = {
-        "from": from_email,
-        "to": [SUPPORT_EMAIL_TO],
-        "subject": subject.strip(),
-        "text": _build_support_email_text(message=message),
-    }
-    if candidate_email.strip():
-        params["reply_to"] = candidate_email.strip()
-
-    def _deliver() -> Any:
-        resend.api_key = api_key
-        return resend.Emails.send(params)
-
-    try:
-        await asyncio.to_thread(_deliver)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("Failed to send candidate help email via Resend: %s", exc)
-        raise HTTPException(
-            status_code=502, detail="Failed to send support email."
-        ) from exc
+    await _notification_service.send_support_email(
+        subject,
+        message,
+        candidate_email,
+        provider=resend,
+        support_email_to=SUPPORT_EMAIL_TO,
+        http_exception=HTTPException,
+        http_exception_type=HTTPException,
+        logger=logger,
+    )
 
 
 def _candidate_photo_dir(candidate_id: str) -> Path:
@@ -6202,10 +6185,15 @@ async def candidate_help(
     if len(message) > 5000:
         raise HTTPException(status_code=400, detail="Message is too long.")
 
-    await _send_support_email(
+    await _notification_service.send_support_email(
         subject=subject,
         message=message,
         candidate_email=str(candidate.get("email") or ""),
+        provider=resend,
+        support_email_to=SUPPORT_EMAIL_TO,
+        http_exception=HTTPException,
+        http_exception_type=HTTPException,
+        logger=logger,
     )
     return {"status": "sent"}
 
@@ -12896,9 +12884,11 @@ async def _ensure_schema():
 
 @app.on_event("startup")
 async def on_startup():
+    global _retry_worker_task
     _validated_candidate_session_secret()
     await _ensure_schema()
-    asyncio.ensure_future(_retry_worker())
+    if _retry_worker_task is None or _retry_worker_task.done():
+        _retry_worker_task = asyncio.create_task(_retry_worker())
     from app.job_ingestion.scheduler import start_scheduler
 
     start_scheduler()
@@ -12906,8 +12896,16 @@ async def on_startup():
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    global _retry_worker_task
     from app.job_ingestion.scheduler import stop_scheduler
 
+    if _retry_worker_task is not None:
+        _retry_worker_task.cancel()
+        try:
+            await _retry_worker_task
+        except asyncio.CancelledError:
+            pass
+        _retry_worker_task = None
     stop_scheduler()
     await engine.dispose()
 
@@ -17337,190 +17335,39 @@ def _verify_eve_token(authorization: str = "") -> None:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
-# ---------- Adam → Eve: candidate notification (slot booking / second round) ----------
+# ---------- Adam -> Eve: candidate notifications ----------
+
+CandidateNotificationIn = _notification_route_module.CandidateNotificationRequest
 
 
-class CandidateNotificationIn(BaseModel):
-    event_id: str
-    candidate_id: str
-    job_id: str
-    agency_id: str
-    notification_type: Literal["interview_slot_booking", "second_round_invite"]
-    title: str
-    message: str
-    booking_url: str | None = None
-    expires_at: str | None = None
-    round_name: str | None = None
-    scheduled_at: str | None = None
-    meeting_url: str | None = None
-    location: str | None = None
-    instructions: str | None = None
-
-
-@api_router.post("/internal/candidate-notification", status_code=201)
 async def internal_candidate_notification(
     body: CandidateNotificationIn,
     authorization: str | None = Header(default=None),
 ):
-    """
-    Adam → Eve: create a candidate-facing notification for slot booking or second round.
-    Idempotent on event_id.
-    """
-    _verify_eve_token(authorization or "")
-
-    async with SessionLocal() as db:
-        # Idempotency check
-        existing = await db.execute(
-            text(
-                "SELECT id FROM candidate_activity_feed WHERE event_id = :eid LIMIT 1"
-            ),
-            {"eid": body.event_id},
-        )
-        row = existing.fetchone()
-        if row:
-            return {"status": "duplicate", "notification_id": str(row[0])}
-
-        # Validate candidate
-        cand = await db.execute(
-            text("SELECT id FROM candidates WHERE id = :cid LIMIT 1"),
-            {"cid": body.candidate_id},
-        )
-        if not cand.fetchone():
-            raise HTTPException(status_code=404, detail="candidate not found")
-
-        # Validate job
-        job = await db.execute(
-            text("SELECT id, agency_id FROM job_descriptions WHERE id = :jid LIMIT 1"),
-            {"jid": body.job_id},
-        )
-        job_row = job.mappings().fetchone()
-        if not job_row:
-            raise HTTPException(status_code=404, detail="job not found")
-
-        # Validate agency
-        agency = await db.execute(
-            text("SELECT id FROM agencies WHERE id = :aid LIMIT 1"),
-            {"aid": body.agency_id},
-        )
-        if not agency.fetchone():
-            raise HTTPException(status_code=404, detail="agency not found")
-
-        # Validate job belongs to agency
-        if str(job_row["agency_id"]) != str(body.agency_id):
-            raise HTTPException(status_code=422, detail="job does not belong to agency")
-
-        # Build type-specific metadata
-        if body.notification_type == "interview_slot_booking":
-            metadata = {
-                k: v
-                for k, v in {
-                    "booking_url": body.booking_url,
-                    "expires_at": body.expires_at,
-                }.items()
-                if v is not None
-            }
-        else:
-            metadata = {
-                k: v
-                for k, v in {
-                    "round_name": body.round_name,
-                    "scheduled_at": body.scheduled_at,
-                    "meeting_url": body.meeting_url,
-                    "location": body.location,
-                    "instructions": body.instructions,
-                }.items()
-                if v is not None
-            }
-
-        notif_id = str(uuid.uuid4())
-        await db.execute(
-            text("""
-                INSERT INTO candidate_activity_feed
-                    (id, candidate_id, activity_type, title, description,
-                     metadata, is_read, event_id, created_at)
-                VALUES
-                    (:id, :cid, :atype, :title, :desc,
-                     CAST(:meta AS jsonb), FALSE, :eid, now())
-            """),
-            {
-                "id": notif_id,
-                "cid": body.candidate_id,
-                "atype": body.notification_type,
-                "title": body.title,
-                "desc": body.message,
-                "meta": json.dumps(metadata),
-                "eid": body.event_id,
-            },
-        )
-        await db.commit()
-
-    logger.info(
-        "[internal] candidate-notification created id=%s type=%s",
-        notif_id,
-        body.notification_type,
+    """Compatibility wrapper for the extracted candidate notification route."""
+    return await _notification_compat_endpoints["/internal/candidate-notification"](
+        body, authorization
     )
-    return {"status": "created", "notification_id": notif_id}
 
 
-@api_router.get("/candidate/{candidate_id}/notifications")
 async def get_candidate_notifications(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
-    _authorize_candidate(candidate_id, authorization)
-    """Return candidate_activity_feed entries for this candidate, newest first."""
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        rows = await db.execute(
-            text(
-                "\n                SELECT id, activity_type, title, description,"
-                " metadata, is_read, event_id, created_at\n                FROM "
-                "candidate_activity_feed\n                WHERE candidate_id = :"
-                "cid\n                ORDER BY created_at DESC\n            "
-            ),
-            {"cid": candidate_id},
-        )
-        results = rows.mappings().fetchall()
-    return [
-        {
-            "id": str(r["id"]),
-            "activity_type": r["activity_type"],
-            "title": r["title"],
-            "description": r["description"],
-            "metadata": r["metadata"] or {},
-            "is_read": r["is_read"],
-            "event_id": str(r["event_id"]) if r["event_id"] else None,
-            "created_at": r["created_at"].isoformat() if r["created_at"] else None,
-        }
-        for r in results
-    ]
+    """Compatibility wrapper for the extracted candidate notification route."""
+    return await _notification_compat_endpoints[
+        "/candidate/{candidate_id}/notifications"
+    ](candidate_id, authorization)
 
 
-@api_router.post("/candidate/{candidate_id}/notifications/{notif_id}/read")
 async def mark_notification_read(
-    candidate_id: str, notif_id: str, authorization: str | None = Header(default=None)
+    candidate_id: str,
+    notif_id: str,
+    authorization: str | None = Header(default=None),
 ):
-    _authorize_candidate(candidate_id, authorization)
-    """Mark a candidate_activity_feed entry as read."""
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        result = await db.execute(
-            text(
-                "SELECT id FROM candidate_activity_feed WHERE id = :nid AND "
-                "candidate_id = :cid LIMIT 1"
-            ),
-            {"nid": notif_id, "cid": candidate_id},
-        )
-        if not result.fetchone():
-            raise HTTPException(status_code=404, detail="notification not found")
-        await db.execute(
-            text(
-                "UPDATE candidate_activity_feed SET is_read = TRUE WHERE id = :nid "
-                "AND candidate_id = :cid"
-            ),
-            {"nid": notif_id, "cid": candidate_id},
-        )
-        await db.commit()
-    return {"status": "ok"}
+    """Compatibility wrapper for the extracted mark-read route."""
+    return await _notification_compat_endpoints[
+        "/candidate/{candidate_id}/notifications/{notif_id}/read"
+    ](candidate_id, notif_id, authorization)
 
 
 async def vapi_webhook(request: StarletteRequest):
@@ -17649,334 +17496,60 @@ async def vapi_webhook(request: StarletteRequest):
     return {"status": "ok"}
 
 
-# ---------- Adam → Eve: recruiter interest ----------
+# ---------- Adam -> Eve: recruiter interest ----------
+
+RecruiterInterestIn = _notification_route_module.RecruiterInterestRequest
 
 
-class RecruiterInterestIn(BaseModel):
-    adam_event_id: str  # UUID — idempotency key from Adam
-    candidate_id: str  # candidates.id UUID
-    job_id: str  # job_descriptions.id UUID
-    agency_id: str  # agencies.id UUID
-    recruiter_user_id: str | None = None
-    recruiter_message: str | None = None
-
-
-@api_router.post("/internal/recruiter-interest", status_code=201)
 async def internal_recruiter_interest(
     body: RecruiterInterestIn,
     authorization: str | None = Header(default=None),
 ):
-    """
-    Adam → Eve: notify Eve that a recruiter is interested in a candidate.
-    Validates candidate/job/agency existence and their relationship.
-    Idempotent on adam_event_id.
-    """
-    _verify_eve_token(authorization or "")
-
-    async with SessionLocal() as db:
-        # Idempotency check first (cheap)
-        existing = await db.execute(
-            text(
-                "SELECT id FROM recruiter_interest_requests WHERE adam_event_id = "
-                ":eid LIMIT 1"
-            ),
-            {"eid": body.adam_event_id},
-        )
-        row = existing.fetchone()
-        if row:
-            return {"status": "duplicate", "rir_id": str(row[0])}
-
-        # Validate candidate exists
-        cand = await db.execute(
-            text("SELECT id FROM candidates WHERE id = :cid LIMIT 1"),
-            {"cid": body.candidate_id},
-        )
-        if not cand.fetchone():
-            raise HTTPException(status_code=404, detail="candidate not found")
-
-        # Validate job exists
-        job = await db.execute(
-            text("SELECT id, agency_id FROM job_descriptions WHERE id = :jid LIMIT 1"),
-            {"jid": body.job_id},
-        )
-        job_row = job.mappings().fetchone()
-        if not job_row:
-            raise HTTPException(status_code=404, detail="job not found")
-
-        # Validate agency exists
-        agency = await db.execute(
-            text("SELECT id FROM agencies WHERE id = :aid LIMIT 1"),
-            {"aid": body.agency_id},
-        )
-        if not agency.fetchone():
-            raise HTTPException(status_code=404, detail="agency not found")
-
-        # Validate job belongs to agency
-        if str(job_row["agency_id"]) != str(body.agency_id):
-            raise HTTPException(status_code=422, detail="job does not belong to agency")
-
-        rir_id = str(uuid.uuid4())
-        await db.execute(
-            text("""
-                INSERT INTO recruiter_interest_requests
-                    (id, candidate_id, job_id, agency_id, recruiter_user_id,
-                     recruiter_message, request_status, adam_event_id,
-                     recruiter_requested_at, created_at, updated_at)
-                VALUES
-                    (:id, :cid, :jid, :aid, :ruid,
-                     :msg, 'pending', :eid,
-                     now(), now(), now())
-            """),
-            {
-                "id": rir_id,
-                "cid": body.candidate_id,
-                "jid": body.job_id,
-                "aid": body.agency_id,
-                "ruid": body.recruiter_user_id,
-                "msg": body.recruiter_message,
-                "eid": body.adam_event_id,
-            },
-        )
-        await db.commit()
-
-    logger.info(
-        "[internal] recruiter-interest created rir_id=%s adam_event_id=%s",
-        rir_id,
-        body.adam_event_id,
+    """Compatibility wrapper for the extracted recruiter-interest route."""
+    return await _notification_compat_endpoints["/internal/recruiter-interest"](
+        body, authorization
     )
-    return {"status": "created", "rir_id": rir_id}
 
 
-# ---------- Eve → Adam: candidate response ----------
+# ---------- Eve -> Adam: candidate response ----------
 
 ADAM_URL = os.environ.get(
     "ADAM_INTERNAL_URL", os.environ.get("DASHBOARD_INTERNAL_URL", "")
 ).rstrip("/")
-
-# Retry schedule in seconds: attempts 1-5
 _RETRY_DELAYS = [10, 30, 120, 600, 1800]
 _MAX_ATTEMPTS = 5
+_retry_worker_task: asyncio.Task | None = None
 
 
 class CandidateResponseIn(BaseModel):
-    eve_event_id: str  # UUID — idempotency key from Eve
-    adam_event_id: str  # original Adam event UUID
-    candidate_id: str  # candidates.id UUID
-    job_id: str  # job_descriptions.id UUID
-    agency_id: str  # agencies.id UUID
+    eve_event_id: str
+    adam_event_id: str
+    candidate_id: str
+    job_id: str
+    agency_id: str
     response: Literal["interested", "not_interested"]
 
 
-@api_router.post("/internal/candidate-response", status_code=200)
 async def internal_candidate_response(
     body: CandidateResponseIn,
     authorization: str | None = Header(default=None),
 ):
-    """
-    Internal: enqueue a candidate response for delivery to Adam.
-    Idempotent on eve_event_id.
-    """
-    _verify_eve_token(authorization or "")
-
-    async with SessionLocal() as db:
-        # Idempotency check
-        existing = await db.execute(
-            text(
-                "SELECT id, status FROM eve_outbound_events WHERE eve_event_id = :eid "
-                "LIMIT 1"
-            ),
-            {"eid": body.eve_event_id},
-        )
-        row = existing.mappings().fetchone()
-        if row:
-            return {"status": "duplicate", "delivery_status": row["status"]}
-
-        # Validate candidate
-        cand = await db.execute(
-            text("SELECT id FROM candidates WHERE id = :cid LIMIT 1"),
-            {"cid": body.candidate_id},
-        )
-        if not cand.fetchone():
-            raise HTTPException(status_code=404, detail="candidate not found")
-
-        # Validate job
-        job = await db.execute(
-            text("SELECT id, agency_id FROM job_descriptions WHERE id = :jid LIMIT 1"),
-            {"jid": body.job_id},
-        )
-        job_row = job.mappings().fetchone()
-        if not job_row:
-            raise HTTPException(status_code=404, detail="job not found")
-
-        # Validate agency
-        agency = await db.execute(
-            text("SELECT id FROM agencies WHERE id = :aid LIMIT 1"),
-            {"aid": body.agency_id},
-        )
-        if not agency.fetchone():
-            raise HTTPException(status_code=404, detail="agency not found")
-
-        # Validate job/agency relationship
-        if str(job_row["agency_id"]) != str(body.agency_id):
-            raise HTTPException(status_code=422, detail="job does not belong to agency")
-
-        # Create outbound event (pending)
-        await db.execute(
-            text("""
-                INSERT INTO eve_outbound_events
-                    (eve_event_id, adam_event_id, candidate_id, job_id, agency_id,
-                     response, status, attempt_count, next_retry_at, created_at)
-                VALUES
-                    (:eid, :aeid, :cid, :jid, :aid,
-                     :resp, 'pending', 0, now(), now())
-            """),
-            {
-                "eid": body.eve_event_id,
-                "aeid": body.adam_event_id,
-                "cid": body.candidate_id,
-                "jid": body.job_id,
-                "aid": body.agency_id,
-                "resp": body.response,
-            },
-        )
-        await db.commit()
-
-    # Attempt immediate delivery
-    await _attempt_delivery(body.eve_event_id)
-    return {"status": "accepted"}
+    """Compatibility wrapper for the extracted candidate-response route."""
+    return await _notification_compat_endpoints["/internal/candidate-response"](
+        body, authorization
+    )
 
 
 async def _attempt_delivery(eve_event_id: str) -> bool:
-    """Try to deliver one outbound event to Adam. Returns True on success."""
-    if not ADAM_URL or not ADAM_INTERNAL_TOKEN:
-        logger.warning("[retry] ADAM_URL or ADAM_INTERNAL_TOKEN not configured")
-        return False
-
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text("""
-                SELECT eve_event_id, adam_event_id, candidate_id, job_id, agency_id,
-                       response, attempt_count
-                FROM eve_outbound_events
-                WHERE eve_event_id = :eid
-                LIMIT 1
-            """),
-            {"eid": eve_event_id},
-        )
-        event = row.mappings().fetchone()
-        if not event:
-            return False
-
-    payload = {
-        "eve_event_id": str(event["eve_event_id"]),
-        "adam_event_id": str(event["adam_event_id"]),
-        "candidate_id": str(event["candidate_id"]),
-        "job_id": str(event["job_id"]),
-        "agency_id": str(event["agency_id"]),
-        "response": event["response"],
-    }
-    headers = {"Authorization": f"Bearer {ADAM_INTERNAL_TOKEN}"}
-    new_attempt = event["attempt_count"] + 1
-
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            r = await client.post(
-                f"{ADAM_URL}/api/internal/candidate-response",
-                json=payload,
-                headers=headers,
-            )
-        if r.status_code in (200, 201, 409):
-            async with SessionLocal() as db:
-                await db.execute(
-                    text("""
-                        UPDATE eve_outbound_events
-                        SET status = 'delivered', attempt_count = :ac,
-                            delivered_at = now(), last_error = NULL
-                        WHERE eve_event_id = :eid
-                    """),
-                    {"ac": new_attempt, "eid": eve_event_id},
-                )
-                await db.commit()
-            logger.info(
-                "[delivery] delivered eve_event_id=%s attempt=%d",
-                eve_event_id,
-                new_attempt,
-            )
-            return True
-        error = f"HTTP {r.status_code}"
-    except Exception as e:
-        error = str(e)
-
-    # Delivery failed — schedule next retry or mark failed
-    if new_attempt >= _MAX_ATTEMPTS:
-        async with SessionLocal() as db:
-            await db.execute(
-                text("""
-                    UPDATE eve_outbound_events
-                    SET status = 'failed', attempt_count = :ac, last_error = :err
-                    WHERE eve_event_id = :eid
-                """),
-                {"ac": new_attempt, "err": error, "eid": eve_event_id},
-            )
-            await db.commit()
-        logger.error(
-            "[delivery] permanently failed eve_event_id=%s after %d attempts: %s",
-            eve_event_id,
-            new_attempt,
-            error,
-        )
-    else:
-        delay = (
-            _RETRY_DELAYS[new_attempt - 1]
-            if new_attempt - 1 < len(_RETRY_DELAYS)
-            else _RETRY_DELAYS[-1]
-        )
-        async with SessionLocal() as db:
-            await db.execute(
-                text("""
-                    UPDATE eve_outbound_events
-                    SET attempt_count = :ac, last_error = :err,
-                        next_retry_at = now() + :delay * interval '1 second'
-                    WHERE eve_event_id = :eid
-                """),
-                {"ac": new_attempt, "err": error, "delay": delay, "eid": eve_event_id},
-            )
-            await db.commit()
-        logger.warning(
-            "[delivery] failed eve_event_id=%s attempt=%d next_retry_in=%ds error=%s",
-            eve_event_id,
-            new_attempt,
-            delay,
-            error,
-        )
-    return False
+    """Compatibility wrapper for the shared outbound delivery service."""
+    return await _notification_service.attempt_delivery(
+        eve_event_id, _notification_dependencies()
+    )
 
 
 async def _retry_worker() -> None:
-    """Background loop: retries pending outbound events on schedule. Recovers after restart."""
-    logger.info("[retry] worker started")
-    while True:
-        try:
-            async with SessionLocal() as db:
-                rows = await db.execute(
-                    text("""
-                        SELECT eve_event_id FROM eve_outbound_events
-                        WHERE status = 'pending'
-                          AND next_retry_at <= now()
-                          AND attempt_count < :max_attempts
-                        ORDER BY next_retry_at
-                        LIMIT 50
-                    """),
-                    {"max_attempts": _MAX_ATTEMPTS},
-                )
-                due = [str(r[0]) for r in rows.fetchall()]
-
-            for eid in due:
-                await _attempt_delivery(eid)
-        except Exception as e:
-            logger.warning("[retry] worker error: %s", e)
-
-        await asyncio.sleep(5)
+    """Compatibility wrapper for the shared outbound retry worker."""
+    await _notification_service.retry_worker(_notification_dependencies())
 
 
 # ---------- Test candidate reset (dev/testing only) ----------
@@ -18473,6 +18046,65 @@ _job_match_improvement_dependencies = _job_match_improvement_service.JobMatchImp
     http_exception=HTTPException,
     logger=logger,
 )
+
+def _notification_dependencies() -> _notification_service.NotificationDependencies:
+    return _notification_service.NotificationDependencies(
+        session_local=lambda: SessionLocal(),
+        http_client=lambda **kwargs: httpx.AsyncClient(**kwargs),
+        adam_url=lambda: ADAM_URL,
+        adam_internal_token=lambda: ADAM_INTERNAL_TOKEN,
+        retry_delays=lambda: list(_RETRY_DELAYS),
+        max_attempts=lambda: _MAX_ATTEMPTS,
+        logger=logger,
+    )
+
+
+def _notification_route_dependencies() -> _notification_route_module.NotificationRouteDependencies:
+    return _notification_route_module.NotificationRouteDependencies(
+        session_local=lambda: SessionLocal(),
+        authorize_candidate=lambda candidate_id, authorization: _authorize_candidate(
+            candidate_id, authorization
+        ),
+        get_candidate_row=lambda candidate_id: _get_candidate_row(candidate_id),
+        verify_eve_token=lambda token: _verify_eve_token(token),
+        create_recruiter_interest=lambda body: _notification_service.create_recruiter_interest(
+            body,
+            _notification_service.RecruiterInterestDependencies(
+                session_local=lambda: SessionLocal(),
+                new_id=lambda: str(uuid.uuid4()),
+                logger=logger,
+                http_exception=HTTPException,
+            ),
+        ),
+        create_candidate_notification=lambda body: _notification_service.create_candidate_notification(
+            body,
+            _notification_service.CandidateNotificationDependencies(
+                session_local=lambda: SessionLocal(),
+                new_id=lambda: str(uuid.uuid4()),
+                logger=logger,
+                http_exception=HTTPException,
+            ),
+        ),
+        candidate_response_model=CandidateResponseIn,
+        persist_candidate_response=lambda body: _notification_service.persist_candidate_response(
+            body,
+            _notification_service.CandidateResponseDependencies(
+                session_local=lambda: SessionLocal(),
+                http_exception=HTTPException,
+            ),
+        ),
+        attempt_delivery=lambda event_id: _attempt_delivery(event_id),
+    )
+
+
+_notification_router = _notification_route_module.create_notification_router(
+    _notification_route_dependencies()
+)
+_notification_compat_endpoints = {
+    route.path: route.endpoint for route in _notification_router.routes
+}
+api_router.include_router(_notification_router)
+
 
 _opportunity_service_dependencies = _opportunity_service.OpportunityDependencies(
     session_local=lambda: SessionLocal(),
