@@ -28,11 +28,8 @@ from zoneinfo import ZoneInfo
 import httpx
 import jwt as pyjwt
 import pypdf
-from dotenv import load_dotenv
 from fastapi import (
-    APIRouter,
     Cookie,
-    FastAPI,
     File,
     Form,
     Header,
@@ -46,18 +43,20 @@ from openai import RateLimitError as OpenAIRateLimitError
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
-from app.database_config import create_async_database_runtime
-from app.llm_runtime import (
-    LLMRuntime,
-    activate_legacy_runtime_provider,
-    get_llm_runtime,
-)
-from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request as StarletteRequest
 
 import profile_cache
+from app.application import (
+    ApplicationComposition,
+    RouterRegistration,
+    activate_application_llm_runtime,
+    configured_cors_origins,
+    compose_application,
+    create_application_runtime,
+)
+from app.lifecycle import ApplicationLifecycle, LifecycleDependencies
 from app.job_ingestion.lifecycle import candidate_visible_where
-from groq_client import AllKeysRateLimitedError, GroqClientPool
+from groq_client import AllKeysRateLimitedError
 from location_matching import country_code, country_eligible
 from profile_extraction_schemas import ExtractionResult, TargetField
 from profile_extraction_service import extract_profile_field as _extract_profile_field
@@ -126,27 +125,18 @@ except (
     resend = None
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / ".env")
-
-DATABASE_URL = os.environ.get("DATABASE_URL")
-_database_runtime = create_async_database_runtime(DATABASE_URL)
-engine = _database_runtime.engine
-SessionLocal = _database_runtime.session_local
-from app.runtime_dependencies import configure_database as _configure_runtime_database
-
-openai_client = GroqClientPool(base_url="https://api.groq.com/openai/v1")
-
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
-activate_legacy_runtime_provider(
-    lambda: LLMRuntime(client=openai_client, model=GROQ_MODEL)
-)
-_configure_runtime_database(SessionLocal, engine)
+_application_runtime = create_application_runtime(ROOT_DIR)
+DATABASE_URL = _application_runtime.database_url
+engine = _application_runtime.database.engine
+SessionLocal = _application_runtime.database.session_local
+openai_client = _application_runtime.llm_client
+GROQ_MODEL = _application_runtime.llm_model
+activate_application_llm_runtime(lambda: openai_client, lambda: GROQ_MODEL)
 
 # Deployments should set EVE_DOCS_DIR to a mounted/persistent document volume.
 # Keep the development default outside the OS temporary directory as well: the
 # database stores references to files in this directory for later viewing.
-DOCS_DIR = Path(os.environ.get("EVE_DOCS_DIR", str(ROOT_DIR / "data" / "documents")))
-DOCS_DIR.mkdir(parents=True, exist_ok=True)
+DOCS_DIR = _application_runtime.docs_dir
 MAX_PROFILE_PHOTO_BYTES = 5 * 1024 * 1024
 MAX_RESUME_BYTES = 10 * 1024 * 1024
 MAX_RESUME_PAGES = 12
@@ -239,14 +229,9 @@ def _validated_candidate_session_secret(
 
 
 _production_runtime = _runtime_environment() in _PRODUCTION_ENVIRONMENTS
-app = FastAPI(
-    docs_url=None if _production_runtime else "/docs",
-    redoc_url=None if _production_runtime else "/redoc",
-    openapi_url=None if _production_runtime else "/openapi.json",
-)
-api_router = APIRouter(prefix="/api")
+app = _application_runtime.app
+api_router = _application_runtime.api_router
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
 
@@ -312,18 +297,11 @@ def _safe_http_error_detail(status_code: int, detail: Any = None) -> str:
 
 
 def _configured_cors_origins() -> list[str]:
-    """Return explicit browser origins without combining credentials with '*'."""
-    raw = os.environ.get("CORS_ORIGINS") or os.environ.get("ALLOWED_ORIGINS") or ""
-    origins = [
-        origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()
-    ]
-    if not origins:
-        # Safe local default. Production must set CORS_ORIGINS explicitly.
-        origins = ["http://localhost:3000"]
-    return list(dict.fromkeys(origins))
+    """Compatibility wrapper for the application-owned CORS configuration."""
+    return list(configured_cors_origins())
 
 
-CORS_ORIGINS = _configured_cors_origins()
+CORS_ORIGINS = list(_application_runtime.cors_origins)
 logger.info("Configured CORS origins: %s", CORS_ORIGINS)
 
 _resume_rate_state: dict[str, list[float]] = {}
@@ -390,9 +368,9 @@ def _log_groq_chat_exception(exc: Exception, request_id: str) -> None:
     )
 
 
-from app import http_middleware as _http_middleware
+from app.http_middleware import MiddlewareDependencies
 
-_middleware_dependencies = _http_middleware.MiddlewareDependencies(
+_middleware_dependencies = MiddlewareDependencies(
     rate_limited=lambda client: _resume_rate_limited(client),
     semaphore=lambda: _resume_processing_semaphore,
     timeout=lambda: RESUME_PROCESSING_TIMEOUT_SECONDS,
@@ -401,21 +379,30 @@ _middleware_dependencies = _http_middleware.MiddlewareDependencies(
     is_production=lambda: _runtime_environment() in _PRODUCTION_ENVIRONMENTS,
 )
 
-@app.middleware("http")
+# Compatibility exports for tests and legacy callers. Registration is owned by
+# app.application.compose_application after all dependencies are constructed.
 async def reject_empty_voice_transcript_early(request: StarletteRequest, call_next):
-    return await _http_middleware.reject_empty_voice_transcript_early(request, call_next, _middleware_dependencies)
+    from app.http_middleware import reject_empty_voice_transcript_early as handler
 
-@app.middleware("http")
+    return await handler(request, call_next, _middleware_dependencies)
+
+
 async def protect_resume_processing(request: StarletteRequest, call_next):
-    return await _http_middleware.protect_resume_processing(request, call_next, _middleware_dependencies)
+    from app.http_middleware import protect_resume_processing as handler
 
-@app.middleware("http")
+    return await handler(request, call_next, _middleware_dependencies)
+
+
 async def enforce_candidate_route_ownership(request: StarletteRequest, call_next):
-    return await _http_middleware.enforce_candidate_route_ownership(request, call_next, _middleware_dependencies)
+    from app.http_middleware import enforce_candidate_route_ownership as handler
 
-@app.middleware("http")
+    return await handler(request, call_next, _middleware_dependencies)
+
+
 async def add_security_headers(request: StarletteRequest, call_next):
-    return await _http_middleware.add_security_headers(request, call_next, _middleware_dependencies)
+    from app.http_middleware import add_security_headers as handler
+
+    return await handler(request, call_next, _middleware_dependencies)
 
 
 # ---------- Pydantic models ----------
@@ -13238,38 +13225,14 @@ async def _ensure_schema():
         await db.commit()
 
 
-@app.on_event("startup")
 async def on_startup():
-    global _retry_worker_task
-    _validated_candidate_session_secret()
-    await _ensure_schema()
-    if _retry_worker_task is None or _retry_worker_task.done():
-        _retry_worker_task = asyncio.create_task(_retry_worker())
-    from app.job_ingestion.scheduler import start_scheduler
-
-    start_scheduler()
+    """Compatibility wrapper for the application-owned lifecycle coordinator."""
+    await _application_lifecycle.startup()
 
 
-@app.on_event("shutdown")
 async def on_shutdown():
-    global _retry_worker_task
-    from app.job_ingestion.scheduler import stop_scheduler
-
-    if _retry_worker_task is not None:
-        _retry_worker_task.cancel()
-        try:
-            await _retry_worker_task
-        except asyncio.CancelledError:
-            pass
-        _retry_worker_task = None
-    from app.job_ingestion.durable_indexing import shutdown_qdrant_executor
-    from app.job_ingestion.shutdown import shutdown_job_ingestion_runtime
-
-    await shutdown_job_ingestion_runtime(
-        stop_scheduler,
-        shutdown_qdrant_executor,
-        engine.dispose,
-    )
+    """Compatibility wrapper for the application-owned lifecycle coordinator."""
+    await _application_lifecycle.shutdown()
 
 
 # ---------- Voice extraction prompt ----------
@@ -19070,37 +19033,26 @@ _opportunity_service_dependencies = _opportunity_service.OpportunityDependencies
     schedule_delivery=lambda event_id: asyncio.ensure_future(_attempt_delivery(event_id)),
 )
 
-app.include_router(
-    _opportunity_route_module.create_opportunity_router(
-        _opportunity_route_module.OpportunityRouteDependencies(
-            service=_opportunity_service_dependencies,
-            authorize_candidate=_authorize_candidate,
-            get_candidate_row=_get_candidate_row,
-        )
-    ),
-    prefix="/api",
+_opportunity_router = _opportunity_route_module.create_opportunity_router(
+    _opportunity_route_module.OpportunityRouteDependencies(
+        service=_opportunity_service_dependencies,
+        authorize_candidate=_authorize_candidate,
+        get_candidate_row=_get_candidate_row,
+    )
 )
-app.include_router(
-    _matching_route_module.create_matching_router(
-        _matching_route_module.MatchingRouteDependencies(
-            recommendations=_candidate_recommendation_dependencies,
-            improvement=_job_match_improvement_dependencies,
-            authorize_candidate=_authorize_candidate,
-        )
-    ),
-    prefix="/api",
+_matching_router = _matching_route_module.create_matching_router(
+    _matching_route_module.MatchingRouteDependencies(
+        recommendations=_candidate_recommendation_dependencies,
+        improvement=_job_match_improvement_dependencies,
+        authorize_candidate=_authorize_candidate,
+    )
 )
-
-
-app.include_router(
-    _billing_route_module.create_billing_router(
-        _billing_route_module.BillingRouteDependencies(
-            billing=_billing_dependencies,
-            authorize_candidate=_authorize_candidate,
-            get_candidate_row=_get_candidate_row,
-        )
-    ),
-    prefix="/api",
+_billing_router = _billing_route_module.create_billing_router(
+    _billing_route_module.BillingRouteDependencies(
+        billing=_billing_dependencies,
+        authorize_candidate=_authorize_candidate,
+        get_candidate_row=_get_candidate_row,
+    )
 )
 
 def _voice_dependency_contract() -> VoiceDependencyContract:
@@ -19166,25 +19118,56 @@ _voice_provider_dependencies = _voice_provider_module.VoiceProviderDependencies(
     webhook_secret=os.environ.get("VAPI_WEBHOOK_SECRET", ""),
 )
 
-app.include_router(
-    _voice_provider_module.create_voice_provider_router(_voice_provider_dependencies),
-    prefix="/api",
+_voice_provider_router = _voice_provider_module.create_voice_provider_router(
+    _voice_provider_dependencies
 )
-app.include_router(
-    _voice_route_module.create_voice_intake_router(
-        VoiceCandidateIntakeRequest,
-        VoiceCandidateIntakeProgressRequest,
-        _voice_dependency_contract,
-    ),
-    prefix="/api",
+_voice_intake_router = _voice_route_module.create_voice_intake_router(
+    VoiceCandidateIntakeRequest,
+    VoiceCandidateIntakeProgressRequest,
+    _voice_dependency_contract,
 )
-app.include_router(api_router)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=CORS_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["Content-Disposition", "X-Total-Matching-Jobs"],
+from app.job_ingestion.shutdown import shutdown_job_ingestion_runtime
+
+
+async def _shutdown_runtime():
+    from app.job_ingestion import durable_indexing, scheduler
+
+    await shutdown_job_ingestion_runtime(
+        scheduler.stop_scheduler,
+        durable_indexing.shutdown_qdrant_executor,
+        engine.dispose,
+    )
+
+
+_application_lifecycle = ApplicationLifecycle(
+    LifecycleDependencies(
+        validate_session_secret=lambda: _validated_candidate_session_secret(),
+        ensure_schema=lambda: _ensure_schema(),
+        retry_worker=lambda: _retry_worker(),
+        start_scheduler=lambda: __import__(
+            "app.job_ingestion.scheduler", fromlist=["start_scheduler"]
+        ).start_scheduler(),
+        shutdown_runtime=_shutdown_runtime,
+        get_retry_task=lambda: _retry_worker_task,
+        set_retry_task=lambda task: globals().__setitem__("_retry_worker_task", task),
+    )
+)
+
+compose_application(
+    app,
+    ApplicationComposition(
+        api_router=api_router,
+        feature_routers=(
+            RouterRegistration(_opportunity_router, "/api"),
+            RouterRegistration(_matching_router, "/api"),
+            RouterRegistration(_billing_router, "/api"),
+            RouterRegistration(_voice_provider_router, "/api"),
+            RouterRegistration(_voice_intake_router, "/api"),
+        ),
+        middleware=_middleware_dependencies,
+        on_startup=on_startup,
+        on_shutdown=on_shutdown,
+        cors_origins=tuple(CORS_ORIGINS),
+    ),
 )
