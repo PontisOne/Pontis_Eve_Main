@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import Counter
+
 import pytest
 from pydantic import BaseModel
 from starlette.responses import JSONResponse
@@ -42,6 +44,32 @@ def test_notification_router_registers_all_five_routes_once():
         ("/candidate/{candidate_id}/notifications", ("GET",)),
         ("/candidate/{candidate_id}/notifications/{notif_id}/read", ("POST",)),
     ]
+
+
+def test_production_notification_routes_are_registered_once():
+    import server
+
+    routes = Counter(
+        (method, route.path)
+        for route in server.app.routes
+        for method in (route.methods or ())
+        if "notification" in route.path
+        or "recruiter-interest" in route.path
+        or "candidate-response" in route.path
+    )
+
+    assert routes == Counter(
+        {
+            ("POST", "/api/internal/candidate-notification"): 1,
+            ("POST", "/api/internal/recruiter-interest"): 1,
+            ("POST", "/api/internal/candidate-response"): 1,
+            ("GET", "/api/candidate/{candidate_id}/notifications"): 1,
+            (
+                "POST",
+                "/api/candidate/{candidate_id}/notifications/{notif_id}/read",
+            ): 1,
+        }
+    )
 
 
 @pytest.mark.asyncio
