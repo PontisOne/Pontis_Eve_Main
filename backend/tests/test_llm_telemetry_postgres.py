@@ -16,6 +16,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
+pytestmark = pytest.mark.postgres
+
 TEST_DATABASE_URL = os.environ.get("POSTGRES_TEST_DATABASE_URL")
 
 
