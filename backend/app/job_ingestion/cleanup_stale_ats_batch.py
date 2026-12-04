@@ -12,7 +12,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from sqlalchemy import text
 
-from server import SessionLocal
+from app.runtime_dependencies import session_local
 
 TARGET = """
  LOWER(jd.ats_type) IN ('ashby', 'lever')
@@ -26,6 +26,7 @@ TARGET = """
 
 
 async def rows():
+    SessionLocal = session_local()
     async with SessionLocal() as db:
         result = await db.execute(
             text(f"""
@@ -42,6 +43,7 @@ async def rows():
 
 
 async def main(apply: bool = False):
+    SessionLocal = session_local()
     targets = await rows()
     print(
         f"Dry run: {len(targets)} stale ATS jobs would be closed; recommendations shown per row."

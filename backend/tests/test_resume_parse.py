@@ -169,7 +169,9 @@ async def test_resume_persistence_receives_opaque_request_association():
         patch.object(server, "_trigger_matching", new=AsyncMock()),
         patch.object(server, "_seed_employment_gaps_after_parse", new=AsyncMock()),
     ):
-        await server.parse_resume(file=_make_fake_file(), existing_id=None)
+        await server.parse_resume(
+            file=_make_fake_file(), existing_id=None, google_registration=None
+        )
 
     assert upsert.await_args.kwargs["telemetry_request_id"]
     assert upsert.await_args.kwargs["force_new"] is True
@@ -302,6 +304,7 @@ def _build_image_pdf(text):
 
 
 # --- Rejects unsupported files ---
+@pytest.mark.live_service
 def test_reject_unsupported_extension():
     files = {"file": ("resume.txt", b"just some text", "text/plain")}
     r = requests.post(PARSE_URL, files=files, timeout=30)
@@ -345,6 +348,7 @@ def test_extract_doc_text_uses_legacy_word_reader():
 
 
 # --- Rejects empty PDFs with updated error message ---
+@pytest.mark.live_service
 def test_empty_pdf_rejected_with_updated_message():
     pdf_bytes = _build_empty_pdf()
     files = {"file": ("empty.pdf", pdf_bytes, "application/pdf")}
@@ -356,6 +360,7 @@ def test_empty_pdf_rejected_with_updated_message():
 
 
 # --- Happy path: real text-based PDF, used_ocr must be False ---
+@pytest.mark.live_service
 def test_parse_text_pdf_used_ocr_false():
     lines = [
         "Jane Doe",
@@ -389,6 +394,7 @@ def test_parse_text_pdf_used_ocr_false():
 
 
 # --- OCR fallback: image-based PDF ---
+@pytest.mark.live_service
 def test_image_pdf_triggers_ocr_fallback():
     pdf_bytes = _build_image_pdf("Alice Smith - Product Designer")
 
@@ -434,7 +440,7 @@ def _make_fake_file(filename="resume.pdf", content=b"%PDF-1.4 fake"):
 
     f = MagicMock(spec=UploadFile)
     f.filename = filename
-    f.read = AsyncMock(return_value=content)
+    f.read = AsyncMock(side_effect=[content, b""])
     return f
 
 
@@ -652,7 +658,9 @@ async def test_normal_upload_no_existing_id_duplicate_check_runs():
         mock_sha.return_value.hexdigest.return_value = fake_fingerprint
 
         with pytest.raises(HTTPException) as exc_info:
-            await server.parse_resume(file=_make_fake_file(), existing_id=None)
+            await server.parse_resume(
+                file=_make_fake_file(), existing_id=None, google_registration=None
+            )
 
     assert exc_info.value.status_code == 409
     assert "Duplicate resume" in exc_info.value.detail
@@ -676,7 +684,9 @@ async def test_failed_resume_parsing_does_not_reach_candidate_association():
         patch.object(server, "_upsert_candidate", new=AsyncMock()) as upsert,
     ):
         with pytest.raises(RuntimeError, match="parse failed"):
-            await server.parse_resume(file=_make_fake_file(), existing_id=None)
+            await server.parse_resume(
+                file=_make_fake_file(), existing_id=None, google_registration=None
+            )
 
     upsert.assert_not_awaited()
 
