@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import os
-import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -356,9 +355,7 @@ def _complete_board_payload(jobs) -> tuple[bool, set[str]]:
 
 
 def _get_session_local():
-    """Return the application-configured async session factory."""
     from app.runtime_dependencies import session_local
-
     return session_local()
 
 
@@ -1189,7 +1186,13 @@ def run_sync() -> None:
     except ImportError:
         pass
 
-    asyncio.run(sync_jobs())
+    from app.job_ingestion.cli_runtime import database_runtime
+
+    async def _run_cli() -> None:
+        async with database_runtime():
+            await sync_jobs()
+
+    asyncio.run(_run_cli())
 
 
 if __name__ == "__main__":

@@ -6,10 +6,6 @@ deletes jobs or recommendations; it closes jobs and hides recommendations.
 
 import argparse
 import asyncio
-import os
-import sys
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from sqlalchemy import text
 
 from app.runtime_dependencies import session_local
@@ -26,8 +22,7 @@ TARGET = """
 
 
 async def rows():
-    SessionLocal = session_local()
-    async with SessionLocal() as db:
+    async with session_local()() as db:
         result = await db.execute(
             text(f"""
           SELECT jd.id, jd.company_name, jd.title, jd.ats_type, jd.ats_job_id,
@@ -78,4 +73,10 @@ if __name__ == "__main__":
         "--apply", action="store_true", help="perform the reviewed targeted update"
     )
     args = parser.parse_args()
-    asyncio.run(main(args.apply))
+    from app.job_ingestion.cli_runtime import database_runtime
+
+    async def _run_cli() -> None:
+        async with database_runtime():
+            await main(args.apply)
+
+    asyncio.run(_run_cli())

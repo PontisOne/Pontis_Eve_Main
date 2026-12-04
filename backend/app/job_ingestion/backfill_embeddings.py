@@ -10,11 +10,6 @@ Usage (from backend/):
 import argparse
 import asyncio
 import logging
-import os
-import sys
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
-
 from sqlalchemy import text
 
 from app.job_ingestion.embedding_service import generate_job_embedding
@@ -115,4 +110,10 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(backfill(reindex=args.reindex))
+    from app.job_ingestion.cli_runtime import database_runtime
+
+    async def _run_cli() -> None:
+        async with database_runtime():
+            await backfill(reindex=args.reindex)
+
+    asyncio.run(_run_cli())

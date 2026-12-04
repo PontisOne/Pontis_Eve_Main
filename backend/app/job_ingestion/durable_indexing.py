@@ -5,6 +5,7 @@ import hashlib
 import logging
 import os
 import random
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -17,10 +18,25 @@ from app.job_ingestion.job_ingestion_service import (
 from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
-_QDRANT_EXECUTOR = ThreadPoolExecutor(
-    max_workers=max(1, int(os.getenv("JOB_INDEXING_QDRANT_WORKERS", "2"))),
-    thread_name_prefix="job-indexing",
-)
+_QDRANT_EXECUTOR_LOCK = threading.RLock()
+
+
+def _create_qdrant_executor() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(
+        max_workers=max(1, int(os.getenv("JOB_INDEXING_QDRANT_WORKERS", "2"))),
+        thread_name_prefix="job-indexing",
+    )
+
+
+_QDRANT_EXECUTOR: ThreadPoolExecutor | None = _create_qdrant_executor()
+
+
+def _get_qdrant_executor() -> ThreadPoolExecutor:
+    global _QDRANT_EXECUTOR
+    with _QDRANT_EXECUTOR_LOCK:
+        if _QDRANT_EXECUTOR is None:
+            _QDRANT_EXECUTOR = _create_qdrant_executor()
+        return _QDRANT_EXECUTOR
 
 
 class _OwnershipLostError(RuntimeError):
@@ -29,7 +45,12 @@ class _OwnershipLostError(RuntimeError):
 
 def shutdown_qdrant_executor() -> None:
     """Drain and close the executor during application shutdown."""
-    _QDRANT_EXECUTOR.shutdown(wait=True, cancel_futures=False)
+    global _QDRANT_EXECUTOR
+    with _QDRANT_EXECUTOR_LOCK:
+        executor = _QDRANT_EXECUTOR
+        _QDRANT_EXECUTOR = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=False)
 
 CLAIM_LEASE_SECONDS = int(os.getenv("JOB_INDEXING_CLAIM_LEASE_SECONDS", "600"))
 HEARTBEAT_SECONDS = int(os.getenv("JOB_INDEXING_HEARTBEAT_SECONDS", "120"))
@@ -224,7 +245,8 @@ def _retry_delay(attempt: int) -> int:
 async def _run_sync_safely(function, *args):
     """Run blocking indexing work without releasing its lock mid-call."""
     loop = asyncio.get_running_loop()
-    future = loop.run_in_executor(_QDRANT_EXECUTOR, function, *args)
+    with _QDRANT_EXECUTOR_LOCK:
+        future = loop.run_in_executor(_get_qdrant_executor(), function, *args)
     try:
         return await future
     except asyncio.CancelledError:

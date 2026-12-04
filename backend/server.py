@@ -5729,11 +5729,64 @@ async def _upsert_candidate(
 # ---------- Semantic matching helper ----------
 
 
+MATCHING_SHUTDOWN_TIMEOUT_SECONDS = float(
+    os.environ.get("MATCHING_SHUTDOWN_TIMEOUT_SECONDS", "30")
+)
+_MATCHING_TASKS: set[asyncio.Task] = set()
+_MATCHING_SHUTTING_DOWN = False
+
+
+def _matching_task_done(task: asyncio.Task) -> None:
+    _MATCHING_TASKS.discard(task)
+    if task.cancelled():
+        logger.warning("[matching] background matching task cancelled")
+        return
+    exception = task.exception()
+    if exception is not None:
+        logger.error(
+            "[matching] unexpected background task failure",
+            exc_info=(type(exception), exception, exception.__traceback__),
+        )
+
+
 async def _trigger_matching(candidate_id: str) -> None:
     return await _matching_trigger_service.trigger_candidate_matching(
         candidate_id,
         _matching_trigger_dependencies,
     )
+
+
+def _schedule_matching(candidate_id: str) -> asyncio.Task | None:
+    if _MATCHING_SHUTTING_DOWN:
+        logger.warning(
+            "[matching] rejected background task during shutdown candidate=%s",
+            candidate_id,
+        )
+        return None
+    task = asyncio.ensure_future(_trigger_matching(candidate_id))
+    _MATCHING_TASKS.add(task)
+    task.add_done_callback(_matching_task_done)
+    return task
+
+
+async def _shutdown_matching_tasks() -> None:
+    global _MATCHING_SHUTTING_DOWN
+    _MATCHING_SHUTTING_DOWN = True
+    tasks = list(_MATCHING_TASKS)
+    if not tasks:
+        return
+    _done, pending = await asyncio.wait(
+        tasks, timeout=MATCHING_SHUTDOWN_TIMEOUT_SECONDS
+    )
+    if not pending:
+        return
+    logger.warning(
+        "[matching] shutdown timeout; cancelling %d pending task(s)", len(pending)
+    )
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    logger.info("[matching] cancelled %d pending task(s) during shutdown", len(pending))
 
 
 def _voice_intake_completed_for_matching(candidate: dict) -> bool:
@@ -5748,7 +5801,7 @@ def _voice_intake_completed_for_matching(candidate: dict) -> bool:
 def _schedule_voice_intake_matching(candidate_id: str, status: str) -> None:
     """Schedule matching only after the voice-intake workflow is complete."""
     if status == "completed":
-        asyncio.ensure_future(_trigger_matching(candidate_id))
+        _schedule_matching(candidate_id)
 
 
 # ---------- Routes ----------
@@ -11826,7 +11879,7 @@ async def _persist_chat_profile_update_background(
             return
         await _sync_profile_updates_to_ledger(candidate_id, updates, "chat")
         await profile_cache.invalidate(candidate_id)
-        asyncio.ensure_future(_trigger_matching(candidate_id))
+        _schedule_matching(candidate_id)
         logger.info(
             "[chat-update] background persistence completed for candidate=%s",
             candidate_id,
@@ -12730,8 +12783,13 @@ async def _ensure_schema():
     )
 
 
+_retry_worker_task: asyncio.Task | None = None
+
+
 @app.on_event("startup")
 async def on_startup():
+    global _MATCHING_SHUTTING_DOWN
+    _MATCHING_SHUTTING_DOWN = False
     _validated_candidate_session_secret()
     await _ensure_schema()
     asyncio.ensure_future(_retry_worker())
@@ -12742,10 +12800,28 @@ async def on_startup():
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    global _retry_worker_task
     from app.job_ingestion.scheduler import stop_scheduler
 
-    stop_scheduler()
-    await engine.dispose()
+    try:
+        await _shutdown_matching_tasks()
+    except Exception:
+        logger.exception("[shutdown] matching task cleanup failed")
+    if _retry_worker_task is not None:
+        _retry_worker_task.cancel()
+        try:
+            await _retry_worker_task
+        except asyncio.CancelledError:
+            pass
+        _retry_worker_task = None
+    from app.job_ingestion.durable_indexing import shutdown_qdrant_executor
+    from app.job_ingestion.shutdown import shutdown_job_ingestion_runtime
+
+    await shutdown_job_ingestion_runtime(
+        stop_scheduler,
+        shutdown_qdrant_executor,
+        engine.dispose,
+    )
 
 
 # ---------- Voice extraction prompt ----------

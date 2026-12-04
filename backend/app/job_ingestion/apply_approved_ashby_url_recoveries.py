@@ -39,7 +39,6 @@ APPROVED_URLS = (
 
 def _get_session_local():
     from app.runtime_dependencies import session_local
-
     return session_local()
 
 
@@ -141,4 +140,10 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    from app.job_ingestion.cli_runtime import database_runtime
+
+    async def _run_cli() -> None:
+        async with database_runtime():
+            await main()
+
+    asyncio.run(_run_cli())
