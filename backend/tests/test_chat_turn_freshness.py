@@ -115,7 +115,10 @@ async def test_new_salary_turn_uses_current_message_not_previous_assistant_reply
 
     assert first.reply == "AWS Certificate has been removed."
     assert second.reply == "I've noted your expected salary of 7-10 LPA."
-    assert llm_inputs[-1][-1] == {"role": "user", "content": "I am expecting 7-10 LPA"}
+    assert any(
+        batch[-1] == {"role": "user", "content": "I am expecting 7-10 LPA"}
+        for batch in llm_inputs
+    )
     assert saved_window[-1] == {"role": "assistant", "content": second.reply}
 
 

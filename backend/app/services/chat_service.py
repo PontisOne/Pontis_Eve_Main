@@ -21,6 +21,8 @@ def _authoritative_opportunity_type(candidate: dict, normalize: Any) -> str:
 
 REQUIRED_RUNTIME_NAMES = frozenset(['CHAT_WINDOW_SIZE', 'ChatRequest', 'ChatResponse', 'EVE_SYSTEM_TEMPLATE', 'GROQ_MODEL', 'HTTPException', 'Header', 'SessionLocal', 'profile', '_CANONICAL_PREFERENCE_LABELS', '_CONTRADICTORY_PROFILE_COMPLETION_RE', '_acknowledge_candidate_reply', '_advance_voice_intake_from_chat', '_authoritative_chat_topic', '_authorize_candidate', '_build_authoritative_missing_questions', '_build_profile_completion_guidance', '_build_profile_context', '_build_voice_intake_resume', '_certification_extraction_updates', '_certification_question', '_chat_cache_decision', '_chat_profile_preflight', '_duplicate_profile_update', '_education_duplicate', '_education_extraction_updates', '_education_question', '_effective_profile_strength_percent', '_existing_profile_list', '_extract_multi_field_updates_from_answer', '_extract_preferred_roles_from_message', '_extract_profile_updates', '_format_jobs_for_context', '_format_voice_intake_resume_context', '_get_candidate_profile_payload', '_get_candidate_row', '_incomplete_new_chat_experience', '_is_acknowledgement_only', '_is_job_search_request', '_is_preference_update_with_job_search', '_load_chat_window', '_load_intake_ledger', '_log_groq_chat_diagnostic', '_log_groq_chat_exception', '_merge_profile_updates', '_missing_canonical_preference_fields', '_normalize_for_frontend', '_normalize_opportunity_type', '_obvious_certification_duplicate', '_obvious_education_duplicate', '_obvious_skill_duplicate', '_persist_chat_profile_update_background', '_record_demonstrated_skill_usage', '_replace_generic_profile_update_reply', '_route_authoritative_chat_answer', '_sanitize_profile_completion_claim', '_save_chat_window', '_skills_extraction_updates', '_skills_question', '_update_preferred_roles', '_validate_chat_profile_updates', '_validate_profile_question_reply', '_voice_intake_completed_for_matching', 'candidate_visible_where', 'extract_profile_field', 'json', 'logger', 'openai_client', 're', 'text', 'uuid'])
 REQUIRED_RUNTIME_NAMES -= frozenset({'_authoritative_chat_topic', '_route_authoritative_chat_answer', '_certification_question', '_skills_question', '_education_question', '_validate_chat_profile_updates', '_replace_generic_profile_update_reply', '_validate_profile_question_reply', '_sanitize_profile_completion_claim', '_CONTRADICTORY_PROFILE_COMPLETION_RE'})
+REQUIRED_RUNTIME_NAMES |= frozenset({'_refresh_stale_candidate_job_scores'})
+REQUIRED_RUNTIME_NAMES |= frozenset({'_candidate_recommendations_are_stale'})
 
 @dataclass(frozen=True)
 class ChatRuntime:
@@ -152,7 +154,7 @@ async def _handle_chat_impl(request: Any, authorization: str | None, runtime: Ch
                 except Exception:
                     persistence_failed = True
             reply = runtime._acknowledge_candidate_reply(last_user.content, cache_decision['reply'])
-            if updates and (not persistence_failed):
+            if updates and (not persistence_failed) and not updates.get('profile_deletions'):
                 reply += ' I’ve saved that to your profile.'
             elif persistence_failed:
                 reply += ' I couldn’t save that update yet, so your profile is unchanged. Please try again.'
@@ -203,11 +205,20 @@ async def _handle_chat_impl(request: Any, authorization: str | None, runtime: Ch
                 candidate_row,
                 runtime._normalize_opportunity_type,
             )
-            from candidate_job_matching_service import (
-                refresh_stale_candidate_job_scores,
-            )
+            async with runtime.SessionLocal() as db:
+                recommendations_stale = await runtime._candidate_recommendations_are_stale(
+                    db, request.candidate_id
+                )
+            if recommendations_stale:
+                from candidate_job_matching_service import refresh_candidate_job_matches
 
-            await refresh_stale_candidate_job_scores(
+                refreshed = await refresh_candidate_job_matches(
+                    request.candidate_id, candidate_row, runtime.SessionLocal
+                )
+                if refreshed is False:
+                    job_context = "\n\nJob recommendations are being refreshed; please try again shortly."
+                    raise runtime.HTTPException(status_code=409, detail="Recommendations are refreshing")
+            await runtime._refresh_stale_candidate_job_scores(
                 request.candidate_id,
                 candidate_row,
                 runtime.SessionLocal,
@@ -378,7 +389,6 @@ async def _handle_chat_impl(request: Any, authorization: str | None, runtime: Ch
     if profile_updates and request.candidate_id:
         try:
             await runtime._persist_chat_profile_update_background(request.candidate_id, profile_updates)
-            clean_reply += ' I’ve saved that to your profile.'
         except Exception:
             runtime.logger.exception('[chat-update] synchronous persistence failed for candidate=%s', request.candidate_id)
             clean_reply += ' I couldn’t save that update yet, so your profile is unchanged. Please try again.'

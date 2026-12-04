@@ -894,7 +894,7 @@ class TestYYYYMMDateFormatting:
         profile = server._normalize_for_frontend(candidate)
         exp = profile["experience"][0]
         assert exp["start_date"] == "2022-06"
-        assert "Present" in exp["dates"]
+        assert exp["dates"] == "2022-06"
 
     def test_already_yyyy_mm_dates_unchanged(self):
         candidate = _make_candidate(

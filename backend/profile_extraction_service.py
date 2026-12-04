@@ -143,7 +143,9 @@ async def extract_profile_field(
     selected_model = model
     if not selected_model:
         try:
-            resolved_client, selected_model = _client_and_model(client, model)
+            resolved_client, selected_model = _client_and_model(
+                client=client, model=model
+            )
         except LLMRuntimeConfigurationError:
             # A cache hit needs a model key but not an initialized client.
             # Resolve the missing client after the cache lookup on a miss.
@@ -169,7 +171,9 @@ async def extract_profile_field(
     started = time.monotonic()
     logger.info("[profile-extraction] cache_miss field=%s", target_field)
     try:
-        resolved_client, selected_model = _client_and_model(resolved_client, selected_model)
+        resolved_client, selected_model = _client_and_model(
+            client=resolved_client, model=selected_model
+        )
         response = await resolved_client.chat.completions.create(
             model=selected_model,
             messages=[

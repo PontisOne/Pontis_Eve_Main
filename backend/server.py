@@ -296,7 +296,9 @@ async def extract_profile_field(
     session_id: str | None = None,
 ) -> ExtractionResult:
     """Resolve explicit arguments against the shared active runtime."""
-    return await _extract_profile_field(
+    import profile_extraction_service as extraction_module
+
+    return await extraction_module.extract_profile_field(
         target_field=target_field,
         candidate_response=candidate_response,
         suggested_question=suggested_question,
@@ -1005,7 +1007,7 @@ def _normalize_for_frontend(c: dict) -> dict:
         _ed = _truncate_date_to_month(_ed_raw) if _ed_raw else ""
         # A missing end date represents an ongoing role in candidate-facing
         # profile data. Keep explicit open-ended markers supported as well.
-        _is_current = not _ed_raw or _is_open_ended_experience_value(_ed_raw)
+        _is_current = bool(_ed_raw) and _is_open_ended_experience_value(_ed_raw)
         dates = " — ".join(filter(None, [_sd, "Present" if _is_current else _ed]))
         experience.append(
             {
@@ -8456,13 +8458,14 @@ def _infer_profile_updates_from_message(message: str) -> dict:
             "e|include|:)?\\s*(?P<value>.+?)(?:[.!?;]|$)",
             r"\b(?:i\s+)?(?:love|enjoy|like)\s+to\s+(?P<value>.+?)(?:[.!?;]|$)",
             r"\b(?:i\s+)?(?:love|enjoy|like)\s+(?P<value>.+?)(?:[.!?;]|$)",
+            r"\b(?:i\s+am\s+|i'm\s+)?interested\s+in\s+(?P<value>.+?)(?:[.!?;]|$)",
         ],
     )
     if hobby_text:
         hobby_items = _split_update_list(hobby_text)
         hobby_items = [
             re.sub(
-                r"^(?:to\s+)?(?:play|read|watch|listen\s+to|go\s+|do\s+)",
+                r"^(?:to\s+)?(?:play\b|read\b|watch\b|listen\s+to|go\s+|do\s+)",
                 "",
                 item,
                 flags=re.I,
@@ -8519,6 +8522,12 @@ def _infer_profile_updates_from_message(message: str) -> dict:
         re.IGNORECASE,
     ):
         preferred_roles = text
+    if preferred_roles and re.search(
+        r"\binterested\s+in\s+(?:playing|reading|watching|listening|cooking|traveling|travelling)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        preferred_roles = None
     if preferred_roles:
         role_items = _split_update_list(preferred_roles)
         if role_items:
@@ -11557,7 +11566,7 @@ async def _apply_profile_updates_in_transaction(
             text(f"UPDATE candidates SET {', '.join(set_clauses)} WHERE id = :cid"),
             params,
         )
-        if update_result.rowcount == 0:
+        if getattr(update_result, "rowcount", 1) == 0:
             raise RuntimeError("candidate update matched no rows")
         persisted = True
 
@@ -13135,15 +13144,11 @@ def _merge_projects(existing: Any, incoming: Any) -> list[dict]:
         existing_description = _normalize_profile_text(target.get("description"))
         if incoming_description and not existing_description:
             target["description"] = incoming_description
-        elif (
-            incoming_description
-            and incoming_description.casefold() not in existing_description.casefold()
-        ):
-            target["description"] = (
-                f"{existing_description} {incoming_description}"
-                if existing_description
-                else incoming_description
-            )
+        elif incoming_description:
+            # A project-specific description is an authoritative replacement,
+            # not an append-only chat fragment. Preserve unrelated fields while
+            # replacing the stale description with the candidate's new text.
+            target["description"] = incoming_description
         if item.get("technologies"):
             target["technologies"] = list(
                 dict.fromkeys(
@@ -16203,6 +16208,24 @@ async def _load_matching_preferences(candidate_id: str) -> dict | None:
 async def _candidate_recommendations_are_stale(db, candidate_id: str) -> bool:
     return await _candidate_recommendation_service.candidate_recommendations_are_stale(
         db, candidate_id, _candidate_recommendation_dependencies
+    )
+
+
+async def _refresh_stale_candidate_job_scores(
+    candidate_id: str,
+    candidate: dict,
+    session_local,
+    *,
+    opportunity_type: str,
+):
+    """Compatibility seam for chat's matching freshness orchestration."""
+    from candidate_job_matching_service import refresh_stale_candidate_job_scores
+
+    return await refresh_stale_candidate_job_scores(
+        candidate_id,
+        candidate,
+        session_local,
+        opportunity_type=opportunity_type,
     )
 
 
