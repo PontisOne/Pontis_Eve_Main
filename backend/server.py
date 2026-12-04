@@ -49,7 +49,14 @@ from sqlalchemy.exc import IntegrityError
 from app.database_config import create_async_database_runtime
 from app.api import candidate_routes as _candidate_deps
 from app.services import account_service
+from app.services import candidate_onboarding_service
+from app.services import candidate_persistence_service
+from app.services import candidate_profile_merge_service
 from app.services import candidate_profile_service
+from app.services import profile_pdf
+from app.services import profile_normalization_service
+from app.services import profile_readiness_service
+from app.services import work_history_interpretation_service
 from app.database_schema import (
     ensure_application_schema,
     ensure_candidate_billing_tables,
@@ -60,6 +67,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request as StarletteRequest
 
 import profile_cache
+import profile_strength_service
 from app.job_ingestion.lifecycle import candidate_visible_where
 from groq_client import AllKeysRateLimitedError, GroqClientPool
 from location_matching import country_code, country_eligible
@@ -5858,6 +5866,83 @@ def _build_extracted_resume_onboarding_dependencies() -> _candidate_onboarding_s
     )
 
 
+_profile_experience_sort_values = lambda item: profile_strength_service.experience_sort_values(
+    item,
+    work_history_interpretation_service._parse_experience_date,
+    profile_normalization_service._normalize_profile_text,
+    work_history_interpretation_service._is_open_ended_experience_value,
+)
+_profile_sort_experience = lambda value: profile_strength_service.sort_experience_for_display(
+    value, _profile_experience_sort_values
+)
+_profile_detect_employment_gap = lambda profile: profile_strength_service.detect_employment_gap(
+    profile,
+    sort_experience=_profile_sort_experience,
+    experience_sort_values=_profile_experience_sort_values,
+    normalize_key=profile_normalization_service._normalize_profile_key,
+    normalize_text=profile_normalization_service._normalize_profile_text,
+    parse_raw_data=profile_normalization_service._parse_raw_data,
+    clean_text=profile_normalization_service.clean_text,
+)
+_profile_readiness_dependencies = profile_readiness_service.ProfileReadinessDependencies(
+    clean_str=profile_normalization_service.clean_text,
+    parse_raw_data=profile_normalization_service._parse_raw_data,
+    normalize_profile_text=profile_normalization_service._normalize_profile_text,
+    get_canonical_preferences=profile_strength_service.get_canonical_preferences,
+    classify_preferences=profile_normalization_service._classify_role_and_employment_preferences,
+    detect_employment_gap=_profile_detect_employment_gap,
+    employment_gap_answered=lambda profile: profile_strength_service.employment_gap_answered(
+        profile,
+        detect_gap=_profile_detect_employment_gap,
+        parse_raw_data=profile_normalization_service._parse_raw_data,
+        clean_text=profile_normalization_service.clean_text,
+    ),
+    load_intake_ledger=_load_intake_ledger,
+    session_local=lambda: SessionLocal(),
+    sql_text=text,
+    voice_turn_pairs=lambda completed_turns, transcript: _voice_intake_turn_pairs(
+        completed_turns, transcript
+    ),
+    logger=logger,
+    topic_questions=_INTAKE_TOPIC_QUESTIONS,
+    topic_priority=INTAKE_TOPIC_PRIORITY,
+)
+
+profile_pdf.configure_pdf_dependencies(
+    parse_raw_data=profile_normalization_service._parse_raw_data,
+    sort_experience_for_display=_profile_sort_experience,
+    is_open_ended_experience_value=work_history_interpretation_service._is_open_ended_experience_value,
+    normalize_projects=profile_normalization_service._normalize_projects,
+)
+
+_candidate_row_dependencies = candidate_profile_service.CandidateRowDependencies(
+    session_local=lambda: SessionLocal(),
+    text=text,
+    profile_cache=profile_cache,
+    http_exception=HTTPException,
+)
+
+_profile_projection_dependencies = candidate_profile_service.ProfileProjectionDependencies(
+    sort_experience=_profile_sort_experience,
+    truncate_month=_truncate_date_to_month,
+    is_open_ended=work_history_interpretation_service._is_open_ended_experience_value,
+    normalize_experience_text=profile_normalization_service._normalize_profile_text,
+    build_voice_resume=_build_voice_intake_resume,
+    profile_strength=profile_strength_service.calculate_profile_strength_v2,
+    apply_strength_override=_apply_profile_strength_test_override,
+    normalize_certifications=profile_normalization_service._normalize_certifications,
+    normalize_skills=profile_normalization_service._normalize_skills,
+    normalize_projects=profile_normalization_service._normalize_projects,
+    normalize_availability=profile_normalization_service._normalize_availability_value,
+    classify_preferences=profile_normalization_service._classify_role_and_employment_preferences,
+    public_opportunity_type=profile_normalization_service._normalize_opportunity_type,
+    photo_url=_candidate_photo_url,
+    career_gap_vars=_build_career_gap_vapi_vars,
+    is_actual_job_role=profile_normalization_service._is_actual_job_role,
+    is_actual_location=profile_normalization_service._is_actual_location,
+)
+
+
 _candidate_profile_dependencies = candidate_profile_service.CandidateProfileDependencies(
     parse_raw_data=lambda value: _parse_raw_data(value),
     validate_photo_upload=lambda content_type, data: _validate_candidate_photo_upload(content_type, data),
@@ -5872,25 +5957,39 @@ _candidate_profile_dependencies = candidate_profile_service.CandidateProfileDepe
 )
 
 _candidate_profile_read_dependencies = candidate_profile_service.CandidateProfileReadDependencies(
-    get_profile_payload=lambda candidate_id: _get_candidate_profile_payload(candidate_id),
-    get_candidate_row=lambda candidate_id: _get_candidate_row(candidate_id),
-    load_certificates=lambda candidate_id: _load_candidate_certificates(candidate_id),
-    parse_raw_data=lambda value: _parse_raw_data(value),
+    get_profile_payload=lambda candidate_id: candidate_profile_service.get_profile_payload(
+        candidate_id, _candidate_profile_read_dependencies
+    ),
+    get_candidate_row=lambda candidate_id: candidate_profile_service.get_candidate_row(
+        candidate_id, _candidate_row_dependencies
+    ),
+    load_certificates=lambda candidate_id: candidate_profile_service.load_candidate_certificates(
+        candidate_id, _candidate_profile_read_dependencies
+    ),
+    parse_raw_data=profile_normalization_service._parse_raw_data,
     session_local=lambda: SessionLocal(),
     apply_strength_override=lambda candidate, result: _apply_profile_strength_test_override(candidate, result),
-    normalize_frontend=lambda profile: _normalize_for_frontend(profile),
-    missing_questions=lambda candidate, prefs: _build_authoritative_missing_questions(candidate, prefs),
+    normalize_frontend=lambda profile: candidate_profile_service.normalize_for_frontend(
+        profile, _profile_projection_dependencies
+    ),
+    missing_questions=lambda candidate, prefs: profile_readiness_service.build_authoritative_missing_questions(
+        candidate, prefs, _profile_readiness_dependencies
+    ),
 )
 
 _candidate_route_dependencies = _candidate_deps.CandidateRouteDependencies(
     profile=_candidate_profile_dependencies,
     profile_read=_candidate_profile_read_dependencies,
     profile_update=candidate_profile_service.CandidateProfileUpdateDependencies(
-        get_candidate_row=lambda candidate_id: _get_candidate_row(candidate_id),
-        parse_raw_data=lambda value: _parse_raw_data(value),
+        get_candidate_row=lambda candidate_id: candidate_profile_service.get_candidate_row(
+            candidate_id, _candidate_row_dependencies
+        ),
+        parse_raw_data=profile_normalization_service._parse_raw_data,
         session_local=lambda: SessionLocal(),
         profile_cache=lambda: profile_cache,
-        get_profile_payload=lambda candidate_id: _get_candidate_profile_payload(candidate_id),
+        get_profile_payload=lambda candidate_id: candidate_profile_service.get_profile_payload(
+            candidate_id, _candidate_profile_read_dependencies
+        ),
         trigger_matching=lambda candidate_id: _trigger_matching(candidate_id),
     ),
     onboarding=_build_extracted_resume_onboarding_dependencies(),
@@ -5906,9 +6005,9 @@ _candidate_route_dependencies = _candidate_deps.CandidateRouteDependencies(
     get_bearer_token=lambda authorization: _get_bearer_token(authorization),
     read_upload_limited=lambda file, max_bytes: _read_upload_limited(file, max_bytes),
     max_photo_bytes=MAX_PROFILE_PHOTO_BYTES,
-    pdf_safe_text=lambda value: _pdf_safe_text(value),
-    pdf_filename=lambda name, candidate_id: _pdf_filename(name, candidate_id),
-    build_candidate_profile_pdf=lambda profile: _build_candidate_profile_pdf(profile),
+    pdf_safe_text=profile_pdf._pdf_safe_text,
+    pdf_filename=profile_pdf._pdf_filename,
+    build_candidate_profile_pdf=profile_pdf._build_candidate_profile_pdf,
 )
 
 app.include_router(_candidate_deps.create_candidate_router(_candidate_route_dependencies), prefix="/api")
