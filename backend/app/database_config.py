@@ -9,7 +9,17 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
-SUPPORTED_ASYNC_DRIVERS = frozenset({"postgresql+asyncpg", "sqlite+aiosqlite"})
+SUPPORTED_ASYNC_DRIVERS = frozenset(
+    {
+        "postgresql+asyncpg",
+        "postgresql+psycopg",
+        "sqlite+aiosqlite",
+        "mysql+aiomysql",
+        "mysql+asyncmy",
+        "mssql+aioodbc",
+        "oracle+oracledb",
+    }
+)
 
 
 class DatabaseConfigurationError(ValueError):

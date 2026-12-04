@@ -1,9 +1,4 @@
-"""Dependency contract for the voice-intake HTTP routes.
-
-The existing handlers remain in ``server.py`` until this contract is wired and
-the route bodies are moved in Batch 3C-2.  This module deliberately does not
-import ``server.py``.
-"""
+"""HTTP routes and request models for the Voice Intake workflow."""
 
 from __future__ import annotations
 
@@ -16,8 +11,33 @@ from app.services.voice_dependency_contracts import (
 )
 
 
+class VoiceNote(BaseModel):
+    role: str
+    text: str
+    final: bool = True
+
+
+class VoiceCandidateIntakeRequest(BaseModel):
+    transcript: str
+    voice_notes: list[VoiceNote] | None = None
+    candidate_id: str
+    vapi_call_id: str | None = None
+    provider_event_id: str | None = None
+    termination_reason: str | None = None
+    transcript_revision: str | None = None
+
+
+class VoiceCandidateIntakeProgressRequest(BaseModel):
+    transcript: str | None = None
+    voice_notes: list[VoiceNote] | None = None
+    candidate_id: str
+    vapi_call_id: str | None = None
+    transcript_revision: str | None = None
+    termination_reason: str | None = None
+
+
 async def handle_candidate_voice_intake(
-    request: BaseModel,
+    request: VoiceCandidateIntakeRequest,
     authorization: str | None = Header(default=None),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
     dependencies: VoiceDependencyContract | None = None,
@@ -342,7 +362,7 @@ async def handle_candidate_voice_intake(
 
 
 async def handle_candidate_voice_intake_progress(
-    request: BaseModel,
+    request: VoiceCandidateIntakeProgressRequest,
     authorization: str | None = Header(default=None),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
     dependencies: VoiceDependencyContract | None = None,

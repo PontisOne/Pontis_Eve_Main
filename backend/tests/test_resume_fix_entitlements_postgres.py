@@ -19,6 +19,8 @@ if not os.environ.get("DATABASE_URL"):
     )
 import server  # noqa: E402
 
+pytestmark = pytest.mark.postgres
+
 
 @pytest.fixture(scope="module")
 def db():
