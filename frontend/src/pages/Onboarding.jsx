@@ -157,6 +157,66 @@ function StepPhone({ phone }) {
   );
 }
 
+function StepJobSearchStatus({ value, onChange, onContinue, saving, error }) {
+  const options = [
+    ["happy_where_i_am", "Happy where I am"],
+    ["actively_looking", "Actively looking"],
+  ];
+  return (
+    <div data-testid="onboarding-job-search-status">
+      <h1 className="text-[26px] font-medium tracking-tight leading-tight mb-8">
+        Where are you at right now?
+      </h1>
+      <div className="space-y-3">
+        {options.map(([option, label]) => (
+          <button
+            key={option}
+            type="button"
+            onClick={() => onChange(option)}
+            data-testid={`job-search-status-${option}`}
+            aria-pressed={value === option}
+            className={`w-full text-left bg-white border rounded-xl px-4 py-4 transition-colors ${
+              value === option
+                ? "border-[#1F1F1F] bg-black/[0.03]"
+                : "border-black/[0.06] hover:bg-black/[0.02]"
+            }`}
+          >
+            <span className="text-[14px] font-medium text-[#1F1F1F]">{label}</span>
+          </button>
+        ))}
+      </div>
+      {error && <p className="mt-3 text-[12px] text-[#E11D48]" data-testid="job-search-status-error">{error}</p>}
+      <div className="mt-8">
+        <PrimaryButton disabled={!value || saving} onClick={onContinue} testId="onboarding-continue-job-search-status">
+          {saving ? "Saving…" : "Continue"}
+        </PrimaryButton>
+      </div>
+    </div>
+  );
+}
+
+function StepWelcome({ name, onContinue }) {
+  return (
+    <div className="text-center" data-testid="onboarding-welcome">
+      <h1 className="text-[28px] font-medium tracking-tight leading-tight mb-4">
+        Hey {name}, I&apos;m Eve.
+      </h1>
+      <p className="text-[16.5px] leading-[1.5] text-[#1F1F1F] max-w-sm mx-auto">
+        I watch the job market for you and only bring you roles worth your time.
+      </p>
+      <p className="text-[13.5px] text-[#9A9A98] mt-3 leading-relaxed max-w-xs mx-auto">
+        First, a few quick details. It takes about a minute.
+      </p>
+      <div className="mt-8">
+        <PrimaryButton onClick={onContinue} testId="onboarding-welcome-continue">
+          Let&apos;s go
+          <ArrowRight className="w-4 h-4" strokeWidth={2} />
+        </PrimaryButton>
+      </div>
+    </div>
+  );
+}
+
 /* ---------- Step 2: Uploads (red asterisk, multi certs) ---------- */
 
 const RESUME_ACCEPT = ".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -331,6 +391,17 @@ export function normalizeEmail(raw) {
 
 export function normalizePhone(raw) {
   return String(raw || "").replace(/\D/g, "");
+}
+
+export function getOnboardingDisplayName(state) {
+  const candidates = [
+    state?.profile?.name,
+    state?.profile?.given_name,
+    state?.parsedProfile?.name,
+    state?.parsedProfile?.given_name,
+  ];
+  const name = candidates.find((value) => typeof value === "string" && value.trim());
+  return name ? name.trim().split(/\s+/)[0] : "there";
 }
 
 /**
@@ -518,6 +589,73 @@ function StepParsing({ onComplete, parsingReady, parsingError }) {
           {parsingError}
         </p>
       )}
+    </div>
+  );
+}
+
+function StepBuildProfile({ onTalkToEve, onTypeInstead, processingStatus, processingError, onRetry }) {
+  const processing = processingStatus !== "completed";
+  return (
+    <div className="flex min-h-[560px] flex-col justify-between" data-testid="onboarding-build-profile">
+      <div>
+        <h1 className="text-[28px] font-semibold tracking-tight leading-tight mb-4">
+          Let&apos;s build your profile
+        </h1>
+        <p className="text-[17px] leading-[1.45] text-[#5F5F5F]">
+          This is what hiring managers see before they ask to meet you.
+        </p>
+        <p className="text-[17px] leading-[1.45] text-[#5F5F5F] mt-5">
+          I already have some of it from your CV. A few questions will fill the gaps. You can talk to me on a quick call or type your answers.
+        </p>
+      </div>
+      <div className="space-y-3 pt-10">
+        {processingError && <p className="text-[12px] text-[#E11D48]" data-testid="resume-processing-error">{processingError}</p>}
+        {processingError && <button type="button" onClick={onRetry} className="text-[13px] underline" data-testid="resume-processing-retry">Retry</button>}
+        <PrimaryButton disabled={processing} onClick={onTalkToEve} testId="onboarding-talk-to-eve">
+          Talk to Eve
+        </PrimaryButton>
+        <button
+          type="button"
+          disabled={processing}
+          onClick={onTypeInstead}
+          data-testid="onboarding-type-instead"
+          className="w-full rounded-full border border-black/[0.14] bg-white py-3.5 text-[14px] font-medium text-[#1F1F1F] transition-colors hover:bg-black/[0.03]"
+        >
+          Type instead
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function StepVoicePause({ percent, onContinueChat, onResumeCall }) {
+  const safePercent = Math.max(0, Math.min(100, Number(percent) || 0));
+  return (
+    <div className="flex min-h-[640px] flex-col justify-between" data-testid="onboarding-voice-pause">
+      <div>
+        <h1 className="text-[28px] font-semibold tracking-tight leading-tight mb-4">
+          Want to pick this up later?
+        </h1>
+        <p className="text-[17px] leading-[1.45] text-[#5F5F5F]">
+          Your profile is at {safePercent}%. I&apos;ll continue in your chat whenever you&apos;re ready.
+        </p>
+        <div className="mt-8 h-3 w-full overflow-hidden rounded-full bg-[#E4E1D9]" aria-label={`Profile strength ${safePercent}%`}>
+          <div className="h-full rounded-full bg-[#E47755] transition-[width] duration-500" style={{ width: `${safePercent}%` }} />
+        </div>
+      </div>
+      <div className="space-y-3 pt-10">
+        <PrimaryButton onClick={onContinueChat} testId="onboarding-continue-in-chat">
+          Continue in chat
+        </PrimaryButton>
+        <button
+          type="button"
+          onClick={onResumeCall}
+          data-testid="onboarding-resume-call"
+          className="w-full rounded-full border border-[#D9D5CB] bg-transparent py-3.5 text-[14px] font-medium text-[#1F1F1F] transition-colors hover:bg-black/[0.03]"
+        >
+          Resume call
+        </button>
+      </div>
     </div>
   );
 }
@@ -787,6 +925,17 @@ export default function Onboarding() {
     if (resumeVoiceParam && persisted.parsedProfile && !persisted.voiceIntakeCompleted) return 4;
     return base;
   });
+  const [showWelcome, setShowWelcome] = React.useState(
+    () => persisted.isFirstTime === true && persisted.welcomeSeen !== true
+  );
+  const [showJobSearchStatus, setShowJobSearchStatus] = React.useState(
+    () => Boolean(persisted.jobSearchStatusPending) && !persisted.jobSearchStatus
+  );
+  const [jobSearchStatus, setJobSearchStatus] = React.useState(
+    persisted.jobSearchStatus || persisted.parsedProfile?.job_search_status || null
+  );
+  const [jobSearchStatusSaving, setJobSearchStatusSaving] = React.useState(false);
+  const [jobSearchStatusError, setJobSearchStatusError] = React.useState(null);
 
   // Guard: must have gone through authentication.
   React.useEffect(() => {
@@ -842,6 +991,7 @@ export default function Onboarding() {
   const [candidateId, setCandidateId] = React.useState(persisted.candidateId ?? null);
   const [parsingReady, setParsingReady] = React.useState(!!persisted.parsedProfile);
   const [parsingError, setParsingError] = React.useState(null);
+  const [resumeProcessingStatus, setResumeProcessingStatus] = React.useState(persisted.resumeProcessingStatus || (persisted.parsedProfile ? "completed" : null));
   const [verificationErrors, setVerificationErrors] = React.useState([]);
 
   const [transcription, setTranscription] = React.useState(!!persisted.transcription);
@@ -851,6 +1001,12 @@ export default function Onboarding() {
   );
   const [voiceIntakeCompleted, setVoiceIntakeCompleted] = React.useState(
     !!persisted.voiceIntakeCompleted
+  );
+  const [showVoicePause, setShowVoicePause] = React.useState(
+    !!persisted.voicePausePending && !persisted.voiceIntakeCompleted
+  );
+  const [profileStrengthPercent, setProfileStrengthPercent] = React.useState(
+    persisted.parsedProfile?.profile_strength_percent ?? persisted.parsedProfile?.strengthPercent ?? 0
   );
 
   // Track how long the candidate stays on the voice intake screen (Step 4).
@@ -896,6 +1052,21 @@ export default function Onboarding() {
     setStep(5);
   }, [parsedProfile]);
 
+  const pauseVoiceIntake = React.useCallback(async () => {
+    const state = loadOnboardingState();
+    setShowVoicePause(true);
+    saveOnboardingState({ ...state, voicePausePending: true, voiceIntakeCompleted: false });
+    try {
+      const response = await axios.get(`${API}/candidate/${candidateId}/profile/strength`, {
+        headers: state.candidateToken ? { Authorization: `Bearer ${state.candidateToken}` } : {},
+      });
+      setProfileStrengthPercent(response.data?.percent ?? response.data?.profile_strength_percent ?? 0);
+    } catch {
+      const fallback = parsedProfile?.profile_strength_percent ?? parsedProfile?.strengthPercent ?? 0;
+      setProfileStrengthPercent(fallback);
+    }
+  }, [candidateId, parsedProfile]);
+
   // Persist state whenever the shape changes
   React.useEffect(() => {
     const current = loadOnboardingState();
@@ -903,6 +1074,14 @@ export default function Onboarding() {
       // Preserve auth fields — never let the persist effect wipe them
       authenticated: current.authenticated,
       profile: current.profile,
+      newlyOnboarded: current.newlyOnboarded,
+      activeTab: current.activeTab,
+      isFirstTime: current.isFirstTime,
+      welcomeSeen: current.welcomeSeen,
+      jobSearchStatus,
+      jobSearchStatusPending: showJobSearchStatus,
+      voicePausePending: showVoicePause,
+      voiceIntakeProgress: current.voiceIntakeProgress,
       isOpenToMatches: current.isOpenToMatches,
       step,
       countryCode: phone.country.code,
@@ -934,6 +1113,9 @@ export default function Onboarding() {
     muted,
     voiceElapsedMs,
     voiceIntakeCompleted,
+    jobSearchStatus,
+    showJobSearchStatus,
+    showVoicePause,
     persisted.resumeMeta,
     persisted.certsMeta,
   ]);
@@ -963,11 +1145,17 @@ export default function Onboarding() {
             : {}),
         },
       });
-      const { candidate_id, candidate_token, ...profile } = res.data;
+      const { candidate_id, candidate_token, parsing_status } = res.data;
+      if (parsing_status) {
+        if (candidate_id) setCandidateId(candidate_id);
+        setResumeProcessingStatus(parsing_status);
+        saveOnboardingState({ ...loadOnboardingState(), candidateId: candidate_id, candidateToken: candidate_token || loadOnboardingState().candidateToken, resumeProcessingStatus: parsing_status, step: 3 });
+        setParsingReady(false);
+        return true;
+      }
       // Keep the persisted ID with the parsed profile as well as React/storage
       // state. VoiceIntake uses this as a safe handoff while the new-candidate
       // state update is settling.
-      const profileWithCandidateId = candidate_id ? { ...profile, candidate_id } : profile;
       // Immediately persist the new candidate_id to storage before any state update
       // so Dashboard always reads the correct ID even if it mounts before the effect runs
       if (candidate_id) {
@@ -992,18 +1180,20 @@ export default function Onboarding() {
           }));
         }
       }
-      // Verify email + phone against parsed resume before advancing
-      const loginEmail = loadOnboardingState().profile?.email;
-      const vErrors = checkVerificationErrors(loginEmail, phone.formatted, profileWithCandidateId);
+      const legacyProfile = { ...res.data, candidate_id };
+      delete legacyProfile.candidate_token;
+      delete legacyProfile.candidate_id;
+      const vErrors = checkVerificationErrors(loadOnboardingState().profile?.email, phone.formatted, legacyProfile);
       setVerificationErrors(vErrors);
       if (vErrors.length > 0) {
-        // Stay on step 2 — do not save mismatched profile or advance
         setParsingReady(false);
-        setParsedProfile(null);
         return false;
       }
-      setParsedProfile(profileWithCandidateId);
+      setParsedProfile({ ...legacyProfile, candidate_id });
       setParsingReady(true);
+      setResumeProcessingStatus("completed");
+      saveOnboardingState({ ...loadOnboardingState(), candidateId: candidate_id, candidateToken: candidate_token || loadOnboardingState().candidateToken, resumeProcessingStatus: "completed", step: 3 });
+      setParsingReady(false);
     } catch (err) {
       console.error("resume parse failed");
       if (err?.response?.status === 409) {
@@ -1020,13 +1210,51 @@ export default function Onboarding() {
     }
   }, [resumeFile, certsFiles, candidateId, phone.formatted]);
 
+  React.useEffect(() => {
+    if (step !== 3 || !candidateId || resumeProcessingStatus === "completed") return undefined;
+    let stopped = false;
+    const poll = async () => {
+      try {
+        const token = loadOnboardingState().candidateToken;
+        const response = await axios.get(`${API}/candidate/${candidateId}/profile`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+        if (stopped) return;
+        const status = response.data?.parsing_status;
+        setResumeProcessingStatus(status);
+        if (status === "completed") {
+          const profileResponse = await axios.get(`${API}/candidate/${candidateId}/profile`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+          const profile = { ...profileResponse.data, candidate_id: candidateId };
+          setParsedProfile(profile);
+          setParsingReady(true);
+          saveOnboardingState({ ...loadOnboardingState(), parsedProfile: profile, resumeProcessingStatus: status, step: 3 });
+        } else if (status === "failed") {
+          setParsingError(response.data?.last_error || "We couldn't process that resume. Please retry.");
+        }
+        saveOnboardingState({ ...loadOnboardingState(), resumeProcessingStatus: status, step: 3 });
+      } catch {
+        if (!stopped) setParsingError("We couldn't check resume processing. Please try again.");
+      }
+    };
+    poll();
+    const timer = window.setInterval(poll, 2000);
+    return () => { stopped = true; window.clearInterval(timer); };
+  }, [step, candidateId, resumeProcessingStatus]);
+
+  const retryResumeProcessing = React.useCallback(async () => {
+    const token = loadOnboardingState().candidateToken;
+    setParsingError(null);
+    setResumeProcessingStatus("pending");
+    if (resumeFile) {
+      await kickOffParsing();
+    } else {
+      await axios.post(`${API}/candidate/${candidateId}/resume-processing/retry`, {}, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    }
+  }, [candidateId, resumeFile, kickOffParsing]);
+
   const handleContinueUpload = async () => {
     setVerificationErrors([]);
     setStep(3);
-    const passed = await kickOffParsing();
-    if (passed === false) {
-      setStep(2);
-    }
+    const accepted = await kickOffParsing();
+    if (accepted === false) setStep(2);
   };
 
   const actions = (() => {
@@ -1034,7 +1262,14 @@ export default function Onboarding() {
       return (
         <PrimaryButton
           disabled={!phone.isValid}
-          onClick={() => setStep(2)}
+          onClick={() => {
+            if (jobSearchStatus) {
+              setStep(2);
+              return;
+            }
+            saveOnboardingState({ ...loadOnboardingState(), jobSearchStatusPending: true });
+            setShowJobSearchStatus(true);
+          }}
           testId="onboarding-continue-phone"
         >
           Continue
@@ -1084,6 +1319,101 @@ export default function Onboarding() {
     </button>
   ) : null;
 
+  const continueFromWelcome = () => {
+    const current = loadOnboardingState();
+    saveOnboardingState({ ...current, welcomeSeen: true });
+    setShowWelcome(false);
+  };
+
+  const openTextIntake = () => {
+    const current = loadOnboardingState();
+    saveOnboardingState({ ...current, activeTab: "profile", newlyOnboarded: true });
+    navigate("/dashboard");
+  };
+
+  const continueInChat = () => {
+    const current = loadOnboardingState();
+    saveOnboardingState({ ...current, activeTab: "profile", newlyOnboarded: true, voicePausePending: false });
+    setShowVoicePause(false);
+    navigate("/dashboard");
+  };
+
+  const resumeVoiceCall = () => {
+    const current = loadOnboardingState();
+    saveOnboardingState({ ...current, voicePausePending: false });
+    setShowVoicePause(false);
+    setStep(4);
+  };
+
+  const saveJobSearchStatus = async () => {
+    const state = loadOnboardingState();
+    if (!state.candidateId || !state.candidateToken) {
+      setJobSearchStatusError("Your account is still being set up. Please continue with resume upload first.");
+      return;
+    }
+    setJobSearchStatusSaving(true);
+    setJobSearchStatusError(null);
+    try {
+      await axios.put(`${API}/candidate/${state.candidateId}/job-search-status`,
+        { status: jobSearchStatus },
+        { headers: { Authorization: `Bearer ${state.candidateToken}` } });
+      saveOnboardingState({ ...state, jobSearchStatus, jobSearchStatusPending: false });
+      setShowJobSearchStatus(false);
+      setStep(2);
+    } catch (error) {
+      setJobSearchStatusError(error?.response?.data?.detail || "Couldn’t save your job search status. Please try again.");
+    } finally {
+      setJobSearchStatusSaving(false);
+    }
+  };
+
+  if (showWelcome) {
+    const welcomeName = getOnboardingDisplayName(persisted);
+    return (
+      <Shell step={1} actions={null} hideActions>
+        <AnimatePresence mode="wait">
+          <motion.div key="welcome" {...stepMotion}>
+            <StepWelcome name={welcomeName} onContinue={continueFromWelcome} />
+          </motion.div>
+        </AnimatePresence>
+      </Shell>
+    );
+  }
+
+  if (showJobSearchStatus) {
+    return (
+      <Shell step={2} actions={null} hideActions>
+        <AnimatePresence mode="wait">
+          <motion.div key="job-search-status" {...stepMotion}>
+            <StepJobSearchStatus
+              value={jobSearchStatus}
+              onChange={setJobSearchStatus}
+              onContinue={saveJobSearchStatus}
+              saving={jobSearchStatusSaving}
+              error={jobSearchStatusError}
+            />
+          </motion.div>
+        </AnimatePresence>
+      </Shell>
+    );
+  }
+
+  if (showVoicePause) {
+    return (
+      <Shell step={4} actions={null} hideActions>
+        <AnimatePresence mode="wait">
+          <motion.div key="voice-pause" {...stepMotion}>
+            <StepVoicePause
+              percent={profileStrengthPercent}
+              onContinueChat={continueInChat}
+              onResumeCall={resumeVoiceCall}
+            />
+          </motion.div>
+        </AnimatePresence>
+      </Shell>
+    );
+  }
+
   return (
     <Shell step={step} actions={actions} hideActions={step === 3 || step === 4} backButton={uploadBackButton}>
       <AnimatePresence mode="wait">
@@ -1099,19 +1429,29 @@ export default function Onboarding() {
               setParsingError={setParsingError}
             />
           )}
-          {step === 3 && (
+          {step === 3 && (parsedProfile || resumeProcessingStatus) ? (
+            <StepBuildProfile
+              onTalkToEve={() => setStep(4)}
+              onTypeInstead={openTextIntake}
+              processingStatus={resumeProcessingStatus}
+              processingError={parsingError}
+              onRetry={retryResumeProcessing}
+            />
+          ) : null}
+          {step === 3 && !parsedProfile && !resumeProcessingStatus ? (
             <StepParsing
-              onComplete={() => setStep(4)}
+              onComplete={() => {}}
               parsingReady={parsingReady}
               parsingError={parsingError}
             />
-          )}
+          ) : null}
           {step === 4 && (
             <VoiceIntake
               firstName={firstName}
               candidateId={candidateId}
               candidateProfile={parsedProfile}
               onComplete={finishVoiceIntake}
+              onPause={pauseVoiceIntake}
             />
           )}
           {step === 5 && <StepBridge profile={parsedProfile} voiceIntakeCompleted={voiceIntakeCompleted} />}

@@ -8,7 +8,7 @@ The candidate-facing React application lives in [`../frontend`](../frontend/READ
 
 - Python 3.11 (the version is recorded in `.python-version`)
 - PostgreSQL, with a schema compatible with the application
-- A Groq API key for LLM-powered workflows
+- A Sarvam API key for LLM-powered workflows
 - `poppler-utils` for PDF operations that use Poppler (included in the backend Docker image)
 - Credentials for external integrations enabled in the environment, such as Qdrant, OAuth, Vapi, or payment processing
 
@@ -21,7 +21,7 @@ The following list is cross-checked against `requirements.txt` and backend sourc
 - **Language and API:** Python 3.11, FastAPI, Starlette, and Uvicorn.
 - **Validation and persistence:** Pydantic v2; SQLAlchemy 2 async sessions; PostgreSQL via the `asyncpg` driver.
 - **Authentication and HTTP:** Google OAuth and LinkedIn OpenID Connect flows are implemented in the backend; `httpx` handles outbound async HTTP, PyJWT and `python-jose` are imported for JWT operations, and `python-dotenv` loads environment configuration.
-- **AI and matching:** The OpenAI Python SDK is used through the project's Groq-compatible client pool; Sentence Transformers generate embeddings, NumPy supports vector operations, and Qdrant provides vector storage and search.
+- **AI and matching:** Active LLM workflows use the asynchronous Sarvam chat-completions adapter; Sentence Transformers generate embeddings, NumPy supports vector operations, and Qdrant provides vector storage and search. The Groq client is retained as inactive legacy code only.
 - **Caching and scheduling:** Redis via `redis-py` is an optional profile cache; APScheduler runs recurring job-ingestion and lifecycle tasks.
 - **Documents and media:** Application code uses `pypdf`, ReportLab, `pdf2image` with Poppler, `pytesseract` with the Tesseract executable, and `python-docx` for resume/document workflows. Pillow is imported by resume-parsing test fixtures; PDF/OCR operations may require system executables in addition to Python packages.
 - **External services:** Resend is an optional email integration. Vapi, Razorpay, OAuth providers, and job providers are accessed through HTTP integrations.
@@ -67,30 +67,46 @@ python -m pip install -r requirements.txt -c constraints.txt
 python -m pip check
 ```
 
-Configure a PostgreSQL `DATABASE_URL`, at least one Groq API key, and a strong candidate-session secret in `.env`:
+Configure PostgreSQL, a real Sarvam API key, and a strong candidate-session secret in `.env`:
 
 ```dotenv
 DATABASE_URL=postgresql+asyncpg://USER:PASSWORD@localhost:5432/pontis
 CANDIDATE_SESSION_SECRET=replace-with-a-random-secret-of-at-least-32-characters
-GROQ_API_KEY_1=
+SARVAM_API_KEY=
+SARVAM_MODEL=sarvam-105b
+SARVAM_BASE_URL=https://api.sarvam.ai
+SARVAM_API_VERSION=v1
+SARVAM_TIMEOUT_SECONDS=60
+SARVAM_MAX_RETRIES=2
 FRONTEND_URL=http://localhost:5173
 CORS_ORIGINS=http://localhost:5173
+EVE_ENVIRONMENT=development
+LOCAL_DEV_AUTH_EMAILS=developer@example.com,another@example.com
 ```
 
 ## Real-LLM integration tests
 
-The real-provider suite is opt-in and never runs in the ordinary test suite. It uses the same Groq-compatible client, model, prompt, Pydantic schemas, normalization, and extraction cache as the application. It performs no database writes.
+Real-provider tests are opt-in and never run in the ordinary test suite. The
+legacy `tests/integration/test_eve_real_llm_chat.py` module remains Groq-specific
+legacy coverage and is separate from the active Sarvam provider; do not use it
+to validate Sarvam. Sarvam local testing should use dedicated Sarvam test
+coverage with an isolated database/Redis environment and performs no production
+database writes.
 
-From `backend/` in PowerShell:
+There is currently no active-provider Sarvam integration-test module in the
+repository. Add or select a dedicated Sarvam test before enabling real-provider
+testing; do not run the legacy Groq integration module for this purpose.
 
-```powershell
-$env:EVE_INTEGRATION_TESTS = "1"
-pytest -n 0 -m real_llm tests/integration/test_eve_real_llm_chat.py -s
-```
+The real-LLM command requires a non-placeholder `SARVAM_API_KEY`. Missing credentials or the opt-in flag causes the suite to skip; it never silently substitutes mocks. Real PostgreSQL chat/persistence verification is intentionally not enabled until a separately verified test database and isolated Redis instance are supplied.
 
-The command requires a non-placeholder `GROQ_API_KEY_1` (or `GROQ_API_KEY`). Missing credentials or the opt-in flag causes the suite to skip; it never silently substitutes mocks. Real PostgreSQL chat/persistence verification is intentionally not enabled until a separately verified test database and isolated Redis instance are supplied.
+The application loads `backend/.env` and requires `DATABASE_URL` during import. Sarvam is the active LLM provider and uses `SARVAM_API_KEY`, `SARVAM_MODEL`, `SARVAM_BASE_URL`, `SARVAM_API_VERSION`, `SARVAM_TIMEOUT_SECONDS`, and `SARVAM_MAX_RETRIES`. The candidate session secret must be non-placeholder and at least 32 characters. Groq remains only as commented legacy source/configuration.
 
-The application loads `backend/.env` and requires `DATABASE_URL` during import. The Groq client pool accepts `GROQ_API_KEY_1` through `GROQ_API_KEY_7`; the legacy `GROQ_API_KEY` is accepted if no numbered keys are set. The candidate session secret must be non-placeholder and at least 32 characters.
+For local development, set `LOCAL_DEV_AUTH_EMAILS` to a comma-separated list of
+existing candidate email addresses and set the frontend
+`VITE_ENABLE_LOCAL_AUTH=true`. The login form calls the development-only endpoint
+and receives the same signed candidate session token used by the normal OAuth
+flows. This endpoint returns `404` in production and is never enabled by an
+allowlist alone.
 
 Start the API:
 
@@ -111,8 +127,10 @@ Run the frontend separately from `frontend/`, set `VITE_BACKEND_URL=http://local
 | `DATABASE_URL` | Required PostgreSQL connection; SQLAlchemy uses the async `asyncpg` driver. |
 | `CANDIDATE_SESSION_SECRET` | Candidate JWT signing key; use at least 32 random characters and do not reuse `EVE_INTERNAL_TOKEN`. |
 | `FRONTEND_URL`, `CORS_ORIGINS` | Trusted frontend redirect and comma-separated browser origins. Set explicit production origins. |
-| `GROQ_API_KEY_1`–`GROQ_API_KEY_7` or `GROQ_API_KEY` | Groq API credentials for LLM workflows. |
-| `GROQ_MODEL` | Optional model override; defaults to `llama-3.3-70b-versatile`. |
+| `SARVAM_API_KEY` | Sarvam API credential for active LLM workflows. |
+| `SARVAM_MODEL` | Sarvam model; defaults to `sarvam-105b`. |
+| `SARVAM_BASE_URL`, `SARVAM_API_VERSION` | Sarvam API base URL and version. |
+| `SARVAM_TIMEOUT_SECONDS`, `SARVAM_MAX_RETRIES` | Request timeout and transient-failure retry policy. |
 | `EVE_DOCS_DIR` | Persistent storage directory for candidate documents; defaults to `backend/data/documents`. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` | Google OAuth credentials and registered backend callback. |
 | `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, `LINKEDIN_REDIRECT_URI` | LinkedIn OpenID Connect credentials and registered backend callback. |

@@ -98,6 +98,30 @@ describe("LivingProfile meter label", () => {
     view.unmount();
   });
 
+  it.each([
+    [0, "bg-[#C94C4C]", false],
+    [55, "bg-[#C94C4C]", false],
+    [56, "bg-[#D9822B]", false],
+    [80, "bg-[#D9822B]", false],
+    [89, "bg-[#D9822B]", false],
+    [90, "bg-[#2E7538]", true],
+    [100, "bg-[#2E7538]", true],
+  ])("uses the expected color and readiness at %i%%", (percent, colorClass, isReady) => {
+    const view = renderLivingProfile({
+      userProfile: {
+        strengthPercent: percent,
+        recommendation_readiness: { level: "high" },
+      },
+    });
+    const fill = view.container.querySelector(".profile-strength-meter__fill");
+    expect(fill.classList.contains(colorClass)).toBe(true);
+    expect(fill.style.width).toBe(`${percent}%`);
+    const readinessBadge = view.container.querySelector('[data-testid="recommendation-readiness-badge"]');
+    expect(Boolean(readinessBadge)).toBe(isReady);
+    if (isReady) expect(readinessBadge.textContent).toContain("Ready for recommendations");
+    view.unmount();
+  });
+
   it("does not render 90% guidance in the right-side profile panel", () => {
     const view = renderLivingProfile({
       userProfile: {

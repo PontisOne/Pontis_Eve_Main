@@ -1,4 +1,4 @@
-"""Standalone field-specific profile extraction through the existing Groq client."""
+"""Standalone field-specific profile extraction through the shared Sarvam client."""
 
 from __future__ import annotations
 
@@ -33,9 +33,9 @@ def _client_and_model(client: Any = None, model: str | None = None) -> tuple[Any
 
     # Importing lazily keeps this module independently testable and avoids
     # importing server.py during schema/unit-test collection.
-    from server import GROQ_MODEL, openai_client
+    from server import SARVAM_MODEL, openai_client
 
-    return openai_client, model or GROQ_MODEL
+    return openai_client, model or SARVAM_MODEL
 
 
 def _instructions(target_field: TargetField) -> str:
@@ -135,11 +135,11 @@ async def extract_profile_field(
     candidate_id: str | None = None,
     session_id: str | None = None,
 ) -> ExtractionResult:
-    """Extract one profile field using the application's shared Groq client."""
+    """Extract one profile field using the application's shared Sarvam client."""
     if not isinstance(candidate_response, str) or not candidate_response.strip():
         return ExtractionResult(status="empty", target_field=target_field, value=None)
 
-    selected_model = model or os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+    selected_model = model or os.environ.get("SARVAM_MODEL", "sarvam-105b")
     key = profile_extraction_cache.cache_key(
         target_field=target_field,
         candidate_response=candidate_response.strip(),

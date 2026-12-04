@@ -105,6 +105,13 @@ function _matchReasonText(reason) {
 function ProfileStrengthBar({ label, percent }) {
   const previousPercent = React.useRef(percent);
   const [isImproving, setIsImproving] = React.useState(false);
+  let fillColorClass = "bg-[#2E7538]";
+
+  if (percent <= 55) {
+    fillColorClass = "bg-[#C94C4C]";
+  } else if (percent < 90) {
+    fillColorClass = "bg-[#D9822B]";
+  }
 
   React.useEffect(() => {
     const hasImproved = percent > previousPercent.current;
@@ -140,7 +147,7 @@ function ProfileStrengthBar({ label, percent }) {
         className="profile-strength-meter__track w-[90px] h-1.5 rounded-full bg-[#DED8F0] overflow-hidden"
       >
         <div
-          className="profile-strength-meter__fill h-full bg-[#6D60AB] rounded-full transition-all duration-700 ease-out"
+          className={`profile-strength-meter__fill h-full ${fillColorClass} rounded-full transition-all duration-700 ease-out`}
           style={{ width: `${percent}%` }}
         />
       </div>
@@ -866,6 +873,7 @@ export function ProfileTab({
   onToggleOpenToMatches,
   onPhotoChange,
   onProfileUpdated,
+  highlightedSections = [],
 }) {
   const profile = normalizeProfileForDisplay(user);
   // The active dashboard candidate is authoritative. Profile data can be a
@@ -962,7 +970,7 @@ export function ProfileTab({
       </div>
 
       {/* Resume content */}
-      <section id={profileSectionId("summary")}>
+      <section id={profileSectionId("summary")} className={highlightedSections.includes("profile-summary") ? "profile-section--highlighted" : ""}>
         <SectionLabel>Summary</SectionLabel>
         {(() => {
           // Bio is derived from the latest saved profile so chat and voice
@@ -976,7 +984,7 @@ export function ProfileTab({
         })()}
       </section>
 
-      <section id={profileSectionId("work-experience")}>
+      <section id={profileSectionId("work-experience")} className={highlightedSections.includes("profile-work-experience") ? "profile-section--highlighted" : ""}>
         <div className="flex items-start justify-between gap-4">
           <SectionLabel>Work Experience</SectionLabel>
           {experienceCount > DEFAULT_VISIBLE_EXPERIENCES && (
@@ -1002,7 +1010,7 @@ export function ProfileTab({
         )}
       </section>
 
-      <section id={profileSectionId("education")}>
+      <section id={profileSectionId("education")} className={highlightedSections.includes("profile-education") ? "profile-section--highlighted" : ""}>
         <SectionLabel>Education</SectionLabel>
         {profile.education?.length > 0 ? (
           <div>
@@ -1015,7 +1023,7 @@ export function ProfileTab({
         )}
       </section>
 
-      <section id={profileSectionId("skills")}>
+      <section id={profileSectionId("skills")} className={highlightedSections.includes("profile-skills") ? "profile-section--highlighted" : ""}>
         <SectionLabel>Skills</SectionLabel>
         {profile.keySkills?.length > 0 ? (
           <div className="flex flex-wrap gap-2">
@@ -1033,7 +1041,7 @@ export function ProfileTab({
         )}
       </section>
 
-      <section id={profileSectionId("certifications")}>
+      <section id={profileSectionId("certifications")} className={highlightedSections.includes("profile-certifications") ? "profile-section--highlighted" : ""}>
         <SectionLabel>Certifications</SectionLabel>
         {profile.certifications?.length > 0 ? (
           <div className="flex flex-wrap gap-2">
@@ -1051,7 +1059,7 @@ export function ProfileTab({
         )}
       </section>
 
-      <section id={profileSectionId("preferred-roles")}>
+      <section id={profileSectionId("preferred-roles")} className={highlightedSections.includes("profile-preferred-roles") ? "profile-section--highlighted" : ""}>
         <SectionLabel>Preferred Roles</SectionLabel>
         {profile.preferred_roles?.length > 0 ? (
           <div className="flex flex-wrap gap-1.5">
@@ -1069,7 +1077,7 @@ export function ProfileTab({
         )}
       </section>
 
-      <section id={profileSectionId("employment-types")}>
+      <section id={profileSectionId("employment-types")} className={highlightedSections.includes("profile-employment-types") ? "profile-section--highlighted" : ""}>
         <SectionLabel>Employment Types</SectionLabel>
         {profile.employment_types?.length > 0 ? (
           <div className="flex flex-wrap gap-1.5">
@@ -1087,7 +1095,7 @@ export function ProfileTab({
         )}
       </section>
 
-      <section id={profileSectionId("relocation")}>
+      <section id={profileSectionId("relocation")} className={highlightedSections.includes("profile-relocation") ? "profile-section--highlighted" : ""}>
         <SectionLabel>Relocation</SectionLabel>
         {profile.willing_to_relocate === true ? (
           <p className="text-[13px] text-[#4A4A48] font-normal">Ready to relocate</p>
@@ -1096,7 +1104,7 @@ export function ProfileTab({
         )}
       </section>
 
-      <section id={profileSectionId("additional-information")}>
+      <section id={profileSectionId("additional-information")} className={highlightedSections.includes("profile-additional-information") ? "profile-section--highlighted" : ""}>
         <SectionLabel>Additional Information</SectionLabel>
         {profile.additional_information ? (
           <p className="text-[13px] text-[#4A4A48] leading-[1.75] font-normal">
@@ -2623,10 +2631,49 @@ export default function LivingProfile({
   onLockedJobClick,
   onPhotoChange,
   onProfileUpdated,
+  profileNavigationRequest,
   matchingJobsTotal = jobs.length,
 }) {
   const profileContentRef = React.useRef(null);
+  const [highlightedSections, setHighlightedSections] = React.useState([]);
+  const highlightTimeoutRef = React.useRef(null);
   const [pdfGenerating, setPdfGenerating] = React.useState(false);
+
+  React.useEffect(() => {
+    const sections = profileNavigationRequest?.sections || [];
+    if (!sections.length || activeTab !== "profile") return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      const container = profileContentRef.current;
+      if (!container) return;
+      const targets = sections
+        .map((id) => document.getElementById(id))
+        .filter((target) => target && container.contains(target))
+        .filter(Boolean);
+      if (!targets.length) return;
+      setHighlightedSections(sections);
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = targets[0].getBoundingClientRect();
+      const visible = targetRect.top >= containerRect.top && targetRect.bottom <= containerRect.bottom;
+      if (!visible) {
+        const targetTop = container.scrollTop + targetRect.top - containerRect.top;
+        const centeredTop = targetTop - (container.clientHeight - targets[0].offsetHeight) / 2;
+        const nextScrollTop = Math.max(0, centeredTop);
+        // Set scrollTop explicitly so the Profile panel, rather than the page,
+        // is the owner of the navigation. scrollTo adds smooth motion when the
+        // browser supports it; the assignment also makes the behavior testable
+        // in JSDOM and resilient when scrollTo is unavailable.
+        container.scrollTop = nextScrollTop;
+        if (typeof container.scrollTo === "function") {
+          container.scrollTo({ top: nextScrollTop, behavior: "smooth" });
+        }
+      }
+      window.clearTimeout(highlightTimeoutRef.current);
+      highlightTimeoutRef.current = window.setTimeout(() => setHighlightedSections([]), 3000);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeTab, profileNavigationRequest]);
+
+  React.useEffect(() => () => window.clearTimeout(highlightTimeoutRef.current), []);
 
   const handleDownloadPdf = async () => {
     if (pdfGenerating) return;
@@ -2669,7 +2716,8 @@ export default function LivingProfile({
             </button>
           )}
           <ProfileStrengthBar label={userProfile.strength} percent={userProfile.strengthPercent} />
-          {userProfile.recommendation_readiness && (
+          {userProfile.recommendation_readiness &&
+            !(userProfile.recommendation_readiness.level === "high" && userProfile.strengthPercent < 90) && (
             <span
               data-testid="recommendation-readiness-badge"
               className={`text-[10px] font-medium px-2 py-0.5 rounded-full ml-2 ${
@@ -2700,6 +2748,7 @@ export default function LivingProfile({
               onToggleOpenToMatches={onToggleOpenToMatches}
               onPhotoChange={onPhotoChange}
               onProfileUpdated={onProfileUpdated}
+              highlightedSections={highlightedSections}
             />
           )}
           {activeTab === "jobs" && (

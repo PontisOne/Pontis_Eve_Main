@@ -30,6 +30,17 @@ export function buildTranscriptText(turns) {
     .join("\n");
 }
 
+export function getVapiErrorMessage(error) {
+  const detail = error?.error;
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (detail?.message) return detail.message;
+  if (detail?.errorMsg) return detail.errorMsg;
+  if (error?.message) return error.message;
+  if (error?.errorMsg) return error.errorMsg;
+  if (error?.type) return `Voice call error (${error.type}).`;
+  return "Voice call error.";
+}
+
 export default function useVapi({ publicKey, assistantId, assistantOverrides }) {
   const vapiRef = React.useRef(null);
   const [callState, setCallState] = React.useState(VAPI_STATES.IDLE);
@@ -37,6 +48,7 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
   const [error, setError] = React.useState(null);
   const [terminationReason, setTerminationReason] = React.useState(null);
   const callIdRef = React.useRef(null);
+  const callEndedRef = React.useRef(false);
   // Always hold the latest overrides so startCall never uses a stale closure value
   const assistantOverridesRef = React.useRef(assistantOverrides);
   React.useEffect(() => { assistantOverridesRef.current = assistantOverrides; }, [assistantOverrides]);
@@ -54,7 +66,7 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
     });
   }, []);
 
-  const startCall = React.useCallback(async () => {
+  const startCall = React.useCallback(async (callOverrides = null) => {
     if (!publicKey || !assistantId) {
       setError("Voice intake is not configured. Please contact support.");
       setCallState(VAPI_STATES.ERROR);
@@ -65,8 +77,16 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
       setCallState(VAPI_STATES.CONNECTING);
       setError(null);
       setTranscript([]);
+      callEndedRef.current = false;
       setIsMuted(false);
       isMutedRef.current = false;
+
+      if (vapiRef.current) {
+        const previousVapi = vapiRef.current;
+        try { previousVapi.stop(); } catch (_) {}
+        try { previousVapi.removeAllListeners?.(); } catch (_) {}
+        vapiRef.current = null;
+      }
 
       const vapi = new Vapi(publicKey);
       vapiRef.current = vapi;
@@ -92,22 +112,24 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
       });
 
       vapi.on("error", (err) => {
-        console.error("[voice-intake] Vapi error");
-        setError(err?.message || "Voice call error.");
+        console.error("[voice-intake] Vapi error", err);
+        setError(getVapiErrorMessage(err));
         setTerminationReason("vapi_error");
         setCallState(VAPI_STATES.ERROR);
       });
 
       vapi.on("call-end", () => {
+        if (callEndedRef.current) return;
+        callEndedRef.current = true;
         setTerminationReason("disconnect");
         setCallState(VAPI_STATES.PROCESSING);
       });
 
-      const overrides = assistantOverridesRef.current;
+      const overrides = callOverrides || assistantOverridesRef.current;
       const vv = overrides?.variableValues || {};
       await vapi.start(assistantId, overrides);
     } catch (err) {
-      setError(err?.message || "Failed to start voice call.");
+      setError(getVapiErrorMessage(err));
       setCallState(VAPI_STATES.ERROR);
     }
   // assistantOverrides intentionally excluded — always read via ref inside the callback
@@ -149,7 +171,10 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
   React.useEffect(() => {
     return () => {
       if (vapiRef.current) {
-        try { vapiRef.current.stop(); } catch (_) {}
+        const vapi = vapiRef.current;
+        try { vapi.stop(); } catch (_) {}
+        try { vapi.removeAllListeners?.(); } catch (_) {}
+        vapiRef.current = null;
       }
     };
   }, []);

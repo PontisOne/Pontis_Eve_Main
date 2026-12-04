@@ -9,6 +9,8 @@ export default function GoogleAuth() {
   const [searchParams] = useSearchParams();
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState(null);
+  const [localEmail, setLocalEmail] = React.useState("");
+  const localAuthEnabled = import.meta.env.VITE_ENABLE_LOCAL_AUTH === "true";
 
   React.useEffect(() => {
     const exchangeCode = searchParams.get("exchange_code");
@@ -34,7 +36,9 @@ export default function GoogleAuth() {
         const state = { ...loadOnboardingState(), authenticated: true,
           candidateId: session.candidate_id || null, candidateToken: session.candidate_token || null,
           googleRegistrationToken: session.google_registration_token || null,
+          isFirstTime: session.is_first_time === true,
           profile: session.profile || session.linkedin_profile || null };
+        state.jobSearchStatus = state.profile?.job_search_status || null;
         if (session.needs_onboarding || !session.candidate_id) {
           clearOnboardingState(); saveOnboardingState(state); navigate("/onboarding", { replace: true });
         } else { saveOnboardingState(state); navigate("/dashboard", { replace: true }); }
@@ -52,6 +56,35 @@ export default function GoogleAuth() {
 
   const handleGoogle = () => { setLoading(true); setError(null); window.location.assign(`${API}/auth/google/init?redirect=true`); };
   const handleLinkedIn = () => { setLoading(true); setError(null); window.location.assign(`${API}/auth/linkedin/login`); };
+  const handleLocalDevelopment = async (event) => {
+    event.preventDefault();
+    setLoading(true);
+    setError(null);
+    try {
+      const response = await fetch(`${API}/auth/local-development`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ email: localEmail }),
+      });
+      if (!response.ok) throw new Error("local_auth_failed");
+      const session = await response.json();
+      const state = {
+        ...loadOnboardingState(),
+        authenticated: true,
+        candidateId: session.candidate_id || null,
+        candidateToken: session.candidate_token || null,
+        isFirstTime: session.is_first_time === true,
+        profile: session.profile || null,
+      };
+      state.jobSearchStatus = state.profile?.job_search_status || null;
+      saveOnboardingState(state);
+      navigate(session.needs_onboarding ? "/onboarding" : "/dashboard", { replace: true });
+    } catch {
+      setError("Local development sign-in failed. Check the configured allowlisted email.");
+    } finally {
+      setLoading(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#FBFBF9] text-[#242424] flex flex-col items-center justify-center px-6">
@@ -71,6 +104,28 @@ export default function GoogleAuth() {
             <LinkedInIcon />
             Continue with LinkedIn
           </button>
+          {localAuthEnabled && (
+            <form onSubmit={handleLocalDevelopment} className="mt-6 border-t border-black/[0.08] pt-5">
+              <label htmlFor="local-development-email" className="block text-[12px] text-[#5F5F5F] mb-2">
+                Local development sign-in
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="local-development-email"
+                  type="email"
+                  value={localEmail}
+                  onChange={(event) => setLocalEmail(event.target.value)}
+                  placeholder="Allowlisted development email"
+                  autoComplete="email"
+                  required
+                  className="min-w-0 flex-1 rounded-full border border-black/[0.14] px-4 py-3 text-[13px]"
+                />
+                <button type="submit" disabled={loading} className="rounded-full bg-[#1F1F1F] px-4 py-3 text-[13px] font-medium text-white disabled:opacity-50">
+                  Sign in
+                </button>
+              </div>
+            </form>
+          )}
           {error && <p className="text-[12px] text-[#BE123C] mt-4 text-center">{error}</p>}
         </div>
       </motion.div>

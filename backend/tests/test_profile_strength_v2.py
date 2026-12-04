@@ -17,8 +17,12 @@ from profile_strength_service import (
     EVIDENCE_CORROBORATED,
     EVIDENCE_DEMONSTRATED,
     EVIDENCE_VERIFIED,
+    _score_skills_capability,
     _build_ninety_percent_guidance,
     _role_aware_profile_weight,
+    _score_career_readiness,
+    _score_evidence,
+    _score_identity_background,
     build_attribute_evidence,
     build_profile_strength_diagnostic,
     calculate_profile_strength_compat,
@@ -227,15 +231,137 @@ def test_profile_strength_diagnostic_reports_existing_calculation_without_changi
 def test_approved_profile_strength_weights_sum_to_100_percent():
     weights = _role_aware_profile_weight("technical")
     assert weights == {
-        "identity_background": 0.10,
+        "identity_background": 0.30,
         "skills_capability": 0.20,
-        "evidence": 0.30,
+        "evidence": 0.10,
         "career_intent": 0.15,
         "preferences_constraints": 0.10,
         "behaviour_communication": 0.07,
         "career_readiness": 0.08,
     }
     assert round(sum(weights.values()), 12) == 1.0
+
+
+def test_skills_capability_normalizes_json_string_like_a_python_list():
+    evidence = {"skills": {"evidence_level": EVIDENCE_CLAIMED}}
+    work_experience = [{"description": "Built backend services"}]
+    list_result = _score_skills_capability(
+        {"skills": ["Python", "FastAPI", "python", ""] , "work_experience": work_experience},
+        evidence,
+        "technical",
+    )
+    json_result = _score_skills_capability(
+        {"skills": '["Python", "FastAPI", "python", ""]', "work_experience": work_experience},
+        evidence,
+        "technical",
+    )
+    assert list_result == json_result
+    assert list_result["earned_points"] == 10
+    assert list_result["score"] == 50.0
+
+
+def test_skills_capability_ignores_empty_invalid_and_unexpected_values():
+    evidence = {"skills": {"evidence_level": EVIDENCE_CLAIMED}}
+    for value in (None, "[]", "not-json", {"skills": ["Python"]}):
+        result = _score_skills_capability({"skills": value}, evidence, "general")
+        assert result["earned_points"] == 2
+        assert result["score"] == 10.0
+
+
+def test_json_skills_match_demonstrated_skill_evidence_without_upgrading_claims():
+    candidate = _base()
+    candidate["skills"] = '["Python", "FastAPI", "Python"]'
+    candidate["raw_data"] = {
+        "demonstrated_skill_evidence": [{"skills": ["FastAPI"]}]
+    }
+    evidence = build_attribute_evidence(candidate)
+    assert evidence["skills"]["evidence_level"] == EVIDENCE_DEMONSTRATED
+
+
+def test_technical_functional_depth_normalizes_json_work_experience():
+    evidence = {"skills": {"evidence_level": EVIDENCE_CLAIMED}}
+    list_result = _score_skills_capability(
+        {
+            "skills": ["Python"],
+            "work_experience": [{"description": "Built Python APIs"}],
+        },
+        evidence,
+        "technical",
+    )
+    json_result = _score_skills_capability(
+        {
+            "skills": ["Python"],
+            "work_experience": '[{"description": "Built Python APIs"}]',
+        },
+        evidence,
+        "technical",
+    )
+    assert list_result == json_result
+    assert {item["name"] for item in json_result["components"]} == {
+        "relevant_skills_listed",
+        "skills_connected_to_work",
+        "technical_functional_depth",
+    }
+    assert json_result["earned_points"] == 10
+
+
+def test_technical_functional_depth_requires_genuine_work_description():
+    evidence = {"skills": {"evidence_level": EVIDENCE_CLAIMED}}
+    for work_experience in (None, "[]", '[{"title": "Engineer"}]'):
+        result = _score_skills_capability(
+            {"skills": '["Python"]', "work_experience": work_experience},
+            evidence,
+            "technical",
+        )
+        assert "technical_functional_depth" not in {
+            item["name"] for item in result["components"]
+        }
+
+
+def test_identity_normalizes_json_work_and_education_like_native_lists():
+    base = {
+        "name": "Candidate",
+        "email": "candidate@example.com",
+        "location": "Hyderabad",
+        "current_role": "Backend Engineer",
+        "current_company": "Acme",
+        "experience_years": 3,
+    }
+    work = [{"title": "Engineer", "company": "Acme", "start_date": "2020", "end_date": "2023"}]
+    education = [{"degree": "B.Tech", "institution": "University"}]
+    native = _score_identity_background(
+        {**base, "work_experience": work, "education": education}, {}
+    )
+    encoded = _score_identity_background(
+        {
+            **base,
+            "work_experience": '[{"title":"Engineer","company":"Acme","start_date":"2020","end_date":"2023"}]',
+            "education": '[{"degree":"B.Tech","institution":"University"}]',
+        },
+        {},
+    )
+    assert encoded == native
+    assert encoded["score"] == 100.0
+    assert "dated_history" in encoded["signals"]
+    assert "education_details" in encoded["signals"]
+
+
+def test_identity_and_evidence_ignore_invalid_work_and_education_values():
+    identity = _score_identity_background(
+        {"work_experience": "not-json", "education": {"degree": "B.Tech"}}, {}
+    )
+    evidence = _score_evidence(
+        {"work_experience": "not-json", "parsed_resume_json": "{}"},
+        {},
+        {},
+        "technical",
+    )
+    assert "work_history" not in identity["signals"]
+    assert "dated_history" not in identity["signals"]
+    assert "education" not in identity["signals"]
+    assert "work_history_depth" not in {
+        item["name"] for item in evidence["components"]
+    }
 
 
 def test_dimension_breakdowns_expose_earned_maximum_components_and_score():
@@ -267,6 +393,32 @@ def test_career_readiness_is_independent_of_overall_weighted_score():
     readiness = result["dimensions"]["career_readiness"]
     assert readiness["score"] != result["percent"]
     assert readiness["earned_points"] <= 8
+
+
+def test_career_readiness_reports_only_earned_verified_components():
+    result = _score_career_readiness(
+        {
+            "identity_background": {"score": 65},
+            "skills_capability": {"score": 100},
+            "evidence": {"score": 46.67},
+            "career_intent": {"score": 100},
+        },
+        "technical",
+        {
+            "preferred_roles": ["Backend Engineer"],
+            "remote_preference": "Remote",
+            "notice_period": "Immediate",
+        },
+        {"has_meaningful_content": True},
+    )
+    assert result["earned_points"] == 5
+    assert result["score"] == 62.5
+    assert {item["name"] for item in result["components"]} == {
+        "target_role_clear",
+        "skills_relevant_supported",
+        "key_constraints_known",
+    }
+    assert result["missing_critical"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -371,7 +523,7 @@ def test_existing_parsed_resume_summary_is_counted_in_ninety_percent_profile():
 
     result = calculate_profile_strength_v2(c)
 
-    assert result["percent"] == 75
+    assert result["percent"] == 84
     assert "career_summary" in result["dimensions"]["career_intent"]["signals"]
 
 
@@ -443,7 +595,7 @@ def test_complete_profile_counts_canonical_preference_keys_and_exposes_every_con
     calculation = result["calculation"]
 
     # Technical interview scores are no longer part of profile strength.
-    assert result["percent"] == 70
+    assert result["percent"] == 83
     assert result["dimensions"]["preferences_constraints"]["score"] == 90
     assert set(calculation["weighted_categories"]) == {
         "identity_background",
@@ -612,7 +764,7 @@ def test_complete_candidate_credits_persisted_resume_preferences_and_relocation(
     # relocation.  The score follows the defined weights; it is not a floor.
     assert result["dimensions"]["preferences_constraints"]["score"] == 100
     assert result["dimensions"]["career_intent"]["score"] == 80.0
-    assert result["percent"] == 69
+    assert result["percent"] == 81
 
 
 # ---------------------------------------------------------------------------
@@ -802,7 +954,7 @@ class TestCandidate3StrongEvidence:
             "preferred_roles": ["Backend Engineer"],
         }
         result = calculate_profile_strength_v2(c)
-        assert result["percent"] == 40
+        assert result["percent"] == 46
 
 
 # ---------------------------------------------------------------------------
@@ -1649,7 +1801,7 @@ class TestHundredPercentGate:
         )
         result = calculate_profile_strength_v2(c)
         # Should be able to reach 100 when all gates are satisfied
-        assert result["percent"] == 73
+        assert result["percent"] == 82
 
     def test_incomplete_candidate_cannot_reach_100(self):
         c = _base()
@@ -1881,7 +2033,7 @@ class _TestFinalHundredPercentGatesAdditional:
         """Technical professional with all role-critical evidence can reach Strong."""
         c = self._technical_professional()
         result = calculate_profile_strength_v2(c)
-        assert result["percent"] == 73
+        assert result["percent"] == 82
         assert result["label"] == "Strong"
 
     def test_technical_professional_github_not_mandatory(self):
@@ -1890,14 +2042,14 @@ class _TestFinalHundredPercentGatesAdditional:
         # No GitHub in raw_data
         assert "github" not in str(c.get("raw_data", {})).lower()
         result = calculate_profile_strength_v2(c)
-        assert result["percent"] == 73
+        assert result["percent"] == 82
 
     def test_technical_professional_certificates_not_mandatory(self):
         """Certificates are not required for a technical candidate to score high."""
         c = self._technical_professional()
         assert not c.get("candidate_certificates")
         result = calculate_profile_strength_v2(c)
-        assert result["percent"] == 73
+        assert result["percent"] == 82
 
     def test_fresher_can_reach_high_score_without_work_experience(self):
         """Fresher with strong education/skills/projects/assessment can reach high score."""
@@ -2445,7 +2597,7 @@ class TestFinalHundredPercentGates:
     def test_technical_professional_can_reach_strong(self):
         """Technical professional with all role-critical evidence satisfied reaches Strong or near-Strong."""
         result = calculate_profile_strength_v2(self._technical_professional())
-        assert result["percent"] == 73
+        assert result["percent"] == 82
         assert result["label"] in ("Developing", "Strong")
 
     def test_github_not_mandatory_for_technical(self):
@@ -2453,14 +2605,14 @@ class TestFinalHundredPercentGates:
         c = self._technical_professional()
         assert "github" not in str(c.get("raw_data", {})).lower()
         result = calculate_profile_strength_v2(c)
-        assert result["percent"] == 73
+        assert result["percent"] == 82
 
     def test_certificates_not_mandatory_for_technical(self):
         """Certificates are not required for a technical candidate to score high."""
         c = self._technical_professional()
         assert not c.get("candidate_certificates")
         result = calculate_profile_strength_v2(c)
-        assert result["percent"] == 73
+        assert result["percent"] == 82
 
     def test_fresher_can_reach_high_score_without_work_experience(self):
         """Fresher with strong education/skills/projects/assessment can reach high score."""
@@ -2512,7 +2664,7 @@ class TestFinalHundredPercentGates:
         )
         result = calculate_profile_strength_v2(c)
         assert result["is_fresher"] is True
-        assert result["percent"] == 65
+        assert result["percent"] == 68
 
     def test_sales_professional_can_reach_high_score_without_github_or_projects(self):
         """Sales professional without GitHub/projects can reach high score."""

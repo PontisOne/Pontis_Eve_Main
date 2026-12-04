@@ -17,7 +17,7 @@ import subprocess
 import textwrap
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
@@ -31,19 +31,21 @@ import pypdf
 from dotenv import load_dotenv
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Cookie,
     FastAPI,
     File,
     Form,
     Header,
     HTTPException,
+    Query,
     UploadFile,
 )
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from jose import JWTError, jwt
 from openai import BadRequestError
 from openai import RateLimitError as OpenAIRateLimitError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -52,7 +54,16 @@ from starlette.requests import Request as StarletteRequest
 
 import profile_cache
 from app.job_ingestion.lifecycle import candidate_visible_where
-from groq_client import AllKeysRateLimitedError, GroqClientPool
+# LEGACY GROQ IMPLEMENTATION - INACTIVE
+# from groq_client import AllKeysRateLimitedError, GroqClientPool
+from sarvam_client import (
+    AllKeysRateLimitedError,
+    SarvamAuthenticationError,
+    SarvamClient,
+    SarvamError,
+    SarvamRateLimitError,
+    SarvamTimeoutError,
+)
 from location_matching import country_code, country_eligible
 from profile_extraction_schemas import ExtractionResult
 from profile_extraction_service import extract_profile_field
@@ -103,9 +114,44 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = async_sessionmaker(bind=engine, expire_on_commit=False)
 
-openai_client = GroqClientPool(base_url="https://api.groq.com/openai/v1")
+# LEGACY GROQ IMPLEMENTATION - INACTIVE
+# openai_client = GroqClientPool(base_url="https://api.groq.com/openai/v1")
+# GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+openai_client = SarvamClient()
+SARVAM_MODEL = os.environ.get("SARVAM_MODEL", "sarvam-105b")
+LOCAL_TESTING_MODE = os.environ.get("LOCAL_TESTING_MODE", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+_retry_worker_task: asyncio.Task[None] | None = None
 
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+class _KeyedAsyncGate:
+    """Serialize cancellable workflows independently for each candidate."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, dict[str, Any]] = {}
+
+    @asynccontextmanager
+    async def hold(self, key: str):
+        entry = self._entries.get(key)
+        if entry is None:
+            entry = {"lock": asyncio.Lock(), "users": 0}
+            self._entries[key] = entry
+        entry["users"] += 1
+        lock = entry["lock"]
+        try:
+            async with lock:
+                yield
+        finally:
+            entry["users"] -= 1
+            if entry["users"] == 0 and not lock.locked():
+                self._entries.pop(key, None)
+
+
+_voice_intake_gate = _KeyedAsyncGate()
 
 # Deployments should set EVE_DOCS_DIR to a mounted/persistent document volume.
 # Keep the development default outside the OS temporary directory as well: the
@@ -269,6 +315,7 @@ logger.info("Configured CORS origins: %s", CORS_ORIGINS)
 
 _resume_rate_state: dict[str, list[float]] = {}
 _resume_processing_semaphore = asyncio.Semaphore(RESUME_PROCESSING_CONCURRENCY)
+_active_resume_background_candidates: set[str] = set()
 
 
 def _resume_rate_limited(client_key: str) -> bool:
@@ -289,17 +336,20 @@ def _resume_rate_limited(client_key: str) -> bool:
     return False
 
 
-def _groq_sdk_version() -> str:
+def _llm_sdk_version() -> str:
     try:
         return package_version("openai")
     except PackageNotFoundError:
         return "unknown"
 
 
-def _log_groq_chat_diagnostic(request_id: str, kwargs: dict[str, Any]) -> None:
-    """Log only non-sensitive metadata for the primary candidate chat call."""
+def _log_sarvam_chat_diagnostic(request_id: str, kwargs: dict[str, Any]) -> None:
+    """Log non-sensitive metadata for the active candidate chat call.
+
+    The event contains provider-neutral, non-sensitive request metadata.
+    """
     logger.info(
-        "GROQ_CHAT_DIAGNOSTIC request_id=%s model=%s has_tools=%s "
+        "LLM_CHAT_DIAGNOSTIC provider=sarvam request_id=%s model=%s has_tools=%s "
         "has_tool_choice=%s has_functions=%s has_function_call=%s "
         "has_response_format=%s sdk_version=%s",
         request_id,
@@ -309,18 +359,19 @@ def _log_groq_chat_diagnostic(request_id: str, kwargs: dict[str, Any]) -> None:
         "functions" in kwargs,
         "function_call" in kwargs,
         "response_format" in kwargs,
-        _groq_sdk_version(),
+        _llm_sdk_version(),
     )
 
 
-def _log_groq_chat_exception(exc: Exception, request_id: str) -> None:
+def _log_sarvam_chat_exception(exc: Exception, request_id: str) -> None:
+    """Log sanitized Sarvam chat failures without exposing request content."""
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", {}) or {}
     provider_request_id = getattr(exc, "request_id", None) or headers.get(
         "x-request-id"
     )
     logger.error(
-        "GROQ_CHAT_DIAGNOSTIC_ERROR request_id=%s exception_type=%s "
+        "LLM_CHAT_DIAGNOSTIC_ERROR provider=sarvam request_id=%s exception_type=%s "
         "status_code=%s error_code=%s error_type=%s provider_request_id=%s",
         request_id,
         type(exc).__name__,
@@ -451,6 +502,213 @@ class ChatResponse(BaseModel):
     profile_updates: dict[str, Any] | None = None
 
 
+class EveChatDecision(BaseModel):
+    """Validated internal decision returned by the conversational model."""
+
+    reply: str
+    intent: str
+    profile_updates: dict[str, Any]
+    extracted_fields: dict[str, Any]
+    confidence: float = Field(ge=0.0, le=1.0)
+    needs_clarification: bool
+    next_question: str | None
+
+
+CHAT_TOOL_MAX_ROUNDS = 3
+CHAT_SEARCH_CONTEXT_ROLE = "_eve_search_context"
+
+
+def _chat_search_tool_definitions() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_candidate_preferences",
+                "description": "Read the authenticated candidate's saved job preferences.",
+                "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_jobs",
+                "description": "Search visible PostgreSQL jobs using temporary conversational filters and saved preferences as defaults.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "role": {"type": ["string", "null"]},
+                        "location": {"type": ["string", "null"]},
+                        "workplace": {"type": ["string", "null"], "enum": ["remote", "hybrid", "onsite", None]},
+                        "employment_type": {"type": ["string", "null"]},
+                        "skills": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
+                        "experience_min": {"type": ["number", "null"]},
+                        "experience_max": {"type": ["number", "null"]},
+                        "page": {"type": "integer", "minimum": 1, "maximum": 1000},
+                        "page_size": {"type": "integer", "minimum": 1, "maximum": 20},
+                    },
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_job_details",
+                "description": "Read full details for one visible job.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"job_id": {"type": "string", "format": "uuid"}},
+                    "required": ["job_id"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_recommended_jobs",
+                "description": "Read existing visible recommendations without refreshing or modifying them.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"page": {"type": "integer", "minimum": 1, "maximum": 1000}, "page_size": {"type": "integer", "minimum": 1, "maximum": 20}},
+                    "additionalProperties": False,
+                },
+            },
+        },
+    ]
+
+
+def _extract_chat_search_context(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for message in reversed(messages):
+        if message.get("role") == CHAT_SEARCH_CONTEXT_ROLE and isinstance(message.get("content"), dict):
+            return message["content"]
+    return None
+
+
+def _without_chat_search_context(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [message for message in messages if message.get("role") != CHAT_SEARCH_CONTEXT_ROLE]
+
+
+def _with_chat_search_context(messages: list[dict[str, Any]], context: dict[str, Any]) -> list[dict[str, Any]]:
+    visible = _without_chat_search_context(messages)
+    visible.append({"role": CHAT_SEARCH_CONTEXT_ROLE, "content": context})
+    return visible[-CHAT_WINDOW_SIZE:]
+
+
+def _tool_call_to_dict(call: Any) -> dict[str, Any]:
+    if hasattr(call, "model_dump"):
+        return call.model_dump()
+    if isinstance(call, dict):
+        return call
+    function = getattr(call, "function", None)
+    return {
+        "id": getattr(call, "id", ""),
+        "type": "function",
+        "function": {
+            "name": getattr(function, "name", ""),
+            "arguments": getattr(function, "arguments", "{}"),
+        },
+    }
+
+
+async def _execute_chat_search_tool(
+    tool_name: str,
+    arguments: str,
+    candidate_id: str,
+    search_context: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    from job_search_schemas import JobSearchContext, JobSearchFilters
+    from job_search_service import get_candidate_preferences, get_job_details, search_jobs
+
+    try:
+        parsed = json.loads(arguments or "{}")
+        if not isinstance(parsed, dict):
+            raise ValueError("tool arguments must be an object")
+        if tool_name == "get_candidate_preferences":
+            async with SessionLocal() as db:
+                return {"preferences": await get_candidate_preferences(db, candidate_id)}, search_context
+        if tool_name == "search_jobs":
+            filters = JobSearchFilters.model_validate(parsed)
+            context = JobSearchContext.model_validate(search_context or {})
+            async with SessionLocal() as db:
+                result, next_context = await search_jobs(db, candidate_id, filters, context)
+            return result, next_context.model_dump()
+        if tool_name == "get_job_details":
+            job_id = str(parsed.get("job_id") or "")
+            from uuid import UUID
+
+            UUID(job_id)
+            async with SessionLocal() as db:
+                details = await get_job_details(db, job_id)
+            return ({"job": details} if details else {"job": None}), search_context
+        if tool_name == "get_recommended_jobs":
+            page = max(1, min(int(parsed.get("page", 1)), 1000))
+            page_size = max(1, min(int(parsed.get("page_size", 10)), 20))
+            async with SessionLocal() as db:
+                result = await db.execute(text(f"""
+                    SELECT cjr.job_id, cjr.match_score, cjr.recommendation_rank,
+                           jd.title, jd.company_name, jd.location, jd.remote,
+                           jd.remote_policy, jd.employment_type, jd.salary_range,
+                           jd.description, jd.job_url
+                    FROM candidate_job_recommendations AS cjr
+                    JOIN job_descriptions AS jd ON jd.id = cjr.job_id
+                    WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
+                      AND {candidate_visible_where('jd')}
+                    ORDER BY cjr.recommendation_rank ASC NULLS LAST,
+                             cjr.match_score DESC NULLS LAST, cjr.job_id ASC
+                    LIMIT :limit OFFSET :offset
+                """), {"cid": candidate_id, "limit": page_size, "offset": (page - 1) * page_size})
+            return {"page": page, "page_size": page_size, "jobs": [dict(row) for row in result.mappings().all()]}, search_context
+        return {"error": "Unknown tool."}, search_context
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return {"error": "Invalid tool arguments.", "kind": type(exc).__name__}, search_context
+    except Exception:
+        logger.exception("Chat search tool failed: %s", tool_name)
+        return {"error": "The job search is temporarily unavailable."}, search_context
+
+
+async def _chat_completion_with_search_tools(
+    *, messages: list[dict[str, Any]], candidate_id: str | None, session_id: str | None
+) -> tuple[Any, list[dict[str, Any]]]:
+    """Run bounded Sarvam tool calls, returning the final completion and state."""
+    if not candidate_id:
+        return await openai_client.chat.completions.create(
+            model=SARVAM_MODEL, messages=messages, response_format={"type": "json_object"}
+        ), messages
+    working = list(messages)
+    search_context = _extract_chat_search_context(working)
+    for _ in range(CHAT_TOOL_MAX_ROUNDS):
+        request_kwargs: dict[str, Any] = {
+            "model": SARVAM_MODEL,
+            "messages": _without_chat_search_context(working),
+            "tools": _chat_search_tool_definitions(),
+            "tool_choice": "auto",
+            "_telemetry": {"workflow": "chat_generation", "function_name": "chat_tool_loop", "candidate_id": candidate_id, "endpoint": "/api/chat", "session_id": session_id},
+        }
+        if any(message.get("role") == "tool" for message in working):
+            request_kwargs["response_format"] = {"type": "json_object"}
+        response = await openai_client.chat.completions.create(
+            **request_kwargs,
+        )
+        message = response.choices[0].message
+        tool_calls = getattr(message, "tool_calls", None) or []
+        if not tool_calls:
+            return response, _with_chat_search_context(working, search_context) if search_context else _without_chat_search_context(working)
+        working.append({"role": "assistant", "tool_calls": [_tool_call_to_dict(call) for call in tool_calls]})
+        for call in tool_calls:
+            function = getattr(call, "function", None)
+            name = getattr(function, "name", "")
+            arguments = getattr(function, "arguments", "{}")
+            result, search_context = await _execute_chat_search_tool(name, arguments, candidate_id, search_context)
+            working.append({"role": "tool", "tool_call_id": getattr(call, "id", ""), "content": json.dumps(result, default=str)[:12000]})
+    return await openai_client.chat.completions.create(
+        model=SARVAM_MODEL,
+        messages=_without_chat_search_context(working),
+        response_format={"type": "json_object"},
+        _telemetry={"workflow": "chat_generation", "function_name": "chat_tool_loop_limit", "candidate_id": candidate_id, "endpoint": "/api/chat", "session_id": session_id},
+    ), _with_chat_search_context(working, search_context) if search_context else _without_chat_search_context(working)
+
+
 class CandidateAuthPayload(BaseModel):
     candidate_id: str
 
@@ -478,6 +736,10 @@ class ManualProfileUpdateRequest(BaseModel):
     preferred_roles: list[str] = Field(default_factory=list)
     additional_information: str = ""
     hobbies: list[str] = Field(default_factory=list)
+
+
+class JobSearchStatusRequest(BaseModel):
+    status: Literal["happy_where_i_am", "actively_looking"]
 
 
 class JobMatchImprovementRequest(BaseModel):
@@ -942,7 +1204,7 @@ async def _parse_resume_with_llm(
         "request_id": request_id or str(uuid.uuid4()),
     }
     request_kwargs = {
-        "model": GROQ_MODEL,
+        "model": SARVAM_MODEL,
         "messages": [
             {"role": "system", "content": PARSE_SYSTEM},
             {"role": "user", "content": resume_text[:12000]},
@@ -956,7 +1218,7 @@ async def _parse_resume_with_llm(
         raw = resp.choices[0].message.content or "{}"
         return _sanitize_profile_field_mapping(json.loads(raw))
     except BadRequestError:
-        # Some Groq model deployments reject structured-output parameters even
+        # Some Sarvam model deployments reject structured-output parameters even
         # though the chat request itself is valid. Retry as plain JSON and keep
         # the provider error observable if that request also fails.
         request_kwargs.pop("response_format", None)
@@ -969,24 +1231,42 @@ async def _parse_resume_with_llm(
             )
             return _sanitize_profile_field_mapping(json.loads(raw))
         except Exception as retry_exc:
-            _log_groq_chat_exception(retry_exc, str(uuid.uuid4()))
+            _log_sarvam_chat_exception(retry_exc, str(uuid.uuid4()))
             raise HTTPException(
                 status_code=502, detail="Resume parsing provider rejected the request."
             ) from retry_exc
     except (json.JSONDecodeError, IndexError, AttributeError) as exc:
-        logger.warning("[parse-resume] malformed Groq response: %s", type(exc).__name__)
+        logger.warning("[parse-resume] malformed Sarvam response: %s", type(exc).__name__)
         raise HTTPException(
             status_code=502,
             detail="Resume parsing returned an invalid response. Please retry.",
         ) from exc
-    except (OpenAIRateLimitError, AllKeysRateLimitedError) as exc:
-        logger.warning("[parse-resume] Groq rate limit hit: %s", exc)
+    except (SarvamRateLimitError, AllKeysRateLimitedError, OpenAIRateLimitError) as exc:
+        logger.warning("[parse-resume] Sarvam rate limit exhausted")
         raise HTTPException(
             status_code=429,
             detail=(
                 "Resume parsing is temporarily unavailable due to high demand. "
                 "Please try again in a moment."
             ),
+        ) from exc
+    except SarvamAuthenticationError as exc:
+        logger.warning("[parse-resume] Sarvam authentication failed")
+        raise HTTPException(
+            status_code=502,
+            detail="Resume parsing provider authentication failed.",
+        ) from exc
+    except SarvamTimeoutError as exc:
+        logger.warning("[parse-resume] Sarvam request timed out")
+        raise HTTPException(
+            status_code=502,
+            detail="Resume parsing provider timed out. Please retry.",
+        ) from exc
+    except SarvamError as exc:
+        logger.warning("[parse-resume] Sarvam provider failure: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=502,
+            detail="Resume parsing provider is temporarily unavailable. Please retry.",
         ) from exc
 
 
@@ -1142,9 +1422,11 @@ def _normalize_for_frontend(c: dict) -> dict:
         "education": education,
         "availability": _normalize_availability_value(raw_data.get("availability", ""))
         or raw_data.get("availability", ""),
+        "notice_period": raw_data.get("notice_period", ""),
         "salary_expectation": raw_data.get("salary_expectation", ""),
         "preferred_roles": preference_view.get("preferred_roles", []),
         "employment_types": preference_view.get("employment_types", []),
+        "job_search_status": preference_value("job_search_status"),
         "willing_to_relocate": preference_view.get("willing_to_relocate"),
         "certifications": certifications,
         "projects": _normalize_projects(raw_data.get("projects")),
@@ -2399,6 +2681,24 @@ def _verify_candidate_session_token(token: str, candidate_id: str) -> None:
         ) from None
     if payload.get("scope") != "candidate" or payload.get("sub") != candidate_id:
         raise HTTPException(status_code=403, detail="Forbidden.")
+
+
+def _authenticated_candidate_id(authorization: str | None) -> str:
+    """Return the candidate subject from a validated bearer session."""
+    token = _get_bearer_token(authorization)
+    if not token:
+        raise HTTPException(status_code=401, detail="Missing candidate session.")
+    signing_secret = _validated_candidate_session_secret()
+    try:
+        payload = jwt.decode(token, signing_secret, algorithms=["HS256"])
+    except JWTError:
+        raise HTTPException(
+            status_code=401, detail="Invalid candidate session."
+        ) from None
+    candidate_id = payload.get("sub")
+    if payload.get("scope") != "candidate" or not isinstance(candidate_id, str):
+        raise HTTPException(status_code=403, detail="Forbidden.")
+    return candidate_id
 
 
 def _get_bearer_token(authorization: str | None) -> str:
@@ -3861,7 +4161,7 @@ async def _llm_analyze_intake(
 
     try:
         resp = await openai_client.chat.completions.create(
-            model=GROQ_MODEL,
+            model=SARVAM_MODEL,
             messages=[
                 {"role": "system", "content": VOICE_INTAKE_ANALYZE_SYSTEM},
                 {"role": "user", "content": json.dumps(context)[:6000]},
@@ -5405,7 +5705,7 @@ def _merge_resume_into_existing_profile(existing: dict, parsed: dict) -> dict:
         merged["location"] = ""
 
     # Identity is always immutable
-    merged["name"] = existing.get("name") or ""
+    merged["name"] = existing.get("name") or parsed.get("name") or ""
     merged["email"] = existing.get("email") or ""
     merged["phone"] = existing.get("phone") or parsed.get("phone") or ""
 
@@ -5873,7 +6173,7 @@ async def _upsert_candidate(
 # ---------- Semantic matching helper ----------
 
 
-async def _trigger_matching(candidate_id: str) -> None:
+async def _trigger_matching(candidate_id: str) -> bool | None:
     """Fire-and-forget: refresh semantic job matches for a candidate."""
     try:
         from candidate_job_matching_service import refresh_candidate_job_matches
@@ -5893,9 +6193,38 @@ async def _trigger_matching(candidate_id: str) -> None:
             )
             prefs_row = prefs_result.mappings().fetchone()
         candidate["_prefs_row"] = dict(prefs_row) if prefs_row else None
-        await refresh_candidate_job_matches(candidate_id, candidate, SessionLocal)
+        refreshed = await refresh_candidate_job_matches(
+            candidate_id, candidate, SessionLocal
+        )
+        if refreshed:
+            await _complete_recommendation_refresh_retry(
+                candidate_id,
+                int(candidate.get("matching_profile_revision") or 0),
+                "00000000-0000-0000-0000-000000000000",
+            )
+        elif candidate.get("_refresh_lease_contention"):
+            return None
+        else:
+            await _schedule_recommendation_refresh_retry(
+                candidate_id,
+                int(candidate.get("matching_profile_revision") or 0),
+                "refresh_not_completed",
+                immediate=False,
+            )
+        return bool(refreshed)
     except Exception as e:
         logger.warning("[matching] Failed for candidate %s: %s", candidate_id, e)
+        try:
+            candidate = await _get_candidate_row(candidate_id)
+            await _schedule_recommendation_refresh_retry(
+                candidate_id,
+                int(candidate.get("matching_profile_revision") or 0),
+                type(e).__name__,
+                immediate=False,
+            )
+        except Exception:
+            logger.exception("[matching-retry] Could not persist failed refresh state")
+        return False
 
 
 def _voice_intake_completed_for_matching(candidate: dict) -> bool:
@@ -5921,107 +6250,117 @@ async def root():
     return {"message": "Pontis / Eve API is running"}
 
 
+async def _run_resume_parse_in_background(
+    candidate_id: str,
+    file_bytes: bytes,
+    filename: str,
+) -> None:
+    if candidate_id in _active_resume_background_candidates:
+        return
+    _active_resume_background_candidates.add(candidate_id)
+    try:
+        extension = Path(filename).suffix.lower()
+        resume_text, _ = _extract_resume_text(file_bytes, extension)
+        if len(resume_text.strip()) < 50:
+            raise ValueError("Resume appears empty or unreadable")
+        parsed = await _parse_resume_with_llm(
+            resume_text,
+            candidate_id=candidate_id,
+            endpoint="/api/onboarding/parse-resume/background",
+        )
+        await _upsert_candidate(
+            parsed,
+            hashlib.sha256(file_bytes).hexdigest(),
+            file_bytes,
+            filename,
+            resume_text=resume_text,
+            existing_id=candidate_id,
+        )
+        logger.info("[resume-background] completed candidate_id=%s", candidate_id)
+        asyncio.ensure_future(_trigger_matching(candidate_id))
+        asyncio.ensure_future(_seed_employment_gaps_after_parse(candidate_id, parsed))
+    except Exception as exc:
+        logger.exception("[resume-background] failed candidate_id=%s", candidate_id)
+        async with SessionLocal() as db:
+            await db.execute(
+                text("UPDATE candidates SET parsing_status = 'failed', updated_at = now() WHERE id = :cid"),
+                {"cid": candidate_id},
+            )
+            await db.commit()
+    finally:
+        _active_resume_background_candidates.discard(candidate_id)
+
+
 @api_router.post("/onboarding/parse-resume")
 async def parse_resume(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),  # noqa: B008
     existing_id: str | None = None,
     authorization: str | None = Header(default=None),
-    google_registration: str | None = Header(
-        default=None, alias="X-Google-Registration"
-    ),
+    google_registration: str | None = Header(default=None, alias="X-Google-Registration"),
 ):
-    # Public onboarding may create a new candidate, but an existing-candidate
-    # continuation must prove ownership before any upload or processing work.
-    google_identity = None
     if existing_id:
         _verify_candidate_session_token(_get_bearer_token(authorization), existing_id)
     elif google_registration:
-        google_identity = _verify_google_registration_token(google_registration)
+        _verify_google_registration_token(google_registration)
+    else:
+        raise HTTPException(status_code=401, detail="A candidate session is required before uploading a resume.")
 
-    filename = (file.filename or "").lower()
-    extension = Path(filename).suffix
+    filename = file.filename or "resume.pdf"
+    extension = Path(filename).suffix.lower()
     if extension not in {".pdf", ".doc", ".docx"}:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported resume type. Please upload a PDF, DOC, or DOCX file.",
-        )
-
+        raise HTTPException(status_code=400, detail="Unsupported resume type. Please upload a PDF, DOC, or DOCX file.")
     file_bytes = await _read_upload_limited(file, MAX_RESUME_BYTES)
     if extension == ".pdf" and not file_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
-    resume_text, used_ocr = _extract_resume_text(file_bytes, extension)
 
-    if len(resume_text.strip()) < 50:
-        raise HTTPException(
-            status_code=400,
-            detail="Resume appears empty or unreadable. Please upload a te"
-            "xt-based PDF or a clearer scan.",
+    async with SessionLocal() as db:
+        candidate = await db.execute(text("SELECT id FROM candidates WHERE id = :cid LIMIT 1"), {"cid": existing_id})
+        if not candidate.fetchone():
+            raise HTTPException(status_code=404, detail="Candidate was not found.")
+        await db.execute(
+            text("UPDATE candidates SET parsing_status = 'pending', updated_at = now() WHERE id = :cid"),
+            {"cid": existing_id},
         )
+        await db.commit()
 
-    resume_request_id = str(uuid.uuid4())
-    parsed = await _parse_resume_with_llm(
-        resume_text,
-        candidate_id=existing_id,
-        request_id=resume_request_id,
+    background_tasks.add_task(_run_resume_parse_in_background, existing_id, file_bytes, filename)
+    return {
+        "success": True,
+        "candidate_id": existing_id,
+        "candidate_token": _issue_candidate_session_token(existing_id),
+        "parsing_status": "pending",
+    }
+
+
+@api_router.post("/candidate/{candidate_id}/resume-processing/retry")
+async def retry_resume_processing(
+    candidate_id: str,
+    background_tasks: BackgroundTasks,
+    authorization: str | None = Header(default=None),
+):
+    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
+    candidate = await _get_candidate_row(candidate_id)
+    stored_name = candidate.get("resume_file_path")
+    if not stored_name:
+        raise HTTPException(status_code=404, detail="No stored resume is available to retry.")
+    resume_path = (DOCS_DIR / candidate_id / "resume" / Path(stored_name).name).resolve()
+    if DOCS_DIR.resolve() not in resume_path.parents or not resume_path.is_file():
+        raise HTTPException(status_code=404, detail="Stored resume file was not found.")
+    file_bytes = await asyncio.to_thread(resume_path.read_bytes)
+    async with SessionLocal() as db:
+        await db.execute(
+            text("UPDATE candidates SET parsing_status = 'pending', updated_at = now() WHERE id = :cid"),
+            {"cid": candidate_id},
+        )
+        await db.commit()
+    background_tasks.add_task(
+        _run_resume_parse_in_background,
+        candidate_id,
+        file_bytes,
+        stored_name,
     )
-    if google_identity:
-        _, verified_google_email = google_identity
-        parsed_email = parsed.get("email")
-        if (
-            not isinstance(parsed_email, str)
-            or parsed_email.strip().casefold() != verified_google_email.casefold()
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="Resume email must match the verified Google account.",
-            )
-    fingerprint = hashlib.sha256(file_bytes).hexdigest()
-
-    # Reject duplicate resume when creating a new candidate (force_new path).
-    if not existing_id:
-        async with SessionLocal() as _db:
-            _dup = await _db.execute(
-                text(
-                    "SELECT candidate_id FROM internal_candidate_resumes WHERE "
-                    "resume_fingerprint = :fp LIMIT 1"
-                ),
-                {"fp": fingerprint},
-            )
-            if _dup.fetchone():
-                raise HTTPException(status_code=409, detail="Duplicate resume")
-
-    # If existing_id is provided (e.g. test candidate re-onboarding), update
-    # that record.
-    # Otherwise force_new=True to create a fresh record for a genuinely new candidate.
-    if existing_id:
-        cid = await _upsert_candidate(
-            parsed,
-            fingerprint,
-            file_bytes,
-            file.filename or "resume.pdf",
-            resume_text=resume_text,
-            existing_id=existing_id,
-            telemetry_request_id=resume_request_id,
-        )
-    else:
-        cid = await _upsert_candidate(
-            parsed,
-            fingerprint,
-            file_bytes,
-            file.filename or "resume.pdf",
-            resume_text=resume_text,
-            force_new=True,
-            telemetry_request_id=resume_request_id,
-            google_identity=google_identity,
-        )
-
-    asyncio.ensure_future(_trigger_matching(cid))
-    asyncio.ensure_future(_seed_employment_gaps_after_parse(cid, parsed))
-
-    profile = _normalize_for_frontend({**parsed, "id": cid})
-    profile["_meta"] = {"used_ocr": used_ocr}
-    profile["candidate_token"] = _issue_candidate_session_token(cid)
-    return profile
+    return {"success": True, "candidate_id": candidate_id, "parsing_status": "pending"}
 
 
 async def _seed_employment_gaps_after_parse(candidate_id: str, parsed: dict) -> None:
@@ -6362,12 +6701,14 @@ async def candidate_help(
 
 @api_router.get("/candidate/{candidate_id}/chat")
 async def get_candidate_chat(
-    candidate_id: str, authorization: str | None = Header(default=None)
+    candidate_id: str,
+    session_id: str | None = Query(default=None, max_length=160),
+    authorization: str | None = Header(default=None),
 ):
     """Return the persisted short-term chat window for a candidate."""
     _authorize_candidate(candidate_id, authorization)
     await _get_candidate_row(candidate_id)
-    messages = await _load_chat_window(candidate_id)
+    messages = await _load_chat_window(candidate_id, session_id)
     return {"messages": messages}
 
 
@@ -6377,6 +6718,38 @@ async def get_candidate_profile(
 ):
     _authorize_candidate(candidate_id, authorization)
     return await _get_candidate_profile_payload(candidate_id)
+
+
+@api_router.put("/candidate/{candidate_id}/job-search-status")
+async def update_job_search_status(
+    candidate_id: str,
+    body: JobSearchStatusRequest,
+    authorization: str | None = Header(default=None),
+):
+    _authorize_candidate(candidate_id, authorization)
+    await _get_candidate_row(candidate_id)
+    async with SessionLocal() as db:
+        await db.execute(
+            text(
+                """
+                INSERT INTO candidate_preferences
+                    (id, candidate_id, job_search_status, created_at, updated_at)
+                VALUES
+                    (:id, :cid, :status, now(), now())
+                ON CONFLICT (candidate_id) DO UPDATE SET
+                    job_search_status = EXCLUDED.job_search_status,
+                    updated_at = now()
+                """
+            ),
+            {"id": str(uuid.uuid4()), "cid": candidate_id, "status": body.status},
+        )
+        await db.commit()
+    await profile_cache.invalidate(candidate_id)
+    return {
+        "success": True,
+        "candidate_id": candidate_id,
+        "job_search_status": body.status,
+    }
 
 
 @api_router.put("/candidate/{candidate_id}/profile")
@@ -6480,6 +6853,20 @@ async def update_candidate_profile(
         }
     )
     years = max(0.0, min(float(body.experience_years or 0), 80.0))
+    matching_changed = any(
+        (
+            body.headline != (existing.get("current_role") or "")
+            if field == "current_role"
+            else body.location != (existing.get("location") or "")
+            if field == "location"
+            else years != (existing.get("experience_years") or 0)
+            if field == "experience_years"
+            else skills != (existing.get("skills") or [])
+            if field == "skills"
+            else work_experience != (existing.get("work_experience") or [])
+        )
+        for field in ("current_role", "location", "experience_years", "skills", "work_experience")
+    ) or preferred_roles != (raw.get("preferred_roles") or [])
     async with SessionLocal() as db:
         await db.execute(
             text(
@@ -6507,8 +6894,12 @@ async def update_candidate_profile(
                 "parsed_resume": json.dumps(parsed),
             },
         )
+        if matching_changed:
+            await _increment_matching_profile_revision(db, candidate_id)
         await db.commit()
         await profile_cache.invalidate(candidate_id)
+    if matching_changed:
+        asyncio.ensure_future(_trigger_matching(candidate_id))
     return await _get_candidate_profile_payload(candidate_id)
 
 
@@ -7024,6 +7415,8 @@ CREATE INDEX IF NOT EXISTS idx_ccs_candidate ON candidate_chat_sessions(candidat
 
 CHAT_WINDOW_SIZE = 20  # messages kept in DB per candidate
 CHAT_PRUNE_KEEP = 10  # messages retained after pruning
+CHAT_LLM_FIRST = True  # normal conversational decisions are Sarvam-owned
+CHAT_PROFILE_UPDATE_CONFIDENCE_THRESHOLD = 0.70
 
 
 async def _ensure_chat_sessions_table():
@@ -7033,15 +7426,18 @@ async def _ensure_chat_sessions_table():
         await db.commit()
 
 
-async def _load_chat_window(candidate_id: str) -> list[dict]:
-    """Return the persisted short-term message window for a candidate."""
+async def _load_chat_window(
+    candidate_id: str, session_id: str | None = None
+) -> list[dict]:
+    """Return the persisted short-term message window for one session."""
     async with SessionLocal() as db:
+        session_clause = "AND session_id = :sid" if session_id else ""
         row = await db.execute(
             text(
                 "SELECT messages FROM candidate_chat_sessions WHERE candidate_id = "
-                ":cid ORDER BY updated_at DESC LIMIT 1"
+                f":cid {session_clause} ORDER BY updated_at DESC LIMIT 1"
             ),
-            {"cid": candidate_id},
+            {"cid": candidate_id, **({"sid": session_id} if session_id else {})},
         )
         result = row.fetchone()
     if not result:
@@ -7070,9 +7466,9 @@ async def _save_chat_window(
         existing = await db.execute(
             text(
                 "SELECT id FROM candidate_chat_sessions WHERE candidate_id = :cid "
-                "LIMIT 1"
+                "AND session_id = :sid LIMIT 1"
             ),
-            {"cid": candidate_id},
+            {"cid": candidate_id, "sid": session_id},
         )
         row = existing.fetchone()
         if row:
@@ -7080,7 +7476,8 @@ async def _save_chat_window(
                 text(
                     "UPDATE candidate_chat_sessions SET messages = CAST(:ms"
                     "gs AS jsonb), "
-                    "session_id = :sid, updated_at = now() WHERE candidate_id = :cid"
+                    "session_id = :sid, updated_at = now() "
+                    "WHERE candidate_id = :cid AND session_id = :sid"
                 ),
                 {"msgs": json.dumps(messages), "sid": session_id, "cid": candidate_id},
             )
@@ -7120,7 +7517,7 @@ async def _extract_and_merge_chat_facts(
     try:
         convo = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in messages)
         resp = await openai_client.chat.completions.create(
-            model=GROQ_MODEL,
+            model=SARVAM_MODEL,
             messages=[
                 {"role": "system", "content": CHAT_FACTS_EXTRACT_SYSTEM},
                 {"role": "user", "content": convo[:6000]},
@@ -8426,7 +8823,7 @@ def _extract_profile_updates(
                 _correct_profile_categories(sanitized, candidate_message) or None,
             )
 
-    # Groq may wrap the update envelope in a fenced block while also adding
+    # The provider may wrap the update envelope in a fenced block while also adding
     # conversational prose. Remove only fences that parse as a JSON object
     # with a top-level profile_updates dict; unrelated JSON remains visible.
     embedded_updates = None
@@ -8500,6 +8897,147 @@ def _extract_profile_updates(
         return clean, _correct_profile_categories(sanitized, candidate_message) or None
 
 
+def _parse_eve_chat_decision(raw_reply: str) -> EveChatDecision | None:
+    """Parse the model's structured conversational decision safely.
+
+    The model is not trusted to produce valid JSON or valid profile data. This
+    function only validates the response envelope; profile updates are still
+    sanitized and validated by the existing chat persistence pipeline.
+    """
+    text_value = (raw_reply or "").strip()
+    if text_value.startswith("```") and text_value.endswith("```"):
+        text_value = re.sub(
+            r"^```(?:json)?\s*|\s*```$", "", text_value, flags=re.IGNORECASE
+        ).strip()
+    if not text_value.startswith("{") or not text_value.endswith("}"):
+        return None
+    try:
+        payload = json.loads(text_value)
+        if not isinstance(payload, dict):
+            return None
+        return EveChatDecision.model_validate(payload)
+    except (TypeError, ValueError, ValidationError, json.JSONDecodeError):
+        return None
+
+
+def _apply_chat_decision_confidence(
+    decision: EveChatDecision,
+) -> EveChatDecision:
+    """Drop ambiguous profile writes while preserving the model's reply."""
+    if (
+        decision.confidence < CHAT_PROFILE_UPDATE_CONFIDENCE_THRESHOLD
+        or decision.needs_clarification
+    ):
+        return decision.model_copy(
+            update={"profile_updates": {}, "extracted_fields": {}}
+        )
+    return decision
+
+
+def _effective_chat_profile_updates(
+    decision: EveChatDecision | None,
+) -> dict[str, Any] | None:
+    """Return only structured updates allowed by the decision policy."""
+    if decision is None:
+        return None
+    if (
+        decision.confidence < CHAT_PROFILE_UPDATE_CONFIDENCE_THRESHOLD
+        or decision.needs_clarification
+    ):
+        return None
+    return decision.profile_updates or decision.extracted_fields or None
+
+
+def _normalize_chat_reply(
+    reply: str,
+    next_question: str | None = None,
+) -> tuple[str, int]:
+    """Keep an assistant reply to one semantic profile request."""
+    clean_reply = _clean_str(reply)
+    clean_question = _clean_str(next_question)
+    if not clean_reply and not clean_question:
+        return "", 0
+
+    request_start = re.compile(
+        r"^(?:what|which|who|where|when|why|how|do|does|did|are|is|can|"
+        r"could|would|will|have|has|should|tell|describe|share|explain|"
+        r"list|please|walk me through)\b",
+        re.IGNORECASE,
+    )
+    discourse_prefix = re.compile(
+        r"^(?:(?:also|additionally|one more thing)[,:]?\s*)+",
+        re.IGNORECASE,
+    )
+
+    def split_segments(value: str) -> list[str]:
+        return [
+            segment.strip()
+            for segment in re.split(r"(?<=[.!?])\s+|\n+", value)
+            if segment.strip()
+        ]
+
+    def clean_request(segment: str) -> str:
+        return discourse_prefix.sub("", segment).strip()
+
+    def is_request(segment: str) -> bool:
+        candidate = clean_request(segment)
+        return bool("?" in candidate or request_start.match(candidate))
+
+    segments = [
+        segment for segment in split_segments(clean_reply)
+    ]
+    reply_requests = [
+        (index, clean_request(segment))
+        for index, segment in enumerate(segments)
+        if is_request(segment)
+    ]
+    structured_requests = [
+        clean_request(segment)
+        for segment in split_segments(clean_question)
+        if is_request(segment)
+    ]
+    if structured_requests:
+        selected_index = reply_requests[0][0] if reply_requests else len(segments)
+        selected_request = structured_requests[0]
+    elif reply_requests:
+        selected_index, selected_request = reply_requests[0]
+    else:
+        return clean_reply, 0
+
+    # Keep only useful context before the first request. This preserves
+    # acknowledgements such as "Got it" and "Thanks" without carrying a
+    # second request or a discourse marker such as "Also" into the output.
+    acknowledgement = " ".join(
+        segment for segment in segments[:selected_index] if not is_request(segment)
+    ).strip()
+    normalized = f"{acknowledgement} {selected_request}".strip()
+    return normalized, 1
+
+
+def _compose_single_question_reply(reply: str, next_question: str | None) -> str:
+    """Compatibility wrapper for the structured-response composition path."""
+    return _normalize_chat_reply(reply, next_question)[0]
+
+
+def _finalize_chat_reply(
+    reply: str,
+    *,
+    next_question: str | None = None,
+    response_path: str,
+) -> str:
+    """Normalize and diagnose every newly generated assistant response."""
+    normalized, question_count = _normalize_chat_reply(reply, next_question)
+    if question_count:
+        normalized = _dedupe_profile_save_acknowledgement(normalized)
+    logger.info(
+        "[chat-response] path=%s question_count=%d normalized=%s",
+        response_path,
+        question_count,
+        normalized != _clean_str(reply),
+    )
+    return normalized
+
+
 def _replace_generic_profile_update_reply(reply: str, updates: dict | None) -> str:
     """Replace an empty LLM profile heading with a conversational save notice."""
     if not updates or not re.fullmatch(
@@ -8558,6 +9096,57 @@ def _acknowledge_candidate_reply(message: str, reply: str) -> str:
     if re.search(r"\b(?:remove|delete)\b", message, re.I):
         return f"Understood — you want that removed. {text_value}"
     return f"Thanks for sharing that. {text_value}"
+
+
+def _is_clarification_reply(reply: str) -> bool:
+    """Identify uncertainty replies that must never claim a successful save."""
+    return bool(
+        re.search(
+            r"\b(?:not fully sure|didn['’]t quite catch|could you (?:rephrase|clarify|"
+            r"share a little more detail)|need a little more detail|which section should "
+            r"i update)\b",
+            reply or "",
+            re.IGNORECASE,
+        )
+    )
+
+
+_PROFILE_SAVE_ACK_RE = re.compile(
+    r"I(?:'|’)ve saved that to your profile\.",
+    flags=re.IGNORECASE,
+)
+_PROFILE_ADD_ACK_RE = re.compile(
+    r"I(?:'|’)ve added .+? to your profile\.",
+    flags=re.IGNORECASE,
+)
+
+
+def _dedupe_profile_save_acknowledgement(reply: str) -> str:
+    """Keep one informative profile-save acknowledgement in the reply."""
+    has_informative_ack = _PROFILE_ADD_ACK_RE.search(reply or "") is not None
+    if has_informative_ack:
+        reply = _PROFILE_SAVE_ACK_RE.sub("", reply or "")
+
+    seen = False
+
+    def keep_first(match: re.Match[str]) -> str:
+        nonlocal seen
+        if seen:
+            return ""
+        seen = True
+        return match.group(0)
+
+    deduped = _PROFILE_SAVE_ACK_RE.sub(keep_first, reply or "")
+
+    def keep_first_add(match: re.Match[str]) -> str:
+        nonlocal seen
+        if seen:
+            return ""
+        seen = True
+        return match.group(0)
+
+    deduped = _PROFILE_ADD_ACK_RE.sub(keep_first_add, deduped)
+    return re.sub(r"([.!?])\s{2,}", r"\1 ", deduped).strip()
 
 
 def _validate_chat_profile_updates(
@@ -8826,13 +9415,16 @@ def _infer_profile_updates_from_message(message: str) -> dict:
             "e|include|:)?\\s*(?P<value>.+?)(?:[.!?;]|$)",
             r"\b(?:i\s+)?(?:love|enjoy|like)\s+to\s+(?P<value>.+?)(?:[.!?;]|$)",
             r"\b(?:i\s+)?(?:love|enjoy|like)\s+(?P<value>.+?)(?:[.!?;]|$)",
+            r"\b(?:i\s+am|i'm)\s+interested\s+in\s+(?P<value>"
+            r"(?:playing|watching|reading|painting|cooking|travelling|traveling)"
+            r"\b.+?)(?:[.!?;]|$)",
         ],
     )
     if hobby_text:
         hobby_items = _split_update_list(hobby_text)
         hobby_items = [
             re.sub(
-                r"^(?:to\s+)?(?:play|read|watch|listen\s+to|go\s+|do\s+)",
+                r"^(?:to\s+)?(?:play\b|read\b|watch\b|listen\s+to|go\s+|do\s+)",
                 "",
                 item,
                 flags=re.I,
@@ -9431,6 +10023,13 @@ def _infer_profile_updates_from_message(message: str) -> dict:
         if not re.search(r"\b(?:my|candidate|profile)\s+skills?\b", text, re.I):
             updates.pop("skills", None)
 
+    if updates.get("hobbies") and not re.search(
+        r"\b(?:job|work|target|preferred)\s+(?:title|role)s?\b|\b"
+        r"(?:developer|engineer|manager|designer|analyst)\s+roles?\b",
+        text,
+        re.IGNORECASE,
+    ):
+        updates.pop("preferred_roles", None)
     return updates
 
 
@@ -9442,6 +10041,14 @@ def _correct_profile_categories(updates: dict, candidate_message: str) -> dict:
     """
     result = dict(updates or {})
     inferred = _infer_profile_updates_from_message(candidate_message)
+    explicit_industry_wording = re.search(
+        r"\b(?:preferred|target) industries?\b|\bindustr(?:y|ies)\s+"
+        r"(?:i(?:'|’)m|i am)?\s*(?:interested in|targeting|looking for|prefer)",
+        candidate_message or "",
+        re.IGNORECASE,
+    )
+    if inferred.get("hobbies") and not explicit_industry_wording:
+        result.pop("preferred_industries", None)
     if "education" in inferred:
         # Degree + institution is conclusive education evidence, including when
         # the institution name resembles a training provider.
@@ -10059,6 +10666,14 @@ def _profile_guidance_answer(message: str, history: list[dict]) -> dict | None:
         "industries are you most interested" in question
         or "industries you would especially like" in question
     ):
+        hobby_updates = _infer_profile_updates_from_message(answer)
+        if hobby_updates.get("hobbies"):
+            updates["hobbies"] = hobby_updates["hobbies"]
+            reply_subject = "your hobbies"
+            return {
+                "reply": f"I've added {reply_subject} to your profile.",
+                "updates": updates,
+            }
         value = _strip_guidance_answer_prefix(
             answer,
             (
@@ -11152,7 +11767,7 @@ async def _extract_multi_field_updates_from_answer(
         return {}
     try:
         resp = await openai_client.chat.completions.create(
-            model=GROQ_MODEL,
+            model=SARVAM_MODEL,
             messages=[
                 {"role": "system", "content": _MULTI_FIELD_EXTRACT_SYSTEM},
                 {
@@ -11959,6 +12574,9 @@ async def _apply_profile_updates_in_transaction(
     if any(value not in (None, "", []) for value in preference_payload.values()):
         await _upsert_candidate_preferences(candidate_id, preference_payload, db=db)
 
+    if persisted or has_preference_payload:
+        await _increment_matching_profile_revision(db, candidate_id)
+
     # A successful response is contingent on a fresh canonical read after the
     # database write, not merely on commit completing without an exception.
     if persisted or has_preference_payload:
@@ -12047,6 +12665,21 @@ def _is_job_search_request(text: str) -> bool:
     return any(phrase in t for phrase in _JOB_SEARCH_PHRASES)
 
 
+def _is_search_only_chat_turn(text: str) -> bool:
+    """Detect search turns that must not become profile mutations."""
+    normalized = text.lower()
+    has_search_language = _is_job_search_request(normalized) or any(
+        token in normalized.split() for token in ("jobs", "job", "roles", "matches")
+    )
+    has_profile_language = any(
+        phrase in normalized for phrase in _PREFERENCE_UPDATE_PHRASES
+    ) or any(
+        phrase in normalized
+        for phrase in ("my profile", "add to my resume", "update my", "save my")
+    )
+    return has_search_language and not has_profile_language
+
+
 def _is_preference_update_with_job_search(text: str) -> bool:
     """Return whether the message updates role preferences and requests matches."""
     t = text.lower()
@@ -12062,7 +12695,7 @@ async def _extract_preferred_roles_from_message(
 ) -> list[str]:
     """Use LLM to extract preferred role(s) from a candidate preference statement."""
     resp = await openai_client.chat.completions.create(
-        model=GROQ_MODEL,
+        model=SARVAM_MODEL,
         messages=[
             {
                 "role": "system",
@@ -12213,12 +12846,24 @@ async def _persist_chat_profile_update_background(
 async def chat(request: ChatRequest, authorization: str | None = Header(default=None)):
     if not request.messages:
         raise HTTPException(status_code=400, detail="messages is empty")
-    if request.candidate_id:
-        _authorize_candidate(request.candidate_id, authorization)
+    authenticated_candidate_id = None
+    if request.candidate_id or authorization:
+        if isinstance(authorization, str) and authorization.startswith("Bearer "):
+            authenticated_candidate_id = _authenticated_candidate_id(authorization)
+            if request.candidate_id and request.candidate_id != authenticated_candidate_id:
+                raise HTTPException(status_code=403, detail="Forbidden.")
+        elif request.candidate_id:
+            # Direct callers and legacy adapters still pass through the
+            # established ownership check; browser requests use the branch
+            # above and derive identity from the validated token subject.
+            _authorize_candidate(request.candidate_id, authorization)
+            authenticated_candidate_id = request.candidate_id
+        request.candidate_id = authenticated_candidate_id
 
     last_user = next((m for m in reversed(request.messages) if m.role == "user"), None)
     if not last_user:
         raise HTTPException(status_code=400, detail="No user message provided")
+    search_only_turn = _is_search_only_chat_turn(last_user.content)
 
     # Build full candidate context
     profile_context = "No profile loaded yet."
@@ -12306,7 +12951,20 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                     " Never re-ask a PENDING topic; wait for the candidat"
                     "e to answer it."
                 )
-            persisted_window = await _load_chat_window(request.candidate_id)
+            persisted_window = await _load_chat_window(
+                request.candidate_id, request.session_id
+            )
+            if _extract_chat_search_context(persisted_window):
+                search_only_turn = search_only_turn or not any(
+                    phrase in last_user.content.lower()
+                    for phrase in (
+                        *_PREFERENCE_UPDATE_PHRASES,
+                        "my profile",
+                        "add to my resume",
+                        "update my",
+                        "save my",
+                    )
+                )
         except HTTPException:
             pass
 
@@ -12437,6 +13095,10 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
         cache_decision = _chat_cache_decision(
             preflight, candidate_row_for_edit, authoritative_topic
         )
+        # Profile preflight remains useful for validation and diagnostics, but
+        # it must not short-circuit conversational understanding. Every normal
+        # turn now proceeds through the structured Sarvam decision below.
+        cache_decision["status"] = "SEND_TO_LLM"
         if cache_decision[
             "status"
         ] == "HANDLED_DETERMINISTICALLY" and authoritative_topic not in {
@@ -12460,6 +13122,11 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                 reply += " I’ve saved that to your profile."
             elif persistence_failed:
                 reply += " I couldn’t save that update yet, so your profile is unchanged. Please try again."
+            reply = _dedupe_profile_save_acknowledgement(reply)
+            reply = _finalize_chat_reply(
+                reply,
+                response_path="deterministic preflight",
+            )
             logger.info(
                 (
                     "[eve-cache-flow] candidate=%s decision=handled_before_llm "
@@ -12501,7 +13168,7 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
         # This is a deterministic profile-state question. Do not send it to
         # the LLM, because the answer must come from the same authoritative
         # missing-question list shown in the dashboard/sidebar.
-        if re.search(
+        if not CHAT_LLM_FIRST and re.search(
             r"\b(?:what|which)\s+(?:else\s+)?(?:is|are)\s+(?:still\s+)?missing\b|"
             r"\b(?:ask|show|tell)\s+me\s+(?:the\s+)?(?:missing|remaining|unanswered)\b|"
             r"\bbring\s+my\s+profile\s+to\s+100%\b",
@@ -12524,6 +13191,10 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                             for index, question in enumerate(questions, 1)
                         )
                     )
+                reply = _finalize_chat_reply(
+                    reply,
+                    response_path="deterministic preflight",
+                )
                 await _save_chat_window(
                     request.candidate_id,
                     request.session_id,
@@ -12539,6 +13210,10 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                 )
                 return ChatResponse(reply=reply, session_id=request.session_id)
             reply = "You’ve covered the details I currently need for your profile. If you’d like, we can refine any section or add more context."
+            reply = _finalize_chat_reply(
+                reply,
+                response_path="deterministic preflight",
+            )
             await _save_chat_window(
                 request.candidate_id,
                 request.session_id,
@@ -12548,7 +13223,11 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
 
     # If the user is explicitly asking for job matches, retrieve real jobs first
     job_context = ""
-    if request.candidate_id and _is_job_search_request(last_user.content):
+    # Conversational job search is handled by the bounded Sarvam tool loop below.
+    # Keep the legacy recommendation injection path disabled here: it could
+    # refresh recommendations, mutate saved preferences, and enforce dashboard
+    # recommendation gates during an ordinary chat search.
+    if False and request.candidate_id and _is_job_search_request(last_user.content):
         try:
             candidate_row = await _get_candidate_row(request.candidate_id)
             if not _voice_intake_completed_for_matching(candidate_row):
@@ -12715,31 +13394,57 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
         if frontend_profile
         else "No profile loaded.",
     )
+    system_prompt += (
+        "\n\nSTRUCTURED DECISION CONTRACT:\n"
+        "For this turn, return ONLY a valid JSON object with exactly these "
+        "fields: reply (string), intent (string), profile_updates (object), "
+        "extracted_fields (object), confidence (number from 0 to 1), "
+        "needs_clarification (boolean), and next_question (string or null). "
+        "For profile follow-ups, reply must contain only the concise answer or "
+        "acknowledgement, and next_question must contain at most one focused "
+        "unanswered question. Never put multiple independent profile questions "
+        "in reply or next_question. If the candidate answered several fields, "
+        "include all supported updates but ask only the next unanswered question. "
+        "Use empty objects when there is no supported profile information. "
+        "Do not update a field when the candidate is ambiguous, noisy, or "
+        "has already provided the same information. If clarification is "
+        "needed, make reply one concise clarification question."
+    )
+    system_prompt += (
+        "\n\nJOB SEARCH TOOLS: When the candidate asks to find, compare, or inspect jobs, "
+        "use the available job-search tools. Search filters are temporary conversation "
+        "overrides and must never be described as saved or written to the profile. "
+        "Use get_candidate_preferences only when saved preference values are needed. "
+        "Use get_job_details for a specific returned job. After tool results, return "
+        "the required JSON decision contract and do not invent job facts."
+    )
 
     # Build message list: use the incoming request messages as the source of truth for the
     # current conversation turn. The persisted window is only used to backfill history that
     # the frontend did not send (i.e. messages older than the current request window).
-    messages = [{"role": "system", "content": system_prompt}] + combined[
+    messages = [{"role": "system", "content": system_prompt}] + _without_chat_search_context(combined)[
         -CHAT_WINDOW_SIZE:
     ]
 
-    groq_diagnostic_request_id = str(uuid.uuid4())
-    groq_request_kwargs = {
-        "model": GROQ_MODEL,
+    sarvam_diagnostic_request_id = str(uuid.uuid4())
+    search_messages: list[dict[str, Any]] = messages
+    sarvam_request_kwargs = {
+        "model": SARVAM_MODEL,
         "messages": messages,
         # Keep candidate-profile updates deterministic and grounded in the
         # supplied profile/chat context. Structured extractors already use 0.
         "temperature": 0.2,
+        "response_format": {"type": "json_object"},
         "_telemetry": {
             "workflow": "chat_generation",
             "function_name": "chat",
             "candidate_id": request.candidate_id,
             "endpoint": "/api/chat",
             "session_id": request.session_id,
-            "request_id": groq_diagnostic_request_id,
+            "request_id": sarvam_diagnostic_request_id,
         },
     }
-    _log_groq_chat_diagnostic(groq_diagnostic_request_id, groq_request_kwargs)
+    _log_sarvam_chat_diagnostic(sarvam_diagnostic_request_id, sarvam_request_kwargs)
     logger.info(
         (
             "[eve-cache-flow] candidate=%s decision=send_to_llm "
@@ -12748,18 +13453,26 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
         request.candidate_id or "anonymous",
     )
     try:
-        resp = await openai_client.chat.completions.create(**groq_request_kwargs)
+        resp, search_messages = await _chat_completion_with_search_tools(
+            messages=messages,
+            candidate_id=request.candidate_id,
+            session_id=request.session_id,
+        )
         raw_reply = resp.choices[0].message.content or ""
     except Exception as e:
-        _log_groq_chat_exception(e, groq_diagnostic_request_id)
+        _log_sarvam_chat_exception(e, sarvam_diagnostic_request_id)
         logger.exception("LLM chat failure")
         clarification = "I’m unable to determine the right profile section safely right now. Which section should I update?"
+        clarification = _finalize_chat_reply(
+            clarification,
+            response_path="fallback composition",
+        )
         if request.candidate_id:
             try:
                 await _save_chat_window(
                     request.candidate_id,
                     request.session_id,
-                    combined + [{"role": "assistant", "content": clarification}],
+                    _without_chat_search_context(combined) + [{"role": "assistant", "content": clarification}],
                 )
             except Exception as history_error:
                 logger.warning(
@@ -12776,9 +13489,45 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
         )
         return ChatResponse(reply=clarification, session_id=request.session_id)
 
-    clean_reply, profile_updates = _extract_profile_updates(
-        raw_reply, last_user.content
+    eve_decision = _parse_eve_chat_decision(raw_reply)
+    response_path = (
+        "structured composition" if eve_decision is not None else "fallback composition"
     )
+    structured_updates_blocked = False
+    if eve_decision is not None:
+        structured_updates_blocked = (
+            eve_decision.confidence < CHAT_PROFILE_UPDATE_CONFIDENCE_THRESHOLD
+            or eve_decision.needs_clarification
+        )
+        eve_decision = _apply_chat_decision_confidence(eve_decision)
+        # The model owns conversational interpretation. Python remains the
+        # authority for sanitization, duplicate protection, and persistence.
+        clean_reply = eve_decision.reply.strip()
+        profile_updates = _effective_chat_profile_updates(eve_decision)
+        if eve_decision.needs_clarification and eve_decision.next_question:
+            clean_reply = eve_decision.next_question.strip()
+        elif not eve_decision.needs_clarification:
+            clean_reply = _compose_single_question_reply(
+                clean_reply, eve_decision.next_question
+            )
+        if not clean_reply:
+            clean_reply = (
+                "Could you share a little more detail so I can update the right "
+                "part of your profile?"
+            )
+    else:
+        # Compatibility fallback for older/mocked providers that do not honor
+        # response_format. Do not expose malformed JSON to the candidate.
+        if raw_reply.lstrip().startswith(("{", "```")):
+            clean_reply = (
+                "I’m not fully sure I understood that. Could you rephrase it "
+                "briefly?"
+            )
+            profile_updates = None
+        else:
+            clean_reply, profile_updates = _extract_profile_updates(
+                raw_reply, last_user.content
+            )
 
     # Certification answers are normalized by the field-specific extractor.
     # Never allow raw authoritative or generic fallback values to persist.
@@ -12789,7 +13538,13 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                 "Would you like me to update it or keep it and add a separate entry?"
             )
             profile_updates = None
-        elif certification_extraction_updates:
+        elif (
+            eve_decision is not None
+            and isinstance(profile_updates, dict)
+            and "certifications" in profile_updates
+        ):
+            pass
+        elif certification_extraction_updates and not structured_updates_blocked:
             # The authoritative field extractor owns this answer. Do not carry
             # generic fallback guesses (for example an issuer misclassified as
             # a location) into persistence.
@@ -12806,7 +13561,13 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                 "Would you like me to update it or keep it as it is?"
             )
             profile_updates = None
-        elif skills_extraction_updates:
+        elif (
+            eve_decision is not None
+            and isinstance(profile_updates, dict)
+            and "skills" in profile_updates
+        ):
+            pass
+        elif skills_extraction_updates and not structured_updates_blocked:
             profile_updates = skills_extraction_updates
         else:
             profile_updates = dict(profile_updates or {})
@@ -12820,7 +13581,13 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                 "Would you like me to update it or add a separate qualification?"
             )
             profile_updates = None
-        elif education_extraction_updates:
+        elif (
+            eve_decision is not None
+            and isinstance(profile_updates, dict)
+            and "education" in profile_updates
+        ):
+            pass
+        elif education_extraction_updates and not structured_updates_blocked:
             profile_updates = education_extraction_updates
         else:
             profile_updates = dict(profile_updates or {})
@@ -12830,7 +13597,7 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
     # Bind the newest answer to the active question before broad extraction.
     # This prevents stale work-experience prompts and model guesses from
     # reclassifying credentials or relocation preferences.
-    if authoritative_updates:
+    if authoritative_updates and eve_decision is None:
         profile_updates = authoritative_updates
 
     # An acknowledgement is conversational state, not new profile evidence.
@@ -12844,6 +13611,7 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
     # This ensures a single answer that covers multiple questions saves all of them.
     if (
         (not acknowledgement_only)
+        and not structured_updates_blocked
         and not authoritative_updates
         and authoritative_topic not in {"certifications", "skills", "education"}
         and request.candidate_id
@@ -12868,12 +13636,25 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
             except Exception as _e:
                 logger.warning("[chat-multi-field] merge failed: %s", _e)
 
+    # A turn that actually used a job-search tool is a read-only search turn.
+    # Never let the model's structured response convert temporary search terms
+    # into saved profile or preference mutations.
+    if search_only_turn or any(
+        message.get("role") == "tool" for message in search_messages
+    ):
+        profile_updates = None
     profile_updates, input_problems = _validate_chat_profile_updates(profile_updates)
     if input_problems:
         clean_reply = (
             "I can help with that, but I need a little more detail: "
             + " ".join(dict.fromkeys(input_problems))
         )
+        profile_updates = None
+
+    # An uncertainty or clarification response is not confirmation that an
+    # update was understood. Do not persist inferred data or add a save claim.
+    if _is_clarification_reply(clean_reply):
+        profile_updates = None
 
     # Final persistence safety belt. Even if the LLM or multi-field extractor
     # missed the duplicate during conversation planning, never append it
@@ -12923,7 +13704,12 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
             await _persist_chat_profile_update_background(
                 request.candidate_id, profile_updates
             )
-            clean_reply += " I’ve saved that to your profile."
+            if eve_decision is None and not profile_updates.get("profile_deletions") and not re.search(
+                r"(?:saved|added|updated).*profile",
+                clean_reply,
+                re.IGNORECASE,
+            ):
+                clean_reply += " I’ve saved that to your profile."
         except Exception:
             logger.exception(
                 "[chat-update] synchronous persistence failed for candidate=%s",
@@ -12933,7 +13719,8 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
 
     # Do not show an empty model-generated profile heading after a successful
     # update; confirm the exact fields that survived persistence instead.
-    clean_reply = _replace_generic_profile_update_reply(clean_reply, profile_updates)
+    if eve_decision is None:
+        clean_reply = _replace_generic_profile_update_reply(clean_reply, profile_updates)
 
     # The LLM may still ask an out-of-band profile question despite the
     # authoritative eligibility context. Validate the final text before it is
@@ -12943,6 +13730,9 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
             clean_reply,
             current_eligible_questions,
         )
+
+    if eve_decision is None:
+        clean_reply = _dedupe_profile_save_acknowledgement(clean_reply)
 
     # A direct candidate statement can demonstrate a skill already on their
     # profile even when it does not produce a normal profile field update.
@@ -12985,6 +13775,12 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
         except Exception as e:
             logger.warning("Chat completion-claim consistency check failed: %s", e)
 
+    clean_reply = _finalize_chat_reply(
+        clean_reply,
+        next_question=eve_decision.next_question if eve_decision else None,
+        response_path=response_path,
+    )
+
     # Persist the exact completed turn synchronously.  Deferred saves could
     # finish out of order and let a later request load/replay a stale assistant
     # response as the current conversation state.
@@ -12997,9 +13793,12 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                 and m.get("content", "").startswith("[PROFILE_QUESTION]")
             )
         ]
-        updated_window = clean_combined + [
+        search_context = _extract_chat_search_context(search_messages)
+        updated_window = _without_chat_search_context(clean_combined) + [
             {"role": "assistant", "content": clean_reply}
         ]
+        if search_context:
+            updated_window = _with_chat_search_context(updated_window, search_context)
         try:
             await _save_chat_window(
                 request.candidate_id, request.session_id, updated_window
@@ -13254,9 +14053,18 @@ async def _ensure_schema():
 
 @app.on_event("startup")
 async def on_startup():
+    global _retry_worker_task
+
     _validated_candidate_session_secret()
+    if LOCAL_TESTING_MODE:
+        logger.info(
+            "Local testing mode enabled; skipping schema initialization, retry worker, "
+            "and job-ingestion scheduler"
+        )
+        return
+
     await _ensure_schema()
-    asyncio.ensure_future(_retry_worker())
+    _retry_worker_task = asyncio.create_task(_retry_worker())
     from app.job_ingestion.scheduler import start_scheduler
 
     start_scheduler()
@@ -13264,9 +14072,16 @@ async def on_startup():
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    global _retry_worker_task
+
     from app.job_ingestion.scheduler import stop_scheduler
 
     stop_scheduler()
+    if _retry_worker_task is not None:
+        _retry_worker_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await _retry_worker_task
+        _retry_worker_task = None
 
 
 # ---------- Voice extraction prompt ----------
@@ -13341,7 +14156,7 @@ async def _extract_voice_info(
     """Use LLM to extract structured candidate info from voice transcript."""
     try:
         resp = await openai_client.chat.completions.create(
-            model=GROQ_MODEL,
+            model=SARVAM_MODEL,
             messages=[
                 {"role": "system", "content": VOICE_EXTRACT_SYSTEM},
                 {"role": "user", "content": transcript[:8000]},
@@ -15165,6 +15980,57 @@ async def _profile_update_transaction(db: Any):
         yield db
 
 
+async def _increment_matching_profile_revision(db: Any, candidate_id: str) -> None:
+    """Atomically invalidate recommendation freshness for one profile change."""
+    result = await db.execute(
+        text("""
+            UPDATE candidates
+            SET matching_profile_revision = COALESCE(matching_profile_revision, 0) + 1,
+                last_full_recommendation_refresh_at = NULL,
+                last_full_recommendation_revision = NULL
+            WHERE id = :cid
+            RETURNING matching_profile_revision
+        """),
+        {"cid": candidate_id},
+    )
+    mappings = getattr(result, "mappings", None)
+    revision_row = mappings().fetchone() if mappings is not None else None
+    if revision_row is None and mappings is None:
+        # Narrow compatibility for legacy in-process test doubles that only
+        # record statements; real SQLAlchemy results always expose mappings().
+        return
+    if not revision_row:
+        raise RuntimeError(f"candidate revision update matched no rows: {candidate_id}")
+    new_revision = int(revision_row["matching_profile_revision"])
+    await db.execute(
+        text("""
+            INSERT INTO candidate_recommendation_refresh_retries
+                (candidate_id, target_revision, status, attempt_count,
+                 next_retry_at, last_error, updated_at)
+            VALUES (:cid, :revision, 'pending', 0, now(), NULL, now())
+            ON CONFLICT (candidate_id) DO UPDATE
+            SET target_revision = EXCLUDED.target_revision,
+                status = 'pending', attempt_count = 0,
+                next_retry_at = now(), last_error = NULL,
+                claim_token = NULL, claimed_at = NULL,
+                completed_at = NULL, updated_at = now()
+            WHERE candidate_recommendation_refresh_retries.target_revision
+                  < EXCLUDED.target_revision
+        """),
+        {"cid": candidate_id, "revision": new_revision},
+    )
+
+
+def _recommendation_timestamp_is_stale(
+    timestamp: datetime | None, *, now: datetime | None = None
+) -> bool:
+    """Return whether a persisted full-refresh timestamp is older than 24h."""
+    if timestamp is None:
+        return True
+    current = now or datetime.now(UTC)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=UTC)
+    return current - timestamp > timedelta(hours=24)
 async def _upsert_candidate_preferences(
     candidate_id: str,
     voice: dict,
@@ -15327,6 +16193,37 @@ async def _persist_voice_intake_profile_state(
     candidate = candidate if isinstance(candidate, dict) else {}
     voice_data = _sanitize_profile_field_mapping(voice_data)
     merged = _merge_voice_into_profile(candidate, voice_data)
+    existing_raw_for_revision = _parse_raw_data(candidate.get("raw_data"))
+    matching_changed = any(
+        merged.get(field) != candidate.get(field)
+        for field in (
+            "current_role",
+            "current_company",
+            "location",
+            "experience_years",
+            "skills",
+            "work_experience",
+            "education",
+            "opportunity_type",
+        )
+    ) or any(
+        (
+            _normalize_employment_types(voice_data.get(field) or [])
+            != _normalize_employment_types(existing_raw_for_revision.get(field) or [])
+        )
+        if field == "employment_types"
+        else (
+            _normalize_preference_list(voice_data.get(field))
+            != _normalize_preference_list(existing_raw_for_revision.get(field))
+        )
+        for field in (
+            "preferred_roles",
+            "preferred_locations",
+            "preferred_industries",
+            "employment_types",
+        )
+        if voice_data.get(field)
+    )
 
     update_params: dict[str, Any] = {"cid": candidate_id}
     set_clauses: list[str] = []
@@ -15393,11 +16290,13 @@ async def _persist_voice_intake_profile_state(
             text(f"UPDATE candidates SET {', '.join(set_clauses)} WHERE id = :cid"),
             update_params,
         )
+        if matching_changed:
+            await _increment_matching_profile_revision(db, candidate_id)
+        await _upsert_candidate_preferences(candidate_id, voice_data, db=db)
         await db.commit()
 
     await profile_cache.invalidate(candidate_id)
 
-    await _upsert_candidate_preferences(candidate_id, voice_data)
     return merged
 
 
@@ -15804,6 +16703,17 @@ async def candidate_voice_intake(
     authorization: str | None = Header(default=None),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ):
+    async with _voice_intake_gate.hold(request.candidate_id):
+        return await _candidate_voice_intake(
+            request, authorization=authorization, x_request_id=x_request_id
+        )
+
+
+async def _candidate_voice_intake(
+    request: VoiceCandidateIntakeRequest,
+    authorization: str | None = None,
+    x_request_id: str | None = None,
+):
     """
     Receive voice intake transcript, extract structured info, merge into candidate profile.
     candidate_id is validated against the DB — never trusted blindly from the browser.
@@ -16089,6 +16999,17 @@ async def candidate_voice_intake_progress(
     request: VoiceCandidateIntakeProgressRequest,
     authorization: str | None = Header(default=None),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    async with _voice_intake_gate.hold(request.candidate_id):
+        return await _candidate_voice_intake_progress(
+            request, authorization=authorization, x_request_id=x_request_id
+        )
+
+
+async def _candidate_voice_intake_progress(
+    request: VoiceCandidateIntakeProgressRequest,
+    authorization: str | None = None,
+    x_request_id: str | None = None,
 ):
     """Persist an in-progress voice intake snapshot without completing the profile merge."""
     request_id = _safe_voice_request_id(x_request_id)
@@ -17581,14 +18502,29 @@ async def get_candidate_jobs(
         )
 
     from candidate_job_matching_service import (
+        stored_recommendation_relevance,
         stored_recommendation_experience_eligibility,
     )
+
+    # A stored row is not current until a full refresh has successfully
+    # committed for the candidate's latest matching profile revision. Return
+    # an empty current set while that refresh is pending or failed rather than
+    # exposing recommendations produced from an older profile.
+    current_revision = int(candidate.get("matching_profile_revision") or 0)
+    refreshed_revision = candidate.get("last_full_recommendation_revision")
+    if current_revision and int(refreshed_revision or -1) != current_revision:
+        if response is not None:
+            response.headers["X-Recommendations-Pending"] = "true"
+        return []
 
     async def eligible_recommendation_ids(db):
         rows = await db.execute(
             text("""
             SELECT cjr.id, jd.title, jd.description, jd.requirements,
-                   jd.skills, jd.skills_required, jd.experience_required
+                   jd.skills, jd.skills_required, jd.experience_required,
+                   jd.location, jd.city, jd.state, jd.country,
+                   jd.employment_type, jd.remote, jd.remote_policy,
+                   jd.structured_data, jd.industry, jd.salary_range
             FROM candidate_job_recommendations cjr
             JOIN job_descriptions jd ON jd.id = cjr.job_id
             WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
@@ -17596,26 +18532,31 @@ async def get_candidate_jobs(
         """),
             {"cid": candidate_id, "opportunity_type": opportunity_type},
         )
-        return [
-            str(row[0])
-            for row in rows.fetchall()
-            if stored_recommendation_experience_eligibility(
-                candidate,
-                {
-                    "title": row[1],
-                    "description": row[2],
-                    "requirements": row[3],
-                    "skills": row[4],
-                    "skills_required": row[5],
-                    "experience_required": row[6],
-                },
-            )["eligible"]
-        ]
+        eligible = []
+        for row in rows.mappings().all():
+            job = dict(row)
+            if stored_recommendation_relevance(candidate, job)["eligible"]:
+                eligible.append(str(job["id"]))
+        return eligible
 
     async with SessionLocal() as db:
         eligible_ids = await eligible_recommendation_ids(db)
     eligible_clause = "cjr.id = ANY(CAST(:eligible_ids AS uuid[]))"
     eligible_params = {"eligible_ids": eligible_ids}
+
+    async with SessionLocal() as db:
+        stored_count_row = await db.execute(
+            text("""
+                SELECT COUNT(*)
+                FROM candidate_job_recommendations cjr
+                JOIN job_descriptions jd ON jd.id = cjr.job_id
+                WHERE cjr.candidate_id = :cid
+                  AND cjr.hidden_at IS NULL
+                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+            """),
+            {"cid": candidate_id, "opportunity_type": opportunity_type},
+        )
+        stored_recommendation_count = stored_count_row.scalar() or 0
 
     # A free candidate only needs a new match run after exhausting every visible
     # recommendation.  Historical daily-access rows deliberately make a
@@ -17646,18 +18587,26 @@ async def get_candidate_jobs(
         )
         unaccessed_visible_count = available_row.scalar() or 0
 
-    # A stale ineligible row must not cause a refresh solely because it was
-    # filtered.  Refresh remains available when there are eligible stored
-    # recommendations whose access has been exhausted.
+    # Generate the initial recommendation set when none exists. For an
+    # existing set, preserve the established refresh behavior: only refresh a
+    # free candidate when all eligible recommendations have been accessed.
     if (
         not _has_active_subscription(candidate)
-        and unaccessed_visible_count == 0
-        and eligible_ids
+        and (
+            stored_recommendation_count == 0
+            or (unaccessed_visible_count == 0 and bool(eligible_ids))
+        )
     ):
         try:
             from candidate_job_matching_service import refresh_candidate_job_matches
 
-            await refresh_candidate_job_matches(candidate_id, candidate, SessionLocal)
+            refreshed = await refresh_candidate_job_matches(
+                candidate_id, candidate, SessionLocal
+            )
+            if refreshed:
+                async with SessionLocal() as db:
+                    eligible_ids = await eligible_recommendation_ids(db)
+                eligible_params = {"eligible_ids": eligible_ids}
         except Exception as e:
             logger.warning(
                 "[matching] On-demand matching failed for %s: %s", candidate_id, e
@@ -18348,6 +19297,15 @@ async def _save_resume_editor_updates(candidate_id: str, updates: dict) -> dict:
     changed = [
         key for key in supplied if next_values.get(key) != existing_values.get(key)
     ]
+    matching_fields = {
+        "headline",
+        "skills",
+        "work_experience",
+        "education",
+        "experience_years",
+        "location",
+    }
+    matching_changed = bool(matching_fields.intersection(changed))
     logger.info(
         (
             "[profile-integrity] candidate=%s source=resume_editor changed=%s "
@@ -18434,6 +19392,8 @@ async def _save_resume_editor_updates(candidate_id: str, updates: dict) -> dict:
                             "fingerprint": fingerprint,
                         },
                     )
+                if matching_changed:
+                    await _increment_matching_profile_revision(db, candidate_id)
                 await db.commit()
             except Exception:
                 await db.rollback()
@@ -18443,7 +19403,11 @@ async def _save_resume_editor_updates(candidate_id: str, updates: dict) -> dict:
         updated_resume_path.unlink(missing_ok=True)
         raise
     await profile_cache.invalidate(candidate_id)
-    return {"updated": bool(changed), "changed": changed}
+    return {
+        "updated": bool(changed),
+        "changed": changed,
+        "matching_changed": matching_changed,
+    }
 
 
 @api_router.get("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")
@@ -18595,6 +19559,8 @@ async def improve_job_match(
     # both its parsed snapshot and the canonical candidate profile.
     profile_updates = request.profile_updates
     update_result = await _save_resume_editor_updates(candidate_id, profile_updates)
+    if update_result.get("matching_changed"):
+        asyncio.ensure_future(_trigger_matching(candidate_id))
     candidate = await _get_candidate_row(candidate_id)
     # Re-read the canonical profile after the resume transaction commits.  This
     # is deliberately separate from parsed_resume_json so the response matches
@@ -19250,7 +20216,7 @@ async def exchange_oauth_session(exchange_code: str = Form(...)):
     return await _consume_oauth_exchange(exchange_code)
 
 
-async def _find_or_create_local_candidate(email: str) -> tuple[str, bool]:
+async def _find_or_create_local_candidate(email: str) -> tuple[str, bool, bool]:
     """Find an allowlisted local candidate or create a pending candidate."""
     async with SessionLocal() as db:
         result = await db.execute(
@@ -19265,14 +20231,14 @@ async def _find_or_create_local_candidate(email: str) -> tuple[str, bool]:
         existing = result.fetchone()
         if existing:
             if len(existing) == 1:
-                return str(existing[0]), False
+                return str(existing[0]), False, False
             complete = bool(
                 existing[1]
                 and existing[2]
                 and existing[3]
                 and existing[4] == "completed"
             )
-            return str(existing[0]), not complete
+            return str(existing[0]), not complete, False
 
         candidate_id = str(uuid.uuid4())
         await db.execute(
@@ -19287,7 +20253,7 @@ async def _find_or_create_local_candidate(email: str) -> tuple[str, bool]:
             {"id": candidate_id, "email": email},
         )
         await db.commit()
-        return candidate_id, True
+        return candidate_id, True, True
 
 
 @api_router.post("/auth/local-development")
@@ -19304,7 +20270,7 @@ async def local_development_login(email: str = Form(...)):
             detail="Local development login is not enabled for this email.",
         )
 
-    candidate_id, needs_onboarding = await _find_or_create_local_candidate(
+    candidate_id, needs_onboarding, is_first_time = await _find_or_create_local_candidate(
         normalized_email
     )
     profile = await _get_candidate_profile_payload(candidate_id)
@@ -19314,6 +20280,7 @@ async def local_development_login(email: str = Form(...)):
         "candidate_token": profile.pop("candidate_token"),
         "profile": profile,
         "needs_onboarding": needs_onboarding,
+        "is_first_time": is_first_time,
     }
 
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
@@ -19573,7 +20540,7 @@ def _linkedin_profile_from_claims(claims: dict[str, Any]) -> dict[str, Any]:
 
 async def _find_or_create_linkedin_candidate(
     claims: dict[str, Any],
-) -> tuple[str, bool]:
+) -> tuple[str, bool, bool]:
     """Map the stable LinkedIn subject; email is never used to merge identities."""
     subject = claims["sub"]
     profile = _linkedin_profile_from_claims(claims)
@@ -19596,7 +20563,7 @@ async def _find_or_create_linkedin_candidate(
                 and existing["summary"]
                 and existing["parsing_status"] == "completed"
             )
-            return str(existing["id"]), not complete
+            return str(existing["id"]), not complete, False
 
         candidate_id = str(uuid.uuid4())
         await db.execute(
@@ -19640,9 +20607,9 @@ async def _find_or_create_linkedin_candidate(
                 )
             # A uniqueness race can only occur while another first-login
             # transaction is creating the same pending candidate.
-            return str(winner[0]), True
+            return str(winner[0]), True, False
         await db.commit()
-        return candidate_id, True
+        return candidate_id, True, True
 
 
 @api_router.get("/auth/linkedin/login")
@@ -19715,7 +20682,7 @@ async def linkedin_callback(
         raise HTTPException(status_code=400, detail="Invalid OAuth exchange.") from exc
     token_payload = await _exchange_linkedin_authorization_code(code)
     claims = await _validate_linkedin_id_token(token_payload["id_token"], nonce)
-    candidate_id, needs_onboarding = await _find_or_create_linkedin_candidate(claims)
+    candidate_id, needs_onboarding, is_first_time = await _find_or_create_linkedin_candidate(claims)
     profile = _linkedin_profile_from_claims(claims)
 
     candidate_token = (
@@ -19728,6 +20695,7 @@ async def linkedin_callback(
             "candidate_token": candidate_token,
             "profile": profile,
             "needs_onboarding": needs_onboarding,
+            "is_first_time": is_first_time,
         },
     )
     if candidate_id and not needs_onboarding:
@@ -19779,7 +20747,9 @@ def _google_profile_from_userinfo(userinfo: Any) -> dict[str, Any]:
     }
 
 
-async def _resolve_google_identity(profile: dict[str, Any]) -> tuple[str | None, bool]:
+async def _resolve_google_identity(
+    profile: dict[str, Any],
+) -> tuple[str | None, bool, bool]:
     """Resolve returning users by stable Google subject only.
 
     An unmapped subject always follows the new-registration path when the
@@ -19805,9 +20775,35 @@ async def _resolve_google_identity(profile: dict[str, Any]) -> tuple[str | None,
                 and existing["summary"]
                 and existing["parsing_status"] == "completed"
             )
-            return str(existing["id"]), not complete
+            return str(existing["id"]), not complete, False
 
-        return None, False
+        if not profile.get("email"):
+            return None, False, False
+
+        candidate_id = str(uuid.uuid4())
+        await db.execute(
+            text("""
+                INSERT INTO candidates
+                    (id, name, email, source, created_by_source, updated_by_source,
+                     parsing_status, created_at, updated_at)
+                VALUES
+                    (:id, :name, :email, 'eve', 'google_oidc', 'google_oidc',
+                     'pending', now(), now())
+            """),
+            {
+                "id": candidate_id,
+                "name": profile.get("name") or None,
+                "email": profile["email"],
+            },
+        )
+        resolved_id, created = await _create_google_identity_or_resolve_winner(
+            db,
+            candidate_id=candidate_id,
+            subject=profile["google_id"],
+            verified_email=profile["email"],
+        )
+        await db.commit()
+        return resolved_id, True, created
 
 
 @api_router.get("/auth/google/init")
@@ -19909,17 +20905,17 @@ async def google_callback(
             ) from exc
 
     profile = _google_profile_from_userinfo(userinfo)
-    candidate_id, account_linking_required = await _resolve_google_identity(profile)
+    candidate_id, candidate_needs_onboarding, is_first_time = await _resolve_google_identity(profile)
     registration_blocked = (
-        candidate_id is None
-        and not account_linking_required
+        not candidate_id
+        and not candidate_needs_onboarding
         and not profile.get("email")
     )
     needs_onboarding = (
-        candidate_id is None
-        and not account_linking_required
+        candidate_needs_onboarding
         and not registration_blocked
     )
+    account_linking_required = False
 
     test_email = os.environ.get("TEST_CANDIDATE_EMAIL", "").strip()
     if (
@@ -19943,6 +20939,7 @@ async def google_callback(
             "candidate_token": candidate_token,
             "profile": profile,
             "needs_onboarding": needs_onboarding,
+            "is_first_time": is_first_time,
             "google_registration_token": google_registration_token,
             "account_linking_required": account_linking_required,
             "google_registration_blocked": registration_blocked,
@@ -20405,6 +21402,168 @@ ADAM_URL = os.environ.get(
 # Retry schedule in seconds: attempts 1-5
 _RETRY_DELAYS = [10, 30, 120, 600, 1800]
 _MAX_ATTEMPTS = 5
+_RECOMMENDATION_RETRY_DELAYS = [30, 60, 120, 300, 900, 1800]
+_RECOMMENDATION_RETRY_MAX_ATTEMPTS = len(_RECOMMENDATION_RETRY_DELAYS)
+_RECOMMENDATION_RETRY_CLAIM_TIMEOUT_SECONDS = 300
+
+
+async def _schedule_recommendation_refresh_retry(
+    candidate_id: str,
+    target_revision: int,
+    error: str | None = None,
+    *,
+    immediate: bool = False,
+    delay_seconds: int | None = None,
+) -> None:
+    """Upsert one durable retry row, superseding older target revisions."""
+    delay = 0 if immediate else (
+        _RECOMMENDATION_RETRY_DELAYS[0] if delay_seconds is None else delay_seconds
+    )
+    async with SessionLocal() as db:
+        await db.execute(
+            text("""
+                INSERT INTO candidate_recommendation_refresh_retries
+                    (candidate_id, target_revision, status, attempt_count,
+                     next_retry_at, last_error, updated_at)
+                VALUES
+                    (:cid, :revision, 'pending', 0,
+                     now() + :delay * interval '1 second', :error, now())
+                ON CONFLICT (candidate_id) DO UPDATE
+                SET target_revision = EXCLUDED.target_revision,
+                    status = CASE
+                        WHEN candidate_recommendation_refresh_retries.target_revision
+                             < EXCLUDED.target_revision THEN 'pending'
+                        ELSE candidate_recommendation_refresh_retries.status
+                    END,
+                    attempt_count = CASE
+                        WHEN candidate_recommendation_refresh_retries.target_revision
+                             < EXCLUDED.target_revision THEN 0
+                        ELSE candidate_recommendation_refresh_retries.attempt_count
+                    END,
+                    next_retry_at = CASE
+                        WHEN candidate_recommendation_refresh_retries.target_revision
+                             < EXCLUDED.target_revision
+                        THEN EXCLUDED.next_retry_at
+                        ELSE candidate_recommendation_refresh_retries.next_retry_at
+                    END,
+                    last_error = CASE
+                        WHEN candidate_recommendation_refresh_retries.target_revision
+                             <= EXCLUDED.target_revision
+                        THEN EXCLUDED.last_error
+                        ELSE candidate_recommendation_refresh_retries.last_error
+                    END,
+                    updated_at = now(),
+                    completed_at = CASE
+                        WHEN candidate_recommendation_refresh_retries.target_revision
+                             < EXCLUDED.target_revision THEN NULL
+                        ELSE candidate_recommendation_refresh_retries.completed_at
+                    END
+            """),
+            {"cid": candidate_id, "revision": target_revision, "delay": delay, "error": error},
+        )
+        await db.commit()
+
+
+async def _claim_due_recommendation_refreshes(limit: int = 20) -> list[dict[str, Any]]:
+    """Claim due rows durably; stale running claims are reclaimable."""
+    claim_token = str(uuid.uuid4())
+    async with SessionLocal() as db:
+        result = await db.execute(
+            text("""
+                WITH due AS (
+                    SELECT candidate_id
+                    FROM candidate_recommendation_refresh_retries
+                    WHERE (status = 'pending' AND next_retry_at <= now())
+                       OR (status = 'running' AND claimed_at <
+                           now() - (:timeout * interval '1 second'))
+                    ORDER BY next_retry_at
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT :limit
+                )
+                UPDATE candidate_recommendation_refresh_retries retry
+                SET status = 'running', claim_token = CAST(:token AS uuid),
+                    claimed_at = now(), updated_at = now()
+                FROM due
+                WHERE retry.candidate_id = due.candidate_id
+                RETURNING retry.candidate_id, retry.target_revision,
+                          retry.attempt_count, retry.claim_token
+            """),
+            {"timeout": _RECOMMENDATION_RETRY_CLAIM_TIMEOUT_SECONDS, "limit": limit, "token": claim_token},
+        )
+        rows = [dict(row) for row in result.mappings().all()]
+        await db.commit()
+        return rows
+
+
+async def _complete_recommendation_refresh_retry(
+    candidate_id: str, target_revision: int, claim_token: str
+) -> None:
+    async with SessionLocal() as db:
+        await db.execute(
+            text("""
+                UPDATE candidate_recommendation_refresh_retries
+                SET status = 'succeeded', completed_at = now(),
+                    last_error = NULL, updated_at = now()
+                WHERE candidate_id = :cid AND target_revision = :revision
+                  AND (
+                      status = 'pending'
+                      OR (status = 'running'
+                          AND claim_token = CAST(:token AS uuid))
+                  )
+            """),
+            {"cid": candidate_id, "revision": target_revision, "token": claim_token},
+        )
+        await db.commit()
+
+
+async def _reschedule_contention_retry(
+    candidate_id: str, target_revision: int, delay_seconds: int = 5
+) -> None:
+    """Retry lease contention without consuming a refresh failure attempt."""
+    async with SessionLocal() as db:
+        await db.execute(
+            text("""
+                UPDATE candidate_recommendation_refresh_retries
+                SET status = 'pending', next_retry_at = now() + :delay * interval '1 second',
+                    updated_at = now()
+                WHERE candidate_id = :cid AND target_revision = :revision
+                  AND status = 'running'
+            """),
+            {"cid": candidate_id, "revision": target_revision, "delay": delay_seconds},
+        )
+        await db.commit()
+
+
+async def _fail_recommendation_refresh_retry(
+    candidate_id: str,
+    target_revision: int,
+    attempt_count: int,
+    claim_token: str,
+    error: str,
+) -> None:
+    permanent = attempt_count >= _RECOMMENDATION_RETRY_MAX_ATTEMPTS
+    delay = _RECOMMENDATION_RETRY_DELAYS[min(attempt_count, len(_RECOMMENDATION_RETRY_DELAYS) - 1)]
+    async with SessionLocal() as db:
+        await db.execute(
+            text("""
+                UPDATE candidate_recommendation_refresh_retries
+                SET status = :status,
+                    attempt_count = :attempts,
+                    next_retry_at = now() + :delay * interval '1 second',
+                    last_error = :error, updated_at = now()
+                WHERE candidate_id = :cid AND target_revision = :revision
+                  AND status = 'running' AND claim_token = CAST(:token AS uuid)
+            """),
+            {"status": "failed" if permanent else "pending", "attempts": attempt_count,
+             "delay": delay, "error": error, "cid": candidate_id,
+             "revision": target_revision, "token": claim_token},
+        )
+        await db.commit()
+    if permanent:
+        logger.error(
+            "[matching-retry] permanently failed candidate=%s revision=%s attempts=%s error=%s",
+            candidate_id, target_revision, attempt_count, error,
+        )
 
 
 class CandidateResponseIn(BaseModel):
@@ -20602,9 +21761,12 @@ async def _attempt_delivery(eve_event_id: str) -> bool:
 
 
 async def _retry_worker() -> None:
-    """Background loop: retries pending outbound events on schedule. Recovers after restart."""
+    """Retry outbound events and durable recommendation refreshes."""
     logger.info("[retry] worker started")
     while True:
+        # Outbound delivery and recommendation refresh retries intentionally
+        # have independent failure domains. A database/provider failure in one
+        # subsystem must not suppress the other subsystem for this iteration.
         try:
             async with SessionLocal() as db:
                 rows = await db.execute(
@@ -20622,8 +21784,62 @@ async def _retry_worker() -> None:
 
             for eid in due:
                 await _attempt_delivery(eid)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            logger.warning("[retry] worker error: %s", e)
+            logger.warning("[retry] outbound event worker error: %s", e)
+
+        try:
+            for retry in await _claim_due_recommendation_refreshes():
+                candidate_id = str(retry["candidate_id"])
+                target_revision = int(retry["target_revision"])
+                attempt_count = int(retry["attempt_count"]) + 1
+                claim_token = str(retry["claim_token"])
+                try:
+                    candidate = await _get_candidate_row(candidate_id)
+                    current_revision = int(
+                        candidate.get("matching_profile_revision") or 0
+                    )
+                    if current_revision != target_revision:
+                        await _schedule_recommendation_refresh_retry(
+                            candidate_id,
+                            current_revision,
+                            "superseded_by_newer_revision",
+                            immediate=True,
+                        )
+                        await _complete_recommendation_refresh_retry(
+                            candidate_id, target_revision, claim_token
+                        )
+                        continue
+                    refreshed = await _trigger_matching(candidate_id)
+                    if refreshed:
+                        await _complete_recommendation_refresh_retry(
+                            candidate_id, target_revision, claim_token
+                        )
+                    elif refreshed is None:
+                        await _reschedule_contention_retry(
+                            candidate_id, target_revision
+                        )
+                    else:
+                        await _fail_recommendation_refresh_retry(
+                            candidate_id,
+                            target_revision,
+                            attempt_count,
+                            claim_token,
+                            "refresh_not_completed",
+                        )
+                except Exception as exc:
+                    await _fail_recommendation_refresh_retry(
+                        candidate_id,
+                        target_revision,
+                        attempt_count,
+                        claim_token,
+                        type(exc).__name__,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("[retry] recommendation refresh worker error: %s", e)
 
         await asyncio.sleep(5)
 

@@ -7,9 +7,9 @@ resources.
 ## First-time setup
 
 1. Install and start Docker Desktop.
-2. Copy `backend/.env.local.example` to `backend/.env.local` and set a local
-   session secret. Keep any existing Groq key configuration in `backend/.env`
-   private; never commit it.
+2. Copy `backend/.env.local.example` to `backend/.env.local`, set a local
+   session secret, and provide `SARVAM_API_KEY` for real LLM testing. Never
+   commit environment files or credentials.
 3. Copy `frontend/.env.local.example` to `frontend/.env.local`.
 4. Start infrastructure:
 
@@ -32,8 +32,15 @@ resources.
 
 ## Run the application
 
-Use a separate PowerShell window for the backend. Load the local values and,
-if required, add the existing local Groq keys without printing them:
+For browser testing against an intentionally shared database, set
+`LOCAL_TESTING_MODE=true` before starting the backend. This skips automatic
+schema initialization, the outbound-event retry worker, job-ingestion
+scheduler, and LLM telemetry writes. It does not make candidate data isolated;
+normal browser workflows can still write application data to the configured
+database. Leave it `false` for normal production-like startup behavior.
+
+Use a separate PowerShell window for the backend. Load the local values,
+including `SARVAM_API_KEY`, without printing them:
 
 ```powershell
 Get-Content backend/.env.local | ForEach-Object {
@@ -66,8 +73,10 @@ docker exec pontis-eve-local-redis redis-cli ping
 Invoke-WebRequest http://127.0.0.1:56333/readyz
 ```
 
-The real Groq suite remains opt-in and consumes provider quota. Run it only
-after confirming the process has local database and Redis URLs:
+The repository's legacy Groq integration tests remain separate from the active
+Sarvam provider and consume provider quota. Do not use them to validate the
+Sarvam migration. Run provider tests only after confirming the process has
+local database and Redis URLs:
 
 ```powershell
 $env:EVE_INTEGRATION_TESTS = "1"

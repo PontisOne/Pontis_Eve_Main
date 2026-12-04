@@ -89,6 +89,50 @@ function mergeProfileUpdatesForDisplay(currentProfile, updates) {
   return profilesAreEqual(currentProfile, merged) ? currentProfile : merged;
 }
 
+const PROFILE_UPDATE_SECTION_BY_FIELD = {
+  name: "profile-summary", headline: "profile-summary", current_role: "profile-summary",
+  location: "profile-summary", experience_years: "profile-summary", availability: "profile-summary",
+  salary_expectation: "profile-summary", bio: "profile-summary", summary: "profile-summary",
+  work_experience: "profile-work-experience", education: "profile-education", skills: "profile-skills",
+  certifications: "profile-certifications", preferred_roles: "profile-preferred-roles",
+  preferred_locations: "profile-preferred-roles", employment_types: "profile-employment-types",
+  willing_to_relocate: "profile-relocation", additional_information: "profile-additional-information",
+  hobbies: "profile-additional-information",
+};
+
+function profileUpdateSections(updates) {
+  if (!updates || typeof updates !== "object") return [];
+  const sections = Object.keys(updates).map((field) => PROFILE_UPDATE_SECTION_BY_FIELD[field]).filter(Boolean);
+  (updates.profile_record_replacements || []).forEach((replacement) => {
+    const section = replacement?.section === "Education" ? "profile-education" : replacement?.section === "Work Experience" ? "profile-work-experience" : null;
+    if (section) sections.push(section);
+  });
+  return [...new Set(sections)];
+}
+
+function profileContainsUpdates(profile, updates) {
+  if (!profile || !updates || typeof updates !== "object") return false;
+  const equal = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+  return Object.entries(updates).every(([field, expected]) => {
+    if (field === "profile_deletions" || expected == null) return true;
+    if (field === "profile_record_replacements") {
+      return expected.every((replacement) => {
+        const records = replacement?.section === "Education" ? profile.education : profile.experience;
+        return (replacement?.record_indexes || []).every((index) => {
+          const record = records?.[index];
+          const savedText = JSON.stringify(record || {}).toLowerCase();
+          return record && savedText.includes(String(replacement.new || "").toLowerCase());
+        });
+      });
+    }
+    const actual = profile[field]
+      ?? (field === "skills" ? profile.keySkills : undefined)
+      ?? (field === "work_experience" ? profile.experience : undefined);
+    if (Array.isArray(expected)) return expected.every((item) => actual?.some((value) => equal(value, item)));
+    return equal(actual, expected) || String(actual ?? "").toLowerCase() === String(expected).toLowerCase();
+  });
+}
+
 function ResizeHandle({ testId, subtle = false }) {
   return (
     <PanelResizeHandle
@@ -312,6 +356,7 @@ function Dashboard() {
   const [sending, setSending] = React.useState(false);
   const [jobsLoading, setJobsLoading] = React.useState(true);
   const [jobsError, setJobsError] = React.useState(false);
+  const [profileLoadError, setProfileLoadError] = React.useState(false);
   const [showSubscriptionPopup, setShowSubscriptionPopup] = React.useState(false);
   const [showSubscriptionPlanPopup, setShowSubscriptionPlanPopup] = React.useState(false);
   const [paymentStarting, setPaymentStarting] = React.useState(false);
@@ -393,6 +438,7 @@ function Dashboard() {
     axios
       .get(`${API}/candidate/${candidateId}/profile`)
       .then((res) => {
+        setProfileLoadError(false);
         const data = res.data;
         const profileCandidateId = data.candidate_id ?? data.candidateId ?? candidateId ?? null;
         if (profileCandidateId && profileCandidateId !== candidateId) {
@@ -446,39 +492,8 @@ function Dashboard() {
         }
       })
       .catch(() => {
-        const parsed = stored.parsedProfile ?? {};
-        setUserProfile((prev) => {
-          const next = hydrateDisplayProfile(mergeProfilesForDisplay(buildFallbackProfile(prev.isOpenToMatches), {
-            candidate_id: candidateId,
-            candidateId,
-            avatar: null,
-            isOpenToMatches: prev.isOpenToMatches,
-            name: parsed.name ?? "",
-            email: parsed.email ?? "",
-            phone: parsed.phone ?? "",
-            headline: parsed.headline ?? "",
-            current_role: parsed.current_role ?? parsed.headline ?? "",
-            current_company: parsed.current_company ?? "",
-            location: parsed.location ?? "",
-            bio: parsed.bio ?? "",
-            experience: parsed.experience ?? [],
-            education: parsed.education ?? [],
-            keySkills: parsed.keySkills ?? [],
-            experience_years: parsed.experience_years ?? null,
-            availability: parsed.availability ?? "",
-            salary_expectation: parsed.salary_expectation ?? "",
-            preferred_roles: parsed.preferred_roles ?? [],
-            certifications: parsed.certifications ?? [],
-            additional_information: parsed.additional_information ?? "",
-            opportunity_type: parsed.opportunity_type ?? null,
-            voice_intake_resume: parsed.voice_intake_resume ?? null,
-            profile_strength_percent: parsed.profile_strength_percent ?? parsed.strengthPercent,
-            profile_strength_label: parsed.profile_strength_label ?? parsed.strength,
-            profile_strength_detail: parsed.profile_strength_detail ?? null,
-            recommendation_readiness: parsed.recommendation_readiness ?? null,
-          }));
-          return profilesAreEqual(prev, next) ? prev : next;
-        });
+        setProfileLoadError(true);
+        setUserProfile((prev) => buildFallbackProfile(prev.isOpenToMatches));
       });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [candidateId]); // isOpenToMatches intentionally excluded — toggle state is preserved via prev
@@ -570,11 +585,17 @@ function Dashboard() {
     });
   }, []);
 
+  const sessionIdRef = React.useRef(
+    `sess-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  );
+
   // Restore persisted chat history from backend on mount
   React.useEffect(() => {
     if (!candidateId) return;
     axios
-      .get(`${API}/candidate/${candidateId}/chat`)
+      .get(`${API}/candidate/${candidateId}/chat`, {
+        params: { session_id: sessionIdRef.current },
+      })
       .then((res) => {
         const msgs = res.data?.messages;
         if (!Array.isArray(msgs) || msgs.length === 0) return;
@@ -764,14 +785,12 @@ function Dashboard() {
     refreshDocuments();
   }, [refreshDocuments]);
 
-  const sessionIdRef = React.useRef(
-    `sess-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  );
   // Ignore a late response from an older request if a newer chat turn was
   // submitted before it completed. This prevents an old Eve reply being shown
   // under the newest candidate message.
   const latestChatTurnRef = React.useRef(0);
   const chatMessageSequenceRef = React.useRef(0);
+  const [profileNavigationRequest, setProfileNavigationRequest] = React.useState(null);
 
   const _sendToEve = React.useCallback(async (historyPayload, turnId) => {
     setSending(true);
@@ -783,10 +802,12 @@ function Dashboard() {
       });
       if (turnId !== latestChatTurnRef.current) return;
       const reply = res?.data?.reply?.trim();
-      if (res?.data?.profile_updates) {
+      const profileUpdates = res?.data?.profile_updates;
+      const affectedSections = profileUpdateSections(profileUpdates);
+      if (profileUpdates && Object.keys(profileUpdates).length > 0) {
         setUserProfile((previous) => {
-          const merged = mergeProfileUpdatesForDisplay(previous, res.data.profile_updates);
-          const updates = res.data.profile_updates;
+          const merged = mergeProfileUpdatesForDisplay(previous, profileUpdates);
+          const updates = profileUpdates;
           if (!Array.isArray(updates.employment_types) || updates.employment_types.length === 0) {
             return merged;
           }
@@ -810,7 +831,12 @@ function Dashboard() {
       // Eve's reply is not a profile snapshot. Always reload after a
       // successful turn so the meter, Jobs gate, and profile fields use the
       // profile that was actually persisted by the backend.
-      if (candidateId) await refreshProfile();
+      if (candidateId) {
+        const refreshedProfile = await refreshProfile();
+        if (affectedSections.length > 0 && profileContainsUpdates(refreshedProfile, profileUpdates)) {
+          setProfileNavigationRequest({ sections: affectedSections, requestId: `${Date.now()}-${turnId}` });
+        }
+      }
     } catch (err) {
       console.error("chat request failed");
     } finally {
@@ -1038,10 +1064,27 @@ function Dashboard() {
             data-testid="profile-90-navbar-guidance"
             onClick={handleProfileCompletionGuidanceClick}
             aria-label="Complete your profile to get personalized job matches"
-            className="col-start-2 min-w-0 rounded-sm text-center text-xs font-semibold leading-5 text-[#514875] underline underline-offset-2 transition-colors hover:text-[#3E365D] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#62578F] sm:whitespace-nowrap"
+            className="profile-completion-guidance col-start-2 min-w-0 max-w-full text-center text-xs font-semibold leading-5 text-[#B4232F] transition-colors hover:text-[#8F1D27] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B4232F]"
           >
-            Complete your profile to 90% to get personalized job matches.
+            <span className="profile-completion-guidance__viewport">
+              <span className="profile-completion-guidance__track" aria-hidden="true">
+                <span className="profile-completion-guidance__text">
+                  Complete your profile to 90% to get personalized job matches.
+                </span>
+                <span className="profile-completion-guidance__text">
+                  Complete your profile to 90% to get personalized job matches.
+                </span>
+              </span>
+            </span>
           </button>
+        )}
+        {profileLoadError && (
+          <p
+            data-testid="profile-load-error"
+            className="col-start-2 min-w-0 text-center text-xs font-semibold leading-5 text-rose-700"
+          >
+            Profile strength is unavailable. Try refreshing to load your latest profile.
+          </p>
         )}
         <div className="col-start-3 flex items-center justify-self-end gap-2 sm:gap-3">
           {resumeFixCreditBalance != null && (
@@ -1146,27 +1189,6 @@ function Dashboard() {
         >
           {activeSidebarTab === "profile" ? (
             <div className="h-full flex flex-col bg-[#FBFBF9] min-h-0">
-              {voiceIntakeInProgress && (
-                <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-3 border-b border-black/[0.05] bg-[#FFF7E6]">
-                  <p className="text-[12.5px] text-[#8A5A12]">
-                    Your voice intake is saved and ready to continue.
-                  </p>
-                  <button
-                    type="button"
-                    data-testid="resume-voice-intake"
-                    onClick={async () => {
-                      userChoseCenterViewRef.current = true;
-                      const fresh = await refreshProfile();
-                      setRightPanelTab("profile");
-                      setVoiceIntakeProfile(fresh);
-                      setCenterView("voice");
-                    }}
-                    className="shrink-0 rounded-full bg-[#1F1F1F] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-black"
-                  >
-                    Resume voice intake
-                  </button>
-                </div>
-              )}
               <ChatHub
                 chats={chats}
                 inputValue={inputValue}
@@ -1211,6 +1233,7 @@ function Dashboard() {
                 onInterested={handleApplicationApplied}
                 onPhotoChange={handlePhotoChange}
                 onProfileUpdated={refreshProfile}
+                profileNavigationRequest={profileNavigationRequest}
                 onJobViewed={(jobId) => setAvailableJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, viewed: true } : j)))}
                 onLockedJobClick={() => setShowSubscriptionPopup(true)}
               />
@@ -1405,6 +1428,7 @@ function Dashboard() {
             onInterested={handleApplicationApplied}
             onPhotoChange={handlePhotoChange}
             onProfileUpdated={refreshProfile}
+            profileNavigationRequest={profileNavigationRequest}
             onJobViewed={(jobId) =>
               setAvailableJobs((prev) =>
                 prev.map((j) => (j.id === jobId ? { ...j, viewed: true } : j))

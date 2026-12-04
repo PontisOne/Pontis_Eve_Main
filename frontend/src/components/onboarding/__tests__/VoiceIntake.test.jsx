@@ -52,6 +52,8 @@ describe("VoiceIntake transcript visibility", () => {
   beforeEach(() => {
     mockCallState = "listening";
     mockStartCall.mockClear();
+    localStorage.setItem("eve_onboarding_v1", JSON.stringify({ candidateToken: "test-token" }));
+    axios.get.mockResolvedValue({ data: { candidate_id: "cid-1", name: "Alex Smith" } });
     mockTranscript = [{ role: "assistant", text: "Hello, tell me about yourself.", final: true }];
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -106,7 +108,7 @@ describe("VoiceIntake completion boundary", () => {
     expect(isSuccessfulVoiceIntakeResponse(undefined)).toBe(false);
   });
 
-  it("starts the VAPI call without completing onboarding", () => {
+  it("fetches the latest profile before starting VAPI", async () => {
     mockCallState = "idle";
     const onComplete = vi.fn();
     const container = document.createElement("div");
@@ -116,13 +118,32 @@ describe("VoiceIntake completion boundary", () => {
     act(() => {
       root.render(<VoiceIntake firstName="Alex" candidateId="cid-1" onComplete={onComplete} />);
     });
-    act(() => {
+    await act(async () => {
       container.querySelector('[data-testid="voice-start-call"]').dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await Promise.resolve();
     });
 
+    expect(axios.get).toHaveBeenCalledWith(expect.stringContaining("/candidate/cid-1/profile"), expect.any(Object));
     expect(mockStartCall).toHaveBeenCalledTimes(1);
     expect(onComplete).not.toHaveBeenCalled();
 
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it("does not start VAPI when the latest profile cannot be fetched", async () => {
+    mockCallState = "idle";
+    axios.get.mockRejectedValueOnce({ response: { data: { detail: "Profile unavailable" } } });
+    const container = document.createElement("div");
+    const root = ReactDOM.createRoot(container);
+    document.body.appendChild(container);
+    act(() => root.render(<VoiceIntake firstName="Alex" candidateId="cid-1" onComplete={vi.fn()} />));
+    await act(async () => {
+      container.querySelector('[data-testid="voice-start-call"]').dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(mockStartCall).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="voice-error"]').textContent).toContain("Profile unavailable");
     act(() => root.unmount());
     container.remove();
   });
@@ -143,15 +164,51 @@ describe("VoiceIntake completion boundary", () => {
     act(() => root.unmount());
     container.remove();
   });
+
+  it("submits captured candidate speech even when Vapi reports an error", async () => {
+    jest.useFakeTimers();
+    const onComplete = vi.fn();
+    const container = document.createElement("div");
+    const root = ReactDOM.createRoot(container);
+    document.body.appendChild(container);
+    mockCallState = "error";
+    mockTranscript = [
+      { role: "assistant", text: "Tell me about yourself.", final: true },
+      { role: "user", text: "I build backend systems.", final: true },
+    ];
+    axios.post.mockResolvedValue({ data: { status: "completed" } });
+
+    act(() => {
+      root.render(<VoiceIntake firstName="Alex" candidateId="cid-1" onComplete={onComplete} />);
+    });
+    act(() => {
+      jest.advanceTimersByTime(1000);
+    });
+    await act(async () => {});
+
+    expect(axios.post).toHaveBeenCalledWith(
+      expect.stringContaining("/voice/candidate-intake"),
+      expect.objectContaining({ candidate_id: "cid-1" }),
+      expect.any(Object),
+    );
+    expect(onComplete).toHaveBeenCalledWith({ status: "completed" });
+
+    act(() => root.unmount());
+    container.remove();
+    jest.useRealTimers();
+  });
 });
 
 describe("VoiceIntake progress terminal guard", () => {
-  it("sends a distinct request ID with each regular progress snapshot", () => {
+  it("keeps one progress request in flight and sends the latest pending snapshot", async () => {
     jest.useFakeTimers();
     mockCallState = "listening";
     mockTranscript = [{ role: "assistant", text: "Hello, tell me about yourself.", final: true }];
     axios.post.mockClear();
-    axios.post.mockResolvedValue({ data: {} });
+    let resolveProgress;
+    axios.post.mockImplementation((url) => url.includes("/progress")
+      ? new Promise((resolve) => { resolveProgress = resolve; })
+      : Promise.resolve({ data: {} }));
     const container = document.createElement("div");
     const root = ReactDOM.createRoot(container);
     document.body.appendChild(container);
@@ -184,13 +241,51 @@ describe("VoiceIntake progress terminal guard", () => {
     });
 
     const progressCalls = axios.post.mock.calls.filter(([url]) => url.includes("/voice/candidate-intake/progress"));
-    expect(progressCalls).toHaveLength(2);
-    const requestIds = progressCalls.map(([, , config]) => config?.headers?.["X-Request-ID"]);
+    expect(progressCalls).toHaveLength(1);
+    expect(progressCalls[0][1].transcript_revision).toBe("1");
+
+    await act(async () => {
+      resolveProgress({ data: {} });
+      await Promise.resolve();
+    });
+
+    const completedProgressCalls = axios.post.mock.calls.filter(([url]) => url.includes("/voice/candidate-intake/progress"));
+    expect(completedProgressCalls).toHaveLength(2);
+    expect(completedProgressCalls[1][1].transcript_revision).toBe("2");
+    const requestIds = completedProgressCalls.map(([, , config]) => config?.headers?.["X-Request-ID"]);
     expect(requestIds[0]).toEqual(expect.any(String));
     expect(requestIds[1]).toEqual(expect.any(String));
-    expect(requestIds[0]).not.toBe("");
-    expect(requestIds[1]).not.toBe("");
     expect(requestIds[0]).not.toBe(requestIds[1]);
+
+    act(() => root.unmount());
+    container.remove();
+    jest.useRealTimers();
+  });
+
+  it("discards pending progress when terminal final submission begins", async () => {
+    jest.useFakeTimers();
+    mockCallState = "listening";
+    mockTranscript = [{ role: "assistant", text: "Tell me about yourself.", final: true }];
+    axios.post.mockClear();
+    axios.post.mockResolvedValue({ data: { status: "completed" } });
+    const onComplete = vi.fn();
+    const container = document.createElement("div");
+    const root = ReactDOM.createRoot(container);
+    document.body.appendChild(container);
+
+    act(() => root.render(<VoiceIntake firstName="Alex" candidateId="cid-1" onComplete={onComplete} candidateProfile={{}} />));
+    mockTranscript = [
+      ...mockTranscript,
+      { role: "user", text: "I build backend systems.", final: true },
+    ];
+    mockCallState = "processing";
+    act(() => root.render(<VoiceIntake firstName="Alex" candidateId="cid-1" onComplete={onComplete} candidateProfile={{}} />));
+    act(() => jest.advanceTimersByTime(1000));
+    await act(async () => { await Promise.resolve(); });
+
+    const calls = axios.post.mock.calls;
+    expect(calls.filter(([url]) => url.includes("/progress"))).toHaveLength(0);
+    expect(calls.filter(([url]) => url.endsWith("/voice/candidate-intake"))).toHaveLength(1);
 
     act(() => root.unmount());
     container.remove();
@@ -362,6 +457,7 @@ describe("VoiceIntake candidate context", () => {
         },
       ],
       preferred_roles: ["Senior Backend Engineer"],
+      employment_types: ["Remote"],
       availability: "Immediately",
       notice_period: "2 weeks",
       work_type_preference: "Remote",
@@ -389,12 +485,44 @@ describe("VoiceIntake candidate context", () => {
     expect(overrides.variableValues.education).toContain("B.Sc CS at MIT");
     expect(overrides.variableValues.preferred_roles).toBe("Senior Backend Engineer");
     expect(overrides.variableValues.availability).toBe("Immediately");
+    expect(overrides.variableValues.work_type).toBe("Remote");
     expect(overrides.variableValues.voice_intake_status).toBe("in_progress");
     expect(overrides.variableValues.voice_intake_completed_topics).toBe("background_experience, skills_technologies");
     expect(overrides.variableValues.voice_intake_missing_topics).toBe("availability_location");
     expect(overrides.variableValues.voice_intake_answers).toContain("Tell me about your background.");
     expect(overrides.variableValues.voice_intake_current_question).toBe("What are your key skills?");
     expect(overrides.metadata.candidateId).toBe("candidate-1");
+  });
+
+  it("passes supported resume context and safely handles absent optional fields", () => {
+    const overrides = buildVoiceIntakeAssistantOverrides({
+      firstName: "Ada",
+      candidateId: "candidate-2",
+      candidateProfile: {
+        name: "Ada Lovelace",
+        bio: "Builds analytical engines.",
+        certifications: ["Cloud Architect"],
+        projects: [{ title: "Analytical Engine" }],
+        additional_information: "Open to research roles.",
+        hobbies: ["Mathematics"],
+        employment_types: ["Full-time"],
+        job_search_status: "actively_looking",
+        willing_to_relocate: false,
+      },
+    });
+
+    expect(overrides.variableValues.candidate_bio).toBe("Builds analytical engines.");
+    expect(overrides.variableValues.certifications).toEqual(["Cloud Architect"]);
+    expect(overrides.variableValues.projects).toEqual([{ title: "Analytical Engine" }]);
+    expect(overrides.variableValues.additional_information).toBe("Open to research roles.");
+    expect(overrides.variableValues.hobbies).toEqual(["Mathematics"]);
+    expect(overrides.variableValues.employment_types).toBe("Full-time");
+    expect(overrides.variableValues.job_search_status).toBe("actively_looking");
+    expect(overrides.variableValues.willing_to_relocate).toBe(false);
+    expect(overrides.variableValues.notice_period).toBe("");
+    expect(overrides.variableValues.salary_expectation).toBe("");
+    expect(JSON.stringify(overrides.variableValues)).not.toContain("undefined");
+    expect(JSON.stringify(overrides.variableValues)).not.toContain("null");
   });
 });
 

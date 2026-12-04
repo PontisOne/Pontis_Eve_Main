@@ -1493,9 +1493,13 @@ def _job_passes_skills_or_role(
             if canonical_skill_key(required_skill)
         ):
             return False
-        # Fully covered explicit mandatory skills are themselves sufficient
-        # relevance evidence, even when the title is generic.
+        # Explicit target roles still require role evidence. Mandatory skills
+        # cannot turn an unrelated role into a recommendation.
+        if signals.get("has_explicit_target_roles"):
+            return role_score > 0.0
         return True
+    if signals.get("has_explicit_target_roles"):
+        return role_score > 0.0
     return role_score >= 0.5 or skill_hits >= 2 or title_skill_hits >= 1
 
 
@@ -1564,12 +1568,16 @@ def _remote_only(value: Any) -> bool:
 
 
 def _job_work_mode(job: dict[str, Any]) -> str:
-    policy = _normalize_text(job.get("remote_policy")).lower()
-    if "hybrid" in policy:
+    policy = re.sub(r"[^a-z0-9]+", " ", _normalize_text(
+        job.get("remote_policy") or job.get("workplace_type") or job.get("work_mode")
+    ).casefold()).strip()
+    if policy in {"unknown", "unspecified", "not specified", ""}:
+        policy = ""
+    if policy in {"hybrid", "hybrid work", "hybrid workplace"} or "hybrid" in policy:
         return "hybrid"
-    if any(word in policy for word in ("onsite", "on-site", "on site")):
+    if policy in {"onsite", "office", "office based", "in office", "in office based"} or "onsite" in policy or "on site" in policy:
         return "onsite"
-    if "remote" in policy:
+    if policy in {"remote", "remote solely", "work from home", "wfh", "fully remote"} or "remote" in policy:
         return "remote"
     if job.get("remote") is True:
         return "remote"
@@ -1577,17 +1585,49 @@ def _job_work_mode(job: dict[str, Any]) -> str:
 
 
 def _employment_type_key(value: Any) -> str:
+    if isinstance(value, (list, tuple, set)):
+        value = next((item for item in value if _normalize_text(item)), "")
     text = re.sub(r"[^a-z0-9]+", " ", _normalize_text(value).casefold()).strip()
     aliases = {
         "full time": "full-time",
+        "fulltime": "full-time",
+        "fte": "full-time",
         "permanent": "full-time",
         "part time": "part-time",
+        "parttime": "part-time",
+        "pte": "part-time",
         "temporary": "temporary",
         "intern": "internship",
         "internship": "internship",
         "contractor": "contract",
+        "contract work": "contract",
     }
     return aliases.get(text, text)
+
+
+def _location_pool(job: dict[str, Any], signals: dict[str, Any]) -> str:
+    """Classify explicit-location results without changing eligibility."""
+    locations = signals.get("preferred_locations") or []
+    if not locations:
+        return "unrestricted"
+    if _job_work_mode(job) == "remote" or location_preference_matches(locations, job):
+        return "preferred"
+    if signals.get("willing_to_relocate") is True:
+        return "relocation_fallback"
+    return "ineligible"
+
+
+def _apply_location_pool_policy(
+    scored: list[tuple[str, float, dict]], signals: dict[str, Any]
+) -> list[tuple[str, float, dict]]:
+    """Keep preferred locations primary and use relocation only to fill ten."""
+    if not signals.get("preferred_locations") or signals.get("willing_to_relocate") is not True:
+        return scored
+    preferred = [item for item in scored if item[2].get("location_pool") == "preferred"]
+    fallback = [item for item in scored if item[2].get("location_pool") == "relocation_fallback"]
+    if len(preferred) >= 10:
+        return preferred
+    return preferred + fallback[: max(0, 10 - len(preferred))]
 
 
 def _salary_number(value: Any) -> float | None:
@@ -1692,8 +1732,9 @@ def _preference_score(
         )
     mode = _job_work_mode(job)
     if signals.get("remote_preference") and mode:
-        desired = _normalize_text(signals["remote_preference"]).lower()
-        scored["work_mode"] = 1.0 if mode in desired else 0.0
+        desired = re.sub(r"[^a-z0-9]+", " ", _normalize_text(signals["remote_preference"]).casefold())
+        desired_mode = "remote" if "remote" in desired else ("hybrid" if "hybrid" in desired else ("onsite" if "onsite" in desired or "office" in desired else ""))
+        scored["work_mode"] = 1.0 if desired_mode and mode == desired_mode else 0.0
     location = " ".join(
         str(job.get(k) or "") for k in ("location", "city", "state", "country")
     )
@@ -2452,7 +2493,7 @@ async def _persist_candidate_recommendations(
 
     existing_rows = await db.execute(
         text("""
-            SELECT job_id, id, tracked_at, hidden_at
+            SELECT job_id, id, tracked_at, hidden_at, hidden_reason
             FROM candidate_job_recommendations
             WHERE candidate_id = :cid
         """),
@@ -2463,6 +2504,7 @@ async def _persist_candidate_recommendations(
             "id": str(row[1]),
             "tracked_at": row[2],
             "hidden_at": row[3],
+            "hidden_reason": row[4],
         }
         for row in existing_rows.fetchall()
     }
@@ -2488,7 +2530,8 @@ async def _persist_candidate_recommendations(
                     SET match_score = :score,
                         recommendation_rank = :rank,
                         match_reason = CAST(:match_reason AS jsonb),
-                        generated_at = now()
+                        generated_at = now(),
+                        hidden_at = CASE WHEN hidden_reason IS NULL THEN NULL ELSE hidden_at END
                     WHERE id = :rid
                 """),
                 {
@@ -2517,6 +2560,31 @@ async def _persist_candidate_recommendations(
                     "match_reason": match_reason,
                 },
             )
+
+    current_job_ids = [job_id for job_id, _, _ in ranked_jobs]
+    if current_job_ids:
+        placeholders = ", ".join(f":current_jid_{index}" for index in range(len(current_job_ids)))
+        params = {"cid": candidate_id, **{
+            f"current_jid_{index}": job_id for index, job_id in enumerate(current_job_ids)
+        }}
+        await db.execute(
+            text(f"""
+                UPDATE candidate_job_recommendations
+                SET hidden_at = COALESCE(hidden_at, NOW()), generated_at = NOW()
+                WHERE candidate_id = :cid AND hidden_at IS NULL
+                  AND job_id NOT IN ({placeholders})
+            """),
+            params,
+        )
+    else:
+        await db.execute(
+            text("""
+                UPDATE candidate_job_recommendations
+                SET hidden_at = COALESCE(hidden_at, NOW()), generated_at = NOW()
+                WHERE candidate_id = :cid AND hidden_at IS NULL
+            """),
+            {"cid": candidate_id},
+        )
 
     await db.execute(
         text("""
@@ -2571,6 +2639,7 @@ async def refresh_candidate_job_matches(
         await db.commit()
     if not lease.acquired:
         logger.info("[matching] Refresh contention for candidate %s", candidate_id)
+        candidate["_refresh_lease_contention"] = True
         return False
     lease_generation = lease.generation
     if lease_generation is None:
@@ -2725,17 +2794,18 @@ async def refresh_candidate_job_matches(
                 await _release_refresh_lease_safely(
                     SessionLocal, candidate_id, owner_token, lease_generation
                 )
+
                 return False
-            await db.execute(
-                text("""
+        await db.execute(
+            text("""
                     UPDATE candidates
                     SET last_full_recommendation_refresh_at = NOW(),
                         last_full_recommendation_revision = :revision
                     WHERE id = :cid
-                """),
-                {"cid": candidate_id, "revision": snapshot_revision},
-            )
-            await db.commit()
+            """),
+            {"cid": candidate_id, "revision": snapshot_revision},
+        )
+        await db.commit()
         await _release_refresh_lease_safely(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
@@ -2787,8 +2857,8 @@ async def refresh_candidate_job_matches(
                 FROM job_descriptions
                 WHERE id::text IN ({placeholders})
                   AND {candidate_visible_where("job_descriptions")}
-                  AND COALESCE(job_descriptions.opportunity_type, 'jobs') = "
-                  ":opportunity_type
+                  AND COALESCE(job_descriptions.opportunity_type, 'jobs')
+                      = :opportunity_type
             """),
             {**params, "opportunity_type": opportunity_type},
         )
@@ -2929,6 +2999,8 @@ async def refresh_candidate_job_matches(
         )
         components["role_family_relationship"] = role_family_alignment["relationship"]
         components["role_family_priority"] = role_family_alignment["priority"]
+        components["location_pool"] = _location_pool(job_data, signals)
+        components["relocation_fallback"] = components["location_pool"] == "relocation_fallback"
         scored.append((job_id, final, components))
         logger.info(
             "[job-match] job=%r target_role_score=%.4f skills_score=%.4f "
@@ -2959,6 +3031,9 @@ async def refresh_candidate_job_matches(
     # score as the tie-breaker.  Without explicit intent, preserve the legacy
     # final-score ordering.
     _sort_scored_recommendations(scored, signals, job_details)
+    # Explicit locations have a bounded primary pool. Relocation is a
+    # secondary completion strategy, never a substitute for preferred jobs.
+    scored = _apply_location_pool_policy(scored, signals)
     ranked_jobs = scored[:MAX_RECOMMENDATIONS]
     logger.info(
         "[matching] candidate=%s passing_eligibility=%d rejected_experience=%d "

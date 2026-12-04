@@ -14,6 +14,13 @@ logger = logging.getLogger(__name__)
 
 
 def enabled() -> bool:
+    if os.environ.get("LOCAL_TESTING_MODE", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return False
     return os.environ.get("LLM_TELEMETRY_ENABLED", "true").lower() not in {
         "0",
         "false",

@@ -46,6 +46,11 @@ export function buildVoiceIntakeAssistantOverrides({ firstName, candidateId, can
     : "";
   const preferredRoles = Array.isArray(p.preferred_roles) && p.preferred_roles.length > 0
     ? p.preferred_roles.join(", ") : "";
+  const employmentTypes = Array.isArray(p.employment_types) && p.employment_types.length > 0
+    ? p.employment_types.join(", ") : "";
+  const certifications = Array.isArray(p.certifications) ? p.certifications : [];
+  const projects = Array.isArray(p.projects) ? p.projects : [];
+  const hobbies = Array.isArray(p.hobbies) ? p.hobbies : [];
   const vir = p.voice_intake_resume || {};
 
   // Build structured intake context for LLM — no hardcoded question numbers
@@ -74,7 +79,15 @@ export function buildVoiceIntakeAssistantOverrides({ firstName, candidateId, can
       salary_expectation: p.salary_expectation || "",
       notice_period: p.notice_period || "",
       availability: p.availability || "",
-      work_type: p.work_type_preference || "",
+      work_type: employmentTypes,
+      candidate_bio: p.bio || "",
+      certifications,
+      projects,
+      additional_information: p.additional_information || "",
+      hobbies,
+      employment_types: employmentTypes,
+      job_search_status: p.job_search_status || "",
+      willing_to_relocate: p.willing_to_relocate ?? "",
       voice_intake_status: vir.status || "",
       voice_intake_completed_topics: completedTopics,
       voice_intake_missing_topics: missingTopics,
@@ -158,6 +171,7 @@ const STATE_LABELS = {
 
 const NOT_CONFIGURED_MSG = "Voice intake is not configured. Please contact support.";
 const VOICE_TIMING_KEY = "eve_voice_intake_timing";
+const VOICE_FINAL_SUBMISSION_TIMEOUT_MS = 60_000;
 
 function newVoiceRequestId() {
   return globalThis.crypto?.randomUUID?.() || `voice-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -172,16 +186,23 @@ function recordVoiceTiming(update) {
   }
 }
 
-export default function VoiceIntake({ firstName, candidateId, onComplete, candidateProfile }) {
+export default function VoiceIntake({ firstName, candidateId, onComplete, onPause, candidateProfile }) {
   const [showTranscript, setShowTranscript] = React.useState(true);
   const [submitting, setSubmitting] = React.useState(false);
   const [retryCount, setRetryCount] = React.useState(0);
+  const [profileFetchError, setProfileFetchError] = React.useState(null);
+  const profileFetchRef = React.useRef(null);
+  const startInFlightRef = React.useRef(false);
   const progressTimerRef = React.useRef(null);
   const progressGenerationRef = React.useRef(0);
   const terminalRef = React.useRef(false);
   const terminalRequestIdRef = React.useRef(null);
+  const finalSubmissionStartedRef = React.useRef(false);
   const terminalTimerRef = React.useRef(null);
   const transcriptRef = React.useRef([]);
+  const progressRequestRef = React.useRef({ active: false, pending: null, controller: null });
+  const progressFlushRef = React.useRef(null);
+  const unmountedRef = React.useRef(false);
   const resolvedCandidateId = resolveVoiceIntakeCandidateId(candidateId, candidateProfile);
 
   // Vapi can deliver the final transcript message just after call-end. Keep
@@ -207,7 +228,83 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
     assistantOverrides,
   });
 
+  const startWithFreshProfile = React.useCallback(async () => {
+    if (startInFlightRef.current || !resolvedCandidateId) return;
+    startInFlightRef.current = true;
+    setProfileFetchError(null);
+    try {
+      const token = loadOnboardingState().candidateToken;
+      if (!token) throw new Error("Your candidate session has expired. Please sign in again.");
+      if (!profileFetchRef.current) {
+        profileFetchRef.current = axios.get(`${API}/candidate/${resolvedCandidateId}/profile`, {
+          headers: { Authorization: `Bearer ${token}` },
+        }).finally(() => { profileFetchRef.current = null; });
+      }
+      const response = await profileFetchRef.current;
+      const freshProfile = response?.data || {};
+      const freshId = resolveVoiceIntakeCandidateId(null, freshProfile);
+      if (freshId && freshId !== resolvedCandidateId) {
+        throw new Error("The candidate profile could not be verified. Please try again.");
+      }
+      const mergedProfile = {
+        ...candidateProfile,
+        ...freshProfile,
+        candidate_id: resolvedCandidateId,
+        voice_intake_resume: freshProfile.voice_intake_resume || candidateProfile?.voice_intake_resume,
+      };
+      const freshOverrides = buildVoiceIntakeAssistantOverrides({
+        firstName,
+        candidateId: resolvedCandidateId,
+        candidateProfile: mergedProfile,
+      });
+      await startCall(freshOverrides);
+    } catch (err) {
+      setProfileFetchError(err?.response?.data?.detail || err?.message || "Couldn't load your latest profile. Please try again.");
+    } finally {
+      startInFlightRef.current = false;
+    }
+  }, [candidateProfile, firstName, resolvedCandidateId, startCall]);
+
   transcriptRef.current = transcript;
+
+  const flushProgress = React.useCallback(() => {
+    const progressRequest = progressRequestRef.current;
+    if (
+      progressRequest.active ||
+      !progressRequest.pending ||
+      terminalRef.current ||
+      finalSubmissionStartedRef.current ||
+      unmountedRef.current
+    ) return;
+
+    const { payload, requestId } = progressRequest.pending;
+    progressRequest.pending = null;
+    progressRequest.active = true;
+    progressRequest.controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    axios.post(`${API}/voice/candidate-intake/progress`, payload, {
+      headers: { "X-Request-ID": requestId },
+      __eveSilentError: true,
+      ...(progressRequest.controller ? { signal: progressRequest.controller.signal } : {}),
+    })
+      .catch(() => {})
+      .finally(() => {
+        progressRequest.active = false;
+        progressRequest.controller = null;
+        if (!unmountedRef.current && !terminalRef.current && !finalSubmissionStartedRef.current) {
+          progressFlushRef.current?.();
+        }
+      });
+  }, []);
+
+  progressFlushRef.current = flushProgress;
+
+  React.useEffect(() => () => {
+    unmountedRef.current = true;
+    if (progressTimerRef.current) clearTimeout(progressTimerRef.current);
+    progressTimerRef.current = null;
+    progressRequestRef.current.pending = null;
+    progressRequestRef.current.controller?.abort();
+  }, []);
 
   // Persist progress whenever transcript grows
   React.useEffect(() => {
@@ -219,38 +316,41 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
       clearTimeout(progressTimerRef.current);
     }
 
-    const payload = {
-      transcript: buildTranscriptText(transcript),
-      voice_notes: transcript.map((turn) => ({
-        role: turn.role,
-        text: turn.text,
-        final: turn.final !== false,
-      })),
-      candidate_id: resolvedCandidateId,
-      vapi_call_id: callId.current || null,
-      transcript_revision: String(transcript.length),
-      termination_reason: null,
+    progressRequestRef.current.pending = {
+      payload: {
+        transcript: buildTranscriptText(transcript),
+        voice_notes: transcript.map((turn) => ({
+          role: turn.role,
+          text: turn.text,
+          final: turn.final !== false,
+        })),
+        candidate_id: resolvedCandidateId,
+        vapi_call_id: callId.current || null,
+        transcript_revision: String(transcript.length),
+        termination_reason: null,
+      },
+      requestId: newVoiceRequestId(),
     };
     // A progress snapshot is its own request, so do not share its correlation
     // ID with another snapshot or with terminal finalization.
-    const progressRequestId = newVoiceRequestId();
-
     const generation = progressGenerationRef.current;
     progressTimerRef.current = setTimeout(() => {
+      progressTimerRef.current = null;
       if (!canPersistVoiceProgress({
         terminal: terminalRef.current,
         generation,
         currentGeneration: progressGenerationRef.current,
-      })) return;
-      axios.post(`${API}/voice/candidate-intake/progress`, payload, {
-        headers: { "X-Request-ID": progressRequestId },
-        __eveSilentError: true,
-      }).catch(() => {});
+      })) {
+        progressRequestRef.current.pending = null;
+        return;
+      }
+      progressFlushRef.current?.();
     }, 900);
 
     return () => {
       if (progressTimerRef.current) {
         clearTimeout(progressTimerRef.current);
+        progressTimerRef.current = null;
       }
     };
   }, [transcript, persistProgress, resolvedCandidateId, callId]);
@@ -258,12 +358,20 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
   // When Vapi signals processing, submit transcript to backend
   React.useEffect(() => {
     if (callState !== VAPI_STATES.PROCESSING && callState !== VAPI_STATES.ERROR) return;
-    if (submitting) return;
+    if (submitting || finalSubmissionStartedRef.current) return;
+
+    console.info("[voice-intake] terminal state observed", {
+      callState,
+      transcriptLength: transcriptRef.current.length,
+      terminationReason,
+    });
 
     // Invalidate both pending timers and callbacks that were already queued
     // before the terminal VAPI state was observed.
     terminalRef.current = true;
     progressGenerationRef.current += 1;
+    progressRequestRef.current.pending = null;
+    progressRequestRef.current.controller?.abort();
     const terminalRequestId = terminalRequestIdRef.current || newVoiceRequestId();
     terminalRequestIdRef.current = terminalRequestId;
     recordVoiceTiming({
@@ -285,6 +393,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
       }
       if (!resolvedCandidateId || finalTranscript.length === 0) {
         toast.info("Your voice intake was interrupted. You can resume it when you’re ready.");
+        onPause?.();
         if (callState !== VAPI_STATES.ERROR) resetCall?.();
         return;
       }
@@ -310,13 +419,19 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
       }
 
       toast.info("Your voice intake was interrupted. You can resume it when you’re ready.");
+      onPause?.();
       if (callState !== VAPI_STATES.ERROR) resetCall?.();
     };
 
-    if (callState === VAPI_STATES.PROCESSING) {
+    if (callState === VAPI_STATES.PROCESSING || callState === VAPI_STATES.ERROR) {
       terminalTimerRef.current = setTimeout(() => {
         const settledTranscript = transcriptRef.current;
         const hasCandidateSpeech = settledTranscript.some((t) => t.role === "user" && t.text?.trim());
+        console.info("[voice-intake] terminal transcript settled", {
+          callState,
+          transcriptLength: settledTranscript.length,
+          hasCandidateSpeech,
+        });
         if (!hasCandidateSpeech) {
           finalizeCall();
           return;
@@ -330,8 +445,14 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
           resetCall?.();
           return;
         }
+        finalSubmissionStartedRef.current = true;
         setSubmitting(true);
+        console.info("[voice-intake] submitting final intake", {
+          transcriptLength: settledTranscript.length,
+          requestId: terminalRequestId,
+        });
         if (progressTimerRef.current) clearTimeout(progressTimerRef.current);
+        progressTimerRef.current = null;
         axios.post(`${API}/voice/candidate-intake`, {
           transcript: transcriptText,
           voice_notes: settledTranscript.map((t) => ({ role: t.role, text: t.text })),
@@ -339,7 +460,10 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
           vapi_call_id: callId.current || null,
           termination_reason: terminationReason || "disconnect",
           transcript_revision: String(settledTranscript.length),
-        }, { headers: { "X-Request-ID": terminalRequestId } })
+        }, {
+          headers: { "X-Request-ID": terminalRequestId },
+          timeout: VOICE_FINAL_SUBMISSION_TIMEOUT_MS,
+        })
           .then((res) => {
             recordVoiceTiming({ response_at_ms: performance.now(), outcome: "success" });
             if (isSuccessfulVoiceIntakeResponse(res.data?.status)) onComplete(res.data);
@@ -360,11 +484,6 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
 
     const finalTranscript = transcriptRef.current;
     const hasCandidateSpeech = finalTranscript.some((t) => t.role === "user" && t.text?.trim());
-    if (callState === VAPI_STATES.ERROR) {
-      // Errors are always resumable; never send them through the completion path.
-      finalizeCall();
-      return;
-    }
     if (!hasCandidateSpeech) {
       // The candidate hung up before answering, so persist Eve's last question
       // and the interrupted state before we navigate back to chat.
@@ -381,7 +500,12 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
       return;
     }
 
+    finalSubmissionStartedRef.current = true;
     setSubmitting(true);
+    console.info("[voice-intake] submitting final intake", {
+      transcriptLength: finalTranscript.length,
+      requestId: terminalRequestId,
+    });
     if (progressTimerRef.current) {
       clearTimeout(progressTimerRef.current);
       progressTimerRef.current = null;
@@ -394,13 +518,17 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
           vapi_call_id: callId.current || null,
           termination_reason: terminationReason || "disconnect",
         transcript_revision: String(finalTranscript.length),
-      }, { headers: { "X-Request-ID": terminalRequestId } })
+      }, {
+        headers: { "X-Request-ID": terminalRequestId },
+        timeout: VOICE_FINAL_SUBMISSION_TIMEOUT_MS,
+      })
       .then((res) => {
         recordVoiceTiming({ response_at_ms: performance.now(), outcome: "success" });
         if (isSuccessfulVoiceIntakeResponse(res.data?.status)) {
           onComplete(res.data);
         } else {
           toast.info("Your intake is saved and can be resumed from here.");
+          onPause?.(res.data);
           resetCall?.();
         }
       })
@@ -413,21 +541,23 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
       .finally(() => setSubmitting(false));
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [callState, terminationReason]);
+  }, [callState, terminationReason, transcript.length, resolvedCandidateId]);
 
   const handleStartCall = () => {
     terminalRef.current = false;
     terminalRequestIdRef.current = null;
+    finalSubmissionStartedRef.current = false;
     progressGenerationRef.current += 1;
-    startCall();
+    startWithFreshProfile();
   };
 
   const handleRetry = () => {
     setRetryCount((n) => n + 1);
     terminalRef.current = false;
     terminalRequestIdRef.current = null;
+    finalSubmissionStartedRef.current = false;
     progressGenerationRef.current += 1;
-    startCall();
+    startWithFreshProfile();
   };
 
   const isActive =
@@ -451,9 +581,9 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
             enrich your profile as you speak.
           </p>
         )}
-        {isError && error && (
+        {(isError && error || profileFetchError) && (
           <p className="text-[12px] text-[#E11D48] max-w-xs mx-auto" data-testid="voice-error">
-            {error}
+            {profileFetchError || error}
           </p>
         )}
       </div>
@@ -510,7 +640,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, candid
           </button>
         )}
 
-        {isError && (
+        {(isError || profileFetchError) && (
           <button
             onClick={handleRetry}
             data-testid="voice-retry"

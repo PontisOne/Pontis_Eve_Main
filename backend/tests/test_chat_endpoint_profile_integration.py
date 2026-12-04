@@ -270,6 +270,110 @@ def test_generic_profile_merge_remains_available_for_non_specialized_flows():
     }
 
 
+def test_profile_save_acknowledgement_is_deduplicated_without_losing_next_question():
+    repeated = " ".join(["I've saved that to your profile."] * 60)
+    reply = f"Thanks for sharing your hobbies. {repeated} What industries interest you?"
+
+    result = server._dedupe_profile_save_acknowledgement(reply)
+
+    assert result.count("I've saved that to your profile.") == 1
+    assert "What industries interest you?" in result
+
+
+def test_profile_save_acknowledgement_handles_model_and_backend_append():
+    model_reply = "I've saved that to your profile. What industries interest you?"
+    result = server._dedupe_profile_save_acknowledgement(
+        f"{model_reply} I've saved that to your profile."
+    )
+
+    assert result == model_reply
+
+
+def test_profile_save_acknowledgement_prefers_specific_add_confirmation():
+    reply = (
+        "Thanks for sharing that. I've added your preferred industries to your profile. "
+        "I’ve saved that to your profile. What industries interest you?"
+    )
+
+    result = server._dedupe_profile_save_acknowledgement(reply)
+
+    assert result.count("profile") == 1
+    assert "I've added your preferred industries to your profile." in result
+    assert "I’ve saved that to your profile." not in result
+    assert "What industries interest you?" in result
+
+
+def test_hobby_answer_is_not_reclassified_as_preferred_industry():
+    history = [
+        {
+            "role": "assistant",
+            "content": "Which industries you would especially like to work in?",
+        },
+        {
+            "role": "user",
+            "content": "My hobbies are watching movies and playing cricket.",
+        },
+    ]
+
+    guidance = server._profile_guidance_answer(history[-1]["content"], history)
+
+    assert guidance["updates"] == {
+        "hobbies": ["Watching Movies", "Playing Cricket"]
+    }
+    assert "preferred_industries" not in guidance["updates"]
+
+
+def test_genuine_preferred_industry_answer_remains_preferred_industry():
+    history = [
+        {
+            "role": "assistant",
+            "content": "Which industries you would especially like to work in?",
+        },
+        {"role": "user", "content": "I am interested in fintech and healthcare."},
+    ]
+
+    guidance = server._profile_guidance_answer(history[-1]["content"], history)
+
+    assert guidance["updates"] == {
+        "preferred_industries": ["fintech", "healthcare"]
+    }
+
+
+@pytest.mark.asyncio
+async def test_hobbies_update_persists_once_and_keeps_next_question(monkeypatch):
+    candidate = {"id": "candidate-hobbies", "raw_data": {"hobbies": []}}
+    repeated = " ".join(["I've saved that to your profile."] * 60)
+    completion = (
+        f"Thanks for sharing. {repeated} What industries interest you?\n"
+        '<<<PROFILE_UPDATES>>>\n{"profile_updates":{"hobbies":["watching movies", "playing cricket"]}}\n'
+        "<<<END_UPDATES>>>"
+    )
+    persisted, _ = _install_chat_fixture(
+        monkeypatch, candidate, completion=completion
+    )
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-hobbies",
+            session_id="session-hobbies",
+            messages=[
+                server.ChatMessageIn(
+                    role="user",
+                    content="My hobbies are watching movies and playing cricket.",
+                )
+            ],
+        )
+    )
+
+    assert response.profile_updates["hobbies"][:2] == [
+        "watching movies",
+        "playing cricket",
+    ]
+    assert persisted == [("candidate-hobbies", response.profile_updates)]
+    assert response.reply.count("I've saved that to your profile.") == 1
+    assert "What industries interest you?" in response.reply
+
+
 @pytest.mark.asyncio
 async def test_chat_endpoint_extraction_cache_hit_skips_extraction_llm(monkeypatch):
     candidate = {"id": "candidate-cache-hit", "raw_data": {"skills": []}}

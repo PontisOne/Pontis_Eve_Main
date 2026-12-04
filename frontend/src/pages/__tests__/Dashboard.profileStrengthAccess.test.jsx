@@ -116,7 +116,10 @@ describe("Dashboard profile-strength jobs access", () => {
     await waitForDashboardState(() => dashboard.container.querySelector('[data-testid="chat-hub"]'));
     expect(dashboard.container.querySelector('[data-testid="jobs-tab"]')).toBeNull();
     expect(dashboard.container.querySelector('[data-testid="jobs-for-you-list"]')).toBeNull();
-    expect(dashboard.container.querySelector('[data-testid="profile-90-navbar-guidance"]').textContent).toContain("Complete your profile to 90% to get personalized job matches.");
+    const guidance = dashboard.container.querySelector('[data-testid="profile-90-navbar-guidance"]');
+    expect(guidance.textContent).toContain("Complete your profile to 90% to get personalized job matches.");
+    expect(guidance.classList.contains("profile-completion-guidance")).toBe(true);
+    expect(guidance.querySelector(".profile-completion-guidance__track")).toBeTruthy();
   });
 
   it("unlocks Jobs for you at exactly 90%", async () => {

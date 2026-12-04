@@ -858,6 +858,7 @@ class FakeSession:
             return FakeResult([])
 
         if "FROM job_descriptions" in query:
+            self.state.setdefault("job_detail_queries", []).append((query, params))
             job_ids = [params[key] for key in sorted(params) if key.startswith("jid_")]
             rows = []
             for job_id in job_ids:
@@ -968,6 +969,55 @@ def test_empty_qdrant_retrieval_commits_candidate_freshness_marker(monkeypatch):
 
     assert completed is True
     assert state["last_full_recommendation_refresh_at"] == "updated"
+
+
+@pytest.mark.parametrize("opportunity_type", ["jobs", "intern"])
+def test_refresh_job_detail_query_binds_opportunity_type_without_changing_filters(
+    monkeypatch, opportunity_type
+):
+    state: dict[str, Any] = {
+        "jobs": {
+            "job-1": {
+                "title": "Backend Engineer",
+                "description": "Build Python APIs.",
+                "skills": ["Python"],
+                "visible": True,
+            }
+        },
+        "candidate": {
+            "current_role": "Backend Engineer",
+            "skills": ["Python"],
+            "opportunity_type": opportunity_type,
+            "raw_data": {"voice_intake": {"status": "completed"}},
+        },
+    }
+    monkeypatch.setattr(
+        matcher, "build_candidate_text", lambda _: "Backend Engineer Python"
+    )
+    monkeypatch.setattr(matcher, "generate_embedding", lambda _: [0.1])
+    monkeypatch.setattr(
+        matcher,
+        "search_job_chunks",
+        lambda vector, limit, country_code=None: [("job-1", 0.9)],
+    )
+    monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda _: {})
+
+    assert asyncio.run(
+        matcher.refresh_candidate_job_matches(
+            "candidate", state["candidate"], _typed_session_factory(state)
+        )
+    )
+
+    query, params = state["job_detail_queries"][0]
+    normalized_query = " ".join(query.split())
+    assert (
+        "COALESCE(job_descriptions.opportunity_type, 'jobs') = :opportunity_type"
+        in normalized_query
+    )
+    assert 'opportunity_type") = "' not in query
+    assert params["opportunity_type"] == opportunity_type
+    assert "candidate_visible_where" not in query
+    assert "id::text IN" in query
 
 
 def test_qdrant_ids_without_usable_database_jobs_do_not_mark_fresh(monkeypatch, caplog):
@@ -2067,3 +2117,63 @@ def test_structured_data_location_is_used_when_top_level_location_is_missing():
         structured_data={"location_details": {"city": "Hyderabad", "country": "India"}},
     )
     assert matcher._preference_eligibility(signals, job, 2)[0]
+
+
+@pytest.mark.parametrize(
+    ("preferred", "actual"),
+    [("FullTime", "FULL_TIME"), ("FTE", "Permanent"), ("PartTime", "Part-time")],
+)
+def test_provider_employment_aliases_normalize_to_same_key(preferred, actual):
+    assert matcher._employment_type_key(preferred) == matcher._employment_type_key(actual)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("On-site", "onsite"), ("OnSite", "onsite"), ("Office", "onsite"),
+     ("Remote Solely", "remote"), ("Work From Home", "remote"), ("Unknown", "")],
+)
+def test_provider_workplace_aliases_normalize(value, expected):
+    assert matcher._job_work_mode({"remote_policy": value}) == expected
+
+
+def test_explicit_role_intent_rejects_skill_only_unrelated_job():
+    signals = {
+        "skills": ["Python", "SQL"],
+        "target_roles": ["Backend Engineer"],
+        "has_explicit_target_roles": True,
+    }
+    assert not matcher._job_passes_skills_or_role(
+        signals, "Data Scientist", "Data Scientist using Python and SQL"
+    )
+
+
+def test_preferred_location_pool_fills_only_the_remaining_capacity_with_relocation():
+    preferred = [
+        (f"preferred-{index}", 1.0 - index / 100, {"location_pool": "preferred"})
+        for index in range(7)
+    ]
+    fallback = [
+        (f"fallback-{index}", 0.9 - index / 100, {"location_pool": "relocation_fallback"})
+        for index in range(6)
+    ]
+    result = matcher._apply_location_pool_policy(
+        preferred + fallback,
+        {"preferred_locations": ["Hyderabad"], "willing_to_relocate": True},
+    )
+    assert [item[0] for item in result] == [
+        *(f"preferred-{index}" for index in range(7)),
+        "fallback-0", "fallback-1", "fallback-2",
+    ]
+
+
+def test_ten_preferred_jobs_exclude_relocation_fallbacks():
+    scored = [
+        (f"preferred-{index}", 1.0, {"location_pool": "preferred"})
+        for index in range(10)
+    ] + [("fallback-0", 2.0, {"location_pool": "relocation_fallback"})]
+    result = matcher._apply_location_pool_policy(
+        scored,
+        {"preferred_locations": ["Hyderabad"], "willing_to_relocate": True},
+    )
+    assert len(result) == 10
+    assert all(item[2]["location_pool"] == "preferred" for item in result)

@@ -8,6 +8,7 @@
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261016_oauth_identities.sql",
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261118_candidate_recommendation_freshness.sql",
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261120_candidate_recommendation_refresh_leases.sql",
+      "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261203_candidate_recommendation_refresh_retries.sql",
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261121_job_indexing_work.sql"
     ]
   }

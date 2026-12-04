@@ -254,7 +254,6 @@ def _patch_common(monkeypatch, jobs, session_holder=None):
     monkeypatch.setattr(server, "_voice_intake_completed_for_matching", lambda _row: True)
     monkeypatch.setattr(server, "_effective_profile_strength_percent", _strength)
     monkeypatch.setattr(server, "_claim_daily_job_access", _no_access_claim)
-    monkeypatch.setattr(server, "_candidate_recommendations_are_stale", _fresh)
 
 
 async def _strength(*_args):

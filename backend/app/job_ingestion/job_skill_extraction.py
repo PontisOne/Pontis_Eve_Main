@@ -8,7 +8,9 @@ import re
 from typing import Any
 
 from app.job_ingestion.normalize import _html_text, _normalize_skill_values
-from groq_client import AllKeysRateLimitedError
+# LEGACY GROQ IMPLEMENTATION - INACTIVE
+# from groq_client import AllKeysRateLimitedError
+from sarvam_client import AllKeysRateLimitedError
 from skill_normalization import canonical_skill_key, merge_skills
 
 logger = logging.getLogger(__name__)
@@ -212,10 +214,14 @@ async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
     ):
         return job
     try:
-        from groq_client import GroqClientPool
+        # LEGACY GROQ IMPLEMENTATION - INACTIVE
+        # from groq_client import GroqClientPool
+        # client = GroqClientPool()
+        # model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+        from sarvam_client import SarvamClient
 
-        client = GroqClientPool()
-        model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+        client = SarvamClient()
+        model = os.environ.get("SARVAM_MODEL", "sarvam-105b")
         async with _EXTRACTION_SEMAPHORE:
             response = await client.chat.completions.create(
                 model=model,
@@ -287,7 +293,7 @@ async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
             job["structured_data"]["metadata_extraction_status"] = "pending_retry"
         job["metadata_extraction_status"] = "pending_retry"
         logger.warning(
-            "[job-skills] Groq unavailable for ats_job_id=%s; queued for retry: %s",
+            "[job-skills] Sarvam unavailable for ats_job_id=%s; queued for retry: %s",
             job.get("ats_job_id"),
             exc,
         )

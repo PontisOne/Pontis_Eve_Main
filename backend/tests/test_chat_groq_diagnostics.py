@@ -3,7 +3,7 @@ import logging
 import server
 
 
-def test_groq_chat_diagnostic_log_excludes_messages_and_secrets(caplog):
+def test_chat_diagnostic_log_excludes_messages_and_secrets(caplog):
     secret_message = "candidate-secret@example.com bearer-secret-value"
     kwargs = {
         "model": "test-model",
@@ -12,11 +12,12 @@ def test_groq_chat_diagnostic_log_excludes_messages_and_secrets(caplog):
     }
 
     with caplog.at_level(logging.INFO, logger="server"):
-        server._log_groq_chat_diagnostic("diagnostic-test-id", kwargs)
+        server._log_sarvam_chat_diagnostic("diagnostic-test-id", kwargs)
 
     assert len(caplog.records) == 1
     message = caplog.records[0].message
-    assert "GROQ_CHAT_DIAGNOSTIC" in message
+    assert "LLM_CHAT_DIAGNOSTIC" in message
+    assert "provider=sarvam" in message
     assert "request_id=diagnostic-test-id" in message
     assert "model=test-model" in message
     assert "has_tools=False" in message

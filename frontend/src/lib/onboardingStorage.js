@@ -10,15 +10,20 @@ const DEFAULT_STATE = {
   resumeMeta: null, // { name, size }
   certsMeta: [], // [{ name, size }]
   parsedProfile: null, // full backend response
+  resumeProcessingStatus: null,
   candidateId: null, // UUID from the Dashboard candidate record
   candidateToken: null, // signed backend-issued candidate session token
   googleRegistrationToken: null, // short-lived credential for atomic Google registration
   newlyOnboarded: false,
+  isFirstTime: false,
+  welcomeSeen: false,
+  jobSearchStatus: null,
   transcription: false,
   muted: false,
   voiceElapsedMs: 0, // how long the candidate stayed on the voice-intake step
   voiceIntakeCompleted: false,
   voiceIntakeProgress: 0, // last answered question index (0 = not started)
+  voicePausePending: false,
   isOpenToMatches: true,
   authenticated: false,
   profile: null, // { name, email, picture, google_id }
@@ -45,15 +50,20 @@ export function saveOnboardingState(state) {
       resumeMeta: state.resumeMeta,
       certsMeta: state.certsMeta,
       parsedProfile: state.parsedProfile,
+      resumeProcessingStatus: state.resumeProcessingStatus ?? null,
       candidateId: state.candidateId ?? null,
       candidateToken: state.candidateToken ?? null,
       googleRegistrationToken: state.googleRegistrationToken ?? null,
       newlyOnboarded: state.newlyOnboarded ?? false,
+      isFirstTime: state.isFirstTime ?? false,
+      welcomeSeen: state.welcomeSeen ?? false,
+      jobSearchStatus: state.jobSearchStatus ?? null,
       transcription: state.transcription,
       muted: state.muted,
       voiceElapsedMs: state.voiceElapsedMs,
       voiceIntakeCompleted: state.voiceIntakeCompleted ?? false,
       voiceIntakeProgress: state.voiceIntakeProgress ?? 0,
+      voicePausePending: state.voicePausePending ?? false,
       isOpenToMatches: state.isOpenToMatches ?? true,
       authenticated: state.authenticated ?? false,
       profile: state.profile ?? null,
@@ -86,6 +96,6 @@ export function isVoiceIntakeCompleteStatus(status) {
  */
 export function resumableStep(state) {
   const step = state?.step || 1;
-  if (state?.parsedProfile) return step;
+  if (state?.parsedProfile || state?.resumeProcessingStatus) return Math.max(2, step);
   return Math.min(step, 2);
 }

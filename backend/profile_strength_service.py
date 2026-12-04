@@ -15,6 +15,7 @@ Architecture:
 from __future__ import annotations
 
 import logging
+import json
 import re
 from datetime import UTC, datetime
 from typing import Any
@@ -126,6 +127,39 @@ def _as_list(value: Any) -> list:
     return []
 
 
+def _normalize_skill_values(value: Any) -> list[str]:
+    """Normalize skills from canonical columns and JSON-backed profile fields."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(value, list):
+        return []
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if isinstance(item, dict):
+            item = item.get("name") or item.get("skill")
+        skill = _clean(item)
+        key = skill.casefold()
+        if skill and key not in seen:
+            seen.add(key)
+            normalized.append(skill)
+    return normalized
+
+
+def _normalize_json_list(value: Any) -> list[Any]:
+    """Read a list from either a native value or a JSON-backed DB column."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    return value if isinstance(value, list) else []
+
+
 def _project_key(item: dict) -> str:
     """Return a stable identity for a persisted project record."""
     return _clean(
@@ -170,9 +204,9 @@ def _read_project_evidence(
     # was not updated. Read all persisted copies; the final identity merge
     # below makes this idempotent and prevents score inflation.
     experience_sources = [
-        candidate.get("work_experience"),
-        parsed_resume.get("work_experience"),
-        raw.get("work_experience"),
+        _normalize_json_list(candidate.get("work_experience")),
+        _normalize_json_list(parsed_resume.get("work_experience")),
+        _normalize_json_list(raw.get("work_experience")),
     ]
     for experiences in experience_sources:
         for experience in _as_list(experiences):
@@ -534,7 +568,7 @@ def _backfill_demonstrated_skill_evidence(candidate: dict, raw: dict) -> dict:
         if str(s).strip()
     }
     texts = []
-    for item in candidate.get("work_experience") or []:
+    for item in _normalize_json_list(candidate.get("work_experience")):
         if isinstance(item, dict):
             texts.extend(
                 str(item.get(k) or "")
@@ -624,7 +658,7 @@ def build_attribute_evidence(candidate: dict, prefs_row: dict | None = None) -> 
             _add("name", "claimed_from_resume", EVIDENCE_CLAIMED, 0.9, resume_ts)
         if _has_list(candidate.get("skills")):
             _add("skills", "claimed_from_resume", EVIDENCE_CLAIMED, 0.6, resume_ts)
-        if _has_list(candidate.get("work_experience")):
+        if _normalize_json_list(candidate.get("work_experience")):
             _add(
                 "work_experience",
                 "claimed_from_resume",
@@ -632,7 +666,7 @@ def build_attribute_evidence(candidate: dict, prefs_row: dict | None = None) -> 
                 0.7,
                 resume_ts,
             )
-        if _has_list(candidate.get("education")):
+        if _normalize_json_list(candidate.get("education")):
             _add("education", "claimed_from_resume", EVIDENCE_CLAIMED, 0.8, resume_ts)
         if _as_list(parsed_resume.get("certifications")) or _as_list(
             raw.get("certifications")
@@ -684,9 +718,7 @@ def build_attribute_evidence(candidate: dict, prefs_row: dict | None = None) -> 
     demonstrated_skill_evidence = raw.get("demonstrated_skill_evidence") or []
     if isinstance(demonstrated_skill_evidence, list):
         existing_skill_keys = {
-            _clean(skill).lower()
-            for skill in (candidate.get("skills") or [])
-            if _clean(skill)
+            skill.casefold() for skill in _normalize_skill_values(candidate.get("skills"))
         }
         for record in demonstrated_skill_evidence:
             if not isinstance(record, dict):
@@ -694,7 +726,9 @@ def build_attribute_evidence(candidate: dict, prefs_row: dict | None = None) -> 
             supported = record.get("skills") or []
             if not isinstance(supported, list):
                 continue
-            if any(_clean(skill).lower() in existing_skill_keys for skill in supported):
+            if any(
+                _clean(skill).casefold() in existing_skill_keys for skill in supported
+            ):
                 _add(
                     "skills",
                     "demonstrated_by_candidate_usage",
@@ -767,7 +801,7 @@ def _score_identity_background(candidate: dict, evidence: dict) -> dict:
         score += 10
         signals.append("experience_years")
 
-    work_exp = candidate.get("work_experience") or []
+    work_exp = _normalize_json_list(candidate.get("work_experience"))
     if isinstance(work_exp, list) and len(work_exp) > 0:
         score += 20
         signals.append("work_history")
@@ -777,7 +811,7 @@ def _score_identity_background(candidate: dict, evidence: dict) -> dict:
             score += 10
             signals.append("dated_history")
 
-    edu = candidate.get("education") or []
+    edu = _normalize_json_list(candidate.get("education"))
     if isinstance(edu, list) and len(edu) > 0:
         score += 5
         signals.append("education")
@@ -801,9 +835,7 @@ def _score_skills_capability(
     """Dimension 2: skills coverage plus supported capability (20 points)."""
     signals = []
 
-    skills = candidate.get("skills") or []
-    if not isinstance(skills, list):
-        skills = []
+    skills = _normalize_skill_values(candidate.get("skills"))
 
     components = []
     relevant = len(skills) >= 1
@@ -831,7 +863,7 @@ def _score_skills_capability(
 
     # For technical roles: work experience descriptions mentioning tech
     if role_category == "technical":
-        work_exp = candidate.get("work_experience") or []
+        work_exp = _normalize_json_list(candidate.get("work_experience"))
         tech_descriptions = sum(
             1
             for w in work_exp
@@ -884,9 +916,10 @@ def _score_evidence(
         signals.append("multiple_distinct_projects")
 
     project_text = " ".join(_clean(p.get("description")) for p in projects)
+    work_exp = _normalize_json_list(candidate.get("work_experience"))
     work_text = " ".join(
         _clean(w.get("description") or w.get("summary") or w.get("responsibilities"))
-        for w in (candidate.get("work_experience") or [])
+        for w in work_exp
         if isinstance(w, dict)
     )
     all_text = f"{project_text} {work_text}".lower()
@@ -929,7 +962,7 @@ def _score_evidence(
         signals.append("voice_projects")
 
     # Work experience with descriptions (evidence of doing, not just claiming)
-    work_exp = candidate.get("work_experience") or []
+    work_exp = _normalize_json_list(candidate.get("work_experience"))
     described = sum(
         1
         for w in work_exp
@@ -1228,7 +1261,7 @@ def _detect_inconsistencies(candidate: dict, vi_state: dict) -> list[dict]:
             pass
 
     # 2. Employment timeline overlaps (impossible concurrent roles at different companies)
-    work_exp = candidate.get("work_experience") or []
+    work_exp = _normalize_json_list(candidate.get("work_experience"))
     if isinstance(work_exp, list) and len(work_exp) >= 2:
         from candidate_job_matching_service import _parse_experience_window
 
@@ -1422,9 +1455,9 @@ def _role_aware_profile_weight(role_category: str) -> dict[str, float]:
     """
     if role_category == "technical":
         return {
-            "identity_background": 0.10,
+            "identity_background": 0.30,
             "skills_capability": 0.20,
-            "evidence": 0.30,
+            "evidence": 0.10,
             "career_intent": 0.15,
             "preferences_constraints": 0.10,
             "behaviour_communication": 0.07,
@@ -1442,9 +1475,9 @@ def _role_aware_profile_weight(role_category: str) -> dict[str, float]:
         }
     # general / management / creative
     return {
-        "identity_background": 0.10,
+        "identity_background": 0.30,
         "skills_capability": 0.20,
-        "evidence": 0.30,
+        "evidence": 0.10,
         "career_intent": 0.15,
         "preferences_constraints": 0.10,
         "behaviour_communication": 0.07,

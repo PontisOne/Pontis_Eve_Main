@@ -188,6 +188,7 @@ describe("Dashboard chat flow regressions", () => {
 
     expect(await waitForSelector(renderResult.container, '[data-testid="chat-hub"]')).toBeTruthy();
     expect(renderResult.container.querySelector('[data-testid="chat-mic-btn"]')).toBeTruthy();
+    expect(renderResult.container.querySelector('[data-testid="resume-voice-intake"]')).toBeNull();
     expect(renderResult.container.querySelector('[data-testid="voice-intake"]')).toBeNull();
   });
 
