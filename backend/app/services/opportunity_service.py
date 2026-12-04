@@ -16,6 +16,67 @@ class OpportunityDependencies:
     effective_profile_strength: Callable[[str, dict], Awaitable[float]]
     country_eligible: Callable[[dict, dict], bool]
     schedule_delivery: Callable[[str], Any]
+    candidate_visible_where: Callable[[str], str] | None = None
+    stored_relevance: Callable[[dict, dict], dict] | None = None
+    clean_text: Callable[[Any], str] | None = None
+
+
+async def list_tracked_jobs(candidate_id: str, candidate: dict, dependencies: OpportunityDependencies) -> list[dict]:
+    visible = dependencies.candidate_visible_where("jd") if dependencies.candidate_visible_where else "TRUE"
+    async with dependencies.session_local() as db:
+        result = await db.execute(text(f"""
+            SELECT cjr.id AS rec_id, cjr.job_id, cjr.match_score, cjr.tracked_at,
+                   jd.title, jd.company_name, jd.location, jd.salary_range,
+                   jd.description, jd.requirements, jd.skills, jd.company_logo_url,
+                   jd.experience_required, jd.skills_required, jd.structured_data
+            FROM candidate_job_recommendations cjr
+            LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
+            WHERE cjr.candidate_id = :cid AND cjr.tracked_at IS NOT NULL
+              AND cjr.hidden_at IS NULL
+              AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+              AND {visible}
+            ORDER BY cjr.tracked_at DESC
+        """), {"cid": candidate_id, "opportunity_type": "jobs"})
+        rows = result.mappings().fetchall()
+    if dependencies.stored_relevance:
+        rows = [row for row in rows if dependencies.stored_relevance(candidate, dict(row)).get("eligible")]
+    return [{"id": str(row["rec_id"]), "job_id": str(row["job_id"]) if row["job_id"] else None,
+             "title": row["title"] or "", "company": row["company_name"] or "",
+             "location": row["location"] or "", "salary": row["salary_range"] or "",
+             "description": row["description"] or "", "logo": row["company_logo_url"] or None,
+             "match_score": float(row["match_score"]) if row["match_score"] is not None else None,
+             "tracked": True} for row in rows]
+
+
+async def update_job_state(candidate_id: str, rec_id: str, action: str, reason: str | None, dependencies: OpportunityDependencies) -> dict:
+    expressions = {"track": "tracked_at = now()", "untrack": "tracked_at = NULL", "view": "viewed_at = COALESCE(viewed_at, now())", "dismiss": "hidden_at = now(), hidden_reason = COALESCE(:reason, hidden_reason)"}
+    if action not in expressions:
+        raise ValueError(action)
+    async with dependencies.session_local() as db:
+        result = await db.execute(text("SELECT id FROM candidate_job_recommendations WHERE id = :rid AND candidate_id = :cid LIMIT 1"), {"rid": rec_id, "cid": candidate_id})
+        if not result.fetchone():
+            raise HTTPException(status_code=404, detail="Recommendation not found.")
+        await db.execute(text(f"UPDATE candidate_job_recommendations SET {expressions[action]} WHERE id = :rid AND candidate_id = :cid"), {"rid": rec_id, "cid": candidate_id, "reason": reason})
+        await db.commit()
+    return {"status": {"track": "tracked", "untrack": "untracked", "view": "viewed", "dismiss": "dismissed"}[action]}
+
+
+async def apply_job(candidate_id: str, rec_id: str, dependencies: OpportunityDependencies) -> dict:
+    async with dependencies.session_local() as db:
+        result = await db.execute(text("SELECT id, job_id FROM candidate_job_recommendations WHERE id = :rid AND candidate_id = :cid LIMIT 1"), {"rid": rec_id, "cid": candidate_id})
+        rec = result.mappings().fetchone()
+        if not rec:
+            raise HTTPException(status_code=404, detail="Recommendation not found.")
+        agency_id = role = None
+        if rec["job_id"]:
+            job_result = await db.execute(text("SELECT agency_id, title FROM job_descriptions WHERE id = :jid LIMIT 1"), {"jid": str(rec["job_id"])})
+            job = job_result.mappings().fetchone()
+            if job:
+                agency_id = str(job["agency_id"]) if job["agency_id"] else None
+                role = job["title"]
+        await db.execute(text("""UPDATE candidate_job_recommendations SET applied_at = COALESCE(applied_at, now()), tracked_at = COALESCE(tracked_at, now()), status = 'applied', agency_id = COALESCE(agency_id, :agency_id), job_role = COALESCE(job_role, :job_role), updated_at = now() WHERE id = :rid AND candidate_id = :cid"""), {"rid": rec_id, "cid": candidate_id, "agency_id": agency_id, "job_role": role})
+        await db.commit()
+    return {"status": "applied"}
 
 
 async def list_opportunities(

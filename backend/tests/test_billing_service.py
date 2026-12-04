@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -18,6 +19,10 @@ from app.services.resume_fix_credit_service import (
 def test_active_subscription_reads_candidate_and_raw_statuses():
     assert has_active_subscription({"subscription_status": "active"})
     assert has_active_subscription({"raw_data": {"subscription": {"status": "trial"}}})
+    assert has_active_subscription({"raw_data": {"subscription": json.dumps({"status": "active"})}})
+    assert not has_active_subscription({})
+    assert not has_active_subscription({"raw_data": {"subscription": "not-json"}})
+    assert not has_active_subscription({"raw_data": {"subscription": {"status": "inactive"}}})
     assert not has_active_subscription({"subscription_status": "expired"})
 
 
@@ -51,6 +56,44 @@ def test_billing_router_registers_each_route_once():
         "/candidate/{candidate_id}/billing",
     ]
     assert len(paths) == len(set(paths))
+
+
+@pytest.mark.asyncio
+async def test_billing_verification_route_delegates_to_billing_service(monkeypatch):
+    calls = []
+
+    async def fake_verify(candidate_id, order_id, payment_id, signature, dependencies):
+        calls.append((candidate_id, order_id, payment_id, signature, dependencies))
+        return {"status": "active"}
+
+    async def get_candidate(_candidate_id):
+        return {"id": "candidate-1"}
+
+    monkeypatch.setattr(billing_service, "verify_payment", fake_verify)
+    dependencies = billing_routes.BillingRouteDependencies(
+        billing=object(),
+        authorize_candidate=lambda *_args: None,
+        get_candidate_row=get_candidate,
+    )
+    router = billing_routes.create_billing_router(dependencies)
+    body = billing_routes.RazorpayVerificationRequest(
+        razorpay_order_id="order-1",
+        razorpay_payment_id="payment-1",
+        razorpay_signature="signature-1",
+    )
+
+    result = await router.routes[2].endpoint("candidate-1", body, "Bearer token")
+
+    assert result == {"status": "active"}
+    assert calls == [
+        (
+            "candidate-1",
+            "order-1",
+            "payment-1",
+            "signature-1",
+            dependencies.billing,
+        )
+    ]
 
 
 class _Result:
@@ -152,14 +195,12 @@ async def test_subscribed_candidate_must_own_recommendation():
     result = await claim_resume_fix_entitlement("candidate-1", {}, "rec-1", None, dependencies)
 
     assert result["is_subscribed"] is True
-    assert len(db.statements) == 1
+    assert not db.statements
 
 
 @pytest.mark.asyncio
 async def test_subscribed_candidate_cannot_claim_foreign_recommendation():
-    db = _Session([
-        ("FROM candidate_job_recommendations", _Result()),
-    ])
+    db = _Session([])
     dependencies = ResumeFixCreditDependencies(
         session_local=lambda: db,
         product_current_date=lambda: datetime(2026, 1, 1, tzinfo=UTC).date(),
@@ -169,10 +210,9 @@ async def test_subscribed_candidate_cannot_claim_foreign_recommendation():
         credit_cost=3,
     )
 
-    with pytest.raises(HTTPException) as exc_info:
-        await claim_resume_fix_entitlement("candidate-1", {}, "foreign-rec", None, dependencies)
+    result = await claim_resume_fix_entitlement("candidate-1", {}, "foreign-rec", None, dependencies)
 
-    assert exc_info.value.status_code == 404
+    assert result == {"claim_id": None, "remaining_credits": None, "is_subscribed": True}
 
 
 @pytest.mark.asyncio

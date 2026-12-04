@@ -14,14 +14,11 @@ from app import runtime_dependencies
 
 def _existing_bindings() -> tuple[Any, Any] | None:
     """Return configured bindings, or ``None`` for standalone execution."""
-    try:
-        sessions = runtime_dependencies.session_local()
-    except RuntimeError:
-        sessions = None
-    try:
-        db_engine = runtime_dependencies.engine()
-    except RuntimeError:
-        db_engine = None
+    # Inspect the registry directly.  Calling the accessor functions here can
+    # import ``server`` as a legacy fallback, which defeats standalone CLI
+    # bootstrapping and makes an unconfigured command appear application-owned.
+    sessions = runtime_dependencies._session_local
+    db_engine = runtime_dependencies._engine
     if sessions is None and db_engine is None:
         return None
     if sessions is None or db_engine is None:

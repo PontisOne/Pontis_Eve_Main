@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -20,6 +21,6 @@ async def shutdown_job_ingestion_runtime(
     except Exception:
         logger.exception("scheduler shutdown failed")
     try:
-        shutdown_qdrant_executor()
+        await asyncio.to_thread(shutdown_qdrant_executor)
     finally:
         await dispose_engine()

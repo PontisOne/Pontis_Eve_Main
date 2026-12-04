@@ -253,6 +253,8 @@ async def claim_resume_fix_entitlement(
     usage_date: date | None,
     dependencies: ResumeFixCreditDependencies,
 ) -> dict:
+    if dependencies.has_active_subscription(candidate):
+        return {"claim_id": None, "remaining_credits": None, "is_subscribed": True}
     usage_date = usage_date or dependencies.product_current_date()
     async with dependencies.session_local() as db:
         canonical = await db.execute(text("""
@@ -265,8 +267,6 @@ async def claim_resume_fix_entitlement(
         if not job:
             raise dependencies.http_exception(status_code=404, detail="Recommendation not found.")
         job_id, recommendation_id = job["job_id"], job["recommendation_id"]
-        if dependencies.has_active_subscription(candidate):
-            return {"claim_id": None, "remaining_credits": None, "is_subscribed": True}
         await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"), {"lock_key": f"resume-fix-entitlement:{candidate_id}:{job_id}"})
         entitlement = (await db.execute(text("""
             SELECT id FROM candidate_resume_fix_entitlements

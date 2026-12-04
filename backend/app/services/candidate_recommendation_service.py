@@ -8,6 +8,48 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import text
 
 
+JOB_SEARCH_PHRASES = (
+    "find me jobs",
+    "show me jobs",
+    "get me jobs",
+    "give me jobs",
+    "show me matches",
+    "find matches",
+    "job matches",
+    "matching jobs",
+    "jobs that match",
+    "match my profile",
+    "roles that suit",
+    "suitable roles",
+    "what jobs",
+    "any jobs",
+    "search jobs",
+    "look for jobs",
+    "recommend jobs",
+    "job recommendations",
+    "show roles",
+    "find roles",
+)
+
+PREFERENCE_UPDATE_PHRASES = (
+    "interested in",
+    "looking for",
+    "want to work",
+    "want a",
+    "want to be",
+    "prefer",
+    "mainly interested",
+    "mostly interested",
+    "focus on",
+    "focused on",
+    "switch to",
+    "move into",
+    "transition to",
+    "targeting",
+    "seeking",
+)
+
+
 @dataclass(frozen=True)
 class CandidateRecommendationDependencies:
     session_local: Callable[..., Any]
@@ -27,6 +69,101 @@ class CandidateRecommendationDependencies:
     profile_strength_percent: Callable[[str, dict], Any] | None = None
     canonical_preferences: Callable[[dict, dict | None], dict] | None = None
     product_current_date: Callable[[], Any] | None = None
+
+
+def is_job_search_request(message: str) -> bool:
+    normalized = message.lower()
+    return any(phrase in normalized for phrase in JOB_SEARCH_PHRASES)
+
+
+def is_preference_update_with_job_search(message: str) -> bool:
+    normalized = message.lower()
+    has_preference = any(phrase in normalized for phrase in PREFERENCE_UPDATE_PHRASES)
+    has_job_search = is_job_search_request(normalized) or any(
+        word in normalized for word in ("show me", "matching", "matches", "jobs", "roles")
+    )
+    return has_preference and has_job_search
+
+
+def format_jobs_for_context(jobs: list[dict]) -> str:
+    if not jobs:
+        return "No matching jobs found in the database at this time."
+    lines = [f"Found {len(jobs)} matching job(s) from the database:\n"]
+    for index, job in enumerate(jobs[:10], 1):
+        score = f"{job['match_score']:.0%}" if job.get("match_score") is not None else "N/A"
+        lines.append(
+            f"{index}. {job['title']} at {job['company']} — {job['location'] or 'Location not specified'}\n"
+            f"   Salary: {job['salary'] or 'Not specified'} | Match: {score}\n"
+            f"   {(job['description'] or '')[:200].strip()}"
+        )
+    return "\n".join(lines)
+
+
+async def retrieve_chat_matches(
+    candidate_id: str,
+    candidate: dict,
+    opportunity_type: str,
+    dependencies: CandidateRecommendationDependencies,
+) -> list[dict]:
+    """Return the ranked, eligible recommendations used by chat context."""
+    eligible_ids: list[str] = []
+    async with dependencies.session_local() as db:
+        count_result = await db.execute(
+            text(
+                "SELECT COUNT(*) FROM candidate_job_recommendations "
+                "WHERE candidate_id = :cid"
+            ),
+            {"cid": candidate_id},
+        )
+        recommendation_count = count_result.scalar() or 0
+    if not recommendation_count and dependencies.refresh_matches:
+        await dependencies.refresh_matches(
+            candidate_id, candidate, dependencies.session_local
+        )
+    eligible_ids = await eligible_recommendation_ids(
+        candidate_id, candidate, opportunity_type, dependencies
+    )
+    if not eligible_ids:
+        return []
+    async with dependencies.session_local() as db:
+        result = await db.execute(
+            text(
+                f"""
+                SELECT cjr.match_score, jd.title, jd.company_name, jd.location,
+                       jd.salary_range, jd.description
+                FROM candidate_job_recommendations cjr
+                LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
+                WHERE cjr.candidate_id = :cid
+                  AND cjr.hidden_at IS NULL
+                  AND cjr.id = ANY(CAST(:eligible_ids AS uuid[]))
+                  AND {dependencies.candidate_visible_where('jd')}
+                  AND jd.is_active IS TRUE
+                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+                ORDER BY cjr.recommendation_rank ASC NULLS LAST,
+                         cjr.match_score DESC NULLS LAST
+                LIMIT 10
+                """
+            ),
+            {
+                "cid": candidate_id,
+                "opportunity_type": opportunity_type,
+                "eligible_ids": eligible_ids,
+            },
+        )
+        rows = result.mappings().fetchall()
+    return [
+        {
+            "title": row["title"] or "",
+            "company": row["company_name"] or "",
+            "location": row["location"] or "",
+            "salary": row["salary_range"] or "",
+            "description": row["description"] or "",
+            "match_score": float(row["match_score"])
+            if row["match_score"] is not None
+            else None,
+        }
+        for row in rows
+    ]
 
 
 async def eligible_recommendation_ids(

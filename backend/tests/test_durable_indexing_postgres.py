@@ -14,6 +14,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+pytestmark = pytest.mark.postgres
+
 TEST_DATABASE_URL = os.environ.get("DURABLE_INDEXING_TEST_DATABASE_URL")
 RUN_POSTGRES_INTEGRATION = os.environ.get("RUN_POSTGRES_INTEGRATION", "").lower() in {
     "1",
@@ -67,7 +69,6 @@ def _configuration_error(run_integration: bool, value: str | None) -> str | None
 configuration_error = _configuration_error(RUN_POSTGRES_INTEGRATION, TEST_DATABASE_URL)
 if configuration_error:
     raise RuntimeError(configuration_error)
-assert TEST_DATABASE_URL is not None
 
 
 async def _cleanup_resources(bootstrap, engine, schema, schema_created):

@@ -235,7 +235,7 @@ async def test_application_shutdown_stops_scheduler_qdrant_and_database(monkeypa
     async def dispose():
         calls.append("database")
 
-    monkeypatch.setattr(server.engine, "dispose", dispose)
+    monkeypatch.setattr(server, "engine", SimpleNamespace(dispose=dispose))
     monkeypatch.setattr(server, "_retry_worker_task", None)
 
     await server.on_shutdown()
