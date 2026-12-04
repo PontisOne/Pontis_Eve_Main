@@ -13,15 +13,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 from sqlalchemy import text
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from app.job_ingestion.normalize import (  # noqa: E402
     normalize_ashby,
@@ -37,9 +33,8 @@ NO_ORIGINAL_TIMESTAMP_PROVIDER = "greenhouse"
 
 
 def _get_session_local():
-    from server import SessionLocal  # noqa: PLC0415
-
-    return SessionLocal
+    from app.runtime_dependencies import session_local
+    return session_local()
 
 
 async def _target_rows(SessionLocal) -> list[dict[str, Any]]:
@@ -234,4 +229,10 @@ if __name__ == "__main__":
         help="perform the created_at-only updates (default is dry run)",
     )
     args = parser.parse_args()
-    asyncio.run(main(apply=args.apply))
+    from app.job_ingestion.cli_runtime import database_runtime
+
+    async def _run_cli() -> None:
+        async with database_runtime():
+            await main(apply=args.apply)
+
+    asyncio.run(_run_cli())

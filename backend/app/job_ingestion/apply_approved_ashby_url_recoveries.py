@@ -8,8 +8,6 @@ ID-scoped update that changes only ``job_url`` is allowed.
 from __future__ import annotations
 
 import asyncio
-import sys
-from pathlib import Path
 from typing import Any
 
 from sqlalchemy import text
@@ -40,10 +38,8 @@ APPROVED_URLS = (
 
 
 def _get_session_local():
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from server import SessionLocal  # noqa: PLC0415
-
-    return SessionLocal
+    from app.runtime_dependencies import session_local
+    return session_local()
 
 
 async def _empty_ashby_rows(db, company_name: str) -> list[dict[str, Any]]:
@@ -144,4 +140,10 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    from app.job_ingestion.cli_runtime import database_runtime
+
+    async def _run_cli() -> None:
+        async with database_runtime():
+            await main()
+
+    asyncio.run(_run_cli())

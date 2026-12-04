@@ -13,6 +13,17 @@ _session_local: Any = None
 _engine: Any = None
 
 
+def _ensure_configured() -> None:
+    if _session_local is not None and _engine is not None:
+        return
+    # Direct job-module CLI execution does not pass through FastAPI startup.
+    # Importing the legacy bootstrap here preserves that supported entrypoint;
+    # normal application imports configure the registry before consumers run.
+    from server import SessionLocal, engine  # noqa: PLC0415
+
+    configure_database(SessionLocal, engine)
+
+
 def configure_database(session_local: Any, engine: Any) -> None:
     global _session_local, _engine
     _session_local = session_local

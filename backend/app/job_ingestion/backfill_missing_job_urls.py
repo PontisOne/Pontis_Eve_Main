@@ -11,14 +11,12 @@ import asyncio
 import json
 import logging
 import re
-import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from sqlalchemy import text
 
 from app.job_ingestion.normalize import _valid_http_url
@@ -49,9 +47,8 @@ SUMMARY_COLUMNS = (
 
 
 def _get_session_local():
-    from server import SessionLocal  # noqa: PLC0415
-
-    return SessionLocal
+    from app.runtime_dependencies import session_local
+    return session_local()
 
 
 def _normal(value: Any) -> str:
@@ -498,4 +495,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.quiet:
         logging.disable(logging.INFO)
-    asyncio.run(main(args.output))
+    from app.job_ingestion.cli_runtime import database_runtime
+
+    async def _run_cli() -> None:
+        async with database_runtime():
+            await main(args.output)
+
+    asyncio.run(_run_cli())

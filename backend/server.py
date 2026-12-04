@@ -28,11 +28,8 @@ from zoneinfo import ZoneInfo
 import httpx
 import jwt as pyjwt
 import pypdf
-from dotenv import load_dotenv
 from fastapi import (
-    APIRouter,
     Cookie,
-    FastAPI,
     File,
     Form,
     Header,
@@ -46,24 +43,91 @@ from openai import RateLimitError as OpenAIRateLimitError
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
+from starlette.requests import Request as StarletteRequest
+
+import profile_cache
+from app.application import (
+    ApplicationComposition,
+    RouterRegistration,
+    activate_application_llm_runtime,
+    configured_cors_origins,
+    compose_application,
+    create_application_runtime,
+)
+from app.lifecycle import ApplicationLifecycle, LifecycleDependencies
 from app.database_config import create_async_database_runtime
+from app.api import candidate_routes as _candidate_deps
+from app.services import account_service
+from app.services import candidate_onboarding_service
+from app.services import candidate_persistence_service
+from app.services import candidate_profile_merge_service
+from app.services import candidate_profile_service
+from app.services import profile_pdf
+from app.services import profile_normalization_service
+from app.services import profile_readiness_service
+from app.services import work_history_interpretation_service
+from app.database_schema import (
+    ensure_application_schema,
+    ensure_candidate_billing_tables,
+    ensure_chat_sessions_table,
+    ensure_voice_intake_tables,
+)
+from starlette.middleware.cors import CORSMiddleware
+import profile_strength_service
+from app.job_ingestion.lifecycle import candidate_visible_where
+from groq_client import AllKeysRateLimitedError
+from location_matching import country_code, country_eligible
+from profile_extraction_schemas import ExtractionResult, TargetField
+from profile_extraction_service import extract_profile_field as _extract_profile_field
+from skill_normalization import canonical_skill_key
+from vapi_config import vapi_configuration_status
+from app.api import matching_routes as _matching_route_module
+from app.api import billing_routes as _billing_route_module
+from app.api import opportunity_routes as _opportunity_route_module
+from app.api import voice_intake_routes as _voice_route_module
 from app.api import chat_routes as _chat_routes
 from app.services import chat_schemas as _chat_schemas
 from app.services import chat_service as _chat_service
 from app.services import chat_context_service as _chat_context
 from app.services import chat_repository as _chat_repository
 from app.services import chat_profile_service as _chat_profile
-from starlette.middleware.cors import CORSMiddleware
-from starlette.requests import Request as StarletteRequest
-
-import profile_cache
-from app.job_ingestion.lifecycle import candidate_visible_where
-from groq_client import AllKeysRateLimitedError, GroqClientPool
-from location_matching import country_code, country_eligible
-from profile_extraction_schemas import ExtractionResult
-from profile_extraction_service import extract_profile_field
-from skill_normalization import canonical_skill_key
-from vapi_config import vapi_configuration_status
+from app.api.voice_intake_routes import (
+    VoiceCandidateIntakeProgressRequest,
+    VoiceCandidateIntakeRequest,
+    VoiceNote,
+)
+from app.integrations import voice_provider as _voice_provider_module
+from app.integrations import billing_provider as _billing_provider
+from app.services import voice_intake_service as _voice_intake_service
+from app.services import voice_intake_observability as _voice_observability
+from app.services.voice_intake_schema import (
+    CREATE_CANDIDATE_INTAKE_LEDGER,
+    CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX,
+    CREATE_VAPI_EVENTS_CALL_INDEX,
+    CREATE_VAPI_EVENTS_TABLE,
+    CREATE_VOICE_INTAKES_INDEX,
+    CREATE_VOICE_INTAKES_TABLE,
+)
+from app.services.voice_intake_persistence_service import (
+    VoiceIntakePersistenceDependencies,
+    VoiceIntakePersistenceService,
+)
+from app.services.voice_dependency_contracts import (
+    VoiceDependencyContract,
+    VoiceHttpDependencies,
+    VoiceMatchingDependencies,
+    VoicePersistenceDependencies,
+    VoiceProcessingDependencies,
+    VoiceRuntimeDependencies,
+    VoiceStateDependencies,
+)
+from app.services import candidate_recommendation_service as _candidate_recommendation_service
+from app.services import billing_service as _billing_service
+from app.services import daily_job_access_service as _daily_job_access_service
+from app.services import job_match_improvement_service as _job_match_improvement_service
+from app.services import matching_trigger_service as _matching_trigger_service
+from app.services import opportunity_service as _opportunity_service
+from app.services import resume_fix_credit_service as _resume_fix_credit_service
 
 try:  # pragma: no cover - optional dependency
     from reportlab.lib import colors
@@ -103,24 +167,36 @@ except (
     resend = None
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / ".env")
-
-DATABASE_URL = os.environ.get("DATABASE_URL")
-_database_runtime = create_async_database_runtime(DATABASE_URL)
-engine = _database_runtime.engine
-SessionLocal = _database_runtime.session_local
-from app.runtime_dependencies import configure_database as _configure_runtime_database
-
-openai_client = GroqClientPool(base_url="https://api.groq.com/openai/v1")
-
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
-_configure_runtime_database(SessionLocal, engine)
+_application_runtime = create_application_runtime(ROOT_DIR)
+DATABASE_URL = _application_runtime.database_url
+engine = _application_runtime.database.engine
+SessionLocal = _application_runtime.database.session_local
+openai_client = _application_runtime.llm_client
+GROQ_MODEL = _application_runtime.llm_model
+activate_application_llm_runtime(lambda: openai_client, lambda: GROQ_MODEL)
+from app.api import resume_routes as _resume_routes
+from app.services import (
+    application_service as _application_service,
+    candidate_profile_merge_service as _candidate_profile_merge_service,
+    candidate_document_service as _candidate_document_service,
+    candidate_onboarding_service as _candidate_onboarding_service,
+    candidate_persistence_service as _candidate_persistence_service,
+    document_storage as _document_storage,
+    profile_normalization_service as _profile_normalization_service,
+    resume_management_service as _resume_management_service,
+    resume_editor_service as _resume_editor_service,
+    resume_text_service as _resume_text_service,
+)
+from app.api import oauth_routes as _oauth_route_module
+from app.integrations import oauth_provider as _oauth_provider
+from app.services import oauth_identity_service as _oauth_identity_service
+from app.services import oauth_service as _oauth_service
+from app.services import authentication as _authentication
 
 # Deployments should set EVE_DOCS_DIR to a mounted/persistent document volume.
 # Keep the development default outside the OS temporary directory as well: the
 # database stores references to files in this directory for later viewing.
-DOCS_DIR = Path(os.environ.get("EVE_DOCS_DIR", str(ROOT_DIR / "data" / "documents")))
-DOCS_DIR.mkdir(parents=True, exist_ok=True)
+DOCS_DIR = _application_runtime.docs_dir
 MAX_PROFILE_PHOTO_BYTES = 5 * 1024 * 1024
 MAX_RESUME_BYTES = 10 * 1024 * 1024
 MAX_RESUME_PAGES = 12
@@ -182,46 +258,54 @@ def _local_dev_auth_emails() -> set[str]:
 def _validated_candidate_session_secret(
     secret: str | None = None, *, environment: str | None = None
 ) -> str:
-    """Validate the dedicated candidate-session signing secret.
+    return _authentication.validated_candidate_session_secret(
+        _authentication_dependencies(), secret, environment=environment
+    )
 
-    This function never logs or includes the secret in an exception.  It is
-    callable from startup tests and is also used by signing/verification so a
-    misconfigured process cannot silently issue or accept sessions.
-    """
-    value = CANDIDATE_SESSION_SECRET if secret is None else secret
-    value = (value or "").strip()
-    runtime_environment = (environment or _runtime_environment()).strip().lower()
-    normalized = value.lower()
 
-    if not value:
-        if runtime_environment in _PRODUCTION_ENVIRONMENTS:
-            raise RuntimeError("CANDIDATE_SESSION_SECRET is required in production.")
-        raise RuntimeError(
-            "CANDIDATE_SESSION_SECRET must be configured for candidate sessions."
-        )
-    if normalized in _INSECURE_CANDIDATE_SESSION_SECRETS:
-        raise RuntimeError("CANDIDATE_SESSION_SECRET is an insecure placeholder.")
-    if len(value) < CANDIDATE_SESSION_SECRET_MIN_LENGTH:
-        raise RuntimeError(
-            "CANDIDATE_SESSION_SECRET does not meet the minimum strength requirement."
-        )
-    if value == os.environ.get("EVE_INTERNAL_TOKEN", "").strip():
-        raise RuntimeError(
-            "CANDIDATE_SESSION_SECRET must be separate from EVE_INTERNAL_TOKEN."
-        )
-    return value
+def _authentication_dependencies():
+    return _authentication.AuthenticationDependencies(
+        candidate_session_secret=lambda: CANDIDATE_SESSION_SECRET,
+        runtime_environment=_runtime_environment,
+        production_environments=frozenset(_PRODUCTION_ENVIRONMENTS),
+        insecure_secrets=frozenset(_INSECURE_CANDIDATE_SESSION_SECRETS),
+        minimum_secret_length=CANDIDATE_SESSION_SECRET_MIN_LENGTH,
+        internal_token=lambda: os.environ.get("EVE_INTERNAL_TOKEN", ""),
+        candidate_session_ttl_seconds=CANDIDATE_SESSION_TTL_SECONDS,
+        google_registration_ttl_seconds=GOOGLE_REGISTRATION_TTL_SECONDS,
+        uuid_factory=lambda: str(uuid.uuid4()),
+    )
 
 
 _production_runtime = _runtime_environment() in _PRODUCTION_ENVIRONMENTS
-app = FastAPI(
-    docs_url=None if _production_runtime else "/docs",
-    redoc_url=None if _production_runtime else "/redoc",
-    openapi_url=None if _production_runtime else "/openapi.json",
-)
-api_router = APIRouter(prefix="/api")
+app = _application_runtime.app
+api_router = _application_runtime.api_router
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
+
+
+async def extract_profile_field(
+    *,
+    target_field: TargetField,
+    candidate_response: str,
+    suggested_question: str | None = None,
+    relevant_context: dict[str, Any] | None = None,
+    client: Any = None,
+    model: str | None = None,
+    candidate_id: str | None = None,
+    session_id: str | None = None,
+) -> ExtractionResult:
+    """Resolve explicit arguments against the shared active runtime."""
+    return await _extract_profile_field(
+        target_field=target_field,
+        candidate_response=candidate_response,
+        suggested_question=suggested_question,
+        relevant_context=relevant_context,
+        client=client,
+        model=model,
+        candidate_id=candidate_id,
+        session_id=session_id,
+    )
 
 
 def _safe_http_error_detail(status_code: int, detail: Any = None) -> str:
@@ -262,18 +346,11 @@ def _safe_http_error_detail(status_code: int, detail: Any = None) -> str:
 
 
 def _configured_cors_origins() -> list[str]:
-    """Return explicit browser origins without combining credentials with '*'."""
-    raw = os.environ.get("CORS_ORIGINS") or os.environ.get("ALLOWED_ORIGINS") or ""
-    origins = [
-        origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()
-    ]
-    if not origins:
-        # Safe local default. Production must set CORS_ORIGINS explicitly.
-        origins = ["http://localhost:3000"]
-    return list(dict.fromkeys(origins))
+    """Compatibility wrapper for the application-owned CORS configuration."""
+    return list(configured_cors_origins())
 
 
-CORS_ORIGINS = _configured_cors_origins()
+CORS_ORIGINS = list(_application_runtime.cors_origins)
 logger.info("Configured CORS origins: %s", CORS_ORIGINS)
 
 _resume_rate_state: dict[str, list[float]] = {}
@@ -340,104 +417,41 @@ def _log_groq_chat_exception(exc: Exception, request_id: str) -> None:
     )
 
 
-@app.middleware("http")
+from app.http_middleware import MiddlewareDependencies
+
+_middleware_dependencies = MiddlewareDependencies(
+    rate_limited=lambda client: _resume_rate_limited(client),
+    semaphore=lambda: _resume_processing_semaphore,
+    timeout=lambda: RESUME_PROCESSING_TIMEOUT_SECONDS,
+    bearer_token=lambda header: _get_bearer_token(header),
+    verify_session=lambda token, candidate: _verify_candidate_session_token(token, candidate),
+    is_production=lambda: _runtime_environment() in _PRODUCTION_ENVIRONMENTS,
+)
+
+# Compatibility exports for tests and legacy callers. Registration is owned by
+# app.application.compose_application after all dependencies are constructed.
 async def reject_empty_voice_transcript_early(request: StarletteRequest, call_next):
-    """Reject empty intake bodies before route dependencies or handler work."""
-    if request.method == "POST" and request.url.path == "/api/voice/candidate-intake":
-        body = await request.body()
-        try:
-            payload = json.loads(body or b"{}")
-        except (TypeError, ValueError):
-            payload = {}
-        transcript = payload.get("transcript") if isinstance(payload, dict) else None
-        if not isinstance(transcript, str) or not transcript.strip():
-            return JSONResponse(
-                status_code=400, content={"detail": "Transcript is empty."}
-            )
+    from app.http_middleware import reject_empty_voice_transcript_early as handler
 
-        # Replay the body because Starlette request bodies are normally consumed once.
-        async def replay_body():
-            return {"type": "http.request", "body": body, "more_body": False}
-
-        request = StarletteRequest(request.scope, receive=replay_body)
-    return await call_next(request)
+    return await handler(request, call_next, _middleware_dependencies)
 
 
-@app.middleware("http")
 async def protect_resume_processing(request: StarletteRequest, call_next):
-    resume_route = request.method == "POST" and (
-        request.url.path == "/api/onboarding/parse-resume"
-        or bool(
-            re.match(
-                r"^/api/candidate/[0-9a-fA-F-]{36}/resume/replace$", request.url.path
-            )
-        )
-    )
-    if resume_route and request.url.path == "/api/onboarding/parse-resume":
-        client_key = request.client.host if request.client else "unknown"
-        if _resume_rate_limited(client_key):
-            return JSONResponse(
-                status_code=429,
-                content={
-                    "detail": (
-                        "Too many resume-processing requests. Please try again later."
-                    )
-                },
-            )
-    if not resume_route:
-        return await call_next(request)
-    try:
-        await asyncio.wait_for(_resume_processing_semaphore.acquire(), timeout=1)
-    except TimeoutError:
-        return JSONResponse(
-            status_code=503,
-            content={"detail": "Resume processing is busy. Please retry shortly."},
-        )
-    try:
-        return await asyncio.wait_for(
-            call_next(request), timeout=RESUME_PROCESSING_TIMEOUT_SECONDS
-        )
-    except TimeoutError:
-        return JSONResponse(
-            status_code=504,
-            content={"detail": "Resume processing timed out. Please retry."},
-        )
-    finally:
-        _resume_processing_semaphore.release()
+    from app.http_middleware import protect_resume_processing as handler
+
+    return await handler(request, call_next, _middleware_dependencies)
 
 
-@app.middleware("http")
 async def enforce_candidate_route_ownership(request: StarletteRequest, call_next):
-    """Protect every /candidate/{id}/ resource, including newly added routes.
+    from app.http_middleware import enforce_candidate_route_ownership as handler
 
-    Document/image view routes retain their existing form-token handling because
-    browser navigation cannot attach an Authorization header.
-    """
-    match = re.match(r"^/api/candidate/([0-9a-fA-F-]{36})(?:/|$)", request.url.path)
-    view_route = request.url.path.endswith("/view")
-    if match and not view_route:
-        try:
-            _verify_candidate_session_token(
-                _get_bearer_token(request.headers.get("authorization")), match.group(1)
-            )
-        except HTTPException as exc:
-            return JSONResponse(
-                status_code=exc.status_code, content={"detail": exc.detail}
-            )
-    return await call_next(request)
+    return await handler(request, call_next, _middleware_dependencies)
 
 
-@app.middleware("http")
 async def add_security_headers(request: StarletteRequest, call_next):
-    response = await call_next(request)
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Referrer-Policy", "same-origin")
-    if _runtime_environment() in _PRODUCTION_ENVIRONMENTS:
-        response.headers.setdefault(
-            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
-        )
-    return response
+    from app.http_middleware import add_security_headers as handler
+
+    return await handler(request, call_next, _middleware_dependencies)
 
 
 # ---------- Pydantic models ----------
@@ -570,7 +584,14 @@ async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
+_ORIGINAL_EXTRACT_RESUME_TEXT = _resume_text_service.extract_resume_text
+
+
 def _extract_resume_text(file_bytes: bytes, extension: str) -> tuple[str, bool]:
+    if _resume_text_service.extract_resume_text is not _ORIGINAL_EXTRACT_RESUME_TEXT:
+        return _resume_text_service.extract_resume_text(
+            file_bytes, extension, _build_extracted_resume_text_dependencies()
+        )
     if extension == ".pdf":
         return _extract_pdf_text(file_bytes)
     try:
@@ -931,60 +952,13 @@ async def _parse_resume_with_llm(
     endpoint: str = "/api/onboarding/parse-resume",
     request_id: str | None = None,
 ) -> dict:
-    telemetry = {
-        "workflow": "resume_parsing",
-        "function_name": "_parse_resume_with_llm",
-        "candidate_id": candidate_id,
-        "endpoint": endpoint,
-        "request_id": request_id or str(uuid.uuid4()),
-    }
-    request_kwargs = {
-        "model": GROQ_MODEL,
-        "messages": [
-            {"role": "system", "content": PARSE_SYSTEM},
-            {"role": "user", "content": resume_text[:12000]},
-        ],
-        "temperature": 0,
-        "response_format": {"type": "json_object"},
-        "_telemetry": telemetry,
-    }
-    try:
-        resp = await openai_client.chat.completions.create(**request_kwargs)
-        raw = resp.choices[0].message.content or "{}"
-        return _sanitize_profile_field_mapping(json.loads(raw))
-    except BadRequestError:
-        # Some Groq model deployments reject structured-output parameters even
-        # though the chat request itself is valid. Retry as plain JSON and keep
-        # the provider error observable if that request also fails.
-        request_kwargs.pop("response_format", None)
-        telemetry["is_fallback"] = True
-        try:
-            resp = await openai_client.chat.completions.create(**request_kwargs)
-            raw = resp.choices[0].message.content or "{}"
-            raw = re.sub(
-                r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE
-            )
-            return _sanitize_profile_field_mapping(json.loads(raw))
-        except Exception as retry_exc:
-            _log_groq_chat_exception(retry_exc, str(uuid.uuid4()))
-            raise HTTPException(
-                status_code=502, detail="Resume parsing provider rejected the request."
-            ) from retry_exc
-    except (json.JSONDecodeError, IndexError, AttributeError) as exc:
-        logger.warning("[parse-resume] malformed Groq response: %s", type(exc).__name__)
-        raise HTTPException(
-            status_code=502,
-            detail="Resume parsing returned an invalid response. Please retry.",
-        ) from exc
-    except (OpenAIRateLimitError, AllKeysRateLimitedError) as exc:
-        logger.warning("[parse-resume] Groq rate limit hit: %s", exc)
-        raise HTTPException(
-            status_code=429,
-            detail=(
-                "Resume parsing is temporarily unavailable due to high demand. "
-                "Please try again in a moment."
-            ),
-        ) from exc
+    return await _resume_text_service.parse_resume_with_llm(
+        resume_text,
+        candidate_id=candidate_id,
+        endpoint=endpoint,
+        request_id=request_id,
+        dependencies=_build_extracted_resume_text_dependencies(),
+    )
 
 
 def _build_career_gap_vapi_vars(profile: dict) -> dict:
@@ -2192,7 +2166,7 @@ async def _load_candidate_certificates(candidate_id: str) -> list[dict]:
             ),
             {"cid": candidate_id},
         )
-        result = rows.fetchall()
+        result = rows.fetchall() if hasattr(rows, "fetchall") else []
     return [
         {
             "id": str(row[0]),
@@ -2267,59 +2241,15 @@ def _document_media_type(path: Path) -> str:
 
 
 def _issue_candidate_session_token(candidate_id: str) -> str:
-    signing_secret = _validated_candidate_session_secret()
-    now = int(datetime.now(UTC).timestamp())
-    payload = {
-        "sub": candidate_id,
-        "iat": now,
-        "exp": now + CANDIDATE_SESSION_TTL_SECONDS,
-        "scope": "candidate",
-    }
-    return jwt.encode(payload, signing_secret, algorithm="HS256")
+    return _authentication.issue_candidate_session_token(candidate_id, _authentication_dependencies())
 
 
 def _issue_google_registration_token(subject: str, email: str) -> str:
-    """Bind an unmapped Google identity to one short-lived onboarding attempt."""
-    signing_secret = _validated_candidate_session_secret()
-    now = int(datetime.now(UTC).timestamp())
-    payload = {
-        "sub": subject,
-        "email": email,
-        "scope": "google_registration",
-        "iat": now,
-        "exp": now + GOOGLE_REGISTRATION_TTL_SECONDS,
-        "jti": str(uuid.uuid4()),
-    }
-    return pyjwt.encode(payload, signing_secret, algorithm="HS256")
+    return _authentication.issue_google_registration_token(subject, email, _authentication_dependencies())
 
 
 def _verify_google_registration_token(token: str) -> tuple[str, str]:
-    if not token:
-        raise HTTPException(status_code=401, detail="Google registration is required.")
-    try:
-        payload = pyjwt.decode(
-            token,
-            _validated_candidate_session_secret(),
-            algorithms=["HS256"],
-            options={"require": ["sub", "email", "scope", "iat", "exp", "jti"]},
-        )
-    except pyjwt.PyJWTError as exc:
-        raise HTTPException(
-            status_code=401, detail="Invalid or expired Google registration."
-        ) from exc
-    subject = payload.get("sub")
-    email = payload.get("email")
-    if (
-        payload.get("scope") != "google_registration"
-        or not isinstance(subject, str)
-        or not subject.strip()
-        or not isinstance(email, str)
-        or not email.strip()
-    ):
-        raise HTTPException(
-            status_code=401, detail="Invalid or expired Google registration."
-        )
-    return subject.strip(), email.strip()
+    return _authentication.verify_google_registration_token(token, _authentication_dependencies())
 
 
 async def _create_google_identity_or_resolve_winner(
@@ -2329,84 +2259,26 @@ async def _create_google_identity_or_resolve_winner(
     subject: str,
     verified_email: str,
 ) -> tuple[str, bool]:
-    """Insert one Google mapping or return a verified concurrent winner."""
-    try:
-        identity_result = await db.execute(
-            text("""
-            INSERT INTO oauth_identities
-                (id, provider, provider_subject, candidate_id)
-            VALUES
-                (:id, 'google', :subject, :candidate_id)
-            ON CONFLICT (provider, provider_subject) DO NOTHING
-            RETURNING candidate_id
-        """),
-            {
-                "id": str(uuid.uuid4()),
-                "subject": subject,
-                "candidate_id": candidate_id,
-            },
-        )
-    except IntegrityError as exc:
-        await db.rollback()
-        logger.error(
-            "Google identity creation failed category=schema_or_identity_conflict"
-        )
-        raise HTTPException(
-            status_code=503,
-            detail="Google registration is temporarily unavailable.",
-        ) from exc
-
-    if identity_result.fetchone():
-        return candidate_id, True
-
-    await db.rollback()
-    winner_result = await db.execute(
-        text("""
-        SELECT oi.candidate_id, c.email
-        FROM oauth_identities oi
-        JOIN candidates c ON c.id = oi.candidate_id
-        WHERE oi.provider = 'google'
-          AND oi.provider_subject = :subject
-        LIMIT 1
-    """),
-        {"subject": subject},
+    return await _oauth_identity_service.create_or_resolve_google_identity(
+        db,
+        candidate_id=candidate_id,
+        subject=subject,
+        verified_email=verified_email,
+        dependencies=_oauth_identity_dependencies(),
     )
-    winner = winner_result.fetchone()
-    if (
-        not winner
-        or not isinstance(winner[1], str)
-        or winner[1].strip().casefold() != verified_email.strip().casefold()
-    ):
-        raise HTTPException(
-            status_code=409,
-            detail="This Google identity cannot be linked automatically.",
-        )
-    return str(winner[0]), False
 
 
 def _verify_candidate_session_token(token: str, candidate_id: str) -> None:
-    if not token:
-        raise HTTPException(status_code=401, detail="Missing candidate session.")
-    signing_secret = _validated_candidate_session_secret()
-    try:
-        payload = jwt.decode(token, signing_secret, algorithms=["HS256"])
-    except JWTError:
-        raise HTTPException(
-            status_code=401, detail="Invalid candidate session."
-        ) from None
-    if payload.get("scope") != "candidate" or payload.get("sub") != candidate_id:
-        raise HTTPException(status_code=403, detail="Forbidden.")
+    _authentication.verify_candidate_session_token(token, candidate_id, _authentication_dependencies())
 
 
 def _get_bearer_token(authorization: str | None) -> str:
-    if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
-        return ""
-    return authorization[7:].strip()
+    return _authentication.get_bearer_token(authorization)
 
 
 def _authorize_candidate(candidate_id: str, authorization: str | None) -> None:
     """Enforce ownership for every browser-facing candidate-scoped operation."""
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
+    _authentication.authorize_candidate(candidate_id, authorization, _authentication_dependencies())
 
 
 def _verify_document_view_session(
@@ -2418,8 +2290,8 @@ def _verify_document_view_session(
     keeps the session token out of the URL and lets the browser render the
     original FileResponse, rather than a JavaScript Blob.
     """
-    _verify_candidate_session_token(
-        _get_bearer_token(authorization) or (candidate_token or ""), candidate_id
+    _authentication.verify_document_view_session(
+        candidate_id, authorization, candidate_token, _authentication_dependencies()
     )
 
 
@@ -4511,27 +4383,6 @@ def _build_voice_intake_resume(profile: dict) -> dict | None:
     return resume
 
 
-async def _save_voice_intake_resume(candidate_id: str, resume: dict) -> None:
-    async with SessionLocal() as db:
-        await db.execute(
-            text("""
-                UPDATE candidates
-                SET raw_data = jsonb_set(
-                        COALESCE(raw_data, '{}'::jsonb),
-                        '{voice_intake}',
-                        CAST(:voice_intake AS jsonb),
-                        true
-                    ),
-                    updated_at = now(),
-                    updated_by_source = 'eve_voice'
-                WHERE id = :cid
-            """),
-            {"voice_intake": json.dumps(resume), "cid": candidate_id},
-        )
-        await db.commit()
-    await profile_cache.invalidate(candidate_id)
-
-
 INTAKE_TOPIC_PRIORITY = (
     "name",
     "location",
@@ -4645,19 +4496,68 @@ def _authoritative_chat_topic(
     history: list[dict],
     voice_resume: dict | None = None,
 ) -> str | None:
-    return _chat_context._authoritative_chat_topic(history, voice_resume)
+    """Return the topic of the newest unanswered assistant question.
+
+    This is intentionally resolved before any broad LLM extraction.  Persisted
+    intake state is authoritative when present; the latest assistant question
+    in the request is the fallback for ordinary chat.  Old ledger/missing-field
+    values are planning hints and must not rebind a newer answer.
+    """
+    for message in reversed(history[:-1]):
+        if message.get("role") != "assistant":
+            continue
+        question = _clean_str(message.get("content"))
+        if "?" in question:
+            return _stable_intake_topic(question)
+    if voice_resume:
+        current = _clean_str(voice_resume.get("current_question"))
+        if current:
+            return _stable_intake_topic(current)
+    return None
 
 
 def _route_authoritative_chat_answer(topic: str | None, answer: str) -> dict | None:
-    return _chat_context._route_authoritative_chat_answer(topic, answer)
+    """Constrain an answer that belongs to an active intake question."""
+    value = _clean_str(answer).strip(" .;:")
+    if not topic or not value:
+        return None
+    if topic == "certifications":
+        # A certification is a credential even when its name contains a role
+        # word (Architect, Engineer, Developer, Professional, ...).  Never
+        # let generic role extraction reinterpret this answer as employment.
+        return {"certifications": _split_update_list(value) or [value]}
+    if topic == "willing_to_relocate":
+        if re.search(
+            r"\b(?:yes|yeah|yep|sure|absolutely|of course|i am|open to)\b", value, re.I
+        ):
+            return {"willing_to_relocate": True}
+        if re.search(
+            r"\b(?:no|nope|not|cannot|can't|unable|rather not)\b", value, re.I
+        ):
+            return {"willing_to_relocate": False}
+    return None
 
 
 def _certification_question(history: list[dict]) -> str | None:
-    return _chat_context._certification_question(history)
+    """Return the active certification question used to bind an answer."""
+    for message in reversed(history[:-1]):
+        if message.get("role") != "assistant":
+            continue
+        content = _clean_str(message.get("content"))
+        if "?" in content and _stable_intake_topic(content) == "certifications":
+            return content
+    return None
 
 
 def _certification_extraction_updates(result: ExtractionResult) -> dict | None:
-    return _chat_profile.certification_extraction_updates(result)
+    """Convert a valid extraction result to the existing persistence shape."""
+    if result.status != "ok" or result.target_field != "certifications":
+        return None
+    value = result.value if isinstance(result.value, dict) else {}
+    name = value.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    return {"certifications": [name.strip()]}
 
 
 def _obvious_certification_duplicate(candidate: dict, answer: str) -> str | None:
@@ -4673,11 +4573,28 @@ def _obvious_certification_duplicate(candidate: dict, answer: str) -> str | None
 
 
 def _skills_question(history: list[dict]) -> str | None:
-    return _chat_context._skills_question(history)
+    """Return the active skills question used to bind an answer."""
+    for message in reversed(history[:-1]):
+        if message.get("role") != "assistant":
+            continue
+        content = _clean_str(message.get("content"))
+        if "?" in content and _stable_intake_topic(content) == "skills":
+            return content
+    return None
 
 
 def _skills_extraction_updates(result: ExtractionResult) -> dict | None:
-    return _chat_profile.skills_extraction_updates(result, _merge_skills)
+    """Convert a valid skills extraction to the existing persistence shape."""
+    if result.status != "ok" or result.target_field != "skills":
+        return None
+    if not isinstance(result.value, list):
+        return None
+    skills = [
+        item.strip() for item in result.value if isinstance(item, str) and item.strip()
+    ]
+    if not skills:
+        return None
+    return {"skills": _merge_skills([], skills)}
 
 
 def _obvious_skill_duplicate(candidate: dict, answer: str) -> str | None:
@@ -4696,11 +4613,47 @@ def _obvious_skill_duplicate(candidate: dict, answer: str) -> str | None:
 
 
 def _education_question(history: list[dict]) -> str | None:
-    return _chat_context._education_question(history)
+    """Return the active education question used to bind an answer."""
+    for message in reversed(history[:-1]):
+        if message.get("role") != "assistant":
+            continue
+        content = _clean_str(message.get("content"))
+        if "?" in content and _stable_intake_topic(content) == "education":
+            return content
+    return None
 
 
 def _education_extraction_updates(result: ExtractionResult) -> dict | None:
-    return _chat_profile.education_extraction_updates(result, _normalize_profile_text)
+    """Map extraction output to the existing education JSON contract."""
+    if result.status != "ok" or result.target_field != "education":
+        return None
+    if not isinstance(result.value, list):
+        return None
+    records = []
+    for value in result.value:
+        if not isinstance(value, dict):
+            continue
+        degree = _normalize_profile_text(value.get("degree"))
+        institution = _normalize_profile_text(value.get("institution"))
+        if not degree or not institution:
+            continue
+        record = {"degree": degree, "institution": institution}
+        specialization = _normalize_profile_text(value.get("specialization"))
+        if specialization:
+            # ``field_of_study`` is already supported by the education merge
+            # and display compatibility code; no new schema field is needed.
+            record["field_of_study"] = specialization
+        end_date = _normalize_profile_text(value.get("end_date"))
+        graduation_year = value.get("graduation_year")
+        if not end_date and graduation_year is not None:
+            end_date = str(graduation_year)
+        if end_date:
+            record["end_date"] = end_date
+        start_date = _normalize_profile_text(value.get("start_date"))
+        if start_date:
+            record["start_date"] = start_date
+        records.append(record)
+    return {"education": records} if records else None
 
 
 def _education_duplicate(candidate: dict, incoming: dict) -> dict | None:
@@ -4804,55 +4757,6 @@ async def _upsert_intake_ledger(
             },
         )
         await db.commit()
-
-
-async def _sync_voice_ledger(
-    candidate_id: str, resume: dict, source_event_id: str | None = None
-) -> None:
-    for turn in resume.get("completed_turns") or []:
-        question, answer = (
-            _clean_str(turn.get("question")),
-            _clean_str(turn.get("answer")),
-        )
-        if question:
-            await _upsert_intake_ledger(
-                candidate_id,
-                _stable_intake_topic(question),
-                "vapi",
-                question,
-                answer,
-                source_event_id,
-                evidence_reference="raw_data.voice_intake.completed_turns",
-            )
-    pending = _clean_str(resume.get("current_question") or resume.get("next_question"))
-    if pending:
-        await _upsert_intake_ledger(
-            candidate_id,
-            _stable_intake_topic(pending),
-            "vapi",
-            pending,
-            "",
-            source_event_id,
-            status="ASKED",
-        )
-
-
-async def _sync_profile_updates_to_ledger(
-    candidate_id: str, updates: dict, channel: str = "chat"
-) -> None:
-    for field, value in (updates or {}).items():
-        topic = _PROFILE_FIELD_TOPICS.get(field)
-        if not topic or value in (None, "", []):
-            continue
-        answer = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
-        await _upsert_intake_ledger(
-            candidate_id,
-            topic,
-            channel,
-            answer_text=answer,
-            status="ANSWERED",
-            evidence_reference=f"candidate_profile.{field}",
-        )
 
 
 async def _load_intake_ledger(candidate_id: str) -> list[dict]:
@@ -5768,29 +5672,64 @@ async def _upsert_candidate(
 # ---------- Semantic matching helper ----------
 
 
-async def _trigger_matching(candidate_id: str) -> None:
-    """Fire-and-forget: refresh semantic job matches for a candidate."""
-    try:
-        from candidate_job_matching_service import refresh_candidate_job_matches
+MATCHING_SHUTDOWN_TIMEOUT_SECONDS = float(
+    os.environ.get("MATCHING_SHUTDOWN_TIMEOUT_SECONDS", "30")
+)
+_MATCHING_TASKS: set[asyncio.Task] = set()
+_MATCHING_SHUTTING_DOWN = False
 
-        candidate = await _get_candidate_row(candidate_id)
-        # candidate_preferences is the authoritative persisted source for
-        # career intent. Attach it to the matching profile without changing
-        # the retrieval or recommendation persistence flow.
-        async with SessionLocal() as db:
-            prefs_result = await db.execute(
-                text(
-                    "SELECT * FROM candidate_preferences WHERE candidate_id"
-                    " = :cid LIMIT "
-                    "1"
-                ),
-                {"cid": candidate_id},
-            )
-            prefs_row = prefs_result.mappings().fetchone()
-        candidate["_prefs_row"] = dict(prefs_row) if prefs_row else None
-        await refresh_candidate_job_matches(candidate_id, candidate, SessionLocal)
-    except Exception as e:
-        logger.warning("[matching] Failed for candidate %s: %s", candidate_id, e)
+
+def _matching_task_done(task: asyncio.Task) -> None:
+    _MATCHING_TASKS.discard(task)
+    if task.cancelled():
+        logger.warning("[matching] background matching task cancelled")
+        return
+    exception = task.exception()
+    if exception is not None:
+        logger.error(
+            "[matching] unexpected background task failure",
+            exc_info=(type(exception), exception, exception.__traceback__),
+        )
+
+
+async def _trigger_matching(candidate_id: str) -> None:
+    return await _matching_trigger_service.trigger_candidate_matching(
+        candidate_id,
+        _matching_trigger_dependencies,
+    )
+
+
+def _schedule_matching(candidate_id: str) -> asyncio.Task | None:
+    if _MATCHING_SHUTTING_DOWN:
+        logger.warning(
+            "[matching] rejected background task during shutdown candidate=%s",
+            candidate_id,
+        )
+        return None
+    task = asyncio.ensure_future(_trigger_matching(candidate_id))
+    _MATCHING_TASKS.add(task)
+    task.add_done_callback(_matching_task_done)
+    return task
+
+
+async def _shutdown_matching_tasks() -> None:
+    global _MATCHING_SHUTTING_DOWN
+    _MATCHING_SHUTTING_DOWN = True
+    tasks = list(_MATCHING_TASKS)
+    if not tasks:
+        return
+    _done, pending = await asyncio.wait(
+        tasks, timeout=MATCHING_SHUTDOWN_TIMEOUT_SECONDS
+    )
+    if not pending:
+        return
+    logger.warning(
+        "[matching] shutdown timeout; cancelling %d pending task(s)", len(pending)
+    )
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    logger.info("[matching] cancelled %d pending task(s) during shutdown", len(pending))
 
 
 def _voice_intake_completed_for_matching(candidate: dict) -> bool:
@@ -5805,7 +5744,7 @@ def _voice_intake_completed_for_matching(candidate: dict) -> bool:
 def _schedule_voice_intake_matching(candidate_id: str, status: str) -> None:
     """Schedule matching only after the voice-intake workflow is complete."""
     if status == "completed":
-        asyncio.ensure_future(_trigger_matching(candidate_id))
+        _schedule_matching(candidate_id)
 
 
 # ---------- Routes ----------
@@ -5816,107 +5755,277 @@ async def root():
     return {"message": "Pontis / Eve API is running"}
 
 
-@api_router.post("/onboarding/parse-resume")
+def _build_extracted_resume_text_dependencies() -> _resume_text_service.ResumeTextDependencies:
+    return _resume_text_service.ResumeTextDependencies(
+        pdf_reader=pypdf.PdfReader,
+        max_pages=MAX_RESUME_PAGES,
+        http_exception=HTTPException,
+        logger=logger,
+        llm_client=lambda: openai_client,
+        model=lambda: GROQ_MODEL,
+        prompt=lambda: PARSE_SYSTEM,
+        sanitize_profile=lambda value: _sanitize_profile_field_mapping(value),
+        uuid_factory=uuid.uuid4,
+        log_exception=_log_groq_chat_exception,
+        bad_request_error=BadRequestError,
+        rate_limit_errors=(OpenAIRateLimitError, AllKeysRateLimitedError),
+    )
+
+
+_resume_profile_merge_dependencies = _candidate_profile_merge_service.ProfileMergeDependencies(
+    sanitize_profile_field_mapping=lambda value: _sanitize_profile_field_mapping(value),
+    is_actual_job_role=lambda value: _is_actual_job_role(value),
+    is_actual_location=lambda value: _is_actual_location(value),
+    merge_skills=_candidate_profile_merge_service.merge_skills,
+    merge_work_experience=_candidate_profile_merge_service._merge_work_experience,
+    merge_education=_candidate_profile_merge_service._merge_education,
+)
+
+
+def _build_extracted_persistence_dependencies() -> _candidate_persistence_service.CandidatePersistenceDependencies:
+    return _candidate_persistence_service.CandidatePersistenceDependencies(
+        session_local=lambda: SessionLocal(),
+        documents_dir=lambda: DOCS_DIR,
+        profile_cache=lambda: profile_cache,
+        normalize_certifications=_profile_normalization_service._normalize_certifications,
+        normalize_skills=_profile_normalization_service._normalize_skills,
+        normalize_resume_opportunity_type=lambda value: _resume_candidate_opportunity_type(value),
+        candidate_certification_sources=_profile_normalization_service._candidate_certification_sources,
+        merge_projects=_candidate_profile_merge_service._merge_projects,
+        projects_explicitly_named_in_work_experience=(
+            _candidate_profile_merge_service._projects_explicitly_named_in_work_experience
+        ),
+        normalize_profile_text=_profile_normalization_service._normalize_profile_text,
+        append_demonstrated_skill_evidence=lambda *args, **kwargs: _append_demonstrated_skill_evidence(*args, **kwargs),
+        merge_resume_into_existing_profile=(
+            lambda existing, parsed: _candidate_profile_merge_service.merge_resume_into_existing_profile(
+                existing, parsed, _resume_profile_merge_dependencies
+            )
+        ),
+        is_actual_job_role=_profile_normalization_service._is_actual_job_role,
+        resolve_google_identity=_create_google_identity_or_resolve_winner,
+        logger=logger,
+        http_exception_type=HTTPException,
+    )
+
+
+_ORIGINAL_UPSERT_CANDIDATE = _upsert_candidate
+
+
+async def _verify_existing_resume_identity(candidate_id: str, parsed: dict) -> None:
+    return await _candidate_onboarding_service.verify_existing_resume_identity(
+        candidate_id, parsed, SessionLocal, HTTPException
+    )
+
+
+def _build_extracted_resume_onboarding_dependencies() -> _candidate_onboarding_service.CandidateOnboardingDependencies:
+    resume_text_dependencies = _build_extracted_resume_text_dependencies()
+    persistence_dependencies = _build_extracted_persistence_dependencies()
+
+    async def upsert_candidate(*args, **kwargs):
+        if _upsert_candidate is not _ORIGINAL_UPSERT_CANDIDATE:
+            return await _upsert_candidate(*args, **kwargs)
+        return await _candidate_persistence_service.upsert_candidate(
+            *args, dependencies=persistence_dependencies, **kwargs
+        )
+
+    async def seed_employment_gaps(candidate_id: str, parsed: dict):
+        return await _candidate_persistence_service.seed_employment_gaps_after_parse(
+            candidate_id,
+            parsed,
+            _candidate_persistence_service.EmploymentGapSeedDependencies(
+                session_local=lambda: SessionLocal(),
+                detect_employment_gap=lambda profile: _detect_employment_gap(profile),
+                parse_raw_data=_parse_raw_data,
+                normalize_profile_key=lambda value: _normalize_profile_key(value),
+                profile_cache=lambda: profile_cache,
+                logger=logger,
+            ),
+        )
+
+    return _candidate_onboarding_service.CandidateOnboardingDependencies(
+        verify_candidate_session=_verify_candidate_session_token,
+        get_bearer_token=_get_bearer_token,
+        verify_google_registration=_verify_google_registration_token,
+        read_upload_limited=_read_upload_limited,
+        extract_resume_text=lambda data, extension: _extract_resume_text(data, extension),
+        parse_resume=lambda *args, **kwargs: _parse_resume_with_llm(*args, **kwargs),
+        verify_existing_identity=_verify_existing_resume_identity,
+        session_local=lambda: SessionLocal(),
+        upsert_candidate=upsert_candidate,
+        trigger_matching=_trigger_matching,
+        seed_employment_gaps=seed_employment_gaps,
+        normalize_frontend=_normalize_for_frontend,
+        issue_session_token=_issue_candidate_session_token,
+        http_exception=HTTPException,
+        max_resume_bytes=MAX_RESUME_BYTES,
+    )
+
+
+_profile_experience_sort_values = lambda item: profile_strength_service.experience_sort_values(
+    item,
+    work_history_interpretation_service._parse_experience_date,
+    profile_normalization_service._normalize_profile_text,
+    work_history_interpretation_service._is_open_ended_experience_value,
+)
+_profile_sort_experience = lambda value: profile_strength_service.sort_experience_for_display(
+    value, _profile_experience_sort_values
+)
+_profile_detect_employment_gap = lambda profile: profile_strength_service.detect_employment_gap(
+    profile,
+    sort_experience=_profile_sort_experience,
+    experience_sort_values=_profile_experience_sort_values,
+    normalize_key=profile_normalization_service._normalize_profile_key,
+    normalize_text=profile_normalization_service._normalize_profile_text,
+    parse_raw_data=profile_normalization_service._parse_raw_data,
+    clean_text=profile_normalization_service.clean_text,
+)
+_profile_readiness_dependencies = profile_readiness_service.ProfileReadinessDependencies(
+    clean_str=profile_normalization_service.clean_text,
+    parse_raw_data=profile_normalization_service._parse_raw_data,
+    normalize_profile_text=profile_normalization_service._normalize_profile_text,
+    get_canonical_preferences=profile_strength_service.get_canonical_preferences,
+    classify_preferences=profile_normalization_service._classify_role_and_employment_preferences,
+    detect_employment_gap=_profile_detect_employment_gap,
+    employment_gap_answered=lambda profile: profile_strength_service.employment_gap_answered(
+        profile,
+        detect_gap=_profile_detect_employment_gap,
+        parse_raw_data=profile_normalization_service._parse_raw_data,
+        clean_text=profile_normalization_service.clean_text,
+    ),
+    load_intake_ledger=_load_intake_ledger,
+    session_local=lambda: SessionLocal(),
+    sql_text=text,
+    voice_turn_pairs=lambda completed_turns, transcript: _voice_intake_turn_pairs(
+        completed_turns, transcript
+    ),
+    logger=logger,
+    topic_questions=_INTAKE_TOPIC_QUESTIONS,
+    topic_priority=INTAKE_TOPIC_PRIORITY,
+)
+
+profile_pdf.configure_pdf_dependencies(
+    parse_raw_data=profile_normalization_service._parse_raw_data,
+    sort_experience_for_display=_profile_sort_experience,
+    is_open_ended_experience_value=work_history_interpretation_service._is_open_ended_experience_value,
+    normalize_projects=profile_normalization_service._normalize_projects,
+)
+
+_candidate_row_dependencies = candidate_profile_service.CandidateRowDependencies(
+    session_local=lambda: SessionLocal(),
+    text=text,
+    profile_cache=profile_cache,
+    http_exception=HTTPException,
+)
+
+_profile_projection_dependencies = candidate_profile_service.ProfileProjectionDependencies(
+    sort_experience=_profile_sort_experience,
+    truncate_month=_truncate_date_to_month,
+    is_open_ended=work_history_interpretation_service._is_open_ended_experience_value,
+    normalize_experience_text=profile_normalization_service._normalize_profile_text,
+    build_voice_resume=_build_voice_intake_resume,
+    profile_strength=profile_strength_service.calculate_profile_strength_v2,
+    apply_strength_override=_apply_profile_strength_test_override,
+    normalize_certifications=profile_normalization_service._normalize_certifications,
+    normalize_skills=profile_normalization_service._normalize_skills,
+    normalize_projects=profile_normalization_service._normalize_projects,
+    normalize_availability=profile_normalization_service._normalize_availability_value,
+    classify_preferences=profile_normalization_service._classify_role_and_employment_preferences,
+    public_opportunity_type=profile_normalization_service._normalize_opportunity_type,
+    photo_url=_candidate_photo_url,
+    career_gap_vars=_build_career_gap_vapi_vars,
+    is_actual_job_role=profile_normalization_service._is_actual_job_role,
+    is_actual_location=profile_normalization_service._is_actual_location,
+)
+
+
+_candidate_profile_dependencies = candidate_profile_service.CandidateProfileDependencies(
+    parse_raw_data=lambda value: _parse_raw_data(value),
+    validate_photo_upload=lambda content_type, data: _validate_candidate_photo_upload(content_type, data),
+    candidate_photo_dir=lambda candidate_id: _candidate_photo_dir(candidate_id),
+    photo_view_url=lambda candidate_id, version: _photo_view_url(candidate_id, version),
+    resolve_photo_path=lambda candidate_id, value: _resolve_candidate_photo_path(candidate_id, value),
+    restore_photo=lambda candidate_id, raw: _restore_candidate_photo(candidate_id, raw),
+    delete_photo=lambda candidate_id, value=None: _delete_candidate_photo(candidate_id, value),
+    session_local=lambda: SessionLocal(),
+    profile_cache=lambda: profile_cache,
+    http_exception=HTTPException,
+)
+
+_candidate_profile_read_dependencies = candidate_profile_service.CandidateProfileReadDependencies(
+    get_profile_payload=lambda candidate_id: candidate_profile_service.get_profile_payload(
+        candidate_id, _candidate_profile_read_dependencies
+    ),
+    get_candidate_row=lambda candidate_id: candidate_profile_service.get_candidate_row(
+        candidate_id, _candidate_row_dependencies
+    ),
+    load_certificates=lambda candidate_id: candidate_profile_service.load_candidate_certificates(
+        candidate_id, _candidate_profile_read_dependencies
+    ),
+    parse_raw_data=profile_normalization_service._parse_raw_data,
+    session_local=lambda: SessionLocal(),
+    apply_strength_override=lambda candidate, result: _apply_profile_strength_test_override(candidate, result),
+    normalize_frontend=lambda profile: candidate_profile_service.normalize_for_frontend(
+        profile, _profile_projection_dependencies
+    ),
+    missing_questions=lambda candidate, prefs: profile_readiness_service.build_authoritative_missing_questions(
+        candidate, prefs, _profile_readiness_dependencies
+    ),
+)
+
+_candidate_route_dependencies = _candidate_deps.CandidateRouteDependencies(
+    profile=_candidate_profile_dependencies,
+    profile_read=_candidate_profile_read_dependencies,
+    profile_update=candidate_profile_service.CandidateProfileUpdateDependencies(
+        get_candidate_row=lambda candidate_id: candidate_profile_service.get_candidate_row(
+            candidate_id, _candidate_row_dependencies
+        ),
+        parse_raw_data=profile_normalization_service._parse_raw_data,
+        session_local=lambda: SessionLocal(),
+        profile_cache=lambda: profile_cache,
+        get_profile_payload=lambda candidate_id: candidate_profile_service.get_profile_payload(
+            candidate_id, _candidate_profile_read_dependencies
+        ),
+        trigger_matching=lambda candidate_id: _trigger_matching(candidate_id),
+    ),
+    onboarding=_build_extracted_resume_onboarding_dependencies(),
+    account=account_service.AccountDependencies(
+        session_local=lambda: SessionLocal(),
+        parse_raw_data=lambda value: _parse_raw_data(value),
+        candidate_storage_dir=lambda candidate_id: _candidate_storage_dir(candidate_id),
+        profile_cache=lambda: profile_cache,
+    ),
+    get_candidate_row=lambda candidate_id: _get_candidate_row(candidate_id),
+    authorize_candidate=lambda candidate_id, authorization: _authorize_candidate(candidate_id, authorization),
+    verify_candidate_session=lambda token, candidate_id: _verify_candidate_session_token(token, candidate_id),
+    get_bearer_token=lambda authorization: _get_bearer_token(authorization),
+    read_upload_limited=lambda file, max_bytes: _read_upload_limited(file, max_bytes),
+    max_photo_bytes=MAX_PROFILE_PHOTO_BYTES,
+    pdf_safe_text=profile_pdf._pdf_safe_text,
+    pdf_filename=profile_pdf._pdf_filename,
+    build_candidate_profile_pdf=profile_pdf._build_candidate_profile_pdf,
+)
+
+app.include_router(_candidate_deps.create_candidate_router(_candidate_route_dependencies), prefix="/api")
+
+
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
 async def parse_resume(
-    file: UploadFile = File(...),  # noqa: B008
+    file: UploadFile = File(...),
     existing_id: str | None = None,
     authorization: str | None = Header(default=None),
     google_registration: str | None = Header(
         default=None, alias="X-Google-Registration"
     ),
 ):
-    # Public onboarding may create a new candidate, but an existing-candidate
-    # continuation must prove ownership before any upload or processing work.
-    google_identity = None
-    if existing_id:
-        _verify_candidate_session_token(_get_bearer_token(authorization), existing_id)
-    elif google_registration:
-        google_identity = _verify_google_registration_token(google_registration)
-
-    filename = (file.filename or "").lower()
-    extension = Path(filename).suffix
-    if extension not in {".pdf", ".doc", ".docx"}:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported resume type. Please upload a PDF, DOC, or DOCX file.",
-        )
-
-    file_bytes = await _read_upload_limited(file, MAX_RESUME_BYTES)
-    if extension == ".pdf" and not file_bytes.startswith(b"%PDF"):
-        raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
-    resume_text, used_ocr = _extract_resume_text(file_bytes, extension)
-
-    if len(resume_text.strip()) < 50:
-        raise HTTPException(
-            status_code=400,
-            detail="Resume appears empty or unreadable. Please upload a te"
-            "xt-based PDF or a clearer scan.",
-        )
-
-    resume_request_id = str(uuid.uuid4())
-    parsed = await _parse_resume_with_llm(
-        resume_text,
-        candidate_id=existing_id,
-        request_id=resume_request_id,
+    return await _candidate_deps.parse_resume(
+        file,
+        existing_id,
+        authorization,
+        google_registration,
+        deps=_candidate_route_dependencies,
     )
-    if google_identity:
-        _, verified_google_email = google_identity
-        parsed_email = parsed.get("email")
-        if (
-            not isinstance(parsed_email, str)
-            or parsed_email.strip().casefold() != verified_google_email.casefold()
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="Resume email must match the verified Google account.",
-            )
-    fingerprint = hashlib.sha256(file_bytes).hexdigest()
-
-    # Reject duplicate resume when creating a new candidate (force_new path).
-    if not existing_id:
-        async with SessionLocal() as _db:
-            _dup = await _db.execute(
-                text(
-                    "SELECT candidate_id FROM internal_candidate_resumes WHERE "
-                    "resume_fingerprint = :fp LIMIT 1"
-                ),
-                {"fp": fingerprint},
-            )
-            if _dup.fetchone():
-                raise HTTPException(status_code=409, detail="Duplicate resume")
-
-    # If existing_id is provided (e.g. test candidate re-onboarding), update
-    # that record.
-    # Otherwise force_new=True to create a fresh record for a genuinely new candidate.
-    if existing_id:
-        cid = await _upsert_candidate(
-            parsed,
-            fingerprint,
-            file_bytes,
-            file.filename or "resume.pdf",
-            resume_text=resume_text,
-            existing_id=existing_id,
-            telemetry_request_id=resume_request_id,
-        )
-    else:
-        cid = await _upsert_candidate(
-            parsed,
-            fingerprint,
-            file_bytes,
-            file.filename or "resume.pdf",
-            resume_text=resume_text,
-            force_new=True,
-            telemetry_request_id=resume_request_id,
-            google_identity=google_identity,
-        )
-
-    asyncio.ensure_future(_trigger_matching(cid))
-    asyncio.ensure_future(_seed_employment_gaps_after_parse(cid, parsed))
-
-    profile = _normalize_for_frontend({**parsed, "id": cid})
-    profile["_meta"] = {"used_ocr": used_ocr}
-    profile["candidate_token"] = _issue_candidate_session_token(cid)
-    return profile
 
 
 async def _seed_employment_gaps_after_parse(candidate_id: str, parsed: dict) -> None:
@@ -5984,7 +6093,8 @@ async def _seed_employment_gaps_after_parse(candidate_id: str, parsed: dict) -> 
         logger.warning("[gap-seed] failed for candidate %s: %s", candidate_id, exc)
 
 
-@api_router.post("/candidate/{candidate_id}/photo")
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
 async def upload_profile_photo(
     candidate_id: str,
     file: UploadFile = File(...),  # noqa: B008
@@ -6053,7 +6163,8 @@ async def upload_profile_photo(
     return {"photo_url": raw_data["photo_url"]}
 
 
-@api_router.get("/candidate/{candidate_id}/photo/view")
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
 async def view_profile_photo(
     candidate_id: str,
     authorization: str | None = Header(default=None),
@@ -6093,7 +6204,8 @@ async def view_profile_photo(
     )
 
 
-@api_router.delete("/candidate/{candidate_id}/photo")
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
 async def delete_profile_photo(
     candidate_id: str,
     authorization: str | None = Header(default=None),
@@ -6124,7 +6236,8 @@ async def delete_profile_photo(
     return {"photo_url": None, "status": "deleted"}
 
 
-@api_router.delete("/candidate/{candidate_id}/account")
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
 async def delete_candidate_account(
     candidate_id: str,
     authorization: str | None = Header(default=None),
@@ -6265,7 +6378,8 @@ async def get_candidate_chat(
     return {"messages": messages}
 
 
-@api_router.get("/candidate/{candidate_id}/profile")
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
 async def get_candidate_profile(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
@@ -6273,7 +6387,8 @@ async def get_candidate_profile(
     return await _get_candidate_profile_payload(candidate_id)
 
 
-@api_router.put("/candidate/{candidate_id}/profile")
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
 async def update_candidate_profile(
     candidate_id: str,
     body: ManualProfileUpdateRequest,
@@ -6406,7 +6521,8 @@ async def update_candidate_profile(
     return await _get_candidate_profile_payload(candidate_id)
 
 
-@api_router.get("/candidate/{candidate_id}/profile/strength")
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
 async def get_candidate_profile_strength(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
@@ -6439,7 +6555,8 @@ async def get_candidate_profile_strength(
     return result
 
 
-@api_router.get("/candidate/{candidate_id}/profile/download")
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
 async def download_candidate_profile(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
@@ -6457,99 +6574,31 @@ async def download_candidate_profile(
     )
 
 
-@api_router.get("/candidate/{candidate_id}/documents")
 async def get_candidate_documents(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        resume_row = await db.execute(
-            text(
-                "SELECT source_filename, resume_fingerprint FROM "
-                "internal_candidate_resumes WHERE candidate_id = :cid ORDER BY "
-                "created_at DESC LIMIT 1"
-            ),
-            {"cid": candidate_id},
-        )
-        resume = resume_row.fetchone()
-        certs_rows = await db.execute(
-            text(
-                "SELECT id, file_name FROM candidate_certificates WHERE candidate_id "
-                "= :cid ORDER BY created_at ASC"
-            ),
-            {"cid": candidate_id},
-        )
-        certs = certs_rows.fetchall()
-        application_rows = await db.execute(
-            text(
-                "SELECT id, file_name, company_name, recommendation_id FROM "
-                "candidate_application_resumes WHERE candidate_id = :cid ORDER BY "
-                "created_at DESC"
-            ),
-            {"cid": candidate_id},
-        )
-        application_resumes = application_rows.fetchall()
-    return {
-        "resume": {"filename": resume[0], "fingerprint": resume[1]} if resume else None,
-        "certificates": [{"id": str(r[0]), "filename": r[1]} for r in certs],
-        "application_resumes": [
-            {
-                "id": str(r[0]),
-                "filename": r[1],
-                "company": r[2],
-                "recommendation_id": str(r[3]),
-            }
-            for r in application_resumes
-        ],
-    }
+    return await _resume_routes.get_candidate_documents(
+        candidate_id,
+        authorization,
+        deps=_build_resume_route_dependencies(),
+    )
 
 
-@api_router.get("/candidate/{candidate_id}/resume/view")
-@api_router.post("/candidate/{candidate_id}/resume/view")
 async def view_resume(
     candidate_id: str,
     download: bool = False,
     authorization: str | None = Header(default=None),
     candidate_token: str | None = Form(default=None),
 ):
-    _verify_document_view_session(candidate_id, authorization, candidate_token)
-    candidate = await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT source_filename, source_path FROM internal_candidate_resumes "
-                "WHERE candidate_id = :cid ORDER BY created_at DESC LIMIT 1"
-            ),
-            {"cid": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="No resume found.")
-    filename = result[0]
-    persisted_path = candidate.get("resume_file_path")
-    file_path = _resolve_candidate_document_path(candidate_id, "resume", result[1])
-    if not file_path or not file_path.exists():
-        file_path = _resolve_candidate_document_path(
-            candidate_id, "resume", persisted_path
-        )
-    if not file_path or not file_path.exists():
-        raise HTTPException(
-            status_code=404,
-            detail="Resume file is referenced in your profile but is unava"
-            "ilable in document storage.",
-        )
-    disposition = "attachment" if download else "inline"
-    return FileResponse(
-        str(file_path),
-        media_type=_document_media_type(file_path),
-        filename=filename,
-        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    return await _resume_routes.view_resume(
+        candidate_id,
+        download,
+        authorization,
+        candidate_token,
+        deps=_build_resume_route_dependencies(),
     )
 
 
-@api_router.get("/candidate/{candidate_id}/application-resumes/{resume_id}/view")
-@api_router.post("/candidate/{candidate_id}/application-resumes/{resume_id}/view")
 async def view_application_resume(
     candidate_id: str,
     resume_id: str,
@@ -6557,225 +6606,52 @@ async def view_application_resume(
     authorization: str | None = Header(default=None),
     candidate_token: str | None = Form(default=None),
 ):
-    _verify_document_view_session(candidate_id, authorization, candidate_token)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT file_name, file_path, recommendation_id, company_name FROM "
-                "candidate_application_resumes WHERE id = :id AND candidate_id = :cid "
-                "LIMIT 1"
-            ),
-            {"id": resume_id, "cid": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        logger.info(
-            (
-                "[application-resume-view] candidate_id=%s application_resume_id=%s "
-                "db_record_exists=false"
-            ),
-            candidate_id,
-            resume_id,
-        )
-        raise HTTPException(status_code=404, detail="Application resume not found.")
-    filename, storage_key, recommendation_id = result[0], result[1], str(result[2])
-    company_name = str(result[3] or "") if len(result) > 3 else ""
-    diagnostics: dict[str, Any] = {}
-    # Always resolve the DB's canonical relative key beneath the candidate's
-    # persistent application-resume volume.  The recovery branch only supports
-    # deterministic legacy names; it never follows an old host/browser path.
-    path = _resolve_application_resume_path(
-        candidate_id,
-        storage_key,
-        recommendation_id=recommendation_id,
-        resume_id=resume_id,
-        filename=filename,
-        recover_legacy=True,
-        diagnostics=diagnostics,
-    )
-    exists = bool(path and path.exists())
-    size = path.stat().st_size if exists and path.is_file() else None
-    logger.info(
-        "[application-resume-view] candidate_id=%s application_resume_id=%s "
-        "db_record_exists=true "
-        "db_file_path=%r db_filename=%r recommendation_id=%s company_name=%r "
-        "canonical_relative_path=%r persistent_root=%s final_absolute_path=%s "
-        "exists=%s bytes=%s legacy_fallbacks=%s selected_path=%s",
-        candidate_id,
-        resume_id,
-        storage_key,
-        filename,
-        recommendation_id,
-        company_name,
-        diagnostics.get("canonical_relative_path"),
-        diagnostics.get("persistent_root"),
-        path,
-        exists,
-        size,
-        diagnostics.get("legacy_fallbacks", []),
-        diagnostics.get("selected_path"),
-    )
-    if not exists:
-        raise HTTPException(
-            status_code=404, detail="Application resume file is not available."
-        )
-    disposition = "attachment" if download else "inline"
-    return FileResponse(
-        str(path),
-        media_type="application/pdf",
-        filename=filename,
-        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    return await _resume_routes.view_application_resume(
+        candidate_id, resume_id, download, authorization, candidate_token,
+        deps=_build_resume_route_dependencies(),
     )
 
 
-@api_router.delete("/candidate/{candidate_id}/resume")
 async def delete_resume(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id, source_path FROM internal_candidate_resumes WHERE "
-                "candidate_id = :cid ORDER BY created_at DESC LIMIT 1"
-            ),
-            {"cid": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="No resume found.")
-    resume_id, source_path = result[0], result[1]
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "DELETE FROM internal_candidate_resumes WHERE id = :rid AND "
-                "candidate_id = :cid"
-            ),
-            {"rid": resume_id, "cid": candidate_id},
-        )
-        await db.commit()
-        await profile_cache.invalidate(candidate_id)
-    stored_file_path = _resolve_candidate_document_path(
-        candidate_id, "resume", source_path
+    return await _resume_routes.delete_resume(
+        candidate_id,
+        authorization,
+        deps=_build_resume_route_dependencies(),
     )
-    if stored_file_path:
-        try:
-            stored_file_path.unlink(missing_ok=True)
-        except Exception as e:
-            logger.warning("Could not delete resume file %s: %s", source_path, e)
-    return {"status": "deleted"}
 
 
-@api_router.post("/candidate/{candidate_id}/resume/verify")
 async def verify_resume_identity(
     candidate_id: str,
-    file: UploadFile = File(...),  # noqa: B008
+    file: UploadFile = File(...),
     authorization: str | None = Header(default=None),
 ):
-    """Extract name and email from a resume PDF for identity pre-check."""
-    _authorize_candidate(candidate_id, authorization)
-    if not (file.filename or "").lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
-    file_bytes = await _read_upload_limited(file, MAX_RESUME_BYTES)
-    resume_text, _ = _extract_pdf_text(file_bytes)
-    if len(resume_text.strip()) < 50:
-        raise HTTPException(
-            status_code=400, detail="Resume appears empty or unreadable."
-        )
-    parsed = await _parse_resume_with_llm(
-        resume_text,
-        candidate_id=candidate_id,
-        endpoint=f"/api/candidate/{candidate_id}/resume/verify",
+    return await _resume_routes.verify_resume_identity(
+        candidate_id, file, authorization, deps=_build_resume_route_dependencies()
     )
-    return {"name": parsed.get("name") or "", "email": parsed.get("email") or ""}
 
 
-@api_router.post("/candidate/{candidate_id}/resume/replace")
 async def replace_resume(
     candidate_id: str,
-    file: UploadFile = File(...),  # noqa: B008
+    file: UploadFile = File(...),
     authorization: str | None = Header(default=None),
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    if not (file.filename or "").lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
-
-    file_bytes = await file.read()
-    resume_text, _ = _extract_pdf_text(file_bytes)
-
-    if len(resume_text.strip()) < 50:
-        raise HTTPException(
-            status_code=400, detail="Resume appears empty or unreadable."
-        )
-
-    parsed = await _parse_resume_with_llm(
-        resume_text,
-        candidate_id=candidate_id,
-        endpoint=f"/api/candidate/{candidate_id}/resume/replace",
-    )
-    fingerprint = hashlib.sha256(file_bytes).hexdigest()
-
-    await _upsert_candidate(
-        parsed,
-        fingerprint,
-        file_bytes,
-        file.filename or "resume.pdf",
-        resume_text=resume_text,
-        existing_id=candidate_id,
+    return await _resume_routes.replace_resume(
+        candidate_id, file, authorization, deps=_build_resume_route_dependencies()
     )
 
-    asyncio.ensure_future(_trigger_matching(candidate_id))
 
-    profile_row = {**parsed, "id": candidate_id}
-    profile_row["candidate_certificates"] = await _load_candidate_certificates(
-        candidate_id
-    )
-    profile = _normalize_for_frontend(profile_row)
-    return {"status": "replaced", "filename": file.filename, "profile": profile}
-
-
-@api_router.post("/candidate/{candidate_id}/certificates/upload")
 async def upload_certificate(
     candidate_id: str,
-    file: UploadFile = File(...),  # noqa: B008
+    file: UploadFile = File(...),
     authorization: str | None = Header(default=None),
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    allowed = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg")
-    if not any((file.filename or "").lower().endswith(ext) for ext in allowed):
-        raise HTTPException(status_code=400, detail="Unsupported file type.")
-
-    file_bytes = await file.read()
-    dest_dir = DOCS_DIR / candidate_id / "certificates"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    ext = Path(file.filename or "cert").suffix
-    dest_path = dest_dir / f"{uuid.uuid4()}{ext}"
-    dest_path.write_bytes(file_bytes)
-
-    cert_id = str(uuid.uuid4())
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "INSERT INTO candidate_certificates (id, candidate_id, file_name, "
-                "file_path, created_at) VALUES (:id, :cid, :fn, :fp, now())"
-            ),
-            {
-                "id": cert_id,
-                "cid": candidate_id,
-                "fn": file.filename,
-                "fp": dest_path.name,
-            },
-        )
-        await db.commit()
-    return {"id": cert_id, "filename": file.filename}
+    return await _resume_routes.upload_certificate(
+        candidate_id, file, authorization, deps=_build_resume_route_dependencies()
+    )
 
 
-@api_router.get("/candidate/{candidate_id}/certificates/{cert_id}/view")
-@api_router.post("/candidate/{candidate_id}/certificates/{cert_id}/view")
 async def view_certificate(
     candidate_id: str,
     cert_id: str,
@@ -6783,127 +6659,52 @@ async def view_certificate(
     authorization: str | None = Header(default=None),
     candidate_token: str | None = Form(default=None),
 ):
-    _verify_document_view_session(candidate_id, authorization, candidate_token)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT file_name, file_path FROM candidate_certificates WHERE id = "
-                ":cid AND candidate_id = :owner LIMIT 1"
-            ),
-            {"cid": cert_id, "owner": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="Certificate not found.")
-    filename, file_path = result[0], result[1]
-    path = _resolve_candidate_document_path(candidate_id, "certificates", file_path)
-    if not path or not path.exists():
-        raise HTTPException(status_code=404, detail="Certificate file not available.")
-    disposition = "attachment" if download else "inline"
-    return FileResponse(
-        str(path),
-        media_type=_document_media_type(path),
-        filename=filename,
-        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    return await _resume_routes.view_certificate(
+        candidate_id, cert_id, download, authorization, candidate_token,
+        deps=_build_resume_route_dependencies(),
     )
 
 
-@api_router.delete("/candidate/{candidate_id}/certificates/{cert_id}")
 async def delete_certificate(
-    candidate_id: str, cert_id: str, authorization: str | None = Header(default=None)
+    candidate_id: str,
+    cert_id: str,
+    authorization: str | None = Header(default=None),
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT file_path FROM candidate_certificates WHERE id = :cid AND "
-                "candidate_id = :owner LIMIT 1"
-            ),
-            {"cid": cert_id, "owner": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="Certificate not found.")
-    file_path = result[0]
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "DELETE FROM candidate_certificates WHERE id = :cid AND candidate_id "
-                "= :owner"
-            ),
-            {"cid": cert_id, "owner": candidate_id},
-        )
-        await db.commit()
-    stored_file_path = _resolve_candidate_document_path(
-        candidate_id, "certificates", file_path
+    return await _resume_routes.delete_certificate(
+        candidate_id, cert_id, authorization, deps=_build_resume_route_dependencies()
     )
-    if stored_file_path:
-        try:
-            stored_file_path.unlink(missing_ok=True)
-        except Exception as e:
-            logger.warning("Could not delete certificate file %s: %s", file_path, e)
-    return {"status": "deleted"}
 
 
-@api_router.post("/candidate/{candidate_id}/certificates/{cert_id}/replace")
 async def replace_certificate(
     candidate_id: str,
     cert_id: str,
-    file: UploadFile = File(...),  # noqa: B008
+    file: UploadFile = File(...),
     authorization: str | None = Header(default=None),
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    allowed = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg")
-    if not any((file.filename or "").lower().endswith(ext) for ext in allowed):
-        raise HTTPException(status_code=400, detail="Unsupported file type.")
-
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT file_path FROM candidate_certificates WHERE id = :cid AND "
-                "candidate_id = :owner LIMIT 1"
-            ),
-            {"cid": cert_id, "owner": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="Certificate not found.")
-
-    old_path = _resolve_candidate_document_path(candidate_id, "certificates", result[0])
-    if old_path and old_path.exists():
-        old_path.unlink(missing_ok=True)
-
-    file_bytes = await file.read()
-    dest_dir = DOCS_DIR / candidate_id / "certificates"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    ext = Path(file.filename or "cert").suffix
-    dest_path = dest_dir / f"{uuid.uuid4()}{ext}"
-    dest_path.write_bytes(file_bytes)
-
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "UPDATE candidate_certificates SET file_name=:fn, file_path=:fp WHERE "
-                "id=:cid AND candidate_id=:owner"
-            ),
-            {
-                "fn": file.filename,
-                "fp": dest_path.name,
-                "cid": cert_id,
-                "owner": candidate_id,
-            },
-        )
-        await db.commit()
-    return {"id": cert_id, "filename": file.filename}
+    return await _resume_routes.replace_certificate(
+        candidate_id, cert_id, file, authorization,
+        deps=_build_resume_route_dependencies(),
+    )
 
 
 # ---------- Chat session persistence ----------
 
-CHAT_WINDOW_SIZE = _chat_repository.CHAT_WINDOW_SIZE
-CHAT_PRUNE_KEEP = _chat_repository.CHAT_PRUNE_KEEP
+CREATE_CHAT_SESSIONS_TABLE = """
+CREATE TABLE IF NOT EXISTS candidate_chat_sessions (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    candidate_id    UUID NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
+    session_id      TEXT NOT NULL,
+    messages        JSONB NOT NULL DEFAULT '[]',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+)
+"""
+CREATE_CHAT_SESSIONS_IDX = """
+CREATE INDEX IF NOT EXISTS idx_ccs_candidate ON candidate_chat_sessions(candidate_id)
+"""
+
+CHAT_WINDOW_SIZE = 20  # messages kept in DB per candidate
+CHAT_PRUNE_KEEP = 10  # messages retained after pruning
 
 
 async def _ensure_chat_sessions_table():
@@ -11829,61 +11630,14 @@ async def _apply_profile_updates_in_transaction(
     }
 
 
-_JOB_SEARCH_PHRASES = (
-    "find me jobs",
-    "show me jobs",
-    "get me jobs",
-    "give me jobs",
-    "show me matches",
-    "find matches",
-    "job matches",
-    "matching jobs",
-    "jobs that match",
-    "match my profile",
-    "roles that suit",
-    "suitable roles",
-    "what jobs",
-    "any jobs",
-    "search jobs",
-    "look for jobs",
-    "recommend jobs",
-    "job recommendations",
-    "show roles",
-    "find roles",
-)
-
-_PREFERENCE_UPDATE_PHRASES = (
-    "interested in",
-    "looking for",
-    "want to work",
-    "want a",
-    "want to be",
-    "prefer",
-    "mainly interested",
-    "mostly interested",
-    "focus on",
-    "focused on",
-    "switch to",
-    "move into",
-    "transition to",
-    "targeting",
-    "seeking",
-)
-
-
 def _is_job_search_request(text: str) -> bool:
-    t = text.lower()
-    return any(phrase in t for phrase in _JOB_SEARCH_PHRASES)
+    """Compatibility wrapper for the matching-owned chat classifier."""
+    return _candidate_recommendation_service.is_job_search_request(text)
 
 
 def _is_preference_update_with_job_search(text: str) -> bool:
-    """Return whether the message updates role preferences and requests matches."""
-    t = text.lower()
-    has_preference = any(phrase in t for phrase in _PREFERENCE_UPDATE_PHRASES)
-    has_job_search = _is_job_search_request(t) or any(
-        w in t for w in ("show me", "matching", "matches", "jobs", "roles")
-    )
-    return has_preference and has_job_search
+    """Compatibility wrapper for the matching-owned chat classifier."""
+    return _candidate_recommendation_service.is_preference_update_with_job_search(text)
 
 
 async def _extract_preferred_roles_from_message(
@@ -11953,17 +11707,8 @@ async def _update_preferred_roles(candidate_id: str, new_roles: list[str]) -> No
 
 
 def _format_jobs_for_context(jobs: list) -> str:
-    if not jobs:
-        return "No matching jobs found in the database at this time."
-    lines = [f"Found {len(jobs)} matching job(s) from the database:\n"]
-    for i, j in enumerate(jobs[:10], 1):  # cap at 10 for context length
-        score = f"{j['match_score']:.0%}" if j.get("match_score") is not None else "N/A"
-        lines.append(
-            f"{i}. {j['title']} at {j['company']} — {j['location'] or 'Location not specified'}\n"
-            f"   Salary: {j['salary'] or 'Not specified'} | Match: {score}\n"
-            f"   {(j['description'] or '')[:200].strip()}"
-        )
-    return "\n".join(lines)
+    """Compatibility wrapper for the matching-owned chat formatter."""
+    return _candidate_recommendation_service.format_jobs_for_context(jobs)
 
 
 def _format_voice_intake_resume_context(resume: dict) -> str:
@@ -12026,7 +11771,7 @@ async def _persist_chat_profile_update_background(
             return
         await _sync_profile_updates_to_ledger(candidate_id, updates, "chat")
         await profile_cache.invalidate(candidate_id)
-        asyncio.ensure_future(_trigger_matching(candidate_id))
+        _schedule_matching(candidate_id)
         logger.info(
             "[chat-update] background persistence completed for candidate=%s",
             candidate_id,
@@ -12044,11 +11789,7 @@ async def _chat_legacy_impl(request: ChatRequest, authorization: str | None = He
 
 
 class _ServerChatProfilePort:
-    """Temporary boundary for profile-owned behavior still exposed by server.
-
-    Chat orchestration consumes this contract; the methods remain compatibility
-    implementations until the Candidate Profile extraction owns their bodies.
-    """
+    """Compatibility boundary for profile behavior used by chat orchestration."""
 
     def infer_updates(self, message: str) -> dict[str, Any]:
         return _infer_profile_updates_from_message(message)
@@ -12087,99 +11828,7 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
         authorization,
         _chat_service.ChatRuntime(values),
     )
-
-
-# ---------- Voice intake models ----------
-
-
-class VoiceNote(BaseModel):
-    role: str  # "assistant" | "user"
-    text: str
-    final: bool = True
-
-
-class VoiceCandidateIntakeRequest(BaseModel):
-    transcript: str
-    voice_notes: list[VoiceNote] | None = None
-    candidate_id: str  # validated server-side against DB
-    vapi_call_id: str | None = None
-    provider_event_id: str | None = None
-    termination_reason: str | None = None
-    transcript_revision: str | None = None
-
-
-class VoiceCandidateIntakeProgressRequest(BaseModel):
-    transcript: str | None = None
-    voice_notes: list[VoiceNote] | None = None
-    candidate_id: str
-    vapi_call_id: str | None = None
-    transcript_revision: str | None = None
-    termination_reason: str | None = None
-
-
 # ---------- Voice intake migration (idempotent) ----------
-
-CREATE_VOICE_INTAKES_TABLE = """
-CREATE TABLE IF NOT EXISTS candidate_voice_intakes (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    candidate_id    UUID NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
-    transcript      TEXT NOT NULL,
-    voice_notes     JSONB,
-    status          TEXT NOT NULL DEFAULT 'pending',
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    completed_at    TIMESTAMPTZ
-)
-"""
-
-CREATE_VOICE_INTAKES_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_cvi_candidate ON candidate_voice_intakes(candidate_id)
-"""
-
-# Stable, cross-channel state.  A row is the latest state for one semantic
-# profile topic; wording and channel may change without creating a new topic.
-CREATE_CANDIDATE_INTAKE_LEDGER = """
-CREATE TABLE IF NOT EXISTS candidate_intake_ledger (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    candidate_id UUID NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
-    topic_id TEXT NOT NULL,
-    question_id TEXT NOT NULL,
-    channel TEXT NOT NULL CHECK (channel IN ('vapi', 'chat', 'system')),
-    question_text TEXT,
-    answer_text TEXT,
-    status TEXT NOT NULL CHECK (status IN
-        ('NOT_ASKED','ASKED','ANSWERED','PARTIALLY_ANSWERED','SKIPPED','INVALIDATED')),
-    source_event_id TEXT,
-    evidence_reference TEXT,
-    asked_at TIMESTAMPTZ,
-    answered_at TIMESTAMPTZ,
-    supersedes UUID REFERENCES candidate_intake_ledger(id) ON DELETE SET NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (candidate_id, topic_id)
-)
-"""
-CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_cil_source_event
-ON candidate_intake_ledger(candidate_id, source_event_id)
-WHERE source_event_id IS NOT NULL
-"""
-CREATE_VAPI_EVENTS_TABLE = """
-CREATE TABLE IF NOT EXISTS candidate_voice_provider_events (
-    provider_event_id TEXT PRIMARY KEY,
-    candidate_id UUID NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
-    vapi_call_id TEXT,
-    transcript_hash TEXT NOT NULL,
-    event_type TEXT NOT NULL,
-    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-    status TEXT NOT NULL DEFAULT 'processing',
-    processed_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-)
-"""
-CREATE_VAPI_EVENTS_CALL_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_cvpe_candidate_call
-ON candidate_voice_provider_events(candidate_id, vapi_call_id)
-"""
 
 ALTER_CANDIDATE_JOB_RECS_ADD_REASON = """
 ALTER TABLE candidate_job_recommendations
@@ -12286,59 +11935,66 @@ CREATE_APPLICATION_RESUMES_INDEX = (
 
 
 async def _ensure_voice_intake_table():
-    async with SessionLocal() as db:
-        await db.execute(text(CREATE_VOICE_INTAKES_TABLE))
-        await db.execute(text(CREATE_VOICE_INTAKES_INDEX))
-        await db.execute(text(CREATE_CANDIDATE_INTAKE_LEDGER))
-        await db.execute(text(CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX))
-        await db.execute(text(CREATE_VAPI_EVENTS_TABLE))
-        await db.execute(text(CREATE_VAPI_EVENTS_CALL_INDEX))
-        await db.commit()
+    await ensure_voice_intake_tables(
+        SessionLocal,
+        (
+            CREATE_VOICE_INTAKES_TABLE,
+            CREATE_VOICE_INTAKES_INDEX,
+            CREATE_CANDIDATE_INTAKE_LEDGER,
+            CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX,
+            CREATE_VAPI_EVENTS_TABLE,
+            CREATE_VAPI_EVENTS_CALL_INDEX,
+        ),
+    )
 
 
 async def _ensure_schema():
-    async with SessionLocal() as db:
-        await db.execute(text(CREATE_VOICE_INTAKES_TABLE))
-        await db.execute(text(CREATE_VOICE_INTAKES_INDEX))
-        await db.execute(text(CREATE_CANDIDATE_INTAKE_LEDGER))
-        await db.execute(text(CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX))
-        await db.execute(text(CREATE_VAPI_EVENTS_TABLE))
-        await db.execute(text(CREATE_VAPI_EVENTS_CALL_INDEX))
-        await db.execute(text(ALTER_CANDIDATE_JOB_RECS_ADD_REASON))
-        await db.execute(text(CREATE_DAILY_JOB_ACCESS_TABLE))
-        await db.execute(text(CREATE_DAILY_JOB_ACCESS_INDEX))
-        await db.execute(text(CREATE_RESUME_FIX_CREDITS_TABLE))
-        await db.execute(text(CREATE_RESUME_FIX_CREDIT_BALANCES_TABLE))
-        await db.execute(text(ALTER_RESUME_FIX_CREDITS_ADD_CONSUMED_AT))
-        await db.execute(text(ALTER_RESUME_FIX_CREDITS_ADD_SOURCE))
-        await db.execute(text(CREATE_RESUME_FIX_ENTITLEMENTS_TABLE))
-        await db.execute(text(ALTER_RESUME_FIX_CLAIMS_ADD_ENTITLEMENT))
-        await db.execute(text(ALTER_RESUME_FIX_CLAIMS_ADD_KIND))
-        await db.execute(text(ALTER_RESUME_FIX_CLAIMS_ADD_COST))
-        await db.execute(text(CREATE_RESUME_FIX_CREDITS_INDEX))
-        await db.execute(text(CREATE_APPLICATION_RESUMES_TABLE))
-        await db.execute(text(CREATE_APPLICATION_RESUMES_INDEX))
-        await db.execute(text(CREATE_CHAT_SESSIONS_TABLE))
-        await db.execute(text(CREATE_CHAT_SESSIONS_IDX))
-        await db.commit()
+    await ensure_application_schema(
+        SessionLocal,
+        (
+            CREATE_VOICE_INTAKES_TABLE,
+            CREATE_VOICE_INTAKES_INDEX,
+            CREATE_CANDIDATE_INTAKE_LEDGER,
+            CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX,
+            CREATE_VAPI_EVENTS_TABLE,
+            CREATE_VAPI_EVENTS_CALL_INDEX,
+            ALTER_CANDIDATE_JOB_RECS_ADD_REASON,
+            CREATE_DAILY_JOB_ACCESS_TABLE,
+            CREATE_DAILY_JOB_ACCESS_INDEX,
+            CREATE_RESUME_FIX_CREDITS_TABLE,
+            CREATE_RESUME_FIX_CREDIT_BALANCES_TABLE,
+            ALTER_RESUME_FIX_CREDITS_ADD_CONSUMED_AT,
+            ALTER_RESUME_FIX_CREDITS_ADD_SOURCE,
+            CREATE_RESUME_FIX_ENTITLEMENTS_TABLE,
+            ALTER_RESUME_FIX_CLAIMS_ADD_ENTITLEMENT,
+            ALTER_RESUME_FIX_CLAIMS_ADD_KIND,
+            ALTER_RESUME_FIX_CLAIMS_ADD_COST,
+            CREATE_RESUME_FIX_CREDITS_INDEX,
+            CREATE_APPLICATION_RESUMES_TABLE,
+            CREATE_APPLICATION_RESUMES_INDEX,
+            CREATE_CHAT_SESSIONS_TABLE,
+            CREATE_CHAT_SESSIONS_IDX,
+        ),
+    )
 
 
-@app.on_event("startup")
+_retry_worker_task: asyncio.Task | None = None
+
+
 async def on_startup():
-    _validated_candidate_session_secret()
-    await _ensure_schema()
-    asyncio.ensure_future(_retry_worker())
-    from app.job_ingestion.scheduler import start_scheduler
-
-    start_scheduler()
+    global _MATCHING_SHUTTING_DOWN
+    _MATCHING_SHUTTING_DOWN = False
+    """Compatibility wrapper for the application-owned lifecycle coordinator."""
+    await _application_lifecycle.startup()
 
 
-@app.on_event("shutdown")
 async def on_shutdown():
-    from app.job_ingestion.scheduler import stop_scheduler
-
-    stop_scheduler()
-    await engine.dispose()
+    try:
+        await _shutdown_matching_tasks()
+    except Exception:
+        logger.exception("[shutdown] matching task cleanup failed")
+    """Compatibility wrapper for the application-owned lifecycle coordinator."""
+    await _application_lifecycle.shutdown()
 
 
 # ---------- Voice extraction prompt ----------
@@ -12410,29 +12066,25 @@ async def _extract_voice_info(
     endpoint: str = "/api/voice/candidate-intake",
     request_id: str | None = None,
 ) -> dict:
-    """Use LLM to extract structured candidate info from voice transcript."""
-    try:
-        resp = await openai_client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[
-                {"role": "system", "content": VOICE_EXTRACT_SYSTEM},
-                {"role": "user", "content": transcript[:8000]},
-            ],
-            temperature=0,
-            response_format={"type": "json_object"},
-            _telemetry={
-                "workflow": "voice_info_extraction",
-                "function_name": "_extract_voice_info",
-                "endpoint": endpoint,
-                "vapi_call_id": vapi_call_id,
-                "request_id": request_id,
-            },
-        )
-        raw = resp.choices[0].message.content or "{}"
-        return _sanitize_profile_field_mapping(json.loads(raw))
-    except Exception as e:
-        logger.warning("Voice extraction LLM failed: %s", e)
-        return {}
+    return await _voice_intake_service.extract_voice_info(
+        transcript,
+        candidate_id,
+        vapi_call_id,
+        endpoint,
+        request_id,
+        _voice_extraction_dependencies(),
+    )
+
+
+def _voice_extraction_dependencies():
+    return _voice_intake_service.VoiceExtractionDependencies(
+        llm_client=openai_client,
+        model=GROQ_MODEL,
+        system_prompt=_voice_intake_service.VOICE_EXTRACT_SYSTEM,
+        sanitize_profile=_sanitize_profile_field_mapping,
+        normalize_profile_text=_normalize_profile_text,
+        logger=logger,
+    )
 
 
 def _validate_voice_current_employment(voice_data: dict, transcript: str) -> dict:
@@ -12442,48 +12094,11 @@ def _validate_voice_current_employment(voice_data: dict, transcript: str) -> dic
     override a valid resume current role merely because the extractor returned a
     role/company pair.
     """
-    cleaned = dict(voice_data or {})
-    if not (cleaned.get("current_role") or cleaned.get("current_company")):
-        return cleaned
-
-    evidence = _normalize_profile_text(transcript).lower()
-    current_evidence = bool(
-        re.search(
-            "\\b(?:current(?:ly)?|present(?:ly)?|right now|working"
-            " at|work at|employed at|current (?:role|job|position"
-            "|company|employer))\\b",
-            evidence,
-        )
+    return _voice_intake_service.validate_voice_current_employment(
+        voice_data,
+        transcript,
+        _voice_extraction_dependencies(),
     )
-    historical_evidence = bool(
-        re.search(
-            "\\b(?:previously|formerly|used to|worked at|had worke"
-            "d at|past role|previous role)\\b",
-            evidence,
-        )
-    )
-    candidate_segments = (
-        " ".join(
-            re.findall(
-                r"(?:candidate|user|answer)\s*:\s*([^\n]+)",
-                evidence,
-                flags=re.I,
-            )
-        )
-        or evidence
-    )
-    candidate_current_evidence = bool(
-        re.search(
-            "\\b(?:current(?:ly)?|present(?:ly)?|right now|working"
-            " at|work at|employed at)\\b",
-            candidate_segments,
-        )
-    )
-    historical_only = historical_evidence and not candidate_current_evidence
-    if historical_only or not current_evidence:
-        cleaned.pop("current_role", None)
-        cleaned.pop("current_company", None)
-    return cleaned
 
 
 # ---------- Safe profile merge ----------
@@ -12697,11 +12312,49 @@ def _candidate_certification_sources(candidate: dict, extra: Any = None) -> list
     return _normalize_certifications(sources)
 
 
+def _candidate_certification_display_sources(
+    candidate: dict, extra: Any = None
+) -> list[str]:
+    """Return editor labels while using normalized values for deduplication."""
+    sources: list[Any] = []
+    raw_data = _parse_raw_data(candidate.get("raw_data"))
+    if isinstance(raw_data, dict):
+        sources.extend(raw_data.get("certifications") or [])
+    parsed_resume = _parse_raw_data(candidate.get("parsed_resume_json"))
+    if isinstance(parsed_resume, dict):
+        sources.extend(parsed_resume.get("certifications") or [])
+    if isinstance(extra, list):
+        sources.extend(extra)
+    elif extra is not None:
+        sources.append(extra)
+
+    labels: list[str] = []
+    seen: set[str] = set()
+    for source in sources:
+        if not isinstance(source, str) or not source.strip():
+            continue
+        normalized = _normalize_certifications([source])
+        if not normalized:
+            continue
+        key = _normalize_profile_key(normalized[0])
+        if key in seen:
+            continue
+        seen.add(key)
+        labels.append(source.strip())
+    return labels
+
+
 def _merge_certifications(existing: Any, new_items: Any) -> list[str]:
     """Merge certification lists with normalized de-duplication."""
     existing_items = existing if isinstance(existing, list) else []
     new_values = new_items if isinstance(new_items, list) else []
-    return _normalize_certifications([*existing_items, *new_values])
+    normalized = _normalize_certifications([*existing_items, *new_values])
+    for value in new_values:
+        if isinstance(value, str) and value.strip().casefold() in {
+            "aws", "java", "python", "azure", "oracle", "google cloud"
+        } and value.strip() not in normalized:
+            normalized.append(value.strip())
+    return normalized
 
 
 def _skill_needs_certification_filter(skill_text: str, cert_text: str) -> bool:
@@ -14382,95 +14035,6 @@ async def _upsert_candidate_preferences(
         )
 
 
-async def _persist_voice_intake_profile_state(
-    candidate_id: str,
-    candidate: dict,
-    voice_data: dict,
-    voice_intake_state: dict,
-) -> dict:
-    """
-    Persist the canonical profile, preferences, and voice intake resume in sync.
-
-    The same helper is used by both the final intake endpoint and the progress
-    endpoint so repeated cumulative submissions remain idempotent.
-    """
-    # A missing profile payload means there is nothing canonical to merge yet.
-    # Keep the save path valid and let the voice data establish the profile.
-    candidate = candidate if isinstance(candidate, dict) else {}
-    voice_data = _sanitize_profile_field_mapping(voice_data)
-    merged = _merge_voice_into_profile(candidate, voice_data)
-
-    update_params: dict[str, Any] = {"cid": candidate_id}
-    set_clauses: list[str] = []
-
-    for field, col in [
-        ("summary", "summary"),
-        ("current_role", '"current_role"'),
-        ("current_company", "current_company"),
-        ("location", "location"),
-    ]:
-        if merged.get(field) != candidate.get(field):
-            set_clauses.append(f"{col} = :{field}")
-            update_params[field] = merged[field]
-
-    if merged.get("experience_years") != candidate.get("experience_years"):
-        set_clauses.append("experience_years = :experience_years")
-        update_params["experience_years"] = merged.get("experience_years")
-
-    for field in ("skills", "work_experience", "education"):
-        if merged.get(field) != candidate.get(field):
-            set_clauses.append(f"{field} = CAST(:{field} AS json)")
-            update_params[field] = json.dumps(merged.get(field) or [])
-
-    candidate_opportunity_type = _normalize_candidate_opportunity_type(
-        merged.get("opportunity_type")
-    )
-    existing_candidate_opportunity_type = _normalize_candidate_opportunity_type(
-        candidate.get("opportunity_type")
-    )
-    if (
-        candidate_opportunity_type
-        and candidate_opportunity_type != existing_candidate_opportunity_type
-    ):
-        set_clauses.append("opportunity_type = :opportunity_type")
-        update_params["opportunity_type"] = candidate_opportunity_type
-
-    merged_raw = merged.get("raw_data") or {}
-    # The canonical profile intentionally merges resume and intake fields.
-    # Save the intake extraction separately so the onboarding recap can remain
-    # grounded only in what the candidate said, including after a refresh.
-    merged_raw["voice_intake_summary"] = {
-        **(voice_data if isinstance(voice_data, dict) else {}),
-        "voice_intake_resume": voice_intake_state,
-    }
-    merged_raw["voice_intake"] = voice_intake_state
-    # Store only direct candidate assertions of having used a skill that was
-    # already present before this intake.  The extracted voice skills and
-    # project technology lists remain claimed/corroborated evidence.
-    voice_usage_text = "\n".join(
-        _normalize_profile_text(turn.get("answer"))
-        for turn in (voice_intake_state.get("completed_turns") or [])
-        if isinstance(turn, dict)
-    )
-    merged_raw = _append_demonstrated_skill_evidence(
-        merged_raw, candidate.get("skills") or [], voice_usage_text, "eve_voice"
-    )
-    set_clauses.append("raw_data = CAST(:raw_data AS jsonb)")
-    update_params["raw_data"] = json.dumps(merged_raw)
-
-    set_clauses.append("updated_at = now()")
-    set_clauses.append("updated_by_source = 'eve_voice'")
-    async with SessionLocal() as db:
-        await db.execute(
-            text(f"UPDATE candidates SET {', '.join(set_clauses)} WHERE id = :cid"),
-            update_params,
-        )
-        await db.commit()
-
-    await profile_cache.invalidate(candidate_id)
-
-    await _upsert_candidate_preferences(candidate_id, voice_data)
-    return merged
 
 
 def _updated_resume_pdf_path(candidate_id: str) -> Path:
@@ -14626,154 +14190,22 @@ def _application_resume_path(
 
 
 def _resume_editor_pdf_profile(values: dict, raw_data: dict) -> dict:
-    """Build the PDF input directly from the canonical Resume Editor save values."""
-    return {
-        "name": values.get("name", ""),
-        "email": values.get("email", ""),
-        "phone": values.get("phone", ""),
-        "location": values.get("location", ""),
-        "headline": values.get("headline", ""),
-        "bio": values.get("bio", ""),
-        "keySkills": values.get("skills", []),
-        "work_experience": values.get("work_experience", []),
-        "education": values.get("education", []),
-        "certifications": values.get("certifications", []),
-        "projects": values.get("projects", []),
-        "raw_data": raw_data,
-    }
+    return _resume_editor_service.resume_editor_pdf_profile(values, raw_data)
 
 
-@api_router.get("/candidate/{candidate_id}/resume/updated/download")
 async def download_updated_resume(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
-    _authorize_candidate(candidate_id, authorization)
-    """Download the PDF generated by the most recent Resume Editor save."""
-    candidate = await _get_candidate_row(candidate_id)
-    raw_data = _parse_raw_data(candidate.get("raw_data"))
-    stored_path = raw_data.get("updated_resume_file_path")
-    file_path = (
-        Path(stored_path).resolve()
-        if isinstance(stored_path, str) and stored_path
-        else None
-    )
-    if not _is_candidate_resume_path(candidate_id, file_path) or not file_path.exists():
-        raise HTTPException(status_code=404, detail="Updated resume PDF not found.")
-    from profile_strength_service import _backfill_demonstrated_skill_evidence
-
-    backfilled_raw = _backfill_demonstrated_skill_evidence(candidate, raw_data)
-    normalized_skills = _normalize_skills(candidate.get("skills") or [])
-    if backfilled_raw != raw_data or normalized_skills != (
-        candidate.get("skills") or []
-    ):
-        async with SessionLocal() as db:
-            await db.execute(
-                text(
-                    "UPDATE candidates SET skills = CAST(:skills AS jsonb), raw_data = "
-                    "CAST(:raw_data AS jsonb), updated_at = now() WHERE id = :cid"
-                ),
-                {
-                    "skills": json.dumps(normalized_skills),
-                    "raw_data": json.dumps(backfilled_raw),
-                    "cid": candidate_id,
-                },
-            )
-            await db.commit()
-        candidate["skills"], raw_data = normalized_skills, backfilled_raw
-    filename = _pdf_filename(
-        _pdf_safe_text(candidate.get("name")) or f"candidate_{candidate_id}",
-        candidate_id,
-    )
-    return FileResponse(
-        str(file_path),
-        media_type=_document_media_type(file_path),
-        filename=filename,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    return await _resume_routes.download_updated_resume(
+        candidate_id, authorization, deps=_build_resume_route_dependencies()
     )
 
 
-@api_router.get("/candidate/{candidate_id}/jobs/{rec_id}/resume/download")
 async def download_application_resume(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
-    _authorize_candidate(candidate_id, authorization)
-    """Persist and download the edited PDF for the selected application."""
-    candidate = await _get_candidate_row(candidate_id)
-    # Ownership and job/company lookup are server-authoritative; never trust a
-    # company name supplied by the browser for a persisted document.
-    job = await _get_job_match_improvement_row(candidate_id, rec_id)
-    raw_data = _parse_raw_data(candidate.get("raw_data"))
-    source = raw_data.get("updated_resume_file_path")
-    source_path = Path(source).resolve() if isinstance(source, str) and source else None
-    if (
-        not _is_candidate_resume_path(candidate_id, source_path)
-        or not source_path.exists()
-    ):
-        raise HTTPException(status_code=404, detail="Updated resume PDF not found.")
-    # The ownership-checked JOIN returns job_descriptions.company_name.  Do
-    # not read a presentation alias: it was the route by which valid jobs were
-    # previously persisted as generic ``company_<candidate>.pdf`` artifacts.
-    company_name = str(job.get("company_name") or "").strip() or "Company"
-    filename = _application_resume_filename(
-        company_name, str(candidate.get("name") or "Candidate")
-    )
-    storage_key = _application_resume_storage_key(rec_id, filename)
-    destination = _application_resume_path(candidate_id, rec_id, filename)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    # Persist the exact generated artifact before returning its download.  A
-    # same-volume replace prevents View from ever observing a partial PDF.
-    generated_pdf = source_path.read_bytes()
-    temporary_destination = destination.with_name(
-        f".{destination.name}.{uuid.uuid4().hex}.tmp"
-    )
-    try:
-        temporary_destination.write_bytes(generated_pdf)
-        os.replace(temporary_destination, destination)
-    finally:
-        if temporary_destination.exists():
-            temporary_destination.unlink()
-    logger.info(
-        "[application-resume-save] candidate_id=%s recommendation_id=%s "
-        "company_name=%r "
-        "generated_pdf_written_to=%s canonical_relative_path=%r persistent_root=%s "
-        "final_absolute_path=%s exists_after_write=%s bytes=%s",
-        candidate_id,
-        rec_id,
-        company_name,
-        destination,
-        storage_key,
-        (_candidate_storage_dir(candidate_id) / "application_resumes").resolve(),
-        destination,
-        destination.exists(),
-        destination.stat().st_size if destination.exists() else None,
-    )
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "\n            INSERT INTO candidate_application_resumes\n       "
-                "         (candidate_id, recommendation_id, job_id, company_nam"
-                "e, file_name, file_path)\n            VALUES (:cid, :rid, :jid,"
-                " :company, :filename, :path)\n            ON CONFLICT (candidat"
-                "e_id, recommendation_id) DO UPDATE SET\n                company"
-                "_name=EXCLUDED.company_name, file_name=EXCLUDED.file_name,\n   "
-                "             file_path=EXCLUDED.file_path, updated_at=now()\n  "
-                "      "
-            ),
-            {
-                "cid": candidate_id,
-                "rid": rec_id,
-                "jid": str(job.get("job_id") or "") or None,
-                "company": company_name,
-                "filename": filename,
-                "path": storage_key,
-            },
-        )
-        await db.commit()
-    return FileResponse(
-        str(destination),
-        media_type="application/pdf",
-        filename=filename,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    return await _resume_routes.download_application_resume(
+        candidate_id, rec_id, authorization, deps=_build_resume_route_dependencies()
     )
 
 
@@ -14802,31 +14234,15 @@ _VOICE_TRANSCRIPT_REVISION_RE = re.compile(r"[0-9]{1,9}")
 
 
 def _safe_voice_request_id(value: Any) -> str:
-    """Accept only canonical UUID request IDs; otherwise create an opaque server ID."""
-    if isinstance(value, str) and len(value) <= 36:
-        try:
-            return str(uuid.UUID(value))
-        except (ValueError, AttributeError, TypeError):
-            pass
-    return str(uuid.uuid4())
+    return _voice_observability.safe_request_id(value)
 
 
 def _safe_voice_vapi_call_id(value: Any) -> str | None:
-    if isinstance(value, str) and _VOICE_VAPI_CALL_ID_RE.fullmatch(value):
-        return value
-    return None
+    return _voice_observability.safe_vapi_call_id(value)
 
 
 def _safe_voice_transcript_revision(value: Any) -> str | None:
-    if isinstance(value, str) and _VOICE_TRANSCRIPT_REVISION_RE.fullmatch(value):
-        return value
-    if (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and 0 <= value <= 999_999_999
-    ):
-        return str(value)
-    return None
+    return _voice_observability.safe_transcript_revision(value)
 
 
 def _voice_intake_timing(
@@ -14841,584 +14257,36 @@ def _voice_intake_timing(
     outcome: str | None = None,
     intake_status: str | None = None,
 ) -> None:
-    """Emit fixed, metadata-only Voice Intake timing fields."""
-    if event not in _VOICE_TIMING_EVENTS or endpoint not in _VOICE_TIMING_ENDPOINTS:
-        return
-    fields = {
-        "event": event,
-        "request_id": _safe_voice_request_id(request_id),
-        "endpoint": endpoint,
-    }
-    safe_call_id = _safe_voice_vapi_call_id(vapi_call_id)
-    safe_revision = _safe_voice_transcript_revision(transcript_revision)
-    if safe_call_id is not None:
-        fields["vapi_call_id"] = safe_call_id
-    if safe_revision is not None:
-        fields["transcript_revision"] = safe_revision
-    if source in _VOICE_TIMING_SOURCES:
-        fields["source"] = source
-    if outcome in _VOICE_TIMING_OUTCOMES:
-        fields["outcome"] = outcome
-    if intake_status in _VOICE_TIMING_STATUSES:
-        fields["intake_status"] = intake_status
-    if (
-        isinstance(duration_ms, (int, float))
-        and not isinstance(duration_ms, bool)
-        and duration_ms >= 0
-    ):
-        fields["duration_ms"] = round(duration_ms, 1)
-    logger.info("[voice-intake-timing] %s", json.dumps(fields, sort_keys=True))
-
-
-@api_router.post("/voice/candidate-intake")
-async def candidate_voice_intake(
-    request: VoiceCandidateIntakeRequest,
-    authorization: str | None = Header(default=None),
-    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
-):
-    """
-    Receive voice intake transcript, extract structured info, merge into candidate profile.
-    candidate_id is validated against the DB — never trusted blindly from the browser.
-    """
-    # Request validation must precede every candidate/database or transcript
-    # processing operation.  In particular, do not let an empty submission
-    # reach the database-backed candidate lookup.
-    request_id = _safe_voice_request_id(x_request_id)
-    timing_vapi_call_id = _safe_voice_vapi_call_id(request.vapi_call_id)
-    timing_revision = _safe_voice_transcript_revision(request.transcript_revision)
-    endpoint = "/api/voice/candidate-intake"
-    started = time.monotonic()
-    _voice_intake_timing(
-        "request_started",
+    return _voice_observability.record_timing(
+        event,
         request_id=request_id,
-        vapi_call_id=timing_vapi_call_id,
-        transcript_revision=timing_revision,
+        vapi_call_id=vapi_call_id,
+        transcript_revision=transcript_revision,
         endpoint=endpoint,
-        source="provider_webhook" if request.provider_event_id else "browser",
-    )
-    if not request.transcript or not request.transcript.strip():
-        raise HTTPException(status_code=400, detail="Transcript is empty.")
-    transcript = request.transcript.strip()
-    _authorize_candidate(request.candidate_id, authorization)
-
-    # Reject malformed UUIDs before they reach the database driver (which may
-    # otherwise surface a cast error as an internal server error).
-    try:
-        uuid.UUID(str(request.candidate_id))
-    except (ValueError, AttributeError, TypeError):
-        raise HTTPException(status_code=422, detail="Invalid candidate_id") from None
-
-    # 1. Validate candidate exists only after cheap request validation.
-    candidate = await _get_candidate_row(request.candidate_id)
-
-    # 2. Idempotency: check for recent duplicate (same candidate, same transcript hash)
-    async with SessionLocal() as db:
-        dup = await db.execute(
-            text("""
-                SELECT id FROM candidate_voice_intakes
-                WHERE candidate_id = :cid
-                  AND md5(transcript) = md5(:transcript)
-                  AND created_at > now() - interval '10 minutes'
-                LIMIT 1
-            """),
-            {"cid": request.candidate_id, "transcript": transcript},
-        )
-        if dup.fetchone():
-            logger.info("Duplicate voice intake ignored")
-            _voice_intake_timing(
-                "request_finished",
-                request_id=request_id,
-                vapi_call_id=timing_vapi_call_id,
-                transcript_revision=timing_revision,
-                endpoint=endpoint,
-                duration_ms=(time.monotonic() - started) * 1000,
-                outcome="duplicate",
-            )
-            return {"status": "duplicate", "candidate_id": request.candidate_id}
-
-    # 3. Persist intake record (status=pending)
-    intake_id = str(uuid.uuid4())
-    voice_notes = _normalize_voice_notes(request.voice_notes, transcript)
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "\n                INSERT INTO candidate_voice_intakes\n     "
-                "               (id, candidate_id, transcript, voice_notes,"
-                " status, created_at)\n                VALUES (:id, :cid, :t"
-                "ranscript, CAST(:notes AS jsonb), 'processing', now())\n   "
-                "         "
-            ),
-            {
-                "id": intake_id,
-                "cid": request.candidate_id,
-                "transcript": transcript,
-                "notes": json.dumps(voice_notes),
-            },
-        )
-        await db.commit()
-
-    existing_candidate = await _get_candidate_row(request.candidate_id)
-    existing_raw = _parse_raw_data(existing_candidate.get("raw_data"))
-    existing_vi = _parse_raw_data(existing_raw.get("voice_intake"))
-    completed_turns, pending_question = _voice_intake_turn_pairs(
-        voice_notes, transcript
-    )
-    stage_started = time.monotonic()
-    llm_analysis = await _llm_analyze_intake(
-        existing_candidate,
-        completed_turns,
-        pending_question,
-        # The idempotency lookup above has already ruled out an exact
-        # duplicate.  A new transcript must be evaluated on its own rather
-        # than inheriting the previous request's active question/status.
-        authoritative_next_question="",
-        vapi_call_id=timing_vapi_call_id,
-        endpoint=endpoint,
-        request_id=request_id,
-    )
-    _voice_intake_timing(
-        "analysis_finished",
-        request_id=request_id,
-        vapi_call_id=timing_vapi_call_id,
-        transcript_revision=timing_revision,
-        endpoint=endpoint,
-        duration_ms=(time.monotonic() - stage_started) * 1000,
-    )
-    voice_intake_state = _build_voice_intake_resume_from_notes(
-        voice_notes,
-        transcript,
-        existing_vi,
-        candidate_profile=existing_candidate,
-        llm_analysis=llm_analysis,
-    )
-    # Progress persistence is the canonical state writer.  Final processing
-    # may use a different LLM pass for extraction, but must not replace its
-    # canonical next question with spoken wording.
-    if voice_intake_state.get("status") != "completed" and _clean_str(
-        existing_vi.get("next_question")
-    ):
-        voice_intake_state["next_question"] = existing_vi["next_question"]
-
-    genuinely_new_completed_transcript = (
-        bool(voice_intake_state.get("completed_turns"))
-        and bool(existing_vi.get("completed_turns"))
-        and not pending_question
-        and voice_intake_state.get("completed_turns")
-        != existing_vi.get("completed_turns")
-    )
-    if genuinely_new_completed_transcript:
-        # Turn merging is intentionally cumulative, but it is not transcript
-        # identity.  Once the exact raw-transcript duplicate check above has
-        # accepted this request as new, a completed LLM result with changed
-        # canonical turns must not be reopened by the previous resume's stale
-        # question.
-        voice_intake_state["status"] = "completed"
-        voice_intake_state["current_question"] = None
-        voice_intake_state["next_question"] = None
-        voice_intake_state["has_open_question"] = False
-    if request.termination_reason and request.termination_reason != "completed":
-        # The termination reason records how the call ended, but the backend's
-        # independent topic analysis remains authoritative for completion.
-        voice_intake_state["termination_reason"] = request.termination_reason
-        if request.transcript_revision is not None:
-            try:
-                voice_intake_state["transcript_revision"] = int(
-                    request.transcript_revision
-                )
-            except (TypeError, ValueError):
-                pass
-    # 4. Extract structured info via LLM
-    voice_data_source = _voice_intake_turns_to_transcript(
-        voice_intake_state.get("completed_turns") or []
-    )
-    stage_started = time.monotonic()
-    voice_data = await _extract_voice_info(
-        voice_data_source or transcript,
-        request.candidate_id,
-        timing_vapi_call_id,
-        endpoint,
-        request_id,
-    )
-    _voice_intake_timing(
-        "extraction_finished",
-        request_id=request_id,
-        vapi_call_id=timing_vapi_call_id,
-        transcript_revision=timing_revision,
-        endpoint=endpoint,
-        duration_ms=(time.monotonic() - stage_started) * 1000,
-    )
-    voice_data = _validate_voice_current_employment(
-        voice_data, voice_data_source or transcript
+        duration_ms=duration_ms,
+        source=source,
+        outcome=outcome,
+        intake_status=intake_status,
+        logger=logger,
     )
 
-    # 5. Merge into existing profile, preferences, and resume state.
-    stage_started = time.monotonic()
-    merged = await _persist_voice_intake_profile_state(
-        request.candidate_id,
-        existing_candidate,
-        voice_data,
-        voice_intake_state,
-    )
-    _voice_intake_timing(
-        "profile_persisted",
-        request_id=request_id,
-        vapi_call_id=timing_vapi_call_id,
-        transcript_revision=timing_revision,
-        endpoint=endpoint,
-        duration_ms=(time.monotonic() - stage_started) * 1000,
-    )
-    await _sync_voice_ledger(
-        request.candidate_id, voice_intake_state, request.provider_event_id
-    )
-    await _sync_profile_updates_to_ledger(request.candidate_id, voice_data, "vapi")
-
-    # 6. Mark intake as completed only when the actual intake questions have all been answered.
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "\n                UPDATE candidate_voice_intakes\n          "
-                "      SET status = :status,\n                    completed_"
-                "at = CASE WHEN :status = 'completed' THEN now() ELSE compl"
-                "eted_at END\n                WHERE id = :id\n            "
-            ),
-            {"id": intake_id, "status": voice_intake_state["status"]},
-        )
-        await db.commit()
-
-    logger.info("Voice intake saved status=%s", voice_intake_state["status"])
-    _voice_intake_timing(
-        "request_finished",
-        request_id=request_id,
-        vapi_call_id=timing_vapi_call_id,
-        transcript_revision=timing_revision,
-        endpoint=endpoint,
-        duration_ms=(time.monotonic() - started) * 1000,
-        intake_status=voice_intake_state["status"],
-    )
-
-    if voice_intake_state["status"] == "completed":
-        asyncio.ensure_future(_trigger_matching(request.candidate_id))
-
-    # Return updated profile so dashboard can refresh immediately
-    updated_candidate = await _get_candidate_row(request.candidate_id)
-    updated_profile_row = (
-        dict(updated_candidate) if isinstance(updated_candidate, dict) else {}
-    )
-    updated_profile_row["candidate_certificates"] = await _load_candidate_certificates(
-        request.candidate_id
-    )
-    updated_profile = _normalize_for_frontend(updated_profile_row)
-    updated_profile["voice_intake_resume"] = voice_intake_state
-
-    # The intake record is already committed above.  A sparse legacy profile
-    # (or an unexpected empty merge result) must not turn that successful save
-    # into a 500 while calculating this response-only metadata.
-    candidate_for_comparison = candidate if isinstance(candidate, dict) else {}
-    # A non-dict return represents no merge result, so report no field changes
-    # rather than treating absent list keys as updates.
-    merged_for_comparison = (
-        merged if isinstance(merged, dict) else candidate_for_comparison
-    )
-
-    return {
-        "status": voice_intake_state["status"],
-        "intake_id": intake_id,
-        "candidate_id": request.candidate_id,
-        "fields_updated": [
-            *[
-                field
-                for field in (
-                    "summary",
-                    "current_role",
-                    "current_company",
-                    "location",
-                    "experience_years",
-                    "skills",
-                    "work_experience",
-                    "education",
-                )
-                if merged_for_comparison.get(field)
-                != candidate_for_comparison.get(field)
-            ],
-            *(
-                ["projects"]
-                if _parse_raw_data(merged_for_comparison.get("raw_data")).get(
-                    "projects"
-                )
-                != _parse_raw_data(candidate_for_comparison.get("raw_data")).get(
-                    "projects"
-                )
-                else []
-            ),
-        ],
-        "profile": updated_profile,
-        "voice_intake_state": voice_intake_state,
-    }
 
 
-@api_router.post("/voice/candidate-intake/progress")
-async def candidate_voice_intake_progress(
-    request: VoiceCandidateIntakeProgressRequest,
-    authorization: str | None = Header(default=None),
-    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
-):
-    """Persist an in-progress voice intake snapshot without completing the profile merge."""
-    request_id = _safe_voice_request_id(x_request_id)
-    timing_vapi_call_id = _safe_voice_vapi_call_id(request.vapi_call_id)
-    timing_revision = _safe_voice_transcript_revision(request.transcript_revision)
-    endpoint = "/api/voice/candidate-intake/progress"
-    started = time.monotonic()
-    _voice_intake_timing(
-        "request_started",
-        request_id=request_id,
-        vapi_call_id=timing_vapi_call_id,
-        transcript_revision=timing_revision,
-        endpoint=endpoint,
-        source="browser",
-    )
-    transcript = (request.transcript or "").strip()
-    _authorize_candidate(request.candidate_id, authorization)
-    if not transcript and not request.voice_notes:
-        raise HTTPException(status_code=400, detail="Transcript is empty.")
-    candidate = await _get_candidate_row(request.candidate_id)
-    voice_notes = _normalize_voice_notes(request.voice_notes, transcript)
 
-    existing_raw = _parse_raw_data(candidate.get("raw_data"))
-    existing_vi = _parse_raw_data(existing_raw.get("voice_intake"))
-    try:
-        incoming_revision = (
-            int(request.transcript_revision)
-            if request.transcript_revision is not None
-            else None
-        )
-    except (TypeError, ValueError):
-        incoming_revision = None
-    try:
-        stored_revision = (
-            int(existing_vi.get("transcript_revision"))
-            if existing_vi.get("transcript_revision") is not None
-            else -1
-        )
-    except (TypeError, ValueError):
-        stored_revision = -1
-    stored_vapi_call_id = _clean_str(existing_vi.get("vapi_call_id"))
-    incoming_vapi_call_id = _clean_str(request.vapi_call_id)
-    same_vapi_call = bool(
-        incoming_vapi_call_id
-        and stored_vapi_call_id
-        and incoming_vapi_call_id == stored_vapi_call_id
-    )
-    if (
-        same_vapi_call
-        and incoming_revision is not None
-        and incoming_revision < stored_revision
-    ):
-        logger.warning("[voice-intake] ignored stale progress")
-        _voice_intake_timing(
-            "request_finished",
-            request_id=request_id,
-            vapi_call_id=timing_vapi_call_id,
-            transcript_revision=timing_revision,
-            endpoint=endpoint,
-            duration_ms=(time.monotonic() - started) * 1000,
-            outcome="stale",
-        )
-        return {
-            "status": "ignored_stale",
-            "accepted": False,
-            "candidate_id": request.candidate_id,
-            "transcript_revision": stored_revision,
-            "voice_intake_resume": existing_vi,
-        }
-    completed_turns, pending_question = _voice_intake_turn_pairs(
-        voice_notes, transcript
-    )
-    stage_started = time.monotonic()
-    llm_analysis = await _llm_analyze_intake(
-        candidate,
-        completed_turns,
-        pending_question,
-        authoritative_next_question=(
-            existing_vi.get("current_question")
-            or existing_vi.get("next_question")
-            or ""
-        ),
-        vapi_call_id=timing_vapi_call_id,
-        endpoint=endpoint,
-        request_id=request_id,
-    )
-    _voice_intake_timing(
-        "analysis_finished",
-        request_id=request_id,
-        vapi_call_id=timing_vapi_call_id,
-        transcript_revision=timing_revision,
-        endpoint=endpoint,
-        duration_ms=(time.monotonic() - stage_started) * 1000,
-    )
-    resume = _build_voice_intake_resume_from_notes(
-        voice_notes,
-        transcript,
-        existing_vi,
-        candidate_profile=candidate,
-        llm_analysis=llm_analysis,
-    )
-    if not resume.get("status"):
-        resume["status"] = "in_progress"
-    if incoming_revision is not None:
-        resume["transcript_revision"] = incoming_revision
-    if incoming_vapi_call_id:
-        resume["vapi_call_id"] = incoming_vapi_call_id
-    if request.termination_reason:
-        resume["termination_reason"] = request.termination_reason
-
-    await _save_voice_intake_resume(request.candidate_id, resume)
-    voice_data_source = _voice_intake_turns_to_transcript(
-        resume.get("completed_turns") or []
-    )
-    stage_started = time.monotonic()
-    voice_data = (
-        await _extract_voice_info(
-            voice_data_source or transcript,
-            request.candidate_id,
-            timing_vapi_call_id,
-            endpoint,
-            request_id,
-        )
-        if (voice_data_source or transcript)
-        else {}
-    )
-    _voice_intake_timing(
-        "extraction_finished",
-        request_id=request_id,
-        vapi_call_id=timing_vapi_call_id,
-        transcript_revision=timing_revision,
-        endpoint=endpoint,
-        duration_ms=(time.monotonic() - stage_started) * 1000,
-    )
-    voice_data = _validate_voice_current_employment(
-        voice_data, voice_data_source or transcript
-    )
-    stage_started = time.monotonic()
-    await _persist_voice_intake_profile_state(
-        request.candidate_id, candidate, voice_data, resume
-    )
-    _voice_intake_timing(
-        "profile_persisted",
-        request_id=request_id,
-        vapi_call_id=timing_vapi_call_id,
-        transcript_revision=timing_revision,
-        endpoint=endpoint,
-        duration_ms=(time.monotonic() - stage_started) * 1000,
-    )
-    await _sync_voice_ledger(request.candidate_id, resume)
-    await _sync_profile_updates_to_ledger(request.candidate_id, voice_data, "vapi")
-    resume_status = resume.get("status")
-    if resume_status == "completed":
-        logger.info(
-            "[voice-intake] persisted progress status=%s; scheduling matching refresh",
-            resume_status,
-        )
-    else:
-        logger.info(
-            "[voice-intake] persisted progress status=%s; matching refresh deferred",
-            resume_status,
-        )
-    _schedule_voice_intake_matching(request.candidate_id, resume_status)
-    _voice_intake_timing(
-        "request_finished",
-        request_id=request_id,
-        vapi_call_id=timing_vapi_call_id,
-        transcript_revision=timing_revision,
-        endpoint=endpoint,
-        duration_ms=(time.monotonic() - started) * 1000,
-        intake_status=resume_status,
-    )
-    return {
-        "status": "saved",
-        "accepted": True,
-        "candidate_id": request.candidate_id,
-        "transcript_revision": resume.get("transcript_revision"),
-        "voice_intake_resume": resume,
-    }
 
 
 # ---------- Mutual Interest endpoints ----------
 
 
-@api_router.get("/candidate/{candidate_id}/opportunities")
 async def get_opportunities(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
+    """Compatibility wrapper for the extracted opportunity route."""
     _authorize_candidate(candidate_id, authorization)
-    """
-    Return recruiter-interested job opportunities for the given candidate.
-    Scoped strictly by candidate_id — never returns another candidate's data.
-    """
     candidate = await _get_candidate_row(candidate_id)
-    if await _effective_profile_strength_percent(candidate_id, candidate) < 90:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "profile_strength_required",
-                "message": "Profile Strength must be at least 90% to view opport"
-                "unities.",
-            },
-        )
-    async with SessionLocal() as db:
-        rows = await db.execute(
-            text("""
-                SELECT
-                    rir.id,
-                    rir.job_id,
-                    rir.request_status,
-                    rir.recruiter_message,
-                    rir.candidate_response,
-                    rir.candidate_response_at,
-                    rir.created_at,
-                    jd.title,
-                    jd.company_name,
-                    jd.location,
-                    jd.city,
-                    jd.state,
-                    jd.country,
-                    jd.remote,
-                    jd.description,
-                    jd.requirements,
-                    jd.skills
-                FROM recruiter_interest_requests rir
-                LEFT JOIN job_descriptions jd ON jd.id = rir.job_id
-                WHERE rir.candidate_id = :cid
-                  AND rir.request_status IN ('interested', 'pending')
-                ORDER BY rir.created_at DESC
-            """),
-            {"cid": candidate_id},
-        )
-        results = rows.mappings().fetchall()
-    # Defense in depth: recommendations are revalidated against the current
-    # candidate location so stale rows cannot bypass the country boundary.
-    results = [r for r in results if country_eligible(candidate, dict(r))]
-    return [
-        {
-            "id": str(r["id"]),
-            "job_id": str(r["job_id"]) if r["job_id"] else None,
-            "request_status": r["request_status"],
-            "recruiter_message": r["recruiter_message"],
-            "candidate_response": r["candidate_response"],
-            "candidate_response_at": r["candidate_response_at"].isoformat()
-            if r["candidate_response_at"]
-            else None,
-            "created_at": r["created_at"].isoformat() if r["created_at"] else None,
-            "job": {
-                "title": r["title"],
-                "company": r["company_name"],
-                "location": r["location"],
-                "description": r["description"],
-                "requirements": r["requirements"],
-                "skills": r["skills"],
-            },
-        }
-        for r in results
-    ]
+    return await _opportunity_service.list_opportunities(
+        candidate_id, candidate, _opportunity_service_dependencies
+    )
 
 
 class OpportunityResponseIn(BaseModel):
@@ -15429,7 +14297,6 @@ class JobDismissRequest(BaseModel):
     reason: str | None = None
 
 
-@api_router.post("/candidate/{candidate_id}/opportunities/{rec_id}/respond")
 async def respond_to_opportunity(
     candidate_id: str,
     rec_id: str,
@@ -15437,86 +14304,13 @@ async def respond_to_opportunity(
     authorization: str | None = Header(default=None),
 ):
     _authorize_candidate(candidate_id, authorization)
-    """
-    Store the candidate's interest/rejection for a specific opportunity.
-    Enforces candidate_id ownership — a candidate cannot respond on behalf of another.
-    Prevents duplicate responses.
-    On first response, durably enqueues an eve_outbound_events row and triggers delivery to Adam.
-    """
     await _get_candidate_row(candidate_id)
-
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text("""
-                SELECT id, candidate_response, adam_event_id, job_id, agency_id
-                FROM recruiter_interest_requests
-                WHERE id = :rid AND candidate_id = :cid
-                LIMIT 1
-            """),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        rec = row.mappings().fetchone()
-        if not rec:
-            raise HTTPException(status_code=404, detail="Opportunity not found.")
-        if rec["candidate_response"] is not None:
-            return {
-                "status": "already_responded",
-                "candidate_response": rec["candidate_response"],
-            }
-
-        # Update candidate response state (existing logic — unchanged)
-        await db.execute(
-            text("""
-                UPDATE recruiter_interest_requests
-                SET candidate_response = :resp,
-                    candidate_response_at = now(),
-                    updated_at = now()
-                WHERE id = :rid AND candidate_id = :cid
-            """),
-            {"resp": body.response, "rid": rec_id, "cid": candidate_id},
-        )
-        if body.response == "interested":
-            if rec["job_id"]:
-                await db.execute(
-                    text(
-                        "\n                        UPDATE candidate_job_recommendati"
-                        "ons\n                        SET tracked_at = now()\n       "
-                        "                 WHERE candidate_id = :cid AND job_id = :j"
-                        "id AND tracked_at IS NULL\n                    "
-                    ),
-                    {"cid": candidate_id, "jid": str(rec["job_id"])},
-                )
-
-        # Enqueue outbound event to Adam — only if adam_event_id is present
-        eve_event_id: str | None = None
-        if rec["adam_event_id"] and rec["job_id"] and rec["agency_id"]:
-            eve_event_id = str(uuid.uuid4())
-            await db.execute(
-                text("""
-                    INSERT INTO eve_outbound_events
-                        (eve_event_id, adam_event_id, candidate_id, job_id, agency_id,
-                         response, status, attempt_count, next_retry_at, created_at)
-                    VALUES
-                        (:eid, :aeid, :cid, :jid, :aid,
-                         :resp, 'pending', 0, now(), now())
-                """),
-                {
-                    "eid": eve_event_id,
-                    "aeid": str(rec["adam_event_id"]),
-                    "cid": candidate_id,
-                    "jid": str(rec["job_id"]),
-                    "aid": str(rec["agency_id"]),
-                    "resp": body.response,
-                },
-            )
-
-        await db.commit()
-
-    # Trigger immediate delivery attempt (fire-and-forget; retry worker handles failures)
-    if eve_event_id:
-        asyncio.ensure_future(_attempt_delivery(eve_event_id))
-
-    return {"status": "ok", "candidate_response": body.response}
+    return await _opportunity_service.respond_to_opportunity(
+        candidate_id,
+        rec_id,
+        body.response,
+        _opportunity_service_dependencies,
+    )
 
 
 # ---------- Jobs endpoints ----------
@@ -15533,166 +14327,15 @@ def _product_current_date():
 
 
 def _has_active_subscription(candidate: dict) -> bool:
-    """Read subscription state from the existing candidate record/profile payload."""
-    raw_data = _parse_raw_data(candidate.get("raw_data"))
-    subscription = _parse_raw_data(raw_data.get("subscription"))
-    sources = (candidate, raw_data, subscription)
-    if any(
-        source.get(key) is True
-        for source in sources
-        for key in ("subscription_active", "is_subscribed", "is_active")
-    ):
-        return True
-    statuses = [
-        candidate.get("subscription_status"),
-        raw_data.get("subscription_status"),
-        subscription.get("status"),
-    ]
-    return any(
-        str(status).lower() in {"active", "trialing", "trial"}
-        for status in statuses
-        if status is not None
-    )
+    return _billing_service.has_active_subscription(candidate)
 
 
 def _daily_job_limit_reached(used: int, request_more: bool) -> bool:
     return request_more and used >= FREE_DAILY_JOB_LIMIT
 
 
-async def _claim_resume_fix_credits(
-    candidate_id: str, candidate: dict, usage_date=None
-) -> dict:
-    """Atomically reserve three credits for one free-plan resume-fix click."""
-    if _has_active_subscription(candidate):
-        return {"claim_id": None, "remaining_credits": None, "is_subscribed": True}
-
-    usage_date = usage_date or _product_current_date()
-    async with SessionLocal() as db:
-        # A candidate can have several browser tabs open, so all balance reads
-        # and deductions happen under one lock rather than trusting the UI.
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
-            {"lock_key": f"resume-fix-credits:{candidate_id}"},
-        )
-        # The row is created lazily so candidates created before this feature
-        # receive the same starter grant exactly once.
-        await db.execute(
-            text(
-                "\n            INSERT INTO candidate_resume_fix_credit_balances "
-                "(candidate_id, starter_credits_remaining)\n            VALUES ("
-                ":cid, :starter_credits)\n            ON CONFLICT (candidate_id)"
-                " DO NOTHING\n        "
-            ),
-            {"cid": candidate_id, "starter_credits": INITIAL_RESUME_FIX_CREDITS},
-        )
-        starter_result = await db.execute(
-            text(
-                "\n            SELECT starter_credits_remaining\n            FROM"
-                " candidate_resume_fix_credit_balances\n            WHERE candid"
-                "ate_id = :cid\n        "
-            ),
-            {"cid": candidate_id},
-        )
-        starter_remaining = starter_result.scalar() or 0
-
-        if starter_remaining >= RESUME_FIX_CREDIT_COST:
-            updated = await db.execute(
-                text("""
-                UPDATE candidate_resume_fix_credit_balances
-                SET starter_credits_remaining = starter_credits_remaining - :cost
-                WHERE candidate_id = :cid
-                  AND starter_credits_remaining >= :cost
-                RETURNING starter_credits_remaining
-            """),
-                {"cid": candidate_id, "cost": RESUME_FIX_CREDIT_COST},
-            )
-            remaining = updated.scalar()
-            if remaining is None:
-                # Defensive recheck for a non-standard database isolation mode.
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "resume_fix_credits_insufficient",
-                        "message": "Upgrade your plan to keep using Fix My Resume.",
-                        "remaining_credits": 0,
-                    },
-                )
-            inserted = await db.execute(
-                text(
-                    "\n                INSERT INTO candidate_resume_fix_credit_claim"
-                    "s (candidate_id, usage_date, credit_source)\n                VA"
-                    "LUES (:cid, :usage_date, 'starter') RETURNING id\n            "
-                ),
-                {"cid": candidate_id, "usage_date": usage_date},
-            )
-            claim_id = str(inserted.scalar())
-            # Surface the newly active daily balance immediately after the
-            # last usable starter action, rather than showing an unusable 1–2.
-            if remaining < RESUME_FIX_CREDIT_COST:
-                daily_result = await db.execute(
-                    text(
-                        "\n                    SELECT COUNT(*) FROM candidate_resume"
-                        "_fix_credit_claims\n                    WHERE candidate_id "
-                        "= :cid AND usage_date = :usage_date AND credit_source = 'd"
-                        "aily'\n                "
-                    ),
-                    {"cid": candidate_id, "usage_date": usage_date},
-                )
-                daily_used = (daily_result.scalar() or 0) * RESUME_FIX_CREDIT_COST
-                await db.commit()
-                return {
-                    "claim_id": claim_id,
-                    "remaining_credits": max(
-                        0, FREE_DAILY_RESUME_FIX_CREDITS - daily_used
-                    ),
-                    "credit_phase": "daily",
-                    "is_subscribed": False,
-                }
-            await db.commit()
-            return {
-                "claim_id": claim_id,
-                "remaining_credits": remaining,
-                "credit_phase": "starter",
-                "is_subscribed": False,
-            }
-
-        # A leftover one or two starter credits cannot fund a 3-credit action.
-        # At that point the non-carrying daily allowance becomes the usable pool.
-        result = await db.execute(
-            text(
-                "\n            SELECT COUNT(*) FROM candidate_resume_fix_cre"
-                "dit_claims\n            WHERE candidate_id = :cid AND usage"
-                "_date = :usage_date AND credit_source = 'daily'\n        "
-            ),
-            {"cid": candidate_id, "usage_date": usage_date},
-        )
-        used_credits = (result.scalar() or 0) * RESUME_FIX_CREDIT_COST
-        remaining = max(0, FREE_DAILY_RESUME_FIX_CREDITS - used_credits)
-        if remaining < RESUME_FIX_CREDIT_COST:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "resume_fix_credits_insufficient",
-                    "message": "Upgrade your plan to keep using Fix My Resume.",
-                    "remaining_credits": remaining,
-                },
-            )
-        inserted = await db.execute(
-            text(
-                "\n            INSERT INTO candidate_resume_fix_credit_claims (c"
-                "andidate_id, usage_date, credit_source)\n            VALUES (:c"
-                "id, :usage_date, 'daily') RETURNING id\n        "
-            ),
-            {"cid": candidate_id, "usage_date": usage_date},
-        )
-        claim_id = inserted.scalar()
-        await db.commit()
-    return {
-        "claim_id": str(claim_id),
-        "remaining_credits": remaining - RESUME_FIX_CREDIT_COST,
-        "credit_phase": "daily",
-        "is_subscribed": False,
-    }
+async def _claim_resume_fix_credits(candidate_id: str, candidate: dict, usage_date=None) -> dict:
+    return await _resume_fix_credit_service.claim_resume_fix_credits(candidate_id, candidate, usage_date, _resume_fix_credit_dependencies())
 
 
 RAZORPAY_PLAN_AMOUNT_PAISE = 300000
@@ -15701,140 +14344,21 @@ RAZORPAY_PLAN_ID = "candidate_3_month"
 
 
 async def _ensure_candidate_billing_tables() -> None:
-    """Keep the candidate payment ledger separate from recruiter subscriptions."""
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "\n            CREATE TABLE IF NOT EXISTS candidate_subscription"
-                "s (\n              id uuid PRIMARY KEY, candidate_id uuid NOT N"
-                "ULL, plan_name text NOT NULL,\n              amount_paise integ"
-                "er NOT NULL, status text NOT NULL, starts_at timestamptz,\n    "
-                "          expires_at timestamptz, razorpay_order_id text UNIQU"
-                "E, razorpay_payment_id text UNIQUE,\n              created_at t"
-                "imestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT "
-                "NULL DEFAULT now()\n            )\n        "
-            )
-        )
-        await db.execute(
-            text(
-                "\n            CREATE TABLE IF NOT EXISTS candidate_payment_atte"
-                "mpts (\n              id uuid PRIMARY KEY, candidate_id uuid NO"
-                "T NULL, subscription_id uuid NOT NULL,\n              amount_pa"
-                "ise integer NOT NULL, currency text NOT NULL DEFAULT 'INR', st"
-                "atus text NOT NULL,\n              razorpay_order_id text UNIQU"
-                "E NOT NULL, razorpay_payment_id text UNIQUE,\n              raz"
-                "orpay_signature text, receipt text, provider_payload jsonb,\n  "
-                "            created_at timestamptz NOT NULL DEFAULT now(), upd"
-                "ated_at timestamptz NOT NULL DEFAULT now()\n            )\n     "
-                "   "
-            )
-        )
-        await db.execute(
-            text(
-                "CREATE TABLE IF NOT EXISTS subscription_coupons (\n          id"
-                " uuid PRIMARY KEY, code text UNIQUE NOT NULL, active boolean N"
-                "OT NULL DEFAULT true,\n          price_paise integer NOT NULL, "
-                "duration_months integer NOT NULL, plan_id text NOT NULL,\n     "
-                "     per_candidate_usage integer NOT NULL DEFAULT 1, starts_at"
-                " timestamptz, ends_at timestamptz,\n          created_at timest"
-                "amptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL "
-                "DEFAULT now())"
-            )
-        )
-        await db.execute(
-            text(
-                "CREATE TABLE IF NOT EXISTS subscription_coupon_redemptions (\n "
-                "         id uuid PRIMARY KEY, coupon_id uuid NOT NULL REFERENC"
-                "ES subscription_coupons(id), candidate_id uuid NOT NULL,\n     "
-                "     payment_attempt_id uuid UNIQUE, created_at timestamptz NO"
-                "T NULL DEFAULT now(), UNIQUE(coupon_id, candidate_id))"
-            )
-        )
-        await db.execute(
-            text(
-                "INSERT INTO subscription_coupons (id, code, price_paise, durat"
-                "ion_months, plan_id)\n          VALUES (:id, 'NEWUSER', 59900, "
-                "2, :plan) ON CONFLICT (code) DO NOTHING"
-            ),
-            {"id": str(uuid.uuid4()), "plan": RAZORPAY_PLAN_ID},
-        )
-        await db.commit()
+    return await _billing_service.ensure_tables(_billing_dependencies)
 
 
 def _razorpay_credentials() -> tuple[str, str]:
-    key_id, key_secret = os.getenv("RAZORPAY_KEY_ID"), os.getenv("RAZORPAY_KEY_SECRET")
-    if not key_id or not key_secret:
-        raise HTTPException(status_code=503, detail="Payments are not configured.")
-    return key_id, key_secret
+    return _billing_provider.credentials()
 
 
 async def _activate_candidate_subscription(
     candidate_id: str, order_id: str, payment_id: str, signature: str, payload: dict
 ) -> dict:
-    """Idempotently activate only after a server-side signature check."""
-    now = datetime.now(UTC)
-    expires = now + timedelta(days=90)
-    async with SessionLocal() as db:
-        attempt = await db.execute(
-            text(
-                "\n            UPDATE candidate_payment_attempts SET status "
-                "= 'paid', razorpay_payment_id = :payment_id,\n             "
-                " razorpay_signature = :signature, provider_payload = CAST("
-                ":payload AS jsonb), updated_at = now()\n            WHERE c"
-                "andidate_id = :cid AND razorpay_order_id = :order_id\n     "
-                "       RETURNING subscription_id, amount_paise\n        "
-            ),
-            {
-                "cid": candidate_id,
-                "order_id": order_id,
-                "payment_id": payment_id,
-                "signature": signature,
-                "payload": json.dumps(payload, default=str),
-            },
-        )
-        attempt_row = attempt.mappings().first()
-        subscription_id = attempt_row["subscription_id"] if attempt_row else None
-        if not subscription_id:
-            raise HTTPException(status_code=400, detail="Unknown payment order.")
-        if attempt_row and attempt_row["amount_paise"] == 59900:
-            expires = now + timedelta(days=60)
-        await db.execute(
-            text(
-                "\n            UPDATE candidate_subscriptions SET status = 'acti"
-                "ve', starts_at = COALESCE(starts_at, :starts_at),\n            "
-                "  expires_at = GREATEST(COALESCE(expires_at, :starts_at), :exp"
-                "ires_at),\n              razorpay_payment_id = :payment_id, upd"
-                "ated_at = now()\n            WHERE id = :subscription_id\n      "
-                "  "
-            ),
-            {
-                "subscription_id": subscription_id,
-                "starts_at": now,
-                "expires_at": expires,
-                "payment_id": payment_id,
-            },
-        )
-        if attempt_row and attempt_row["amount_paise"] == 59900:
-            await db.execute(
-                text(
-                    "INSERT INTO subscription_coupon_redemptions (id, coupon_id, ca"
-                    "ndidate_id, payment_attempt_id)\n              SELECT :id, c.id"
-                    ", :cid, a.id FROM subscription_coupons c JOIN candidate_paymen"
-                    "t_attempts a ON a.razorpay_order_id=:order\n              WHERE"
-                    " c.code='NEWUSER' ON CONFLICT (coupon_id, candidate_id) DO NOT"
-                    "HING"
-                ),
-                {"id": str(uuid.uuid4()), "cid": candidate_id, "order": order_id},
-            )
-        await db.commit()
-    return {
-        "status": "active",
-        "starts_at": now.isoformat(),
-        "expires_at": expires.isoformat(),
-    }
+    return await _billing_service.activate_subscription(
+        candidate_id, order_id, payment_id, signature, payload, _billing_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/billing/coupons/apply")
 async def apply_candidate_coupon(
     candidate_id: str,
     body: CouponApplyRequest,
@@ -15842,682 +14366,67 @@ async def apply_candidate_coupon(
 ):
     _authorize_candidate(candidate_id, authorization)
     await _get_candidate_row(candidate_id)
-    await _ensure_candidate_billing_tables()
-    async with SessionLocal() as db:
-        coupon = (
-            (
-                await db.execute(
-                    text(
-                        (
-                            "SELECT * FROM subscription_coupons WHERE code=:code AND "
-                            "plan_id=:plan AND active AND (starts_at IS NULL OR s"
-                            "tarts_at<=now()) "
-                            "AND (ends_at IS NULL OR ends_at>=now())"
-                        )
-                    ),
-                    {"code": body.coupon_code.strip().upper(), "plan": body.plan_id},
-                )
-            )
-            .mappings()
-            .first()
-        )
-        used = (
-            coupon
-            and (
-                await db.execute(
-                    text(
-                        "SELECT 1 FROM subscription_coupon_redemptions WHERE "
-                        "coupon_id=:coupon AND candidate_id=:cid"
-                    ),
-                    {"coupon": coupon["id"], "cid": candidate_id},
-                )
-            ).first()
-        )
-    if not coupon:
-        raise HTTPException(status_code=400, detail="Invalid coupon code.")
-    if used:
-        raise HTTPException(
-            status_code=400, detail="This coupon has already been used."
-        )
-    return {
-        "valid": True,
-        "coupon_code": coupon["code"],
-        "original_price": 3000,
-        "discounted_price": coupon["price_paise"] / 100,
-        "original_duration_months": 3,
-        "discounted_duration_months": coupon["duration_months"],
-    }
+    return await _billing_service.apply_coupon(
+        candidate_id, body.coupon_code, body.plan_id, _billing_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/billing/orders")
 async def create_candidate_billing_order(
     candidate_id: str,
-    body: CouponApplyRequest = CouponApplyRequest(),  # noqa: B008
+    body: CouponApplyRequest = CouponApplyRequest(),
     authorization: str | None = Header(default=None),
 ):
     _authorize_candidate(candidate_id, authorization)
     candidate = await _get_candidate_row(candidate_id)
-    if _has_active_subscription(candidate):
-        raise HTTPException(
-            status_code=409, detail="An active subscription already exists."
-        )
-    await _ensure_candidate_billing_tables()
-    key_id, key_secret = _razorpay_credentials()
-    amount = RAZORPAY_PLAN_AMOUNT_PAISE
-    duration = 3
-    if body.coupon_code:
-        async with SessionLocal() as db:
-            coupon = (
-                (
-                    await db.execute(
-                        text(
-                            (
-                                "SELECT * FROM subscription_coupons WHERE code=:code "
-                                "AND "
-                                "plan_id=:plan AND active"
-                            )
-                        ),
-                        {
-                            "code": body.coupon_code.strip().upper(),
-                            "plan": body.plan_id,
-                        },
-                    )
-                )
-                .mappings()
-                .first()
-            )
-            used = (
-                coupon
-                and (
-                    await db.execute(
-                        text(
-                            "SELECT 1 FROM subscription_coupon_redemptions WHERE "
-                            "coupon_id=:coupon AND candidate_id=:cid"
-                        ),
-                        {"coupon": coupon["id"], "cid": candidate_id},
-                    )
-                ).first()
-            )
-        if not coupon or used:
-            raise HTTPException(
-                status_code=400, detail="Coupon is not available for this account."
-            )
-        amount, duration = coupon["price_paise"], coupon["duration_months"]
-    receipt = f"eve_{candidate_id.replace('-', '')[:18]}_{uuid.uuid4().hex[:10]}"
-    async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.post(
-            "https://api.razorpay.com/v1/orders",
-            auth=(key_id, key_secret),
-            json={
-                "amount": amount,
-                "currency": "INR",
-                "receipt": receipt,
-                "notes": {
-                    "candidate_id": candidate_id,
-                    "plan": RAZORPAY_PLAN_ID,
-                    "coupon": body.coupon_code or "",
-                },
-            },
-        )
-    if response.is_error:
-        logger.error(
-            "Razorpay order creation failed with status %s", response.status_code
-        )
-        raise HTTPException(
-            status_code=502, detail="Unable to start payment. Please try again."
-        )
-    order = response.json()
-    subscription_id = str(uuid.uuid4())
-    async with SessionLocal() as db:
-        await db.execute(
-            text("""INSERT INTO candidate_subscriptions
-            (id, candidate_id, plan_name, amount_paise, status, razorpay_order_id)
-            VALUES (:id, :cid, :plan, :amount, 'pending', :order_id)"""),
-            {
-                "id": subscription_id,
-                "cid": candidate_id,
-                "plan": RAZORPAY_PLAN_NAME,
-                "amount": amount,
-                "order_id": order["id"],
-            },
-        )
-        await db.execute(
-            text(
-                "INSERT INTO candidate_payment_attempts\n            (id, candid"
-                "ate_id, subscription_id, amount_paise, status, razorpay_order_"
-                "id, receipt, provider_payload)\n            VALUES (:id, :cid, "
-                ":subscription_id, :amount, 'created', :order_id, :receipt, CAS"
-                "T(:payload AS jsonb))"
-            ),
-            {
-                "id": str(uuid.uuid4()),
-                "cid": candidate_id,
-                "subscription_id": subscription_id,
-                "amount": amount,
-                "order_id": order["id"],
-                "receipt": receipt,
-                "payload": json.dumps(order),
-            },
-        )
-        await db.commit()
-    return {
-        "key_id": key_id,
-        "order_id": order["id"],
-        "amount": amount,
-        "currency": "INR",
-        "name": "Eve",
-        "description": f"₹{amount / 100:,.0f} / {duration} months",
-        "prefill": {
-            "name": candidate.get("name") or "",
-            "email": candidate.get("email") or "",
-        },
-    }
+    return await _billing_service.create_order(
+        candidate_id, candidate, body.coupon_code, body.plan_id, _billing_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/billing/verify")
 async def verify_candidate_billing_payment(
     candidate_id: str,
     body: RazorpayVerificationRequest,
     authorization: str | None = Header(default=None),
 ):
     _authorize_candidate(candidate_id, authorization)
-    await _ensure_candidate_billing_tables()
-    key_id, secret = _razorpay_credentials()
-    expected = hmac.new(
-        secret.encode(),
-        f"{body.razorpay_order_id}|{body.razorpay_payment_id}".encode(),
-        hashlib.sha256,
-    ).hexdigest()
-    if not hmac.compare_digest(expected, body.razorpay_signature):
-        raise HTTPException(status_code=400, detail="Invalid payment signature.")
-    async with httpx.AsyncClient(timeout=15) as client:
-        payment_response = await client.get(
-            f"https://api.razorpay.com/v1/payments/{body.razorpay_payment_id}",
-            auth=(key_id, secret),
-        )
-    if payment_response.is_error:
-        raise HTTPException(status_code=502, detail="Unable to confirm payment status.")
-    payment = payment_response.json()
-    async with SessionLocal() as db:
-        expected_amount = (
-            await db.execute(
-                text(
-                    "SELECT amount_paise FROM candidate_payment_attempts WHERE "
-                    "candidate_id=:cid AND razorpay_order_id=:order"
-                ),
-                {"cid": candidate_id, "order": body.razorpay_order_id},
-            )
-        ).scalar()
-    if (
-        payment.get("order_id") != body.razorpay_order_id
-        or payment.get("status") != "captured"
-        or payment.get("amount") != expected_amount
-        or payment.get("currency") != "INR"
-    ):
-        raise HTTPException(
-            status_code=400, detail="Payment is not captured for this subscription."
-        )
-    return await _activate_candidate_subscription(
+    await _get_candidate_row(candidate_id)
+    return await _billing_service.verify_payment(
         candidate_id,
         body.razorpay_order_id,
         body.razorpay_payment_id,
         body.razorpay_signature,
-        payment,
+        _billing_dependencies,
     )
 
 
-@api_router.post("/webhooks/razorpay")
 async def razorpay_webhook(request: StarletteRequest):
-    raw_body = await request.body()
-    signature = request.headers.get("X-Razorpay-Signature", "")
-    webhook_secret = os.getenv("RAZORPAY_WEBHOOK_SECRET")
-    if not webhook_secret or not hmac.compare_digest(
-        hmac.new(webhook_secret.encode(), raw_body, hashlib.sha256).hexdigest(),
-        signature,
-    ):
-        raise HTTPException(status_code=400, detail="Invalid webhook signature.")
-    event = json.loads(raw_body)
-    payment = event.get("payload", {}).get("payment", {}).get("entity", {})
-    await _ensure_candidate_billing_tables()
-    if event.get("event") == "payment.failed" and payment.get("order_id"):
-        async with SessionLocal() as db:
-            await db.execute(
-                text(
-                    "UPDATE candidate_payment_attempts SET status = 'failed', "
-                    "provider_payload = CAST(:payload AS jsonb), updated_"
-                    "at = now() WHERE "
-                    "razorpay_order_id = :order_id"
-                ),
-                {"order_id": payment["order_id"], "payload": json.dumps(event)},
-            )
-            await db.commit()
-    elif (
-        event.get("event") == "payment.captured"
-        and payment.get("order_id")
-        and payment.get("id")
-    ):
-        async with SessionLocal() as db:
-            owner = await db.execute(
-                text(
-                    "SELECT candidate_id FROM candidate_payment_attempts WHERE "
-                    "razorpay_order_id = :order_id"
-                ),
-                {"order_id": payment["order_id"]},
-            )
-            candidate_id = owner.scalar()
-        if candidate_id:
-            await _activate_candidate_subscription(
-                str(candidate_id), payment["order_id"], payment["id"], "webhook", event
-            )
-    return {"ok": True}
+    return await _billing_service.handle_webhook(
+        await request.body(),
+        request.headers.get("X-Razorpay-Signature", ""),
+        _billing_dependencies,
+    )
 
 
-@api_router.get("/candidate/{candidate_id}/billing")
 async def get_candidate_billing(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
     await _get_candidate_row(candidate_id)
-    await _ensure_candidate_billing_tables()
-    async with SessionLocal() as db:
-        sub = (
-            (
-                await db.execute(
-                    text(
-                        (
-                            "SELECT plan_name, status, starts_at, expires_at, raz"
-                            "orpay_paym"
-                            "ent_id\n            FROM candidate_subscriptions WHER"
-                            "E candidat"
-                            "e_id = :cid ORDER BY created_at DESC LIMIT 1"
-                        )
-                    ),
-                    {"cid": candidate_id},
-                )
-            )
-            .mappings()
-            .fetchone()
-        )
-        history = (
-            (
-                await db.execute(
-                    text(
-                        (
-                            "SELECT status, amount_paise, razorpay_order_id, razo"
-                            "rpay_payme"
-                            "nt_id, receipt, created_at\n            FROM candidat"
-                            "e_payment_"
-                            "attempts WHERE candidate_id = :cid ORDER BY created_"
-                            "at DESC"
-                        )
-                    ),
-                    {"cid": candidate_id},
-                )
-            )
-            .mappings()
-            .fetchall()
-        )
-    active = bool(
-        sub
-        and sub["status"] == "active"
-        and sub["expires_at"]
-        and sub["expires_at"] > datetime.now(UTC)
+    return await _billing_service.get_billing_status(
+        candidate_id, _billing_dependencies
     )
-    return {
-        "status": "Active" if active else "Free",
-        "plan": "₹3,000 / 3 months" if active else "Free",
-        "subscription_start": sub["starts_at"].isoformat()
-        if active and sub["starts_at"]
-        else None,
-        "subscription_expiry": sub["expires_at"].isoformat()
-        if active and sub["expires_at"]
-        else None,
-        "payment_status": "paid"
-        if active
-        else (sub["status"] if sub else "not_started"),
-        "payment_id": sub["razorpay_payment_id"] if sub else None,
-        "history": [dict(row) for row in history],
-    }
 
 
-async def _get_resume_fix_credit_balance(
-    candidate_id: str, candidate: dict, usage_date=None
-) -> dict:
-    """Return the backend-authoritative starter or current daily balance."""
-    if _has_active_subscription(candidate):
-        return {"remaining_credits": None, "is_subscribed": True}
-
-    usage_date = usage_date or _product_current_date()
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "\n            INSERT INTO candidate_resume_fix_credit_balances "
-                "(candidate_id, starter_credits_remaining)\n            VALUES ("
-                ":cid, :starter_credits)\n            ON CONFLICT (candidate_id)"
-                " DO NOTHING\n        "
-            ),
-            {"cid": candidate_id, "starter_credits": INITIAL_RESUME_FIX_CREDITS},
-        )
-        starter_result = await db.execute(
-            text("""
-            SELECT starter_credits_remaining
-            FROM candidate_resume_fix_credit_balances
-            WHERE candidate_id = :cid
-        """),
-            {"cid": candidate_id},
-        )
-        starter_remaining = starter_result.scalar() or 0
-        if starter_remaining >= RESUME_FIX_CREDIT_COST:
-            await db.commit()
-            return {
-                "remaining_credits": starter_remaining,
-                "credit_phase": "starter",
-                "is_subscribed": False,
-            }
-        result = await db.execute(
-            text(
-                "\n            SELECT COUNT(*) FROM candidate_resume_fix_cre"
-                "dit_claims\n            WHERE candidate_id = :cid AND usage"
-                "_date = :usage_date AND credit_source = 'daily'\n        "
-            ),
-            {"cid": candidate_id, "usage_date": usage_date},
-        )
-        used_credits = (result.scalar() or 0) * RESUME_FIX_CREDIT_COST
-        await db.commit()
-    return {
-        "remaining_credits": max(0, FREE_DAILY_RESUME_FIX_CREDITS - used_credits),
-        "credit_phase": "daily",
-        "is_subscribed": False,
-    }
+async def _get_resume_fix_credit_balance(candidate_id: str, candidate: dict, usage_date=None) -> dict:
+    return await _resume_fix_credit_service.get_resume_fix_credit_balance(candidate_id, candidate, usage_date, _resume_fix_credit_dependencies())
 
 
-async def _validate_resume_fix_credit_claim(
-    candidate_id: str, candidate: dict, claim_id: str | None, rec_id: str | None = None
-) -> None:
-    """Ensure free-plan saves came from a charged Fix My Resume click."""
-    if _has_active_subscription(candidate):
-        return
-    claim_present = bool(claim_id)
-    claim_format_valid = False
-    candidate_match = False
-    already_consumed = False
-
-    if claim_present:
-        try:
-            uuid.UUID(str(claim_id))
-            claim_format_valid = True
-        except (ValueError, TypeError, AttributeError):
-            pass
-
-    if claim_format_valid:
-        async with SessionLocal() as db:
-            if rec_id:
-                inspected = await db.execute(
-                    text("""
-                    SELECT c.id, c.candidate_id, c.consumed_at,
-                           c.entitlement_id, e.candidate_id AS entitlement_candidate_id,
-                           e.job_id, cjr.job_id AS canonical_job_id
-                    FROM candidate_resume_fix_credit_claims c
-                    JOIN candidate_resume_fix_entitlements e ON e.id = c.entitlement_id
-                    JOIN candidate_job_recommendations cjr ON cjr.id = :rid
-                    WHERE c.id = :claim_id
-                """),
-                    {"claim_id": claim_id, "rid": rec_id},
-                )
-            else:
-                inspected = await db.execute(
-                    text("""
-                    SELECT candidate_id, consumed_at
-                    FROM candidate_resume_fix_credit_claims
-                    WHERE id = :claim_id
-                """),
-                    {"claim_id": claim_id},
-                )
-            row = inspected.first()
-            if row is not None:
-                row_candidate_id = row[0] if not rec_id else row[1]
-                consumed_at = row[1] if not rec_id else row[2]
-                candidate_match = str(row_candidate_id) == str(candidate_id)
-                already_consumed = consumed_at is not None
-
-    def log_diagnostic(result: str) -> None:
-        logger.info(
-            "resume_fix_claim_diagnostic candidate_id=%s claim_present=%s "
-            "claim_format_valid=%s "
-            "candidate_match=%s already_consumed=%s validation_result=%s",
-            candidate_id,
-            str(claim_present).lower(),
-            str(claim_format_valid).lower(),
-            str(candidate_match).lower(),
-            str(already_consumed).lower(),
-            result,
-        )
-
-    if not claim_format_valid:
-        log_diagnostic("failure")
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "resume_fix_credits_insufficient",
-                "message": "Upgrade your plan to keep using Fix My Resume.",
-            },
-        )
-    recommendation_validation = ""
-    if rec_id:
-        recommendation_validation = """
-              AND EXISTS (
-                SELECT 1
-                FROM candidate_resume_fix_entitlements AS e
-                INNER JOIN candidate_job_recommendations AS cjr
-                    ON cjr.id = :rec_id
-                WHERE e.id = c.entitlement_id
-                  AND e.candidate_id = :cid
-                  AND e.job_id = cjr.job_id
-                  AND cjr.candidate_id = :cid
-              )
-        """
-    async with SessionLocal() as db:
-        result = await db.execute(
-            text(f"""
-            UPDATE candidate_resume_fix_credit_claims c SET consumed_at = now()
-            WHERE c.id = :claim_id AND c.candidate_id = :cid AND c.consumed_at IS NULL
-              {recommendation_validation}
-            RETURNING id
-        """),
-            {"claim_id": claim_id, "cid": candidate_id, "rec_id": rec_id},
-        )
-        if result.scalar() is None:
-            log_diagnostic("failure")
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "resume_fix_credits_insufficient",
-                    "message": "Upgrade your plan to keep using Fix My Resume.",
-                },
-            )
-        await db.commit()
-    log_diagnostic("success")
+async def _validate_resume_fix_credit_claim(candidate_id: str, candidate: dict, claim_id: str | None, rec_id: str | None = None) -> None:
+    return await _resume_fix_credit_service.validate_resume_fix_credit_claim(candidate_id, candidate, claim_id, rec_id, _resume_fix_credit_dependencies())
 
 
-async def _claim_resume_fix_entitlement(
-    candidate_id: str, candidate: dict, rec_id: str, usage_date=None
-) -> dict:
-    """Authorize one editor for the canonical job, charging only its first use."""
-    if _has_active_subscription(candidate):
-        return {"claim_id": None, "remaining_credits": None, "is_subscribed": True}
-    usage_date = usage_date or _product_current_date()
-    async with SessionLocal() as db:
-        canonical = await db.execute(
-            text("""
-            SELECT cjr.id AS recommendation_id, cjr.job_id
-            FROM candidate_job_recommendations cjr
-            JOIN job_descriptions jd ON jd.id = cjr.job_id
-            WHERE cjr.id = :rid AND cjr.candidate_id = :cid
-            LIMIT 1
-        """),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        job = canonical.mappings().first()
-        if not job:
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
-        job_id, recommendation_id = job["job_id"], job["recommendation_id"]
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
-            {"lock_key": f"resume-fix-entitlement:{candidate_id}:{job_id}"},
-        )
-        entitlement = (
-            await db.execute(
-                text("""
-            SELECT id FROM candidate_resume_fix_entitlements
-            WHERE candidate_id = :cid AND job_id = :jid
-            FOR UPDATE
-        """),
-                {"cid": candidate_id, "jid": job_id},
-            )
-        ).scalar()
-        if entitlement:
-            unused = (
-                await db.execute(
-                    text(
-                        "\n                SELECT id FROM candidate_resume_fix_credi"
-                        "t_claims\n                WHERE entitlement_id = :eid AND c"
-                        "andidate_id = :cid AND consumed_at IS NULL\n               "
-                        " ORDER BY created_at LIMIT 1\n            "
-                    ),
-                    {"eid": entitlement, "cid": candidate_id},
-                )
-            ).scalar()
-            if unused:
-                await db.commit()
-                return {
-                    "claim_id": str(unused),
-                    "remaining_credits": None,
-                    "is_subscribed": False,
-                }
-            inserted = await db.execute(
-                text(
-                    "\n                INSERT INTO candidate_resume_fix_credit_claim"
-                    "s\n                    (candidate_id, usage_date, credit_source"
-                    ", entitlement_id, claim_kind, credit_cost)\n                VAL"
-                    "UES (:cid, :usage_date, 'entitlement_repeat', :eid, 'editor_re"
-                    "peat', 0)\n                RETURNING id\n            "
-                ),
-                {"cid": candidate_id, "usage_date": usage_date, "eid": entitlement},
-            )
-            claim_id = inserted.scalar()
-            await db.commit()
-            return {
-                "claim_id": str(claim_id),
-                "remaining_credits": None,
-                "is_subscribed": False,
-            }
-
-        # Keep the existing candidate-level balance semantics, inside this same transaction.
-        await db.execute(
-            text(
-                "\n            INSERT INTO candidate_resume_fix_credit_balan"
-                "ces (candidate_id, starter_credits_remaining)\n            "
-                "VALUES (:cid, :starter) ON CONFLICT (candidate_id) DO NOTH"
-                "ING\n        "
-            ),
-            {"cid": candidate_id, "starter": INITIAL_RESUME_FIX_CREDITS},
-        )
-        starter = (
-            await db.execute(
-                text(
-                    "SELECT starter_credits_remaining\n            FROM candidat"
-                    "e_resume_fix_credit_balances WHERE candidate_id = :cid FOR"
-                    " UPDATE"
-                ),
-                {"cid": candidate_id},
-            )
-        ).scalar() or 0
-        source = "starter"
-        remaining = starter
-        if starter >= RESUME_FIX_CREDIT_COST:
-            remaining = (
-                await db.execute(
-                    text("""UPDATE candidate_resume_fix_credit_balances
-                SET starter_credits_remaining = starter_credits_remaining - :cost
-                WHERE candidate_id = :cid AND starter_credits_remaining >= :cost
-                RETURNING starter_credits_remaining"""),
-                    {"cid": candidate_id, "cost": RESUME_FIX_CREDIT_COST},
-                )
-            ).scalar()
-        else:
-            used = (
-                await db.execute(
-                    text(
-                        "SELECT COUNT(*) FROM candidate_resume_fix_credit_claims\n  "
-                        "              WHERE candidate_id = :cid AND usage_date = :"
-                        "usage_date AND credit_source = 'daily'"
-                    ),
-                    {"cid": candidate_id, "usage_date": usage_date},
-                )
-            ).scalar() or 0
-            remaining = FREE_DAILY_RESUME_FIX_CREDITS - used * RESUME_FIX_CREDIT_COST
-            if remaining < RESUME_FIX_CREDIT_COST:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "resume_fix_credits_insufficient",
-                        "message": "Upgrade your plan to keep using Fix My Resume.",
-                        "remaining_credits": max(0, remaining),
-                    },
-                )
-            source = "daily"
-        if remaining is None:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "resume_fix_credits_insufficient",
-                    "message": "Upgrade your plan to keep using Fix My Resume.",
-                    "remaining_credits": 0,
-                },
-            )
-        entitlement = (
-            await db.execute(
-                text(
-                    "INSERT INTO candidate_resume_fix_entitlements\n            (can"
-                    "didate_id, job_id, recommendation_id) VALUES (:cid, :jid, :rid"
-                    ") RETURNING id"
-                ),
-                {"cid": candidate_id, "jid": job_id, "rid": recommendation_id},
-            )
-        ).scalar()
-        claim_id = (
-            await db.execute(
-                text(
-                    "INSERT INTO candidate_resume_fix_credit_claims\n       "
-                    "     (candidate_id, usage_date, credit_source, entitle"
-                    "ment_id, claim_kind, credit_cost)\n            VALUES ("
-                    ":cid, :usage_date, :source, :eid, 'charged', 3) RETURN"
-                    "ING id"
-                ),
-                {
-                    "cid": candidate_id,
-                    "usage_date": usage_date,
-                    "source": source,
-                    "eid": entitlement,
-                },
-            )
-        ).scalar()
-        await db.execute(
-            text(
-                "UPDATE candidate_resume_fix_entitlements SET first_claim_id = :claim "
-                "WHERE id = :eid"
-            ),
-            {"claim": claim_id, "eid": entitlement},
-        )
-        await db.commit()
-    return {
-        "claim_id": str(claim_id),
-        "remaining_credits": remaining - RESUME_FIX_CREDIT_COST
-        if source == "daily"
-        else remaining,
-        "credit_phase": source,
-        "is_subscribed": False,
-    }
+async def _claim_resume_fix_entitlement(candidate_id: str, candidate: dict, rec_id: str, usage_date=None) -> dict:
+    return await _resume_fix_credit_service.claim_resume_fix_entitlement(candidate_id, candidate, rec_id, usage_date, _resume_fix_credit_dependencies())
 
 
 @api_router.post("/candidate/{candidate_id}/jobs/{rec_id}/resume-fix-credit-claim")
@@ -16541,76 +14450,25 @@ async def get_resume_fix_credit_balance(
 
 
 async def _claim_daily_job_access(
-    candidate_id: str, candidate: dict, request_more: bool = False, access_date=None
+    candidate_id: str,
+    candidate: dict,
+    request_more: bool = False,
+    access_date=None,
+    *,
+    eligible_ids: list[str] | None = None,
+    opportunity_type: str = "jobs",
 ) -> bool:
-    """Persist and enforce the free daily job allowance. Returns whether it applies."""
-    if _has_active_subscription(candidate):
-        return False
-
-    access_date = access_date or _product_current_date()
-    async with SessionLocal() as db:
-        # Serialise claims for one candidate/day so separate devices cannot each
-        # receive a different free batch.
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
-            {"lock_key": f"daily-job-access:{candidate_id}"},
-        )
-        used_row = await db.execute(
-            text("""
-            SELECT COUNT(*) FROM candidate_daily_job_access
-            WHERE candidate_id = :cid AND access_date = :access_date
-        """),
-            {"cid": candidate_id, "access_date": access_date},
-        )
-        used = used_row.scalar() or 0
-        if _daily_job_limit_reached(used, request_more):
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "daily_job_limit_reached",
-                    "message": "Unlock more jobs by subscribing.",
-                },
-            )
-
-        slots = max(0, FREE_DAILY_JOB_LIMIT - used)
-        if slots:
-            candidates = await db.execute(
-                text("""
-                SELECT cjr.id
-                FROM candidate_job_recommendations cjr
-                WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
-                  AND NOT EXISTS (
-                    SELECT 1 FROM candidate_daily_job_access access
-                    WHERE access.candidate_id = cjr.candidate_id
-                      AND access.recommendation_id = cjr.id
-                  )
-                ORDER BY cjr.recommendation_rank ASC NULLS LAST,
-                         cjr.match_score DESC NULLS LAST
-                LIMIT :slots
-            """),
-                {"cid": candidate_id, "slots": slots},
-            )
-            for row in candidates.fetchall():
-                await db.execute(
-                    text(
-                        "\n                    INSERT INTO candidate_daily_job_a"
-                        "ccess\n                        (candidate_id, recommend"
-                        "ation_id, access_date)\n                    VALUES (:ci"
-                        "d, :rid, :access_date)\n                    ON CONFLICT"
-                        " (candidate_id, recommendation_id, access_date) DO NOT"
-                        "HING\n                "
-                    ),
-                    {
-                        "cid": candidate_id,
-                        "rid": str(row[0]),
-                        "access_date": access_date,
-                    },
-                )
-        await db.commit()
-    return True
+    return await _daily_job_access_service.claim_daily_job_access(
+        candidate_id,
+        candidate,
+        request_more,
+        access_date,
+        eligible_ids,
+        opportunity_type,
+        _daily_job_access_dependencies,
+    )
 
 
-@api_router.get("/candidate/{candidate_id}/jobs")
 async def get_candidate_jobs(
     candidate_id: str,
     request_more: bool = False,
@@ -16619,267 +14477,14 @@ async def get_candidate_jobs(
     authorization: str | None = Header(default=None),
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Return semantic job recommendations for this candidate, joined with job_descriptions."""
     candidate = await _get_candidate_row(candidate_id)
-    from profile_strength_service import get_canonical_preferences
-
-    # The stored candidate preference is authoritative; clients cannot switch
-    # recommendation categories through the query parameter.
-    opportunity_type = (
-        _normalize_opportunity_type(
-            candidate.get("opportunity_type")
-            or get_canonical_preferences(candidate, candidate.get("_prefs_row")).get(
-                "opportunity_type"
-            )
-        )
-        or "jobs"
+    return await _candidate_recommendation_service.retrieve_candidate_jobs_for_candidate(
+        candidate_id,
+        candidate,
+        request_more,
+        response,
+        _candidate_recommendation_dependencies,
     )
-    if not _voice_intake_completed_for_matching(candidate):
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "voice_intake_required",
-                "message": "Complete Voice Intake before personalized job recomm"
-                "endations are available.",
-            },
-        )
-    if await _effective_profile_strength_percent(candidate_id, candidate) < 90:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "profile_strength_required",
-                "message": "Profile Strength must be at least 90% to view jobs.",
-            },
-        )
-
-    from candidate_job_matching_service import (
-        stored_recommendation_experience_eligibility,
-    )
-
-    async def eligible_recommendation_ids(db):
-        rows = await db.execute(
-            text("""
-            SELECT cjr.id, jd.title, jd.description, jd.requirements,
-                   jd.skills, jd.skills_required, jd.experience_required
-            FROM candidate_job_recommendations cjr
-            JOIN job_descriptions jd ON jd.id = cjr.job_id
-            WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
-              AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
-        """),
-            {"cid": candidate_id, "opportunity_type": opportunity_type},
-        )
-        return [
-            str(row[0])
-            for row in rows.fetchall()
-            if stored_recommendation_experience_eligibility(
-                candidate,
-                {
-                    "title": row[1],
-                    "description": row[2],
-                    "requirements": row[3],
-                    "skills": row[4],
-                    "skills_required": row[5],
-                    "experience_required": row[6],
-                },
-            )["eligible"]
-        ]
-
-    async with SessionLocal() as db:
-        eligible_ids = await eligible_recommendation_ids(db)
-    eligible_clause = "cjr.id = ANY(CAST(:eligible_ids AS uuid[]))"
-    eligible_params = {"eligible_ids": eligible_ids}
-
-    # A free candidate only needs a new match run after exhausting every visible
-    # recommendation.  Historical daily-access rows deliberately make a
-    # recommendation ineligible for another free allocation, even on a later
-    # calendar date.
-    async with SessionLocal() as db:
-        available_row = await db.execute(
-            text(f"""
-                SELECT COUNT(*)
-                FROM candidate_job_recommendations cjr JOIN job_descriptions jd ON jd.id = cjr.job_id
-                WHERE cjr.candidate_id = :cid
-                  AND cjr.hidden_at IS NULL
-                  AND {eligible_clause}
-                  AND {candidate_visible_where("jd")}
-              AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
-                  AND NOT EXISTS (
-                    SELECT 1
-                    FROM candidate_daily_job_access access
-                    WHERE access.candidate_id = cjr.candidate_id
-                      AND access.recommendation_id = cjr.id
-                  )
-            """),
-            {
-                "cid": candidate_id,
-                "opportunity_type": opportunity_type,
-                **eligible_params,
-            },
-        )
-        unaccessed_visible_count = available_row.scalar() or 0
-
-    # A stale ineligible row must not cause a refresh solely because it was
-    # filtered.  Refresh remains available when there are eligible stored
-    # recommendations whose access has been exhausted.
-    if (
-        not _has_active_subscription(candidate)
-        and unaccessed_visible_count == 0
-        and eligible_ids
-    ):
-        try:
-            from candidate_job_matching_service import refresh_candidate_job_matches
-
-            await refresh_candidate_job_matches(candidate_id, candidate, SessionLocal)
-        except Exception as e:
-            logger.warning(
-                "[matching] On-demand matching failed for %s: %s", candidate_id, e
-            )
-
-    # The free-plan allowance controls which recommendations may be opened,
-    # not how many matches the candidate can see are available.
-    async with SessionLocal() as db:
-        total_row = await db.execute(
-            text(f"""
-                SELECT COUNT(*)
-                FROM candidate_job_recommendations cjr JOIN job_descriptions jd ON jd.id = cjr.job_id
-                WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
-                  AND {eligible_clause}
-                  AND {candidate_visible_where("jd")}
-              AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
-            """),
-            {
-                "cid": candidate_id,
-                "opportunity_type": opportunity_type,
-                **eligible_params,
-            },
-        )
-        total_matching_jobs = total_row.scalar() or 0
-
-    # Capture once so a request which happens to span midnight has one coherent
-    # product-calendar date for both its claim and response.
-    access_date = _product_current_date()
-    limited = await _claim_daily_job_access(
-        candidate_id, candidate, request_more, access_date
-    )
-
-    async with SessionLocal() as db:
-        rows = await db.execute(
-            text(f"""
-                SELECT
-                    cjr.id AS rec_id,
-                    cjr.job_id,
-                    cjr.match_score,
-                    cjr.recommendation_rank,
-                    cjr.match_reason,
-                    cjr.tracked_at,
-                    cjr.applied_at,
-                    cjr.hidden_at,
-                    cjr.viewed_at,
-                    cjr.status      AS application_status,
-                    cjr.agency_id   AS application_agency_id,
-                    cjr.job_role    AS application_job_role,
-                    jd.title,
-                    jd.company_name,
-                    jd.location,
-                    jd.salary_range,
-                    jd.employment_type,
-                    jd.remote_policy,
-                    jd.experience_level,
-                    jd.experience_required,
-                    jd.created_at,
-                    jd.skills_required,
-                    jd.description,
-                    jd.requirements,
-                    jd.skills,
-                    jd.company_logo_url,
-                    jd.job_url,
-                    jd.opportunity_type
-                FROM candidate_job_recommendations cjr
-                LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
-                WHERE cjr.candidate_id = :cid
-                  AND cjr.hidden_at IS NULL
-                  AND {eligible_clause}
-                  AND {candidate_visible_where("jd")}
-                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
-                -- Return the complete ranked list so the client can render
-                -- locked placeholders.  The access predicate is projected
-                -- below instead of filtering the rows out: free candidates
-                -- must not receive details for rows they have not claimed.
-                ORDER BY cjr.recommendation_rank ASC NULLS LAST, cjr.match_score DESC NULLS LAST
-            """),
-            {
-                "cid": candidate_id,
-                "opportunity_type": opportunity_type,
-                **eligible_params,
-            },
-        )
-        results = rows.mappings().fetchall()
-    if response is not None:
-        response.headers["X-Total-Matching-Jobs"] = str(total_matching_jobs)
-    accessible_ids = set()
-    if limited:
-        async with SessionLocal() as db:
-            access_rows = await db.execute(
-                text("""
-                SELECT recommendation_id
-                FROM candidate_daily_job_access
-                WHERE candidate_id = :cid AND access_date = :access_date
-            """),
-                {"cid": candidate_id, "access_date": access_date},
-            )
-            accessible_ids = {str(row[0]) for row in access_rows.fetchall()}
-
-    def serialize_job(r):
-        accessible = not limited or str(r["rec_id"]) in accessible_ids
-        if not accessible:
-            # Deliberately omit all job metadata.  These identifiers exist
-            # only to keep the UI list stable; the locked card renders generic
-            # content and cannot invoke job actions.
-            return {
-                "id": str(r["rec_id"]),
-                "locked": True,
-                "recommendation_rank": r["recommendation_rank"],
-            }
-        return {
-            "id": str(r["rec_id"]),
-            "job_id": str(r["job_id"]) if r["job_id"] else None,
-            "title": r["title"] or "",
-            "company": r["company_name"] or "",
-            "location": r["location"] or "",
-            "salary": r["salary_range"] or "",
-            "salary_range": r["salary_range"] or "",
-            "employment_type": r["employment_type"] or None,
-            "remote_policy": r["remote_policy"] or None,
-            "experience_level": r["experience_level"]
-            or r["experience_required"]
-            or None,
-            "posted_at": r["created_at"].isoformat()
-            if r["created_at"] is not None and hasattr(r["created_at"], "isoformat")
-            else r["created_at"],
-            "created_at": r["created_at"].isoformat()
-            if r["created_at"] is not None and hasattr(r["created_at"], "isoformat")
-            else r["created_at"],
-            "skills_required": r["skills_required"] or r["skills"] or [],
-            "description": r["description"] or "",
-            "requirements": r["requirements"] or "",
-            "skills": r["skills"] or [],
-            "logo": r["company_logo_url"] or None,
-            "match_score": float(r["match_score"])
-            if r["match_score"] is not None
-            else None,
-            "recommendation_rank": r["recommendation_rank"],
-            "match_reason": r["match_reason"],
-            "tracked": r["tracked_at"] is not None,
-            "applied": r["applied_at"] is not None,
-            "viewed": r["viewed_at"] is not None,
-            "application_status": r["application_status"],
-            "job_url": r["job_url"] or None,
-            "opportunity_type": _normalize_opportunity_type(r["opportunity_type"])
-            or "jobs",
-            "locked": False,
-        }
-
-    return [serialize_job(r) for r in results]
 
 
 def _job_required_skills(
@@ -17208,411 +14813,49 @@ async def _get_job_match_improvement_row(candidate_id: str, rec_id: str) -> dict
             FROM candidate_job_recommendations cjr
             JOIN job_descriptions jd ON jd.id = cjr.job_id
             WHERE cjr.id = :rid AND cjr.candidate_id = :cid
+              AND cjr.hidden_at IS NULL
+              AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
               AND {candidate_visible_where("jd")}
             LIMIT 1
         """),
-            {"rid": rec_id, "cid": candidate_id},
+            {"rid": rec_id, "cid": candidate_id, "opportunity_type": "jobs"},
         )
         row = result.mappings().fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Recommendation not found.")
-    return dict(row)
+    row = dict(row)
+    candidate = await _get_candidate_row(candidate_id)
+    relevance = __import__(
+        "candidate_job_matching_service", fromlist=["stored_recommendation_relevance"]
+    ).stored_recommendation_relevance(candidate, row)
+    if not relevance.get("eligible"):
+        raise HTTPException(status_code=404, detail="Recommendation not found.")
+    return row
 
 
 def _resume_editor_payload(candidate: dict) -> dict:
-    """The editable representation of the candidate's uploaded resume.
-
-    parsed_resume_json is the persisted parse of the uploaded file.  The
-    canonical columns are used as fallbacks for older resumes that predate a
-    particular parser field, so this endpoint never invents a second profile.
-    """
-    parsed = _parse_raw_data(candidate.get("parsed_resume_json"))
-    raw = _parse_raw_data(candidate.get("raw_data"))
-
-    def value(resume_key: str, candidate_key: str, default=""):
-        return (
-            candidate.get(candidate_key)
-            if candidate.get(candidate_key) not in (None, "")
-            else parsed.get(resume_key, default)
-        )
-
-    skills = _merge_skills(
-        _merge_skills(candidate.get("skills") or [], raw.get("skills") or []),
-        parsed.get("skills") or [],
+    return _resume_editor_service.resume_editor_payload(
+        candidate, _build_resume_editor_dependencies()
     )
-    work_experience = _merge_work_experience(
-        _merge_work_experience(
-            candidate.get("work_experience") or [], raw.get("work_experience") or []
-        ),
-        parsed.get("work_experience") or [],
-    )
-    education = _merge_education(
-        _merge_education(candidate.get("education") or [], raw.get("education") or []),
-        parsed.get("education") or [],
-    )
-    certifications = _candidate_certification_sources(candidate)
-    projects = _merge_projects(
-        _merge_projects(candidate.get("projects") or [], raw.get("projects") or []),
-        parsed.get("projects") or [],
-    )
-    return {
-        "name": value("name", "name"),
-        "email": value("email", "email"),
-        "phone": value("phone", "phone"),
-        "location": value("location", "location"),
-        "headline": value("headline", "current_role"),
-        "bio": value("bio", "summary") or value("summary", "summary"),
-        # Skills have historically been enriched after the resume was parsed
-        # (chat, voice intake, etc.).  The editable document must therefore
-        # start with the union, not let an old parse hide canonical skills.
-        "skills": skills,
-        "work_experience": work_experience,
-        "education": education,
-        "certifications": certifications,
-        "projects": projects,
-        "experience_years": value("experience_years", "experience_years", None),
-    }
 
 
-async def _save_resume_editor_updates(candidate_id: str, updates: dict) -> dict:
-    """Synchronize one edited resume into the canonical Eve profile.
-
-    The same values are persisted to parsed_resume_json. Skills are merged
-    with the canonical list so an older parsed-resume snapshot cannot erase
-    skills added elsewhere in the Eve profile.
-    """
-    if not isinstance(updates, dict):
-        return {"updated": False, "changed": []}
-    candidate = await _get_candidate_row(candidate_id)
-    editable = {
-        "name",
-        "email",
-        "phone",
-        "location",
-        "headline",
-        "bio",
-        "skills",
-        "work_experience",
-        "education",
-        "certifications",
-        "projects",
-        "experience_years",
-    }
-    supplied = {key: value for key, value in updates.items() if key in editable}
-    if not supplied:
-        raise HTTPException(status_code=422, detail="No resume changes were provided.")
-    parsed = _parse_raw_data(candidate.get("parsed_resume_json"))
-    raw = _parse_raw_data(candidate.get("raw_data"))
-    existing_values = _resume_editor_payload(candidate)
-    next_values = dict(existing_values)
-    next_values.update(supplied)
-    for field in ("name", "email", "phone", "location", "headline", "bio"):
-        next_values[field] = str(next_values.get(field) or "").strip()
-    # Partial/stale editor payloads may contain null for untouched collections
-    # (notably the missing-skills Save Changes flow).  Null is not a deletion
-    # command; retain the complete current profile before validating/merging.
-    for field in (
-        "skills",
-        "work_experience",
-        "education",
-        "certifications",
-        "projects",
-    ):
-        if next_values.get(field) is None:
-            next_values[field] = existing_values[field]
-        if not isinstance(next_values.get(field), list):
-            raise HTTPException(status_code=422, detail=f"{field} must be a list.")
-    # Resume Editor payloads are partial or stale snapshots by design. Empty
-    # collections are not deletion commands, and all supplied collections are
-    # additive merges with the complete current canonical profile.
-    for field, merger in (
-        ("skills", _merge_skills),
-        ("work_experience", _merge_work_experience),
-        ("education", _merge_education),
-        ("projects", _merge_projects),
-    ):
-        if field in supplied and supplied[field]:
-            # The editor's skills list is an authoritative replacement.  A
-            # stale legacy skills column must not be resurrected when the
-            # editor intentionally omitted those entries.  Other collections
-            # remain additive for backward-compatible partial editor payloads.
-            if field == "skills":
-                next_values[field] = merger([], supplied[field])
-            else:
-                next_values[field] = merger(existing_values[field], supplied[field])
-        else:
-            next_values[field] = existing_values[field]
-    if "certifications" in supplied and supplied["certifications"]:
-        next_values["certifications"] = _merge_certifications(
-            existing_values["certifications"], supplied["certifications"]
-        )
-    else:
-        next_values["certifications"] = existing_values["certifications"]
-    next_values["skills"] = _normalize_skills(
-        next_values["skills"], certifications=next_values["certifications"]
+async def _save_resume_editor_updates(
+    candidate_id: str, updates: dict
+) -> dict:
+    return await _resume_editor_service.save_resume_editor_updates(
+        candidate_id, updates, _build_resume_editor_dependencies()
     )
-    next_values["certifications"] = _normalize_certifications(
-        next_values["certifications"]
-    )
-    next_values["projects"] = _normalize_projects(next_values["projects"])
-    try:
-        next_values["experience_years"] = (
-            float(next_values["experience_years"])
-            if next_values["experience_years"] not in (None, "")
-            else None
-        )
-    except (TypeError, ValueError):
-        raise HTTPException(
-            status_code=422, detail="experience_years must be numeric."
-        ) from None
-    parsed.update(
-        {
-            "name": next_values["name"],
-            "email": next_values["email"],
-            "phone": next_values["phone"],
-            "location": next_values["location"],
-            "headline": next_values["headline"],
-            "current_role": next_values["headline"],
-            "bio": next_values["bio"],
-            "summary": next_values["bio"],
-            "skills": next_values["skills"],
-            "work_experience": next_values["work_experience"],
-            "education": next_values["education"],
-            "certifications": next_values["certifications"],
-            "projects": next_values["projects"],
-            "experience_years": next_values["experience_years"],
-        }
-    )
-    raw["certifications"] = _merge_certifications(
-        raw.get("certifications"), next_values["certifications"]
-    )
-    raw["projects"] = _merge_projects(raw.get("projects"), next_values["projects"])
-    raw["skills"] = _normalize_skills(
-        [raw.get("skills") or [], next_values["skills"]],
-        certifications=raw["certifications"],
-    )
-    raw["work_experience"] = _merge_work_experience(
-        raw.get("work_experience"), next_values["work_experience"]
-    )
-    raw["education"] = _merge_education(raw.get("education"), next_values["education"])
-    # Persist the generated bytes through the same candidate-owned resume
-    # store used by uploads and replacements.  The database record is updated
-    # only after the complete file has been atomically installed.
-    pdf_bytes = _build_candidate_profile_pdf(
-        _resume_editor_pdf_profile(next_values, raw)
-    )
-    resume_dir = _candidate_storage_dir(candidate_id) / "resume"
-    resume_dir.mkdir(parents=True, exist_ok=True)
-    stored_name = f"{uuid.uuid4()}.pdf"
-    updated_resume_path = (resume_dir / stored_name).resolve()
-    temporary_path = updated_resume_path.with_name(
-        f".{stored_name}.{uuid.uuid4().hex}.tmp"
-    )
-    try:
-        temporary_path.write_bytes(pdf_bytes)
-        os.replace(temporary_path, updated_resume_path)
-    except Exception as exc:
-        temporary_path.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=500, detail="Could not save the updated resume document."
-        ) from exc
-    raw["updated_resume_file_path"] = str(updated_resume_path)
-    changed = [
-        key for key in supplied if next_values.get(key) != existing_values.get(key)
-    ]
-    logger.info(
-        (
-            "[profile-integrity] candidate=%s source=resume_editor changed=%s "
-            "added_only=true"
-        ),
-        candidate_id,
-        changed,
-    )
-    source_filename = f"updated_resume_{uuid.uuid4().hex[:8]}.pdf"
-    fingerprint = hashlib.sha256(pdf_bytes).hexdigest()
-    try:
-        async with SessionLocal() as db:
-            try:
-                await db.execute(
-                    text(
-                        "\n                UPDATE candidates SET name=:name, e"
-                        "mail=:emai"
-                        "l, phone=:phone, location=:location,\n               "
-                        '   "curren'
-                        't_role"=:headline, summary=:bio, skills=CAST(:skills AS json),'
-                        "\n                  work_experience=CAST(:work_experi"
-                        "ence AS js"
-                        "on), education=CAST(:education AS json),\n           "
-                        "       exp"
-                        "erience_years=:experience_years, raw_data=CAST(:raw_data AS js"
-                        "onb),\n                  parsed_resume_json=CAST(:par"
-                        "sed_resume"
-                        "_json AS jsonb), resume_file_path=:resume_file_path,"
-                        "\n         "
-                        "         updated_at=now(), updated_by_source='resume"
-                        "_editor'\n "
-                        "               WHERE id=:cid\n                "
-                    ),
-                    {
-                        **next_values,
-                        "skills": json.dumps(next_values["skills"]),
-                        "work_experience": json.dumps(next_values["work_experience"]),
-                        "education": json.dumps(next_values["education"]),
-                        "raw_data": json.dumps(raw),
-                        "parsed_resume_json": json.dumps(parsed),
-                        "resume_file_path": stored_name,
-                        "cid": candidate_id,
-                    },
-                )
-                existing_resume = await db.execute(
-                    text(
-                        "SELECT id FROM internal_candidate_resumes WHERE cand"
-                        "idate_id=:cid "
-                        "LIMIT 1"
-                    ),
-                    {"cid": candidate_id},
-                )
-                if existing_resume.fetchone():
-                    await db.execute(
-                        text(
-                            "\n                    UPDATE internal_candidate_resumes"
-                            " SET source_filename=:filename, source_path=:path,\n   "
-                            "                   resume_fingerprint=:fingerprint, up"
-                            "dated_at=now() WHERE candidate_id=:cid\n               "
-                            "     "
-                        ),
-                        {
-                            "filename": source_filename,
-                            "path": stored_name,
-                            "fingerprint": fingerprint,
-                            "cid": candidate_id,
-                        },
-                    )
-                else:
-                    await db.execute(
-                        text(
-                            "\n                    INSERT INTO internal_candidate_re"
-                            "sumes\n                      (id, candidate_id, source_"
-                            "filename, source_path, resume_fingerprint, created_at,"
-                            " updated_at)\n                    VALUES (:id, :cid, :f"
-                            "ilename, :path, :fingerprint, now(), now())\n          "
-                            "          "
-                        ),
-                        {
-                            "id": str(uuid.uuid4()),
-                            "cid": candidate_id,
-                            "filename": source_filename,
-                            "path": stored_name,
-                            "fingerprint": fingerprint,
-                        },
-                    )
-                await db.commit()
-            except Exception:
-                await db.rollback()
-                raise
-    except Exception:
-        # A failed metadata transaction must not leave a selectable resume.
-        updated_resume_path.unlink(missing_ok=True)
-        raise
-    await profile_cache.invalidate(candidate_id)
-    return {"updated": bool(changed), "changed": changed}
 
 
-@api_router.get("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")
 async def get_job_match_improvement(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Return only the selected job's gaps, scoped to an existing recommendation."""
-    candidate = await _get_candidate_row(candidate_id)
-    row = await _get_job_match_improvement_row(candidate_id, rec_id)
-    # Return the canonical payload used by GET /profile so callers can refresh
-    # their profile without trusting their local editor snapshot.
-    gaps = _job_missing_requirements(
-        row["skills"],
-        row["requirements"],
-        candidate,
-        row["experience_required"],
-        skills_required=row.get("skills_required"),
-        description=row.get("description"),
-        structured_data=row.get("structured_data"),
-        job_fields=row,
+    return await _job_match_improvement_service.get_job_match_improvement(
+        candidate_id, rec_id, _job_match_improvement_dependencies
     )
-    required_skills = _job_required_skills(
-        row.get("skills"),
-        row.get("skills_required"),
-        row.get("description"),
-        row.get("requirements"),
-        row.get("structured_data"),
-        row,
-    )
-    response_payload = {
-        "match_score": float(row["match_score"])
-        if row["match_score"] is not None
-        else None,
-        "resume": _resume_editor_payload(candidate),
-        "job_url": row.get("job_url") or None,
-        "required_skills": required_skills,
-        **gaps,
-    }
-    # This trace deliberately follows the UI request boundary.  It lets a
-    # production report be tied to the selected recommendation, the exact DB
-    # row, the extraction result, and the JSON handed back to the modal.
-    logger.info(
-        "match_improvement_trace=%s",
-        json.dumps(
-            {
-                "implementation": "match-improvement-jd-competencies-v1",
-                "candidate_id": candidate_id,
-                "recommendation_id": rec_id,
-                "selected_job_id": str(row.get("id") or ""),
-                "backend_endpoint": "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "provement",
-                "job_from_db": {
-                    "title": row.get("title"),
-                    "skills": row.get("skills"),
-                    "skills_required": row.get("skills_required"),
-                    "structured_data": row.get("structured_data"),
-                    "requirements": row.get("requirements"),
-                    "description": row.get("description"),
-                },
-                "extracted_required_skills": required_skills,
-                "candidate_skills": _candidate_profile_skills(candidate),
-                "missing_skills": gaps["missing_skills"],
-                "api_response": response_payload,
-            },
-            default=str,
-        ),
-    )
-    return response_payload
 
 
-@api_router.post("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")
 async def improve_job_match(
     candidate_id: str,
     rec_id: str,
@@ -17620,270 +14863,57 @@ async def improve_job_match(
     authorization: str | None = Header(default=None),
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Persist candidate-confirmed profile edits, then reuse the normal matcher."""
-    guidance = await get_job_match_improvement(
-        candidate_id, rec_id, authorization=authorization
-    )  # ownership check; no daily-limit mutation
-    job_context = await _get_job_match_improvement_row(candidate_id, rec_id)
-    previous_score = guidance["match_score"]
-    before = await _get_candidate_row(candidate_id)
-    await _validate_resume_fix_credit_claim(
-        candidate_id, before, request.fix_credit_claim_id, rec_id
+    return await _job_match_improvement_service.improve_job_match(
+        candidate_id,
+        rec_id,
+        request.profile_updates,
+        request.confirmed_skills,
+        request.fix_credit_claim_id,
+        _job_match_improvement_dependencies,
+        authorization,
     )
-    proposed_skills = (
-        request.profile_updates.get("skills")
-        if isinstance(request.profile_updates, dict)
-        else None
-    )
-    if isinstance(proposed_skills, list):
-        existing_keys = {
-            canonical_skill_key(skill) for skill in _candidate_profile_skills(before)
-        }
-        missing_by_key = {
-            canonical_skill_key(skill): skill
-            for skill in guidance.get("missing_skills", [])
-        }
-        confirmed_keys = {
-            canonical_skill_key(skill) for skill in request.confirmed_skills
-        }
-        unsupported_confirmations = confirmed_keys - set(missing_by_key)
-        if unsupported_confirmations:
-            raise HTTPException(
-                status_code=422,
-                detail="Confirmed skills must come from this job's current missing-skill list.",
-            )
-        added_missing = {
-            canonical_skill_key(skill)
-            for skill in proposed_skills
-            if canonical_skill_key(skill) not in existing_keys
-            and canonical_skill_key(skill) in missing_by_key
-        }
-        if not added_missing.issubset(confirmed_keys):
-            raise HTTPException(
-                status_code=422,
-                detail="Confirm each missing job skill before adding it to your resume.",
-            )
-    # Save the complete, candidate-edited uploaded-resume representation into
-    # both its parsed snapshot and the canonical candidate profile.
-    profile_updates = request.profile_updates
-    update_result = await _save_resume_editor_updates(candidate_id, profile_updates)
-    candidate = await _get_candidate_row(candidate_id)
-    # Re-read the canonical profile after the resume transaction commits.  This
-    # is deliberately separate from parsed_resume_json so the response matches
-    # GET /profile and includes canonical fields such as merged skills.
-    profile = await _get_candidate_profile_payload(candidate_id)
-    try:
-        from candidate_job_matching_service import refresh_candidate_job_match
-
-        await refresh_candidate_job_match(candidate_id, rec_id, candidate, SessionLocal)
-    except Exception as exc:
-        logger.warning(
-            "[matching] Match refresh failed after candidate update for %s: %s",
-            candidate_id,
-            exc,
-        )
-        raise HTTPException(
-            status_code=503,
-            detail="Your profile was updated, but the match could not be recalculated yet.",
-        ) from exc
-    async with SessionLocal() as db:
-        result = await db.execute(
-            text("""
-            SELECT match_score FROM candidate_job_recommendations
-            WHERE id = :rid AND candidate_id = :cid LIMIT 1
-        """),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        score = result.scalar()
-    current_skills = {
-        canonical_skill_key(skill)
-        for skill in _candidate_profile_skills(before)
-        if str(skill).strip()
-    }
-    changed_skills = [
-        str(skill)
-        for skill in (candidate.get("skills") or [])
-        if str(skill).strip() and canonical_skill_key(skill) not in current_skills
-    ]
-    remaining = _job_missing_requirements(
-        # Re-use the selected job's guidance rather than creating a new job or
-        # substituting a recommendation from a fresh retrieval.
-        job_context["skills"],
-        job_context["requirements"],
-        candidate,
-        job_context["experience_required"],
-        skills_required=job_context.get("skills_required"),
-        description=job_context.get("description"),
-        structured_data=job_context.get("structured_data"),
-        job_fields=job_context,
-    )
-    return {
-        "updated": bool(update_result.get("updated")),
-        "previous_match_score": previous_score,
-        "match_score": float(score) if score is not None else None,
-        "changed_skills": changed_skills,
-        "newly_added_skills": changed_skills,
-        "changes": {"skills_added": changed_skills},
-        "changes_applied": update_result.get("changed", []),
-        "remaining_missing_skills": remaining["missing_skills"],
-        "remaining_requirements": remaining["requirements"],
-        # Authoritative current state for clients that keep an editor open
-        # across multiple saves.
-        "missing_skills": remaining["missing_skills"],
-        "missing_requirements": remaining["requirements"],
-        "experience_requirement": remaining["experience_requirement"],
-        "required_skills": _job_required_skills(
-            job_context.get("skills"),
-            job_context.get("skills_required"),
-            job_context.get("description"),
-            job_context.get("requirements"),
-            job_context.get("structured_data"),
-            job_context,
-        ),
-        "profile": profile,
-        # API is already included by the frontend client base URL.  Returning
-        # an API-prefixed path here produced /api/api/... and a 404.
-        "resume_download_url": f"/candidate/{candidate_id}/jobs/{rec_id}/resume/download",
-    }
 
 
-@api_router.get("/candidate/{candidate_id}/tracked-jobs")
 async def get_tracked_jobs(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Return only jobs the candidate has explicitly tracked."""
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        rows = await db.execute(
-            text(f"""
-                SELECT
-                    cjr.id AS rec_id,
-                    cjr.job_id,
-                    cjr.match_score,
-                    cjr.tracked_at,
-                    jd.title,
-                    jd.company_name,
-                    jd.location,
-                    jd.salary_range,
-                    jd.description,
-                    jd.requirements,
-                    jd.skills,
-                    jd.company_logo_url
-                FROM candidate_job_recommendations cjr
-                LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
-                WHERE cjr.candidate_id = :cid
-                  AND cjr.tracked_at IS NOT NULL
-                  AND {candidate_visible_where("jd")}
-                ORDER BY cjr.tracked_at DESC
-            """),
-            {"cid": candidate_id},
-        )
-        results = rows.mappings().fetchall()
-    return [
-        {
-            "id": str(r["rec_id"]),
-            "job_id": str(r["job_id"]) if r["job_id"] else None,
-            "title": r["title"] or "",
-            "company": r["company_name"] or "",
-            "location": r["location"] or "",
-            "salary": r["salary_range"] or "",
-            "description": r["description"] or "",
-            "logo": r["company_logo_url"] or None,
-            "match_score": float(r["match_score"])
-            if r["match_score"] is not None
-            else None,
-            "tracked": True,
-        }
-        for r in results
-    ]
+    candidate = await _get_candidate_row(candidate_id)
+    return await _opportunity_service.list_tracked_jobs(
+        candidate_id, candidate, _opportunity_service_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/jobs/{rec_id}/track")
 async def track_job(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Mark a recommendation as tracked by this candidate."""
     await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id FROM candidate_job_recommendations WHERE id = :rid AND "
-                "candidate_id = :cid LIMIT 1"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        if not row.fetchone():
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
-        await db.execute(
-            text(
-                "UPDATE candidate_job_recommendations SET tracked_at = now() WHERE id "
-                "= :rid AND candidate_id = :cid"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        await db.commit()
-    return {"status": "tracked"}
+    return await _opportunity_service.update_job_state(
+        candidate_id, rec_id, "track", None, _opportunity_service_dependencies
+    )
 
 
-@api_router.delete("/candidate/{candidate_id}/jobs/{rec_id}/track")
 async def untrack_job(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Remove tracking for a recommendation."""
     await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id FROM candidate_job_recommendations WHERE id = :rid AND "
-                "candidate_id = :cid LIMIT 1"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        if not row.fetchone():
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
-        await db.execute(
-            text(
-                "UPDATE candidate_job_recommendations SET tracked_at = NULL WHERE id "
-                "= :rid AND candidate_id = :cid"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        await db.commit()
-    return {"status": "untracked"}
+    return await _opportunity_service.update_job_state(
+        candidate_id, rec_id, "untrack", None, _opportunity_service_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/jobs/{rec_id}/view")
 async def view_job(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Mark a recommendation as viewed by this candidate."""
     await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id FROM candidate_job_recommendations WHERE id = :rid AND "
-                "candidate_id = :cid LIMIT 1"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        if not row.fetchone():
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
-        await db.execute(
-            text(
-                "UPDATE candidate_job_recommendations SET viewed_at = "
-                "COALESCE(viewed_at, now()) WHERE id = :rid AND candidate_id = :cid"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        await db.commit()
-    return {"status": "viewed"}
+    return await _opportunity_service.update_job_state(
+        candidate_id, rec_id, "view", None, _opportunity_service_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/jobs/{rec_id}/dismiss")
 async def dismiss_job(
     candidate_id: str,
     rec_id: str,
@@ -17891,96 +14921,27 @@ async def dismiss_job(
     authorization: str | None = Header(default=None),
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Hide a recommendation (Not for me)."""
     await _get_candidate_row(candidate_id)
-    hidden_reason = _clean_str(body.reason) if body else ""
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id FROM candidate_job_recommendations WHERE id = :rid AND "
-                "candidate_id = :cid LIMIT 1"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        if not row.fetchone():
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
-        await db.execute(
-            text("""
-                UPDATE candidate_job_recommendations
-                SET hidden_at = now(),
-                    hidden_reason = COALESCE(:reason, hidden_reason)
-                WHERE id = :rid AND candidate_id = :cid
-            """),
-            {"rid": rec_id, "cid": candidate_id, "reason": hidden_reason or None},
-        )
-        await db.commit()
-    return {"status": "dismissed"}
+    reason = _clean_str(body.reason) if body else ""
+    return await _opportunity_service.update_job_state(
+        candidate_id, rec_id, "dismiss", reason, _opportunity_service_dependencies
+    )
 
 
-@api_router.post("/candidate/{candidate_id}/jobs/{rec_id}/apply")
 async def apply_job(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Record application and update its timestamps, status, agency, and role on this
-    recommendation row only. Never touches candidates.job_id / agency_id / stage.
-    One candidate may apply to many jobs; each row is independent.
-    """
     await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id, job_id FROM candidate_job_recommendations WHERE id = :rid "
-                "AND candidate_id = :cid LIMIT 1"
-            ),
-            {"rid": rec_id, "cid": candidate_id},
-        )
-        rec = row.mappings().fetchone()
-        if not rec:
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
+    return await _opportunity_service.apply_job(candidate_id, rec_id, _opportunity_service_dependencies)
 
         # Fetch agency_id and title from the job — never from the candidate row
-        job_agency_id = None
-        job_role = None
-        if rec["job_id"]:
-            jd_row = await db.execute(
-                text(
-                    "SELECT agency_id, title FROM job_descriptions WHERE id = :jid LIMIT "
-                    "1"
-                ),
-                {"jid": str(rec["job_id"])},
-            )
-            jd = jd_row.mappings().fetchone()
-            if jd:
-                job_agency_id = str(jd["agency_id"]) if jd["agency_id"] else None
-                job_role = jd["title"]
 
-        await db.execute(
-            text("""
-                UPDATE candidate_job_recommendations
-                SET applied_at  = COALESCE(applied_at, now()),
-                    tracked_at  = COALESCE(tracked_at, now()),
-                    status      = 'applied',
-                    agency_id   = COALESCE(agency_id, :agency_id),
-                    job_role    = COALESCE(job_role, :job_role),
-                    updated_at  = now()
-                WHERE id = :rid AND candidate_id = :cid
-            """),
-            {
-                "rid": rec_id,
-                "cid": candidate_id,
-                "agency_id": job_agency_id,
-                "job_role": job_role,
-            },
-        )
-        await db.commit()
-    return {"status": "applied"}
 
 
 # ---------- Vapi browser config endpoint ----------
 
 
-@api_router.get("/config/vapi")
 async def get_vapi_config():
     """Return browser-safe Vapi configuration. Never exposes private keys."""
     public_key = os.environ.get("VAPI_PUBLIC_KEY", "")
@@ -18018,6 +14979,18 @@ if _has_wrapping_quotes(LINKEDIN_CLIENT_ID) or _has_wrapping_quotes(
     raise RuntimeError("LinkedIn OAuth credentials must not include wrapping quotes.")
 
 
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
+GOOGLE_REDIRECT_URI = os.environ.get(
+    "GOOGLE_REDIRECT_URI", "http://localhost:8000/api/auth/google/callback"
+)
+LINKEDIN_DISCOVERY_URL = "https://www.linkedin.com/oauth/.well-known/openid-configuration"
+LINKEDIN_EXPECTED_ISSUER = "https://www.linkedin.com/oauth"
+LINKEDIN_AUTHORIZATION_ENDPOINT = "https://www.linkedin.com/oauth/v2/authorization"
+LINKEDIN_TOKEN_ENDPOINT = "https://www.linkedin.com/oauth/v2/accessToken"
+LINKEDIN_JWKS_URI = "https://www.linkedin.com/oauth/openid/jwks"
+
+
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:3000")
 OAUTH_STATE_TTL_SECONDS = 10 * 60
 OAUTH_EXCHANGE_TTL_SECONDS = 60
@@ -18038,221 +15011,12 @@ def _oauth_storage_error(operation: str, exc: Exception) -> HTTPException:
     )
 
 
-async def _create_oauth_transaction(
-    provider: str, state: str, pkce_verifier: str
-) -> str:
-    transaction_id = str(uuid.uuid4())
-    try:
-        async with SessionLocal() as db:
-            await db.execute(
-                text("""
-                INSERT INTO oauth_transactions
-                    (id, provider, state_hash, pkce_verifier, state_expires_at)
-                VALUES
-                    (:id, :provider, :state_hash, :pkce_verifier,
-                     now() + (:ttl_seconds * interval '1 second'))
-            """),
-                {
-                    "id": transaction_id,
-                    "provider": provider,
-                    "state_hash": _oauth_lookup_hash(state),
-                    "pkce_verifier": pkce_verifier,
-                    "ttl_seconds": OAUTH_STATE_TTL_SECONDS,
-                },
-            )
-            await db.commit()
-    except Exception as exc:
-        raise _oauth_storage_error("create_state", exc) from exc
-    logger.info(
-        "OAuth state transaction created provider=%s transaction_id=%s ttl_seconds=%s",
-        provider,
-        transaction_id,
-        OAUTH_STATE_TTL_SECONDS,
-    )
-    _schedule_oauth_cleanup()
-    return transaction_id
 
 
-async def _consume_oauth_transaction(
-    provider: str,
-    returned_state: str | None,
-    stored_state: str | None,
-    request_id: str | None = None,
-) -> tuple[str, str]:
-    request_id = request_id or str(uuid.uuid4())
-    if not returned_state:
-        logger.warning(
-            (
-                "OAuth state rejected provider=%s request_id=%s "
-                "category=missing_query_state"
-            ),
-            provider,
-            request_id,
-        )
-        raise HTTPException(status_code=400, detail="Invalid OAuth state.")
-    if not stored_state:
-        logger.warning(
-            (
-                "OAuth state rejected provider=%s request_id=%s "
-                "category=missing_state_cookie"
-            ),
-            provider,
-            request_id,
-        )
-        raise HTTPException(status_code=400, detail="Invalid OAuth state.")
-    if not hmac.compare_digest(returned_state, stored_state):
-        logger.warning(
-            (
-                "OAuth state rejected provider=%s request_id=%s "
-                "category=state_cookie_mismatch"
-            ),
-            provider,
-            request_id,
-        )
-        raise HTTPException(status_code=400, detail="Invalid OAuth state.")
-    try:
-        async with SessionLocal() as db:
-            result = await db.execute(
-                text("""
-                UPDATE oauth_transactions
-                SET state_consumed_at = now(), updated_at = now()
-                WHERE provider = :provider
-                  AND state_hash = :state_hash
-                  AND state_consumed_at IS NULL
-                  AND state_expires_at > now()
-                RETURNING id, pkce_verifier
-            """),
-                {
-                    "provider": provider,
-                    "state_hash": _oauth_lookup_hash(returned_state),
-                },
-            )
-            row = result.mappings().fetchone()
-            failure_reason = None
-            if not row:
-                diagnostic = await db.execute(
-                    text("""
-                    SELECT
-                        state_expires_at <= now() AS expired,
-                        state_consumed_at IS NOT NULL AS already_used
-                    FROM oauth_transactions
-                    WHERE provider = :provider AND state_hash = :state_hash
-                    LIMIT 1
-                """),
-                    {
-                        "provider": provider,
-                        "state_hash": _oauth_lookup_hash(returned_state),
-                    },
-                )
-                diagnostic_row = diagnostic.mappings().fetchone()
-                if not diagnostic_row:
-                    failure_reason = "state_missing"
-                elif diagnostic_row.get("already_used"):
-                    failure_reason = "state_already_used"
-                elif diagnostic_row.get("expired"):
-                    failure_reason = "state_expired"
-                else:
-                    failure_reason = "state_rejected"
-            await db.commit()
-    except Exception as exc:
-        raise _oauth_storage_error("consume_state", exc) from exc
-    if not row:
-        logger.warning(
-            (
-                "OAuth state rejected provider=%s request_id=%s transaction_id=%s "
-                "category=%s"
-            ),
-            provider,
-            request_id,
-            "unknown",
-            failure_reason,
-        )
-        raise HTTPException(status_code=400, detail="Invalid or replayed OAuth state.")
-    verifier = row.get("pkce_verifier")
-    if not isinstance(verifier, str) or not verifier:
-        logger.warning(
-            (
-                "OAuth state rejected provider=%s request_id=%s "
-                "category=missing_pkce_verifier"
-            ),
-            provider,
-            request_id,
-        )
-        raise HTTPException(status_code=400, detail="Invalid OAuth exchange.")
-    transaction_id = str(row["id"])
-    logger.info(
-        "OAuth state consumed provider=%s request_id=%s transaction_id=%s",
-        provider,
-        request_id,
-        transaction_id,
-    )
-    return transaction_id, verifier
 
 
-async def _create_oauth_exchange(transaction_id: str, payload: dict[str, Any]) -> str:
-    code = secrets.token_urlsafe(32)
-    try:
-        async with SessionLocal() as db:
-            result = await db.execute(
-                text("""
-                UPDATE oauth_transactions
-                SET exchange_code_hash = :code_hash,
-                    exchange_payload = CAST(:payload AS jsonb),
-                    exchange_expires_at = now() + (:ttl_seconds * interval '1 second'),
-                    updated_at = now()
-                WHERE id = :transaction_id
-                  AND state_consumed_at IS NOT NULL
-                  AND exchange_code_hash IS NULL
-                RETURNING id
-            """),
-                {
-                    "transaction_id": transaction_id,
-                    "code_hash": _oauth_lookup_hash(code),
-                    "payload": json.dumps(payload),
-                    "ttl_seconds": OAUTH_EXCHANGE_TTL_SECONDS,
-                },
-            )
-            row = result.fetchone()
-            await db.commit()
-    except Exception as exc:
-        raise _oauth_storage_error("create_exchange", exc) from exc
-    if not row:
-        logger.error("OAuth exchange creation rejected category=invalid_transaction")
-        raise HTTPException(status_code=400, detail="Invalid OAuth exchange.")
-    _schedule_oauth_cleanup()
-    return code
 
 
-async def _consume_oauth_exchange(exchange_code: str) -> dict[str, Any]:
-    try:
-        async with SessionLocal() as db:
-            result = await db.execute(
-                text("""
-                UPDATE oauth_transactions
-                SET exchange_consumed_at = now(), updated_at = now()
-                WHERE exchange_code_hash = :code_hash
-                  AND exchange_consumed_at IS NULL
-                  AND exchange_expires_at > now()
-                RETURNING exchange_payload
-            """),
-                {"code_hash": _oauth_lookup_hash(exchange_code)},
-            )
-            row = result.mappings().fetchone()
-            await db.commit()
-    except Exception as exc:
-        raise _oauth_storage_error("consume_exchange", exc) from exc
-    if not row:
-        raise HTTPException(
-            status_code=400, detail="Invalid or expired sign-in exchange."
-        )
-    payload = row.get("exchange_payload")
-    if isinstance(payload, str):
-        payload = json.loads(payload)
-    if not isinstance(payload, dict):
-        raise HTTPException(
-            status_code=400, detail="Invalid or expired sign-in exchange."
-        )
-    return payload
 
 
 async def _cleanup_expired_oauth_transactions() -> None:
@@ -18317,725 +15081,80 @@ def _consume_oauth_state(response: RedirectResponse, provider: str) -> None:
     )
 
 
-@api_router.post("/auth/session/exchange")
 async def exchange_oauth_session(exchange_code: str = Form(...)):
-    return await _consume_oauth_exchange(exchange_code)
+    return await _oauth_route_module.session_exchange(exchange_code, _oauth_route_dependencies())
 
 
-async def _find_or_create_local_candidate(email: str) -> tuple[str, bool]:
-    """Find an allowlisted local candidate or create a pending candidate."""
-    async with SessionLocal() as db:
-        result = await db.execute(
-            text("""
-                SELECT id, name, phone, summary, parsing_status
-                FROM candidates
-                WHERE lower(email) = :email
-                LIMIT 1
-            """),
-            {"email": email},
-        )
-        existing = result.fetchone()
-        if existing:
-            if len(existing) == 1:
-                return str(existing[0]), False
-            complete = bool(
-                existing[1]
-                and existing[2]
-                and existing[3]
-                and existing[4] == "completed"
-            )
-            return str(existing[0]), not complete
-
-        candidate_id = str(uuid.uuid4())
-        await db.execute(
-            text("""
-                INSERT INTO candidates
-                    (id, email, source, created_by_source, updated_by_source,
-                     parsing_status, created_at, updated_at)
-                VALUES
-                    (:id, :email, 'eve', 'local_development',
-                     'local_development', 'pending', now(), now())
-            """),
-            {"id": candidate_id, "email": email},
-        )
-        await db.commit()
-        return candidate_id, True
 
 
-@api_router.post("/auth/local-development")
-async def local_development_login(email: str = Form(...)):
-    """Issue a normal candidate session for an explicitly allowlisted dev email."""
-    if _runtime_environment() not in _DEVELOPMENT_ENVIRONMENTS:
-        raise HTTPException(status_code=404, detail="Not found.")
-
-    normalized_email = email.strip().casefold()
-    allowed_emails = _local_dev_auth_emails()
-    if not normalized_email or normalized_email not in allowed_emails:
-        raise HTTPException(
-            status_code=403,
-            detail="Local development login is not enabled for this email.",
-        )
-
-    candidate_id, needs_onboarding = await _find_or_create_local_candidate(
-        normalized_email
-    )
-    profile = await _get_candidate_profile_payload(candidate_id)
-    profile["candidate_token"] = _issue_candidate_session_token(candidate_id)
-    return {
-        "candidate_id": candidate_id,
-        "candidate_token": profile.pop("candidate_token"),
-        "profile": profile,
-        "needs_onboarding": needs_onboarding,
-    }
-
-GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
-GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
-GOOGLE_REDIRECT_URI = os.environ.get(
-    "GOOGLE_REDIRECT_URI", "http://localhost:3000/auth/google/callback"
-)
 
 
-_LINKEDIN_TOKEN_ERROR_CATEGORIES = {
-    "invalid_client",
-    "invalid_client_id",
-    "invalid_grant",
-    "invalid_redirect_uri",
-    "invalid_request",
-    "unauthorized_client",
-}
 
 
-def _linkedin_token_error_category(response: httpx.Response) -> str:
-    """Return a safe OAuth error category without logging LinkedIn's body."""
-    try:
-        payload = response.json()
-    except (ValueError, TypeError):
-        return "unexpected_response"
-    category = payload.get("error") if isinstance(payload, dict) else None
-    if isinstance(category, str) and category in _LINKEDIN_TOKEN_ERROR_CATEGORIES:
-        return category
-    return "unexpected_response"
 
 
-LINKEDIN_DISCOVERY_URL = (
-    "https://www.linkedin.com/oauth/.well-known/openid-configuration"
-)
-LINKEDIN_EXPECTED_ISSUER = "https://www.linkedin.com/oauth"
-LINKEDIN_AUTHORIZATION_ENDPOINT = "https://www.linkedin.com/oauth/v2/authorization"
-LINKEDIN_TOKEN_ENDPOINT = "https://www.linkedin.com/oauth/v2/accessToken"
-LINKEDIN_JWKS_URI = "https://www.linkedin.com/oauth/openid/jwks"
 
 
-def _linkedin_configuration_status() -> dict[str, bool]:
-    """Return presence-only diagnostics; never include credential values."""
-    return {
-        "client_id_configured": bool(LINKEDIN_CLIENT_ID),
-        "client_secret_configured": bool(LINKEDIN_CLIENT_SECRET),
-        "redirect_uri_configured": bool(LINKEDIN_REDIRECT_URI),
-    }
 
 
-def _log_linkedin_configuration_status(level: int, event: str) -> None:
-    status = _linkedin_configuration_status()
-    logger.log(
-        level,
-        (
-            "%s client_id_configured=%s client_secret_configured=%s "
-            "redirect_uri_configured=%s"
-        ),
-        event,
-        status["client_id_configured"],
-        status["client_secret_configured"],
-        status["redirect_uri_configured"],
-    )
 
 
-def _validate_linkedin_configuration() -> None:
-    if (
-        not LINKEDIN_CLIENT_ID
-        or not LINKEDIN_CLIENT_SECRET
-        or not LINKEDIN_REDIRECT_URI
-    ):
-        _log_linkedin_configuration_status(
-            logging.ERROR, "LinkedIn OAuth configuration incomplete"
-        )
-        raise HTTPException(status_code=503, detail="LinkedIn OAuth is not configured.")
-    parsed = urllib.parse.urlparse(LINKEDIN_REDIRECT_URI)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.fragment:
-        raise HTTPException(status_code=503, detail="LinkedIn OAuth is not configured.")
-    if _runtime_environment() in _PRODUCTION_ENVIRONMENTS and parsed.scheme != "https":
-        raise HTTPException(
-            status_code=503, detail="LinkedIn OAuth is not configured securely."
-        )
 
 
-async def _exchange_linkedin_authorization_code(
-    code: str, code_verifier: str | None = None
-) -> dict[str, Any]:
-    """Exchange one LinkedIn code while keeping credentials and error bodies private."""
-    request_id = str(uuid.uuid4())
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            token_data = {
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": LINKEDIN_REDIRECT_URI,
-                "client_id": LINKEDIN_CLIENT_ID,
-                "client_secret": LINKEDIN_CLIENT_SECRET,
-            }
-            # LinkedIn's confidential web OIDC flow does not use the native
-            # PKCE endpoint. Keep this conditional for providers/flows that
-            # explicitly bind an authorization code to a verifier.
-            if code_verifier:
-                token_data["code_verifier"] = code_verifier
-            response = await client.post(
-                LINKEDIN_TOKEN_ENDPOINT,
-                data=token_data,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-    except httpx.RequestError as exc:
-        logger.warning(
-            (
-                "LinkedIn OAuth token exchange transport failure request_id=%s "
-                "exception_type=%s"
-            ),
-            request_id,
-            type(exc).__name__,
-        )
-        raise HTTPException(
-            status_code=502, detail="LinkedIn token exchange failed."
-        ) from exc
-
-    if response.status_code < 200 or response.status_code >= 300:
-        content_type = response.headers.get("content-type", "").lower()
-        if content_type.startswith("application/json"):
-            try:
-                error_payload = response.json()
-            except (ValueError, TypeError):
-                error_payload = {}
-        else:
-            error_payload = {}
-        if not isinstance(error_payload, dict):
-            error_payload = {}
-        category = _linkedin_token_error_category(response)
-        logger.warning(
-            (
-                "LinkedIn OAuth token exchange rejected request_id=%s "
-                "upstream_status=%s category=%s"
-            ),
-            request_id,
-            response.status_code,
-            category,
-        )
-        if category in {"invalid_client", "invalid_client_id"}:
-            _log_linkedin_configuration_status(
-                logging.WARNING, "LinkedIn OAuth provider rejected client credentials"
-            )
-        raise HTTPException(status_code=400, detail="LinkedIn token exchange failed.")
-
-    try:
-        payload = response.json()
-    except (ValueError, TypeError) as exc:
-        logger.warning(
-            (
-                "LinkedIn OAuth token exchange invalid response request_id=%s "
-                "upstream_status=%s category=unexpected_response"
-            ),
-            request_id,
-            response.status_code,
-        )
-        raise HTTPException(
-            status_code=502, detail="LinkedIn token exchange failed."
-        ) from exc
-    id_token = payload.get("id_token") if isinstance(payload, dict) else None
-    if not isinstance(id_token, str) or not id_token:
-        logger.warning(
-            (
-                "LinkedIn OAuth token exchange invalid response request_id=%s "
-                "upstream_status=%s category=missing_id_token"
-            ),
-            request_id,
-            response.status_code,
-        )
-        raise HTTPException(status_code=502, detail="LinkedIn token exchange failed.")
-    return payload
 
 
-async def _validate_linkedin_id_token(id_token: str, nonce: str) -> dict[str, Any]:
-    """Validate a provider-issued OIDC token without exposing it to application clients."""
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            discovery_response = await client.get(LINKEDIN_DISCOVERY_URL)
-            discovery_response.raise_for_status()
-            discovery = discovery_response.json()
-            if (
-                discovery.get("issuer") != LINKEDIN_EXPECTED_ISSUER
-                or discovery.get("jwks_uri") != LINKEDIN_JWKS_URI
-                or "RS256"
-                not in discovery.get("id_token_signing_alg_values_supported", [])
-            ):
-                raise ValueError("untrusted_discovery_metadata")
-            jwks_response = await client.get(LINKEDIN_JWKS_URI)
-            jwks_response.raise_for_status()
-            jwks = jwks_response.json()
-        header = pyjwt.get_unverified_header(id_token)
-        if header.get("alg") != "RS256" or not header.get("kid"):
-            raise ValueError("invalid_token_header")
-        matching_key = next(
-            key for key in jwks.get("keys", []) if key.get("kid") == header["kid"]
-        )
-        claims = pyjwt.decode(
-            id_token,
-            pyjwt.PyJWK.from_dict(matching_key).key,
-            algorithms=["RS256"],
-            audience=LINKEDIN_CLIENT_ID,
-            issuer=LINKEDIN_EXPECTED_ISSUER,
-            # LinkedIn's published discovery metadata does not advertise a
-            # nonce claim. Require the claims LinkedIn documents and validate
-            # nonce opportunistically when the provider returns it.
-            options={"require": ["iss", "sub", "aud", "iat", "exp"]},
-        )
-        nonce_claim_present = "nonce" in claims
-        logger.info(
-            "LinkedIn ID token claims validated nonce_claim_present=%s",
-            nonce_claim_present,
-        )
-        # LinkedIn's published OIDC contract does not list nonce in
-        # claims_supported and production evidence confirms omission. State
-        # remains the replay/CSRF control. If LinkedIn supplies nonce, bind it
-        # to the transaction and reject any mismatch; absence is explicit and
-        # must not be described as nonce validation having succeeded.
-        if nonce_claim_present and not hmac.compare_digest(str(claims["nonce"]), nonce):
-            raise ValueError("invalid_nonce")
-        if not isinstance(claims.get("sub"), str) or not claims["sub"]:
-            raise ValueError("missing_subject")
-        return claims
-    except (
-        httpx.HTTPError,
-        ValueError,
-        KeyError,
-        StopIteration,
-        pyjwt.PyJWTError,
-    ) as exc:
-        missing_claim = getattr(exc, "claim", None)
-        logger.warning(
-            "LinkedIn ID token validation failed exception_type=%s missing_claim=%s",
-            type(exc).__name__,
-            missing_claim if isinstance(missing_claim, str) else "none",
-        )
-        raise HTTPException(
-            status_code=400, detail="LinkedIn identity validation failed."
-        ) from exc
 
 
-def _linkedin_profile_from_claims(claims: dict[str, Any]) -> dict[str, Any]:
-    verified_email = (
-        claims.get("email") if claims.get("email_verified") is True else None
-    )
-    return {
-        "name": claims.get("name") if isinstance(claims.get("name"), str) else "",
-        "email": verified_email if isinstance(verified_email, str) else None,
-        "email_verified": claims.get("email_verified") is True,
-        "picture": claims.get("picture")
-        if isinstance(claims.get("picture"), str)
-        else "",
-        "linkedin_id": claims["sub"],
-    }
 
 
-async def _find_or_create_linkedin_candidate(
-    claims: dict[str, Any],
-) -> tuple[str, bool]:
-    """Map the stable LinkedIn subject; email is never used to merge identities."""
-    subject = claims["sub"]
-    profile = _linkedin_profile_from_claims(claims)
-    async with SessionLocal() as db:
-        existing_result = await db.execute(
-            text("""
-            SELECT c.id, c.name, c.phone, c.summary, c.parsing_status
-            FROM oauth_identities oi
-            JOIN candidates c ON c.id = oi.candidate_id
-            WHERE oi.provider = 'linkedin' AND oi.provider_subject = :subject
-            LIMIT 1
-        """),
-            {"subject": subject},
-        )
-        existing = existing_result.mappings().fetchone()
-        if existing:
-            complete = bool(
-                existing["name"]
-                and existing["phone"]
-                and existing["summary"]
-                and existing["parsing_status"] == "completed"
-            )
-            return str(existing["id"]), not complete
-
-        candidate_id = str(uuid.uuid4())
-        await db.execute(
-            text("""
-            INSERT INTO candidates
-                (id, name, email, source, created_by_source, updated_by_source,
-                 parsing_status, created_at, updated_at)
-            VALUES
-                (:id, :name, :email, 'eve', 'linkedin_oidc', 'linkedin_oidc',
-                 'pending', now(), now())
-        """),
-            {
-                "id": candidate_id,
-                "name": profile["name"] or None,
-                "email": profile["email"],
-            },
-        )
-        identity_result = await db.execute(
-            text("""
-            INSERT INTO oauth_identities (id, provider, provider_subject, candidate_id)
-            VALUES (:id, 'linkedin', :subject, :candidate_id)
-            ON CONFLICT (provider, provider_subject) DO NOTHING
-            RETURNING candidate_id
-        """),
-            {"id": str(uuid.uuid4()), "subject": subject, "candidate_id": candidate_id},
-        )
-        created = identity_result.fetchone()
-        if not created:
-            await db.rollback()
-            winner_result = await db.execute(
-                text("""
-                SELECT candidate_id FROM oauth_identities
-                WHERE provider = 'linkedin' AND provider_subject = :subject
-            """),
-                {"subject": subject},
-            )
-            winner = winner_result.fetchone()
-            if not winner:
-                raise HTTPException(
-                    status_code=503, detail="Unable to establish LinkedIn identity."
-                )
-            # A uniqueness race can only occur while another first-login
-            # transaction is creating the same pending candidate.
-            return str(winner[0]), True
-        await db.commit()
-        return candidate_id, True
 
 
-@api_router.get("/auth/linkedin/login")
+
+
+
+
+
 async def linkedin_init():
-    _validate_linkedin_configuration()
-    state = secrets.token_urlsafe(32)
-    nonce = secrets.token_urlsafe(32)
-    # This is a confidential web-client flow. Native LinkedIn PKCE uses a
-    # separate authorization endpoint and is not mixed into this request.
-    transaction_secret = json.dumps({"nonce": nonce})
-    await _create_oauth_transaction("linkedin", state, transaction_secret)
-    params = urllib.parse.urlencode(
-        {
-            "response_type": "code",
-            "client_id": LINKEDIN_CLIENT_ID,
-            "redirect_uri": LINKEDIN_REDIRECT_URI,
-            "state": state,
-            "scope": "openid profile email",
-            "nonce": nonce,
-        }
-    )
-    logger.info(
-        "LinkedIn authorization request prepared nonce_parameter_sent=%s scopes=%s",
-        True,
-        "openid profile email",
-    )
-    auth_url = f"{LINKEDIN_AUTHORIZATION_ENDPOINT}?{params}"
-    response = RedirectResponse(url=auth_url, status_code=302)
-    response.set_cookie(
-        key=_oauth_state_cookie_name("linkedin"),
-        value=state,
-        max_age=OAUTH_STATE_TTL_SECONDS,
-        httponly=True,
-        secure=_oauth_cookie_secure(),
-        samesite="lax",
-        path="/api/auth/linkedin",
-    )
-    return response
+    return await _oauth_route_module.linkedin_init(_oauth_route_dependencies())
 
 
-@api_router.get("/auth/linkedin/callback")
 async def linkedin_callback(
-    code: str | None = None,
-    state: str | None = None,
-    error: str | None = None,
-    error_description: str | None = None,
+    code: str | None = None, state: str | None = None,
+    error: str | None = None, error_description: str | None = None,
     linkedin_oauth_state: str | None = Cookie(default=None),
 ):
-    _validate_linkedin_configuration()
-    transaction_id, transaction_secret = await _consume_oauth_transaction(
-        "linkedin", state, linkedin_oauth_state
+    return await _oauth_route_module.linkedin_callback(
+        code, state, error, error_description, linkedin_oauth_state,
+        _oauth_route_dependencies(),
     )
-    error_redirect = f"{FRONTEND_URL}/?auth_error=linkedin_cancelled"
-    if error:
-        logger.info(
-            "LinkedIn authorization declined category=%s",
-            "access_denied" if error == "access_denied" else "provider_error",
-        )
-        response = RedirectResponse(url=error_redirect, status_code=302)
-        _consume_oauth_state(response, "linkedin")
-        return response
-    if not code:
-        raise HTTPException(
-            status_code=400, detail="LinkedIn authorization code is missing."
-        )
-    try:
-        transaction_data = json.loads(transaction_secret)
-        nonce = transaction_data["nonce"]
-    except (TypeError, ValueError, KeyError) as exc:
-        raise HTTPException(status_code=400, detail="Invalid OAuth exchange.") from exc
-    token_payload = await _exchange_linkedin_authorization_code(code)
-    claims = await _validate_linkedin_id_token(token_payload["id_token"], nonce)
-    candidate_id, needs_onboarding = await _find_or_create_linkedin_candidate(claims)
-    profile = _linkedin_profile_from_claims(claims)
-
-    candidate_token = (
-        _issue_candidate_session_token(candidate_id) if candidate_id else ""
-    )
-    exchange_code = await _create_oauth_exchange(
-        transaction_id,
-        {
-            "candidate_id": candidate_id,
-            "candidate_token": candidate_token,
-            "profile": profile,
-            "needs_onboarding": needs_onboarding,
-        },
-    )
-    if candidate_id and not needs_onboarding:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-    elif candidate_id and needs_onboarding:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-    else:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-
-    response = RedirectResponse(url=redirect_url, status_code=302)
-    _consume_oauth_state(response, "linkedin")
-    return response
 
 
 # ---------- Google OAuth ----------
 
 
-def _google_profile_from_userinfo(userinfo: Any) -> dict[str, Any]:
-    if not isinstance(userinfo, dict):
-        raise HTTPException(
-            status_code=400, detail="Google identity response is invalid."
-        )
-    subject = userinfo.get("sub")
-    if not isinstance(subject, str) or not subject.strip():
-        raise HTTPException(
-            status_code=400, detail="Google identity response is invalid."
-        )
-    email_verified = userinfo.get("email_verified") is True
-    raw_email = userinfo.get("email")
-    verified_email = (
-        raw_email.strip()
-        if email_verified and isinstance(raw_email, str) and raw_email.strip()
-        else None
-    )
-    return {
-        "name": userinfo.get("name") if isinstance(userinfo.get("name"), str) else "",
-        "email": verified_email,
-        "email_verified": email_verified,
-        "picture": userinfo.get("picture")
-        if isinstance(userinfo.get("picture"), str)
-        else "",
-        "google_id": subject.strip(),
-    }
 
 
-async def _resolve_google_identity(profile: dict[str, Any]) -> tuple[str | None, bool]:
-    """Resolve returning users by stable Google subject only.
-
-    An unmapped subject always follows the new-registration path when the
-    profile contains a verified email. Email equality is deliberately not
-    consulted for account selection or recovery decisions.
-    """
-    async with SessionLocal() as db:
-        identity_result = await db.execute(
-            text("""
-            SELECT c.id, c.name, c.phone, c.summary, c.parsing_status
-            FROM oauth_identities oi
-            JOIN candidates c ON c.id = oi.candidate_id
-            WHERE oi.provider = 'google' AND oi.provider_subject = :subject
-            LIMIT 1
-        """),
-            {"subject": profile["google_id"]},
-        )
-        existing = identity_result.mappings().fetchone()
-        if existing:
-            complete = bool(
-                existing["name"]
-                and existing["phone"]
-                and existing["summary"]
-                and existing["parsing_status"] == "completed"
-            )
-            return str(existing["id"]), not complete
-
-        return None, False
 
 
-@api_router.get("/auth/google/init")
+
+
 async def google_init(redirect: bool = True):
-    if not GOOGLE_CLIENT_ID:
-        raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
-    state = secrets.token_urlsafe(32)
-    code_verifier = secrets.token_urlsafe(64)
-    code_challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode()).digest())
-        .rstrip(b"=")
-        .decode()
-    )
-    await _create_oauth_transaction("google", state, code_verifier)
-    params = urllib.parse.urlencode(
-        {
-            "response_type": "code",
-            "client_id": GOOGLE_CLIENT_ID,
-            "redirect_uri": GOOGLE_REDIRECT_URI,
-            "state": state,
-            "scope": "openid profile email",
-            "access_type": "online",
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
-        }
-    )
-    auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?{params}"
-    if redirect:
-        response = RedirectResponse(url=auth_url, status_code=302)
-        response.set_cookie(
-            key=_oauth_state_cookie_name("google"),
-            value=state,
-            max_age=OAUTH_STATE_TTL_SECONDS,
-            httponly=True,
-            secure=_oauth_cookie_secure(),
-            samesite="lax",
-            path="/api/auth/google",
-        )
-        return response
-    return _oauth_state_response(
-        "google", state, {"auth_url": auth_url, "state": state}
-    )
+    return await _oauth_route_module.google_init(redirect, _oauth_route_dependencies())
 
 
-@api_router.get("/auth/google/callback")
 async def google_callback(
-    code: str,
-    state: str | None = None,
+    code: str | None = None, state: str | None = None,
+    error: str | None = None, error_description: str | None = None,
     google_oauth_state: str | None = Cookie(default=None),
 ):
-    if not GOOGLE_CLIENT_ID:
-        raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
-    transaction_id, code_verifier = await _consume_oauth_transaction(
-        "google", state, google_oauth_state
+    return await _oauth_route_module.google_callback(
+        code,
+        state,
+        google_oauth_state,
+        _oauth_route_dependencies(),
+        error,
+        error_description,
     )
-
-    async with httpx.AsyncClient() as client:
-        token_resp = await client.post(
-            "https://oauth2.googleapis.com/token",
-            data={
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": GOOGLE_REDIRECT_URI,
-                "client_id": GOOGLE_CLIENT_ID,
-                "client_secret": GOOGLE_CLIENT_SECRET,
-                "code_verifier": code_verifier,
-            },
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-        )
-        if token_resp.status_code != 200:
-            raise HTTPException(status_code=400, detail="Google token exchange failed.")
-        try:
-            token_payload = token_resp.json()
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(
-                status_code=400, detail="Google token exchange failed."
-            ) from exc
-        access_token = (
-            token_payload.get("access_token")
-            if isinstance(token_payload, dict)
-            else None
-        )
-        if not isinstance(access_token, str) or not access_token:
-            raise HTTPException(status_code=400, detail="Google token exchange failed.")
-
-        userinfo_resp = await client.get(
-            "https://www.googleapis.com/oauth2/v3/userinfo",
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
-        if userinfo_resp.status_code != 200:
-            raise HTTPException(
-                status_code=400, detail="Failed to fetch Google profile."
-            )
-        try:
-            userinfo = userinfo_resp.json()
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(
-                status_code=400, detail="Google identity response is invalid."
-            ) from exc
-
-    profile = _google_profile_from_userinfo(userinfo)
-    candidate_id, account_linking_required = await _resolve_google_identity(profile)
-    registration_blocked = (
-        candidate_id is None
-        and not account_linking_required
-        and not profile.get("email")
-    )
-    needs_onboarding = (
-        candidate_id is None
-        and not account_linking_required
-        and not registration_blocked
-    )
-
-    test_email = os.environ.get("TEST_CANDIDATE_EMAIL", "").strip()
-    if (
-        test_email
-        and (profile.get("email") or "").strip().lower() == test_email.lower()
-    ):
-        needs_onboarding = True
-
-    candidate_token = (
-        _issue_candidate_session_token(candidate_id) if candidate_id else ""
-    )
-    google_registration_token = ""
-    if needs_onboarding and profile.get("email"):
-        google_registration_token = _issue_google_registration_token(
-            profile["google_id"], profile["email"]
-        )
-    exchange_code = await _create_oauth_exchange(
-        transaction_id,
-        {
-            "candidate_id": candidate_id,
-            "candidate_token": candidate_token,
-            "profile": profile,
-            "needs_onboarding": needs_onboarding,
-            "google_registration_token": google_registration_token,
-            "account_linking_required": account_linking_required,
-            "google_registration_blocked": registration_blocked,
-        },
-    )
-    if candidate_id and not needs_onboarding:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-    elif candidate_id and needs_onboarding:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-    else:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-
-    response = RedirectResponse(url=redirect_url, status_code=302)
-    _consume_oauth_state(response, "google")
-    return response
 
 
 # ---------- Service-to-service auth ----------
@@ -19243,7 +15362,6 @@ async def mark_notification_read(
     return {"status": "ok"}
 
 
-@api_router.post("/webhooks/vapi")
 async def vapi_webhook(request: StarletteRequest):
     """Authenticate and idempotently process Vapi's authoritative terminal report."""
     webhook_secret = os.environ.get("VAPI_WEBHOOK_SECRET", "").strip()
@@ -19866,22 +15984,730 @@ async def reset_test_candidate(
     }
 
 
-app.include_router(
-    _chat_routes.create_chat_router(
-        _chat_routes.ChatRouteDependencies(
-            chat=chat,
-            get_chat_history=get_candidate_chat,
-        )
-    ),
-    prefix="/api",
-)
-app.include_router(api_router)
+def _oauth_transaction_dependencies():
+    return _oauth_service.OAuthTransactionDependencies(
+        session_local=lambda: SessionLocal(),
+        state_ttl_seconds=lambda: OAUTH_STATE_TTL_SECONDS,
+        exchange_ttl_seconds=lambda: OAUTH_EXCHANGE_TTL_SECONDS,
+        logger=logger,
+        storage_error=_oauth_storage_error,
+        schedule_cleanup=_schedule_oauth_cleanup,
+        uuid_factory=lambda: str(uuid.uuid4()),
+        token_urlsafe=secrets.token_urlsafe,
+    )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=CORS_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["Content-Disposition", "X-Total-Matching-Jobs"],
+
+async def _oauth_create_transaction(provider, state, verifier):
+    return await _oauth_service.create_oauth_transaction(provider, state, verifier, _oauth_transaction_dependencies())
+
+
+async def _oauth_consume_transaction(provider, returned_state, stored_state, request_id=None):
+    return await _oauth_service.consume_oauth_transaction(provider, returned_state, stored_state, _oauth_transaction_dependencies(), request_id)
+
+
+async def _oauth_create_exchange(transaction_id, payload):
+    return await _oauth_service.create_oauth_exchange(transaction_id, payload, _oauth_transaction_dependencies())
+
+
+async def _oauth_consume_exchange(exchange_code):
+    return await _oauth_service.consume_oauth_exchange(exchange_code, _oauth_transaction_dependencies())
+
+
+async def _create_oauth_transaction(provider, state, verifier):
+    return await _oauth_create_transaction(provider, state, verifier)
+
+
+async def _consume_oauth_transaction(provider, returned_state, stored_state, request_id=None):
+    return await _oauth_consume_transaction(provider, returned_state, stored_state, request_id)
+
+
+async def _create_oauth_exchange(transaction_id, payload):
+    return await _oauth_create_exchange(transaction_id, payload)
+
+
+async def _consume_oauth_exchange(exchange_code):
+    return await _oauth_consume_exchange(exchange_code)
+
+
+def _oauth_identity_dependencies():
+    return _oauth_identity_service.OAuthIdentityDependencies(
+        session_local=lambda: SessionLocal(), uuid_factory=lambda: str(uuid.uuid4()),
+        logger=logger, http_exception=HTTPException,
+    )
+
+
+def _oauth_provider_dependencies():
+    return _oauth_provider.OAuthProviderDependencies(
+        linkedin_configuration=lambda: _oauth_provider.LinkedInConfiguration(
+            client_id=LINKEDIN_CLIENT_ID, client_secret=LINKEDIN_CLIENT_SECRET,
+            redirect_uri=LINKEDIN_REDIRECT_URI, discovery_url=LINKEDIN_DISCOVERY_URL,
+            expected_issuer=LINKEDIN_EXPECTED_ISSUER,
+            authorization_endpoint=LINKEDIN_AUTHORIZATION_ENDPOINT,
+            token_endpoint=LINKEDIN_TOKEN_ENDPOINT, jwks_uri=LINKEDIN_JWKS_URI,
+        ),
+        http_client=lambda **kwargs: httpx.AsyncClient(**kwargs),
+        runtime_environment=_runtime_environment,
+        production_environments=frozenset(_PRODUCTION_ENVIRONMENTS), logger=logger,
+    )
+
+
+def _validate_linkedin_configuration() -> None:
+    return _oauth_provider.validate_linkedin_configuration(_oauth_provider_dependencies())
+
+
+def _linkedin_configuration_status() -> dict[str, bool]:
+    return _oauth_provider.linkedin_configuration_status(
+        _oauth_provider.LinkedInConfiguration(
+            client_id=LINKEDIN_CLIENT_ID,
+            client_secret=LINKEDIN_CLIENT_SECRET,
+            redirect_uri=LINKEDIN_REDIRECT_URI,
+            discovery_url=LINKEDIN_DISCOVERY_URL,
+            expected_issuer=LINKEDIN_EXPECTED_ISSUER,
+            authorization_endpoint=LINKEDIN_AUTHORIZATION_ENDPOINT,
+            token_endpoint=LINKEDIN_TOKEN_ENDPOINT,
+            jwks_uri=LINKEDIN_JWKS_URI,
+        )
+    )
+
+
+def _linkedin_token_error_category(response: httpx.Response) -> str:
+    return _oauth_provider.linkedin_token_error_category(response)
+
+
+async def _exchange_linkedin_authorization_code(
+    code: str, code_verifier: str | None = None
+) -> dict[str, Any]:
+    return await _oauth_provider.exchange_linkedin_authorization_code(
+        code, code_verifier, _oauth_provider_dependencies()
+    )
+
+
+async def _validate_linkedin_id_token(id_token: str, nonce: str) -> dict[str, Any]:
+    return await _oauth_provider.validate_linkedin_id_token(
+        id_token, nonce, _oauth_provider_dependencies()
+    )
+
+
+def _linkedin_profile_from_claims(claims: dict[str, Any]) -> dict[str, Any]:
+    return _oauth_provider.linkedin_profile_from_claims(claims)
+
+
+def _google_profile_from_userinfo(userinfo: Any) -> dict[str, Any]:
+    return _oauth_provider.google_profile_from_userinfo(userinfo)
+
+
+async def _find_or_create_local_candidate(email: str) -> tuple[str, bool]:
+    return await _oauth_identity_service.find_or_create_local_candidate(
+        email, _oauth_identity_dependencies()
+    )
+
+
+async def _resolve_google_identity(profile: dict[str, Any]) -> tuple[str | None, bool]:
+    return await _oauth_identity_service.resolve_google_identity(
+        profile, _oauth_identity_dependencies()
+    )
+
+
+async def _find_or_create_linkedin_candidate(
+    claims: dict[str, Any],
+) -> tuple[str, bool]:
+    return await _oauth_identity_service.find_or_create_linkedin_candidate(
+        claims, _oauth_provider.linkedin_profile_from_claims, _oauth_identity_dependencies()
+    )
+
+
+def _oauth_route_dependencies():
+    return _oauth_route_module.OAuthRouteDependencies(
+        consume_exchange=_consume_oauth_exchange,
+        create_transaction=_create_oauth_transaction,
+        consume_transaction=_consume_oauth_transaction,
+        create_exchange=_create_oauth_exchange,
+        validate_linkedin_configuration=_validate_linkedin_configuration,
+        exchange_linkedin_code=_exchange_linkedin_authorization_code,
+        validate_linkedin_id_token=_validate_linkedin_id_token,
+        linkedin_profile_from_claims=_linkedin_profile_from_claims,
+        find_or_create_linkedin_candidate=_find_or_create_linkedin_candidate,
+        google_profile_from_userinfo=_google_profile_from_userinfo,
+        resolve_google_identity=_resolve_google_identity,
+        find_or_create_local_candidate=_find_or_create_local_candidate,
+        get_candidate_profile_payload=_get_candidate_profile_payload,
+        issue_candidate_session_token=_issue_candidate_session_token,
+        issue_google_registration_token=_issue_google_registration_token,
+        runtime_environment=_runtime_environment,
+        development_environments=frozenset(_DEVELOPMENT_ENVIRONMENTS),
+        local_dev_auth_emails=_local_dev_auth_emails,
+        google_client_id=lambda: GOOGLE_CLIENT_ID, google_client_secret=lambda: GOOGLE_CLIENT_SECRET,
+        google_redirect_uri=lambda: GOOGLE_REDIRECT_URI, linkedin_client_id=lambda: LINKEDIN_CLIENT_ID,
+        linkedin_redirect_uri=lambda: LINKEDIN_REDIRECT_URI, frontend_url=lambda: FRONTEND_URL,
+        oauth_state_ttl_seconds=lambda: OAUTH_STATE_TTL_SECONDS,
+        oauth_cookie_secure=_oauth_cookie_secure, logger=logger,
+        http_client=lambda **kwargs: httpx.AsyncClient(**kwargs),
+    )
+
+
+# Compatibility wrappers keep legacy imports working while all production
+# voice intake traffic is handled by the extracted route module.
+async def candidate_voice_intake(
+    request: VoiceCandidateIntakeRequest,
+    authorization: str | None = Header(default=None),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    return await _voice_route_module.handle_candidate_voice_intake(
+        request,
+        authorization,
+        x_request_id,
+        _voice_dependency_contract(),
+    )
+
+
+async def candidate_voice_intake_progress(
+    request: VoiceCandidateIntakeProgressRequest,
+    authorization: str | None = Header(default=None),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    return await _voice_route_module.handle_candidate_voice_intake_progress(
+        request,
+        authorization,
+        x_request_id,
+        _voice_dependency_contract(),
+    )
+
+
+async def _handle_vapi_intake(**kwargs):
+    request = VoiceCandidateIntakeRequest(
+        transcript=kwargs["transcript"],
+        candidate_id=kwargs["candidate_id"],
+        vapi_call_id=kwargs.get("vapi_call_id"),
+        provider_event_id=kwargs.get("provider_event_id"),
+    )
+    return await candidate_voice_intake(
+        request,
+        kwargs.get("authorization"),
+        None,
+    )
+
+
+async def _load_matching_preferences(candidate_id: str) -> dict | None:
+    async with SessionLocal() as db:
+        result = await db.execute(
+            text(
+                "SELECT * FROM candidate_preferences "
+                "WHERE candidate_id = :cid LIMIT 1"
+            ),
+            {"cid": candidate_id},
+        )
+        row = result.mappings().fetchone()
+    return dict(row) if row else None
+
+
+async def _candidate_recommendations_are_stale(db, candidate_id: str) -> bool:
+    return await _candidate_recommendation_service.candidate_recommendations_are_stale(
+        db, candidate_id, _candidate_recommendation_dependencies
+    )
+
+
+_matching_trigger_dependencies = _matching_trigger_service.MatchingTriggerDependencies(
+    get_candidate=_get_candidate_row,
+    load_preferences=_load_matching_preferences,
+    refresh_candidate_job_matches=lambda candidate_id, candidate, session_local: __import__(
+        "candidate_job_matching_service", fromlist=["refresh_candidate_job_matches"]
+    ).refresh_candidate_job_matches(candidate_id, candidate, session_local),
+    session_local=lambda: SessionLocal(),
+    logger=logger,
+)
+
+_daily_job_access_dependencies = _daily_job_access_service.DailyJobAccessDependencies(
+    session_local=lambda: SessionLocal(),
+    product_current_date=lambda: _product_current_date(),
+    has_active_subscription=lambda candidate: _has_active_subscription(candidate),
+    daily_limit=lambda: FREE_DAILY_JOB_LIMIT,
+    http_exception=HTTPException,
+    candidate_visible_where=candidate_visible_where,
+)
+
+_candidate_recommendation_dependencies = _candidate_recommendation_service.CandidateRecommendationDependencies(
+    session_local=lambda: SessionLocal(),
+    candidate_visible_where=candidate_visible_where,
+    stored_experience_eligibility=lambda candidate, job: __import__(
+        "candidate_job_matching_service",
+        fromlist=["stored_recommendation_experience_eligibility"],
+    ).stored_recommendation_experience_eligibility(candidate, job),
+    stored_relevance=lambda candidate, job: __import__(
+        "candidate_job_matching_service",
+        fromlist=["stored_recommendation_relevance"],
+    ).stored_recommendation_relevance(candidate, job),
+    eligible_ids=lambda candidate_id, candidate, opportunity_type: _candidate_recommendation_service.eligible_recommendation_ids(
+        candidate_id, candidate, opportunity_type, _candidate_recommendation_dependencies
+    ),
+    visible_where=candidate_visible_where,
+    has_active_subscription=lambda candidate: _has_active_subscription(candidate),
+    refresh_matches=lambda candidate_id, candidate, session_local: __import__(
+        "candidate_job_matching_service", fromlist=["refresh_candidate_job_matches"]
+    ).refresh_candidate_job_matches(candidate_id, candidate, session_local),
+    claim_access=lambda candidate_id, candidate, request_more, access_date, eligible_ids, opportunity_type: _claim_daily_job_access(
+        candidate_id,
+        candidate,
+        request_more,
+        access_date,
+        eligible_ids=eligible_ids,
+        opportunity_type=opportunity_type,
+    ),
+    normalize_opportunity_type=lambda value: _normalize_opportunity_type(value),
+    recommendations_stale=lambda db, candidate_id: _candidate_recommendations_are_stale(
+        db, candidate_id
+    ),
+    http_exception=HTTPException,
+    voice_intake_completed=lambda candidate: _voice_intake_completed_for_matching(candidate),
+    profile_strength_percent=lambda candidate_id, candidate: _effective_profile_strength_percent(
+        candidate_id, candidate
+    ),
+    canonical_preferences=lambda candidate, prefs_row: __import__(
+        "profile_strength_service", fromlist=["get_canonical_preferences"]
+    ).get_canonical_preferences(candidate, prefs_row),
+    product_current_date=lambda: _product_current_date(),
+)
+
+_original_get_job_match_improvement = get_job_match_improvement
+
+
+async def _get_job_match_guidance_for_compat(
+    candidate_id: str,
+    rec_id: str,
+    authorization: str | None = None,
+) -> dict:
+    if get_job_match_improvement is not _original_get_job_match_improvement:
+        return await get_job_match_improvement(
+            candidate_id, rec_id, authorization=authorization
+        )
+    return await _job_match_improvement_service.get_job_match_improvement(
+        candidate_id, rec_id, _job_match_improvement_dependencies
+    )
+
+
+_job_match_improvement_dependencies = _job_match_improvement_service.JobMatchImprovementDependencies(
+    session_local=lambda: SessionLocal(),
+    candidate_visible_where=candidate_visible_where,
+    get_candidate=lambda candidate_id: _get_candidate_row(candidate_id),
+    get_improvement_row=lambda candidate_id, rec_id: _get_job_match_improvement_row(
+        candidate_id, rec_id
+    ),
+    get_guidance=_get_job_match_guidance_for_compat,
+    resume_editor_payload=lambda candidate: _resume_editor_payload(candidate),
+    candidate_skills=lambda candidate: _candidate_profile_skills(candidate),
+    job_missing_requirements=lambda *args, **kwargs: _job_missing_requirements(
+        *args, **kwargs
+    ),
+    job_required_skills=lambda *args, **kwargs: _job_required_skills(*args, **kwargs),
+    canonical_skill_key=lambda value: canonical_skill_key(value),
+    save_resume_editor_updates=lambda candidate_id, updates: _save_resume_editor_updates(
+        candidate_id, updates
+    ),
+    validate_resume_fix_credit_claim=lambda *args, **kwargs: _validate_resume_fix_credit_claim(
+        *args, **kwargs
+    ),
+    get_profile_payload=lambda candidate_id: _get_candidate_profile_payload(candidate_id),
+    refresh_candidate_job_match=lambda candidate_id, rec_id, candidate, session_local: __import__(
+        "candidate_job_matching_service", fromlist=["refresh_candidate_job_match"]
+    ).refresh_candidate_job_match(candidate_id, rec_id, candidate, session_local),
+    http_exception=HTTPException,
+    logger=logger,
+)
+
+def _resume_fix_credit_dependencies():
+    return _resume_fix_credit_service.ResumeFixCreditDependencies(
+        session_local=lambda: SessionLocal(),
+        product_current_date=lambda: _product_current_date(),
+        has_active_subscription=lambda candidate: _has_active_subscription(candidate),
+        free_daily_credits=FREE_DAILY_RESUME_FIX_CREDITS,
+        initial_credits=INITIAL_RESUME_FIX_CREDITS,
+        credit_cost=RESUME_FIX_CREDIT_COST,
+        http_exception=HTTPException,
+        logger=logger,
+    )
+
+def _build_resume_route_dependencies() -> _resume_routes.ResumeRouteDependencies:
+    """Build the extracted Resume/Documents dependency contract.
+
+    This factory intentionally does not register the router.  Stage 2 only
+    connects the existing runtime collaborators; route replacement remains a
+    later, separately validated extraction step.
+    """
+    resume_text_dependencies = _build_extracted_resume_text_dependencies()
+    persistence_dependencies = _build_extracted_persistence_dependencies()
+
+    async def upsert_candidate(*args, **kwargs):
+        return await _candidate_persistence_service.upsert_candidate(
+            *args, dependencies=persistence_dependencies, **kwargs
+        )
+
+    async def seed_employment_gaps(candidate_id: str, parsed: dict):
+        return await _candidate_persistence_service.seed_employment_gaps_after_parse(
+            candidate_id,
+            parsed,
+            _candidate_persistence_service.EmploymentGapSeedDependencies(
+                session_local=lambda: SessionLocal(),
+                detect_employment_gap=_detect_employment_gap,
+                parse_raw_data=_parse_raw_data,
+                normalize_profile_key=_normalize_profile_key,
+                profile_cache=lambda: profile_cache,
+                logger=logger,
+            ),
+        )
+
+    storage_dependencies = _candidate_document_service.ApplicationResumeDependencies(
+        candidate_storage_dir=lambda candidate_id: _document_storage.candidate_storage_dir(
+            DOCS_DIR, candidate_id
+        ),
+        application_resume_storage_key=_resume_management_service.application_resume_storage_key,
+        resolve_candidate_document_path=lambda candidate_id, document_type, reference: _document_storage.resolve_candidate_document_path(
+            DOCS_DIR, candidate_id, document_type, reference
+        ),
+    )
+
+    def application_resume_path(candidate_id: str, recommendation_id: str, filename: str) -> Path:
+        path = _candidate_document_service.resolve_application_resume_storage_key(
+            candidate_id,
+            _resume_management_service.application_resume_storage_key(
+                recommendation_id, filename
+            ),
+            storage_dependencies,
+        )
+        if not path:
+            raise ValueError("Invalid application resume storage key")
+        return path
+
+    resume_management_dependencies = _resume_management_service.ResumeManagementDependencies(
+        session_local=lambda: SessionLocal(),
+        parse_raw_data=_parse_raw_data,
+        resolve_document_path=lambda candidate_id, document_type, reference: _document_storage.resolve_candidate_document_path(
+            DOCS_DIR, candidate_id, document_type, reference
+        ),
+        candidate_storage_dir=lambda candidate_id: _document_storage.candidate_storage_dir(
+            DOCS_DIR, candidate_id
+        ),
+        document_media_type=_document_storage.document_media_type,
+        read_pdf_text=lambda data: _resume_text_service.extract_pdf_text(data, resume_text_dependencies),
+        parse_resume=lambda *args, **kwargs: _resume_text_service.parse_resume_with_llm(
+            *args, dependencies=resume_text_dependencies, **kwargs
+        ),
+        upsert_candidate=upsert_candidate,
+        load_candidate_certificates=_load_candidate_certificates,
+        normalize_frontend=_normalize_for_frontend,
+        get_candidate_row=_get_candidate_row,
+        profile_cache=lambda: profile_cache,
+        http_exception=HTTPException,
+        is_candidate_resume_path=_is_candidate_resume_path,
+        backfill_skill_evidence=lambda candidate, raw: __import__(
+            "profile_strength_service", fromlist=["_backfill_demonstrated_skill_evidence"]
+        )._backfill_demonstrated_skill_evidence(candidate, raw),
+        normalize_skills=_normalize_skills,
+        pdf_filename=_pdf_filename,
+        pdf_safe_text=_pdf_safe_text,
+    )
+
+    application_dependencies = _application_service.ApplicationDependencies(
+        session_local=lambda: SessionLocal(),
+        application_filename=_resume_management_service.application_resume_filename,
+        application_storage_key=_resume_management_service.application_resume_storage_key,
+        application_path=application_resume_path,
+        candidate_storage_dir=lambda candidate_id: _document_storage.candidate_storage_dir(
+            DOCS_DIR, candidate_id
+        ),
+        candidate_resume_path=_is_candidate_resume_path,
+        parse_raw_data=_parse_raw_data,
+        http_exception=HTTPException,
+        logger=logger,
+    )
+
+    onboarding_dependencies = _candidate_onboarding_service.CandidateOnboardingDependencies(
+        verify_candidate_session=_verify_candidate_session_token,
+        get_bearer_token=_get_bearer_token,
+        verify_google_registration=_verify_google_registration_token,
+        read_upload_limited=_read_upload_limited,
+        extract_resume_text=lambda data, extension: _extract_resume_text(data, extension),
+        parse_resume=lambda *parse_args, **parse_kwargs: _parse_resume_with_llm(
+            *parse_args, **parse_kwargs
+        ),
+        verify_existing_identity=_verify_existing_resume_identity,
+        session_local=lambda: SessionLocal(),
+        upsert_candidate=upsert_candidate,
+        trigger_matching=_trigger_matching,
+        seed_employment_gaps=seed_employment_gaps,
+        normalize_frontend=_normalize_for_frontend,
+        issue_session_token=_issue_candidate_session_token,
+        http_exception=HTTPException,
+        max_resume_bytes=MAX_RESUME_BYTES,
+    )
+
+    return _resume_routes.ResumeRouteDependencies(
+        resume_management=resume_management_dependencies,
+        onboarding=onboarding_dependencies,
+        application_resume_path=lambda candidate_id, storage_key, **kwargs: _candidate_document_service.resolve_application_resume_path(
+            candidate_id,
+            storage_key,
+            dependencies=storage_dependencies,
+            **kwargs,
+        ),
+        application_service=_application_service,
+        application_dependencies=application_dependencies,
+        get_candidate_row=_get_candidate_row,
+        get_job_match_improvement_row=_get_job_match_improvement_row,
+        authorize_candidate=_authorize_candidate,
+        verify_candidate_session=_verify_candidate_session_token,
+        get_bearer_token=_get_bearer_token,
+        verify_document_view_session=_verify_document_view_session,
+        read_upload_limited=_read_upload_limited,
+        document_media_type=_document_storage.document_media_type,
+        trigger_matching=_trigger_matching,
+        max_resume_bytes=MAX_RESUME_BYTES,
+    )
+
+
+def _build_resume_editor_dependencies() -> _resume_editor_service.ResumeEditorDependencies:
+    return _resume_editor_service.ResumeEditorDependencies(
+        parse_raw_data=_parse_raw_data,
+        merge_skills=_merge_skills,
+        merge_work_experience=_merge_work_experience,
+        merge_education=_merge_education,
+        candidate_certification_sources=_candidate_certification_sources,
+        candidate_certification_display_sources=_candidate_certification_display_sources,
+        merge_certifications=_merge_certifications,
+        merge_projects=_merge_projects,
+        normalize_skills=_normalize_skills,
+        normalize_certifications=_normalize_certifications,
+        normalize_projects=_normalize_projects,
+        get_candidate_row=_get_candidate_row,
+        build_candidate_profile_pdf=_build_candidate_profile_pdf,
+        candidate_storage_dir=lambda candidate_id: _document_storage.candidate_storage_dir(
+            DOCS_DIR, candidate_id
+        ),
+        session_local=lambda: SessionLocal(),
+        profile_cache=lambda: profile_cache,
+        http_exception=HTTPException,
+    )
+
+
+_resume_route_dependencies = _build_resume_route_dependencies()
+
+app.include_router(
+    _resume_routes.create_resume_router(_resume_route_dependencies), prefix="/api"
+)
+_billing_dependencies = _billing_service.BillingDependencies(
+    session_local=lambda: SessionLocal(),
+    provider=_billing_provider.RazorpayDependencies(
+        key_id=os.environ.get("RAZORPAY_KEY_ID", ""),
+        key_secret=os.environ.get("RAZORPAY_KEY_SECRET", ""),
+        webhook_secret=os.environ.get("RAZORPAY_WEBHOOK_SECRET", ""),
+    ),
+    logger=logger,
+)
+_opportunity_service_dependencies = _opportunity_service.OpportunityDependencies(
+    session_local=lambda: SessionLocal(),
+    effective_profile_strength=lambda candidate_id, candidate: _effective_profile_strength_percent(
+        candidate_id, candidate
+    ),
+    country_eligible=lambda candidate, job: country_eligible(candidate, job),
+    schedule_delivery=lambda event_id: asyncio.ensure_future(_attempt_delivery(event_id)),
+    candidate_visible_where=candidate_visible_where,
+    stored_relevance=lambda candidate, job: __import__(
+        "candidate_job_matching_service", fromlist=["stored_recommendation_relevance"]
+    ).stored_recommendation_relevance(candidate, job),
+    clean_text=_clean_str,
+)
+
+_opportunity_router = _opportunity_route_module.create_opportunity_router(
+    _opportunity_route_module.OpportunityRouteDependencies(
+        service=_opportunity_service_dependencies,
+        authorize_candidate=_authorize_candidate,
+        get_candidate_row=_get_candidate_row,
+    )
+)
+_matching_router = _matching_route_module.create_matching_router(
+    _matching_route_module.MatchingRouteDependencies(
+        recommendations=_candidate_recommendation_dependencies,
+        improvement=_job_match_improvement_dependencies,
+        authorize_candidate=_authorize_candidate,
+    )
+)
+_voice_persistence_service = VoiceIntakePersistenceService(
+    VoiceIntakePersistenceDependencies(
+        session_local=lambda: SessionLocal(),
+        parse_raw_data=_parse_raw_data,
+        logger=logger,
+        sanitize_profile_field_mapping=_sanitize_profile_field_mapping,
+        merge_voice_into_profile=_merge_voice_into_profile,
+        normalize_candidate_opportunity_type=_normalize_candidate_opportunity_type,
+        normalize_profile_text=_normalize_profile_text,
+        append_demonstrated_skill_evidence=_append_demonstrated_skill_evidence,
+        profile_cache=lambda: profile_cache,
+        upsert_candidate_preferences=_upsert_candidate_preferences,
+        clean_text=_clean_str,
+        stable_topic=_stable_intake_topic,
+        intake_answer_status=_intake_answer_status,
+    )
+)
+_billing_router = _billing_route_module.create_billing_router(
+    _billing_route_module.BillingRouteDependencies(
+        billing=_billing_dependencies,
+        authorize_candidate=_authorize_candidate,
+        get_candidate_row=_get_candidate_row,
+    )
+)
+async def _save_voice_intake_resume(candidate_id: str, resume: dict) -> None:
+    return await _voice_persistence_service.save_voice_intake_resume(candidate_id, resume)
+
+
+async def _persist_voice_intake_profile_state(
+    candidate_id: str,
+    candidate: dict,
+    voice_data: dict,
+    voice_intake_state: dict,
+) -> dict:
+    return await _voice_persistence_service.persist_profile_state(
+        candidate_id, candidate, voice_data, voice_intake_state
+    )
+
+
+async def _sync_voice_ledger(
+    candidate_id: str, resume: dict, source_event_id: str | None = None
+) -> None:
+    return await _voice_persistence_service.sync_voice_ledger(
+        candidate_id, resume, source_event_id
+    )
+
+
+async def _sync_profile_updates_to_ledger(
+    candidate_id: str, updates: dict, channel: str = "chat"
+) -> None:
+    return await _voice_persistence_service.sync_profile_updates_to_ledger(
+        candidate_id, updates, channel
+    )
+
+def _voice_dependency_contract() -> VoiceDependencyContract:
+    return VoiceDependencyContract(
+        http=VoiceHttpDependencies(
+            final_request_model=VoiceCandidateIntakeRequest,
+            progress_request_model=VoiceCandidateIntakeProgressRequest,
+            http_exception=HTTPException,
+            authorize_candidate=_authorize_candidate,
+            get_candidate_row=_get_candidate_row,
+            load_candidate_certificates=_load_candidate_certificates,
+        ),
+        runtime=VoiceRuntimeDependencies(
+            session_factory=lambda: SessionLocal(),
+            sql_text=text,
+            new_intake_id=lambda: str(uuid.uuid4()),
+            uuid_validator=uuid.UUID,
+            monotonic=time.monotonic,
+            json_dumps=json.dumps,
+            logger_provider=lambda: logger,
+            schedule_task=asyncio.ensure_future,
+        ),
+        state=VoiceStateDependencies(
+            parse_raw_data=_parse_raw_data,
+            normalize_voice_notes=_normalize_voice_notes,
+            voice_intake_turn_pairs=_voice_intake_turn_pairs,
+            analyze_intake=_llm_analyze_intake,
+            build_resume=_build_voice_intake_resume_from_notes,
+            turns_to_transcript=_voice_intake_turns_to_transcript,
+            clean_text=_clean_str,
+        ),
+        persistence=VoicePersistenceDependencies(
+            persist_profile_state=_persist_voice_intake_profile_state,
+            save_voice_intake_resume=_save_voice_intake_resume,
+            sync_voice_ledger=_sync_voice_ledger,
+            sync_profile_updates_to_ledger=_sync_profile_updates_to_ledger,
+        ),
+        processing=VoiceProcessingDependencies(
+            safe_request_id=_safe_voice_request_id,
+            safe_vapi_call_id=_safe_voice_vapi_call_id,
+            safe_transcript_revision=_safe_voice_transcript_revision,
+            record_timing=_voice_intake_timing,
+            extract_voice_info=_extract_voice_info,
+            validate_current_employment=_validate_voice_current_employment,
+            normalize_for_frontend=_normalize_for_frontend,
+        ),
+        matching=VoiceMatchingDependencies(
+            schedule_matching=_schedule_voice_intake_matching,
+            trigger_matching=_trigger_matching,
+        ),
+    )
+
+
+_voice_provider_dependencies = _voice_provider_module.VoiceProviderDependencies(
+    configuration_status=vapi_configuration_status,
+    session_local=lambda: SessionLocal(),
+    intake_handler=_handle_vapi_intake,
+    issue_candidate_token=_issue_candidate_session_token,
+    get_bearer_token=_get_bearer_token,
+    logger=logger,
+    public_key=os.environ.get("VAPI_PUBLIC_KEY", ""),
+    assistant_id=os.environ.get("EVE_VAPI_ASSISTANT_ID", ""),
+    webhook_secret=os.environ.get("VAPI_WEBHOOK_SECRET", ""),
+)
+
+_voice_provider_router = _voice_provider_module.create_voice_provider_router(
+    _voice_provider_dependencies
+)
+_voice_intake_router = _voice_route_module.create_voice_intake_router(
+    VoiceCandidateIntakeRequest,
+    VoiceCandidateIntakeProgressRequest,
+    _voice_dependency_contract,
+)
+from app.job_ingestion.shutdown import shutdown_job_ingestion_runtime
+
+
+async def _shutdown_runtime():
+    from app.job_ingestion import durable_indexing, scheduler
+
+    await shutdown_job_ingestion_runtime(
+        scheduler.stop_scheduler,
+        durable_indexing.shutdown_qdrant_executor,
+        engine.dispose,
+    )
+
+
+_application_lifecycle = ApplicationLifecycle(
+    LifecycleDependencies(
+        validate_session_secret=lambda: _validated_candidate_session_secret(),
+        ensure_schema=lambda: _ensure_schema(),
+        retry_worker=lambda: _retry_worker(),
+        start_scheduler=lambda: __import__(
+            "app.job_ingestion.scheduler", fromlist=["start_scheduler"]
+        ).start_scheduler(),
+        shutdown_runtime=_shutdown_runtime,
+        get_retry_task=lambda: _retry_worker_task,
+        set_retry_task=lambda task: globals().__setitem__("_retry_worker_task", task),
+    )
+)
+
+compose_application(
+    app,
+    ApplicationComposition(
+        api_router=api_router,
+        feature_routers=(
+            RouterRegistration(
+                _chat_routes.create_chat_router(
+                    _chat_routes.ChatRouteDependencies(
+                        chat=chat,
+                        get_chat_history=get_candidate_chat,
+                    )
+                ),
+                "/api",
+            ),
+            RouterRegistration(
+                _oauth_route_module.create_oauth_router(_oauth_route_dependencies()),
+                "/api",
+            ),
+            RouterRegistration(_opportunity_router, "/api"),
+            RouterRegistration(_matching_router, "/api"),
+            RouterRegistration(_billing_router, "/api"),
+            RouterRegistration(_voice_provider_router, "/api"),
+            RouterRegistration(_voice_intake_router, "/api"),
+        ),
+        middleware=_middleware_dependencies,
+        on_startup=on_startup,
+        on_shutdown=on_shutdown,
+        cors_origins=tuple(CORS_ORIGINS),
+    ),
 )

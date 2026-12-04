@@ -10,11 +10,6 @@ Usage (from backend/):
 import argparse
 import asyncio
 import logging
-import os
-import sys
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
-
 from sqlalchemy import text
 
 from app.job_ingestion.embedding_service import generate_job_embedding
@@ -30,9 +25,10 @@ from app.job_ingestion.durable_indexing import (
     durable_indexing_enabled,
     enqueue_indexing_work,
 )
-from server import SessionLocal
+from app.runtime_dependencies import session_local
 
 BATCH_SIZE = 100
+SessionLocal = None
 logger = logging.getLogger(__name__)
 
 # This intentionally mirrors candidate_job_matching_service's DB validation.
@@ -44,9 +40,10 @@ ACTIVE_JOB_WHERE = """
 
 
 async def backfill(*, reindex: bool = False):
+    session_factory = SessionLocal or session_local()
     if not durable_indexing_enabled():
         ensure_collection()
-    async with SessionLocal() as db:
+    async with session_factory() as db:
         count_row = await db.execute(
             text(f"SELECT COUNT(*) FROM job_descriptions WHERE {ACTIVE_JOB_WHERE}"),
         )
@@ -56,7 +53,7 @@ async def backfill(*, reindex: bool = False):
     print(f"Total active jobs to scan: {total}")
     succeeded = failed = offset = 0
     while offset < total:
-        async with SessionLocal() as db:
+        async with session_factory() as db:
             rows = await db.execute(
                 text(f"""
                     SELECT {", ".join(_EMBEDDING_JOB_COLUMNS)}
@@ -75,7 +72,7 @@ async def backfill(*, reindex: bool = False):
             job_id = str(job_dict["id"])
             try:
                 if durable_indexing_enabled():
-                    async with SessionLocal() as work_db:
+                    async with session_factory() as work_db:
                         await enqueue_indexing_work(work_db, job_id, operation="upsert")
                         await work_db.commit()
                     succeeded += 1
@@ -113,4 +110,10 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(backfill(reindex=args.reindex))
+    from app.job_ingestion.cli_runtime import database_runtime
+
+    async def _run_cli() -> None:
+        async with database_runtime():
+            await backfill(reindex=args.reindex)
+
+    asyncio.run(_run_cli())

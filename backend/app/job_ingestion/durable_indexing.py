@@ -5,6 +5,7 @@ import hashlib
 import logging
 import os
 import random
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -17,10 +18,25 @@ from app.job_ingestion.job_ingestion_service import (
 from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
-_QDRANT_EXECUTOR = ThreadPoolExecutor(
-    max_workers=max(1, int(os.getenv("JOB_INDEXING_QDRANT_WORKERS", "2"))),
-    thread_name_prefix="job-indexing",
-)
+_QDRANT_EXECUTOR_LOCK = threading.RLock()
+
+
+def _create_qdrant_executor() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(
+        max_workers=max(1, int(os.getenv("JOB_INDEXING_QDRANT_WORKERS", "2"))),
+        thread_name_prefix="job-indexing",
+    )
+
+
+_QDRANT_EXECUTOR: ThreadPoolExecutor | None = _create_qdrant_executor()
+
+
+def _get_qdrant_executor() -> ThreadPoolExecutor:
+    global _QDRANT_EXECUTOR
+    with _QDRANT_EXECUTOR_LOCK:
+        if _QDRANT_EXECUTOR is None:
+            _QDRANT_EXECUTOR = _create_qdrant_executor()
+        return _QDRANT_EXECUTOR
 
 
 class _OwnershipLostError(RuntimeError):
@@ -29,7 +45,12 @@ class _OwnershipLostError(RuntimeError):
 
 def shutdown_qdrant_executor() -> None:
     """Drain and close the executor during application shutdown."""
-    _QDRANT_EXECUTOR.shutdown(wait=True, cancel_futures=False)
+    global _QDRANT_EXECUTOR
+    with _QDRANT_EXECUTOR_LOCK:
+        executor = _QDRANT_EXECUTOR
+        _QDRANT_EXECUTOR = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=False)
 
 CLAIM_LEASE_SECONDS = int(os.getenv("JOB_INDEXING_CLAIM_LEASE_SECONDS", "600"))
 HEARTBEAT_SECONDS = int(os.getenv("JOB_INDEXING_HEARTBEAT_SECONDS", "120"))
@@ -191,9 +212,9 @@ async def _release_lock(connection, job_id: str) -> None:
 @asynccontextmanager
 async def job_advisory_lock(job_id: str):
     """Hold the per-job session lock on a dedicated connection."""
-    from server import engine
+    from app.runtime_dependencies import engine
 
-    async with engine.connect() as connection:
+    async with engine().connect() as connection:
         acquired = await _acquire_lock(connection, job_id)
         if not acquired:
             raise TimeoutError(f"Timed out acquiring job indexing lock: {job_id}")
@@ -224,7 +245,8 @@ def _retry_delay(attempt: int) -> int:
 async def _run_sync_safely(function, *args):
     """Run blocking indexing work without releasing its lock mid-call."""
     loop = asyncio.get_running_loop()
-    future = loop.run_in_executor(_QDRANT_EXECUTOR, function, *args)
+    with _QDRANT_EXECUTOR_LOCK:
+        future = loop.run_in_executor(_get_qdrant_executor(), function, *args)
     try:
         return await future
     except asyncio.CancelledError:
@@ -343,9 +365,9 @@ async def process_one_work(SessionLocal) -> bool:
         return False
     job_id = str(work["target_job_id"])
     token = work["claim_token"]
-    from server import engine
+    from app.runtime_dependencies import engine
 
-    async with engine.connect() as lock_connection:
+    async with engine().connect() as lock_connection:
         if not await _acquire_lock(lock_connection, job_id):
             async with SessionLocal() as db:
                 await db.execute(
@@ -586,8 +608,8 @@ async def run_worker_once(SessionLocal=None) -> int:
     if not worker_enabled():
         return 0
     if SessionLocal is None:
-        from server import SessionLocal as default_session
-        SessionLocal = default_session
+        from app.runtime_dependencies import session_local
+        SessionLocal = session_local()
     processed = 0
     while await process_one_work(SessionLocal):
         processed += 1
@@ -599,8 +621,8 @@ async def replay_dead_letter(
 ) -> bool:
     """Return one dead-letter operation to the normal worker queue."""
     if SessionLocal is None:
-        from server import SessionLocal as default_session
-        SessionLocal = default_session
+        from app.runtime_dependencies import session_local
+        SessionLocal = session_local()
     async with job_advisory_lock(str(job_id)):
         async with SessionLocal() as db:
             result = await db.execute(text("""
