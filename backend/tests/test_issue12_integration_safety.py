@@ -1,12 +1,14 @@
 import pytest
 from app.job_ingestion import qdrant_service
-from tests.integration.issue12_config import (
+from integration.issue12_config import (
     assert_safe_cleanup_collection,
     create_issue12_qdrant_client,
     delete_issue12_collection,
     require_issue12_database_url,
     require_issue12_qdrant_config,
 )
+
+pytestmark = pytest.mark.integration
 
 
 def test_qdrant_collection_defaults_to_production_name(monkeypatch):
