@@ -170,7 +170,8 @@ async def test_resume_persistence_receives_opaque_request_association():
         patch.object(server, "_seed_employment_gaps_after_parse", new=AsyncMock()),
     ):
         await server.parse_resume(
-            file=_make_fake_file(), existing_id=None, google_registration=None
+            file=_make_fake_file(), existing_id=None,
+            authorization=None, google_registration=None,
         )
 
     assert upsert.await_args.kwargs["telemetry_request_id"]
