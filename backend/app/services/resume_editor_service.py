@@ -388,6 +388,3 @@ async def save_resume_editor_updates(
     candidate_id: str, updates: dict, dependencies: ResumeEditorDependencies
 ) -> dict:
     return await _save_resume_editor_updates(candidate_id, updates, dependencies)
-
-
-
