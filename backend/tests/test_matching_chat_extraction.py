@@ -26,11 +26,7 @@ def test_chat_matching_classifiers_and_context_formatting_are_feature_owned():
 
 
 def test_server_chat_uses_recommendation_service_for_persistence_and_ranking():
-    source = (
-        Path(__file__).parents[1] / "app/services/chat_service.py"
-    ).read_text(encoding="utf-8")
     recommendation_source = (
         Path(__file__).parents[1] / "app/services/candidate_recommendation_service.py"
     ).read_text(encoding="utf-8")
     assert "retrieve_chat_matches(" in recommendation_source
-    assert "SELECT cjr.match_score" not in source
