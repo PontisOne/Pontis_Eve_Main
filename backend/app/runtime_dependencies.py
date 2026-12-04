@@ -7,7 +7,6 @@ importing the HTTP application module.
 
 from __future__ import annotations
 
-import sys
 from typing import Any
 
 _session_local: Any = None
@@ -32,20 +31,12 @@ def configure_database(session_local: Any, engine: Any) -> None:
 
 
 def session_local() -> Any:
-    _ensure_configured()
-    server_module = sys.modules.get("server")
-    if server_module is not None and getattr(server_module, "SessionLocal", _session_local) is not _session_local:
-        return server_module.SessionLocal
     if _session_local is None:
         raise RuntimeError("Database runtime dependencies are not configured")
     return _session_local
 
 
 def engine() -> Any:
-    _ensure_configured()
-    server_module = sys.modules.get("server")
-    if server_module is not None and getattr(server_module, "engine", _engine) is not _engine:
-        return server_module.engine
     if _engine is None:
         raise RuntimeError("Database runtime dependencies are not configured")
     return _engine

@@ -109,6 +109,7 @@ async def extract_voice_info(
             _telemetry={
                 "workflow": "voice_info_extraction",
                 "function_name": "_extract_voice_info",
+                "candidate_id": candidate_id,
                 "endpoint": endpoint,
                 "vapi_call_id": vapi_call_id,
                 "request_id": request_id,

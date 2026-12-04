@@ -698,17 +698,25 @@ async def test_parse_resume_llm_rate_limit_returns_429():
     so the endpoint returns 429 instead of an unhandled 500."""
     from fastapi import HTTPException
     from openai import RateLimitError
+    import httpx
 
     import server
 
     fake_response = type(
-        "R", (), {"status_code": 429, "headers": {}, "text": "rate limited"}
+        "R",
+        (),
+        {
+            "status_code": 429,
+            "headers": {},
+            "text": "rate limited",
+            "request": httpx.Request("POST", "https://example.test/chat"),
+        },
     )()
     rate_limit_exc = RateLimitError("rate limited", response=fake_response, body=None)
 
     with patch.object(
-        server.openai_client.chat.completions,
-        "create",
+        server.openai_client.chat.completions._pool,
+        "chat_completions_create",
         new=AsyncMock(side_effect=rate_limit_exc),
     ):
         with pytest.raises(HTTPException) as exc_info:
