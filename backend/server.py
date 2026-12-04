@@ -47,6 +47,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from app.database_config import create_async_database_runtime
+from app.api import candidate_routes as _candidate_deps
+from app.services import account_service
+from app.services import candidate_onboarding_service
+from app.services import candidate_persistence_service
+from app.services import candidate_profile_merge_service
+from app.services import candidate_profile_service
+from app.services import profile_pdf
+from app.services import profile_normalization_service
+from app.services import profile_readiness_service
+from app.services import work_history_interpretation_service
 from app.database_schema import (
     ensure_application_schema,
     ensure_candidate_billing_tables,
@@ -57,6 +67,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request as StarletteRequest
 
 import profile_cache
+import profile_strength_service
 from app.job_ingestion.lifecycle import candidate_visible_where
 from groq_client import AllKeysRateLimitedError, GroqClientPool
 from location_matching import country_code, country_eligible
@@ -1168,6 +1179,13 @@ def _normalize_for_frontend(c: dict) -> dict:
         },
     )
 
+    current_role = c.get("current_role", "")
+    if not _is_actual_job_role(current_role):
+        current_role = ""
+    location = c.get("location", "")
+    if not _is_actual_location(location):
+        location = raw_data.get("location", "")
+
     profile = {
         "candidate_id": str(c.get("id") or c.get("candidate_id") or ""),
         "name": c.get("name", ""),
@@ -1175,8 +1193,8 @@ def _normalize_for_frontend(c: dict) -> dict:
         "phone": c.get("phone", ""),
         "opportunity_type": _public_opportunity_type(c.get("opportunity_type"))
         or "job",
-        "location": c.get("location", ""),
-        "headline": c.get("current_role", "") or c.get("headline", ""),
+        "location": location,
+        "headline": current_role or c.get("headline", ""),
         "current_company": c.get("current_company", ""),
         "bio": c.get("summary", ""),
         "experience_years": c.get("experience_years")
@@ -5775,8 +5793,204 @@ async def root():
     return {"message": "Pontis / Eve API is running"}
 
 
-@api_router.post("/onboarding/parse-resume")
-async def parse_resume(
+_candidate_persistence_dependencies = candidate_persistence_service.CandidatePersistenceDependencies(
+    session_local=lambda: SessionLocal(),
+    documents_dir=lambda: DOCS_DIR,
+    profile_cache=lambda: profile_cache,
+    normalize_certifications=profile_normalization_service._normalize_certifications,
+    normalize_skills=profile_normalization_service._normalize_skills,
+    normalize_resume_opportunity_type=profile_normalization_service._normalize_opportunity_type,
+    candidate_certification_sources=profile_normalization_service._candidate_certification_sources,
+    merge_projects=candidate_profile_merge_service._merge_projects,
+    projects_explicitly_named_in_work_experience=candidate_profile_merge_service._projects_explicitly_named_in_work_experience,
+    normalize_profile_text=profile_normalization_service._normalize_profile_text,
+    append_demonstrated_skill_evidence=lambda *args, **kwargs: _append_demonstrated_skill_evidence(*args, **kwargs),
+    merge_resume_into_existing_profile=lambda existing, parsed: candidate_profile_merge_service.merge_resume_into_existing_profile(
+        existing, parsed, _profile_merge_dependencies
+    ),
+    is_actual_job_role=profile_normalization_service._is_actual_job_role,
+    resolve_google_identity=lambda db, **kwargs: _create_google_identity_or_resolve_winner(db, **kwargs),
+    logger=logger,
+    http_exception_type=HTTPException,
+)
+
+_profile_merge_dependencies = candidate_profile_merge_service.ProfileMergeDependencies(
+    sanitize_profile_field_mapping=profile_normalization_service._sanitize_profile_field_mapping,
+    is_actual_job_role=profile_normalization_service._is_actual_job_role,
+    is_actual_location=profile_normalization_service._is_actual_location,
+    merge_skills=candidate_profile_merge_service.merge_skills,
+    merge_work_experience=candidate_profile_merge_service._merge_work_experience,
+    merge_education=candidate_profile_merge_service._merge_education,
+)
+
+_profile_experience_sort_values = lambda item: profile_strength_service.experience_sort_values(
+    item,
+    work_history_interpretation_service._parse_experience_date,
+    profile_normalization_service._normalize_profile_text,
+    work_history_interpretation_service._is_open_ended_experience_value,
+)
+_profile_sort_experience = lambda value: profile_strength_service.sort_experience_for_display(
+    value, _profile_experience_sort_values
+)
+_profile_detect_employment_gap = lambda profile: profile_strength_service.detect_employment_gap(
+    profile,
+    sort_experience=_profile_sort_experience,
+    experience_sort_values=_profile_experience_sort_values,
+    normalize_key=profile_normalization_service._normalize_profile_key,
+    normalize_text=profile_normalization_service._normalize_profile_text,
+    parse_raw_data=profile_normalization_service._parse_raw_data,
+    clean_text=profile_normalization_service.clean_text,
+)
+_profile_readiness_dependencies = profile_readiness_service.ProfileReadinessDependencies(
+    clean_str=profile_normalization_service.clean_text,
+    parse_raw_data=profile_normalization_service._parse_raw_data,
+    normalize_profile_text=profile_normalization_service._normalize_profile_text,
+    get_canonical_preferences=profile_strength_service.get_canonical_preferences,
+    classify_preferences=profile_normalization_service._classify_role_and_employment_preferences,
+    detect_employment_gap=_profile_detect_employment_gap,
+    employment_gap_answered=lambda profile: profile_strength_service.employment_gap_answered(
+        profile,
+        detect_gap=_profile_detect_employment_gap,
+        parse_raw_data=profile_normalization_service._parse_raw_data,
+        clean_text=profile_normalization_service.clean_text,
+    ),
+    load_intake_ledger=_load_intake_ledger,
+    session_local=lambda: SessionLocal(),
+    sql_text=text,
+    voice_turn_pairs=lambda completed_turns, transcript: _voice_intake_turn_pairs(
+        completed_turns, transcript
+    ),
+    logger=logger,
+    topic_questions=_INTAKE_TOPIC_QUESTIONS,
+    topic_priority=INTAKE_TOPIC_PRIORITY,
+)
+
+profile_pdf.configure_pdf_dependencies(
+    parse_raw_data=profile_normalization_service._parse_raw_data,
+    sort_experience_for_display=_profile_sort_experience,
+    is_open_ended_experience_value=work_history_interpretation_service._is_open_ended_experience_value,
+    normalize_projects=profile_normalization_service._normalize_projects,
+)
+
+_candidate_row_dependencies = candidate_profile_service.CandidateRowDependencies(
+    session_local=lambda: SessionLocal(),
+    text=text,
+    profile_cache=profile_cache,
+    http_exception=HTTPException,
+)
+
+_profile_projection_dependencies = candidate_profile_service.ProfileProjectionDependencies(
+    sort_experience=_profile_sort_experience,
+    truncate_month=_truncate_date_to_month,
+    is_open_ended=work_history_interpretation_service._is_open_ended_experience_value,
+    normalize_experience_text=profile_normalization_service._normalize_profile_text,
+    build_voice_resume=_build_voice_intake_resume,
+    profile_strength=profile_strength_service.calculate_profile_strength_v2,
+    apply_strength_override=_apply_profile_strength_test_override,
+    normalize_certifications=profile_normalization_service._normalize_certifications,
+    normalize_skills=profile_normalization_service._normalize_skills,
+    normalize_projects=profile_normalization_service._normalize_projects,
+    normalize_availability=profile_normalization_service._normalize_availability_value,
+    classify_preferences=profile_normalization_service._classify_role_and_employment_preferences,
+    public_opportunity_type=profile_normalization_service._normalize_opportunity_type,
+    photo_url=_candidate_photo_url,
+    career_gap_vars=_build_career_gap_vapi_vars,
+    is_actual_job_role=profile_normalization_service._is_actual_job_role,
+    is_actual_location=profile_normalization_service._is_actual_location,
+)
+
+_candidate_profile_dependencies = candidate_profile_service.CandidateProfileDependencies(
+    parse_raw_data=lambda value: _parse_raw_data(value),
+    validate_photo_upload=lambda content_type, data: _validate_candidate_photo_upload(content_type, data),
+    candidate_photo_dir=lambda candidate_id: _candidate_photo_dir(candidate_id),
+    photo_view_url=lambda candidate_id, version: _photo_view_url(candidate_id, version),
+    resolve_photo_path=lambda candidate_id, value: _resolve_candidate_photo_path(candidate_id, value),
+    restore_photo=lambda candidate_id, raw: _restore_candidate_photo(candidate_id, raw),
+    delete_photo=lambda candidate_id, value=None: _delete_candidate_photo(candidate_id, value),
+    session_local=lambda: SessionLocal(),
+    profile_cache=lambda: profile_cache,
+    http_exception=HTTPException,
+)
+
+_candidate_profile_read_dependencies = candidate_profile_service.CandidateProfileReadDependencies(
+    get_profile_payload=lambda candidate_id: candidate_profile_service.get_profile_payload(
+        candidate_id, _candidate_profile_read_dependencies
+    ),
+    get_candidate_row=lambda candidate_id: candidate_profile_service.get_candidate_row(
+        candidate_id, _candidate_row_dependencies
+    ),
+    load_certificates=lambda candidate_id: candidate_profile_service.load_candidate_certificates(
+        candidate_id, _candidate_profile_read_dependencies
+    ),
+    parse_raw_data=profile_normalization_service._parse_raw_data,
+    session_local=lambda: SessionLocal(),
+    apply_strength_override=lambda candidate, result: _apply_profile_strength_test_override(candidate, result),
+    normalize_frontend=lambda profile: candidate_profile_service.normalize_for_frontend(
+        profile, _profile_projection_dependencies
+    ),
+    missing_questions=lambda candidate, prefs: profile_readiness_service.build_authoritative_missing_questions(
+        candidate, prefs, _profile_readiness_dependencies
+    ),
+)
+
+_candidate_route_dependencies = _candidate_deps.CandidateRouteDependencies(
+    profile=_candidate_profile_dependencies,
+    profile_read=_candidate_profile_read_dependencies,
+    profile_update=candidate_profile_service.CandidateProfileUpdateDependencies(
+        get_candidate_row=lambda candidate_id: candidate_profile_service.get_candidate_row(
+            candidate_id, _candidate_row_dependencies
+        ),
+        parse_raw_data=profile_normalization_service._parse_raw_data,
+        session_local=lambda: SessionLocal(),
+        profile_cache=lambda: profile_cache,
+        get_profile_payload=lambda candidate_id: candidate_profile_service.get_profile_payload(
+            candidate_id, _candidate_profile_read_dependencies
+        ),
+        trigger_matching=lambda candidate_id: _trigger_matching(candidate_id),
+    ),
+    onboarding=candidate_onboarding_service.CandidateOnboardingDependencies(
+        verify_candidate_session=lambda token, candidate_id: _verify_candidate_session_token(token, candidate_id),
+        get_bearer_token=lambda authorization: _get_bearer_token(authorization),
+        verify_google_registration=lambda token: _verify_google_registration_token(token),
+        read_upload_limited=lambda file, max_bytes: _read_upload_limited(file, max_bytes),
+        extract_resume_text=lambda file_bytes, extension: _extract_resume_text(file_bytes, extension),
+        parse_resume=lambda *args, **kwargs: _parse_resume_with_llm(*args, **kwargs),
+        session_local=lambda: SessionLocal(),
+        upsert_candidate=lambda *args, **kwargs: candidate_persistence_service.upsert_candidate(
+            *args, dependencies=_candidate_persistence_dependencies, **kwargs
+        ),
+        trigger_matching=lambda candidate_id: _trigger_matching(candidate_id),
+        seed_employment_gaps=lambda candidate_id, parsed: _seed_employment_gaps_after_parse(candidate_id, parsed),
+        normalize_frontend=lambda profile: candidate_profile_service.normalize_for_frontend(
+            profile, _profile_projection_dependencies
+        ),
+        issue_session_token=lambda candidate_id: _issue_candidate_session_token(candidate_id),
+        http_exception=HTTPException,
+        max_resume_bytes=MAX_RESUME_BYTES,
+    ),
+    account=account_service.AccountDependencies(
+        session_local=lambda: SessionLocal(),
+        parse_raw_data=lambda value: _parse_raw_data(value),
+        candidate_storage_dir=lambda candidate_id: _candidate_storage_dir(candidate_id),
+        profile_cache=lambda: profile_cache,
+    ),
+    get_candidate_row=lambda candidate_id: _get_candidate_row(candidate_id),
+    authorize_candidate=lambda candidate_id, authorization: _authorize_candidate(candidate_id, authorization),
+    verify_candidate_session=lambda token, candidate_id: _verify_candidate_session_token(token, candidate_id),
+    get_bearer_token=lambda authorization: _get_bearer_token(authorization),
+    read_upload_limited=lambda file, max_bytes: _read_upload_limited(file, max_bytes),
+    max_photo_bytes=MAX_PROFILE_PHOTO_BYTES,
+    pdf_safe_text=profile_pdf._pdf_safe_text,
+    pdf_filename=profile_pdf._pdf_filename,
+    build_candidate_profile_pdf=profile_pdf._build_candidate_profile_pdf,
+)
+
+app.include_router(_candidate_deps.create_candidate_router(_candidate_route_dependencies), prefix="/api")
+
+
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
+async def _legacy_parse_resume(
     file: UploadFile = File(...),  # noqa: B008
     existing_id: str | None = None,
     authorization: str | None = Header(default=None),
@@ -5943,8 +6157,9 @@ async def _seed_employment_gaps_after_parse(candidate_id: str, parsed: dict) -> 
         logger.warning("[gap-seed] failed for candidate %s: %s", candidate_id, exc)
 
 
-@api_router.post("/candidate/{candidate_id}/photo")
-async def upload_profile_photo(
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
+async def _legacy_upload_profile_photo(
     candidate_id: str,
     file: UploadFile = File(...),  # noqa: B008
     authorization: str | None = Header(default=None),
@@ -6012,8 +6227,9 @@ async def upload_profile_photo(
     return {"photo_url": raw_data["photo_url"]}
 
 
-@api_router.get("/candidate/{candidate_id}/photo/view")
-async def view_profile_photo(
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
+async def _legacy_view_profile_photo(
     candidate_id: str,
     authorization: str | None = Header(default=None),
 ):
@@ -6052,8 +6268,9 @@ async def view_profile_photo(
     )
 
 
-@api_router.delete("/candidate/{candidate_id}/photo")
-async def delete_profile_photo(
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
+async def _legacy_delete_profile_photo(
     candidate_id: str,
     authorization: str | None = Header(default=None),
 ):
@@ -6083,8 +6300,9 @@ async def delete_profile_photo(
     return {"photo_url": None, "status": "deleted"}
 
 
-@api_router.delete("/candidate/{candidate_id}/account")
-async def delete_candidate_account(
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
+async def _legacy_delete_candidate_account(
     candidate_id: str,
     authorization: str | None = Header(default=None),
 ):
@@ -6225,16 +6443,18 @@ async def get_candidate_chat(
     return {"messages": messages}
 
 
-@api_router.get("/candidate/{candidate_id}/profile")
-async def get_candidate_profile(
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
+async def _legacy_get_candidate_profile(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
     return await _get_candidate_profile_payload(candidate_id)
 
 
-@api_router.put("/candidate/{candidate_id}/profile")
-async def update_candidate_profile(
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
+async def _legacy_update_candidate_profile(
     candidate_id: str,
     body: ManualProfileUpdateRequest,
     authorization: str | None = Header(default=None),
@@ -6366,8 +6586,9 @@ async def update_candidate_profile(
     return await _get_candidate_profile_payload(candidate_id)
 
 
-@api_router.get("/candidate/{candidate_id}/profile/strength")
-async def get_candidate_profile_strength(
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
+async def _legacy_get_candidate_profile_strength(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
     """
@@ -6399,8 +6620,9 @@ async def get_candidate_profile_strength(
     return result
 
 
-@api_router.get("/candidate/{candidate_id}/profile/download")
-async def download_candidate_profile(
+# Compatibility wrapper retained for internal callers; the public route is
+# registered by ``app.api.candidate_routes`` above.
+async def _legacy_download_candidate_profile(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
     _authorize_candidate(candidate_id, authorization)
@@ -6414,6 +6636,171 @@ async def download_candidate_profile(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _compat_candidate_route_dependencies() -> _candidate_deps.CandidateRouteDependencies:
+    """Build the legacy compatibility seam without restoring route ownership."""
+    profile = candidate_profile_service.CandidateProfileDependencies(
+        parse_raw_data=_parse_raw_data,
+        validate_photo_upload=_validate_candidate_photo_upload,
+        candidate_photo_dir=_candidate_photo_dir,
+        photo_view_url=_photo_view_url,
+        resolve_photo_path=_resolve_candidate_photo_path,
+        restore_photo=_restore_candidate_photo,
+        delete_photo=_delete_candidate_photo,
+        session_local=lambda: SessionLocal(),
+        profile_cache=lambda: profile_cache,
+        http_exception=HTTPException,
+    )
+    read = candidate_profile_service.CandidateProfileReadDependencies(
+        get_profile_payload=_get_candidate_profile_payload,
+        get_candidate_row=_get_candidate_row,
+        load_certificates=_load_candidate_certificates,
+        parse_raw_data=_parse_raw_data,
+        session_local=lambda: SessionLocal(),
+        apply_strength_override=_apply_profile_strength_test_override,
+        normalize_frontend=_normalize_for_frontend,
+        missing_questions=_build_authoritative_missing_questions,
+    )
+    return _candidate_deps.CandidateRouteDependencies(
+        profile=profile,
+        profile_read=read,
+        profile_update=candidate_profile_service.CandidateProfileUpdateDependencies(
+            get_candidate_row=_get_candidate_row,
+            parse_raw_data=_parse_raw_data,
+            session_local=lambda: SessionLocal(),
+            profile_cache=lambda: profile_cache,
+            get_profile_payload=_get_candidate_profile_payload,
+            trigger_matching=_trigger_matching,
+        ),
+        onboarding=candidate_onboarding_service.CandidateOnboardingDependencies(
+            verify_candidate_session=_verify_candidate_session_token,
+            get_bearer_token=_get_bearer_token,
+            verify_google_registration=_verify_google_registration_token,
+            read_upload_limited=_read_upload_limited,
+            extract_resume_text=_extract_resume_text,
+            parse_resume=_parse_resume_with_llm,
+            session_local=lambda: SessionLocal(),
+            upsert_candidate=_upsert_candidate,
+            trigger_matching=_trigger_matching,
+            seed_employment_gaps=_seed_employment_gaps_after_parse,
+            normalize_frontend=_normalize_for_frontend,
+            issue_session_token=_issue_candidate_session_token,
+            http_exception=HTTPException,
+            max_resume_bytes=MAX_RESUME_BYTES,
+        ),
+        account=account_service.AccountDependencies(
+            session_local=lambda: SessionLocal(),
+            parse_raw_data=_parse_raw_data,
+            candidate_storage_dir=_candidate_storage_dir,
+            profile_cache=lambda: profile_cache,
+        ),
+        get_candidate_row=_get_candidate_row,
+        authorize_candidate=_authorize_candidate,
+        verify_candidate_session=_verify_candidate_session_token,
+        get_bearer_token=_get_bearer_token,
+        read_upload_limited=_read_upload_limited,
+        max_photo_bytes=MAX_PROFILE_PHOTO_BYTES,
+        pdf_safe_text=_pdf_safe_text,
+        pdf_filename=_pdf_filename,
+        build_candidate_profile_pdf=_build_candidate_profile_pdf,
+    )
+
+
+async def parse_resume(
+    file: UploadFile = File(...),
+    existing_id: str | None = None,
+    authorization: str | None = Header(default=None),
+    google_registration: str | None = Header(
+        default=None, alias="X-Google-Registration"
+    ),
+):
+    return await _candidate_deps.parse_resume(
+        file, existing_id, authorization, google_registration,
+        deps=_compat_candidate_route_dependencies(),
+    )
+
+
+async def upload_profile_photo(
+    candidate_id: str,
+    file: UploadFile = File(...),
+    authorization: str | None = Header(default=None),
+):
+    return await _candidate_deps.upload_profile_photo(
+        candidate_id, file, authorization,
+        deps=_compat_candidate_route_dependencies(),
+    )
+
+
+async def view_profile_photo(
+    candidate_id: str,
+    authorization: str | None = Header(default=None),
+):
+    return await _candidate_deps.view_profile_photo(
+        candidate_id, authorization,
+        deps=_compat_candidate_route_dependencies(),
+    )
+
+
+async def delete_profile_photo(
+    candidate_id: str,
+    authorization: str | None = Header(default=None),
+):
+    return await _candidate_deps.delete_profile_photo(
+        candidate_id, authorization,
+        deps=_compat_candidate_route_dependencies(),
+    )
+
+
+async def delete_candidate_account(
+    candidate_id: str,
+    authorization: str | None = Header(default=None),
+):
+    return await _candidate_deps.delete_candidate_account(
+        candidate_id, authorization,
+        deps=_compat_candidate_route_dependencies(),
+    )
+
+
+async def get_candidate_profile(
+    candidate_id: str,
+    authorization: str | None = Header(default=None),
+):
+    return await _candidate_deps.get_candidate_profile(
+        candidate_id, authorization,
+        deps=_compat_candidate_route_dependencies(),
+    )
+
+
+async def update_candidate_profile(
+    candidate_id: str,
+    body: ManualProfileUpdateRequest,
+    authorization: str | None = Header(default=None),
+):
+    return await _candidate_deps.update_candidate_profile(
+        candidate_id, body, authorization,
+        deps=_compat_candidate_route_dependencies(),
+    )
+
+
+async def get_candidate_profile_strength(
+    candidate_id: str,
+    authorization: str | None = Header(default=None),
+):
+    return await _candidate_deps.get_candidate_profile_strength(
+        candidate_id, authorization,
+        deps=_compat_candidate_route_dependencies(),
+    )
+
+
+async def download_candidate_profile(
+    candidate_id: str,
+    authorization: str | None = Header(default=None),
+):
+    return await _candidate_deps.download_candidate_profile(
+        candidate_id, authorization,
+        deps=_compat_candidate_route_dependencies(),
     )
 
 
@@ -8021,7 +8408,7 @@ def _is_actual_location(value: Any) -> bool:
     if not text_value or _is_timeline_only_value(text_value):
         return False
     # A lone technology/database is not a geographic location either.
-    return text_value.casefold() not in _TECHNOLOGY_ONLY_VALUES
+    return text_value.casefold() not in _TECHNOLOGY_ONLY_VALUES | {"my resume", "resume"}
 
 
 def _sanitize_profile_field_mapping(values: dict) -> dict:
@@ -14586,7 +14973,7 @@ def _merge_voice_into_profile(existing: dict, voice: dict) -> dict:
         merged["location"] = voice["location"]
 
     # experience_years: fill if missing
-    if voice.get("experience_years") and not merged.get("experience_years"):
+    if voice.get("experience_years") is not None and not merged.get("experience_years"):
         try:
             merged["experience_years"] = float(voice["experience_years"])
         except (TypeError, ValueError):
