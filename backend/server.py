@@ -54,12 +54,12 @@ import profile_cache
 from app.config import DATABASE_URL, ROOT_DIR
 from app.db.infrastructure import SessionLocal, engine
 from app.job_ingestion.lifecycle import candidate_visible_where
+from app.providers.registry import SARVAM_MODEL, openai_client
 # LEGACY GROQ IMPLEMENTATION - INACTIVE
 # from groq_client import AllKeysRateLimitedError, GroqClientPool
 from sarvam_client import (
     AllKeysRateLimitedError,
     SarvamAuthenticationError,
-    SarvamClient,
     SarvamError,
     SarvamRateLimitError,
     SarvamTimeoutError,
@@ -107,11 +107,6 @@ except (
 ):  # pragma: no cover - exercised in environments without the SDK installed
     resend = None
 
-# LEGACY GROQ IMPLEMENTATION - INACTIVE
-# openai_client = GroqClientPool(base_url="https://api.groq.com/openai/v1")
-# GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
-openai_client = SarvamClient()
-SARVAM_MODEL = os.environ.get("SARVAM_MODEL", "sarvam-105b")
 LOCAL_TESTING_MODE = os.environ.get("LOCAL_TESTING_MODE", "false").strip().lower() in {
     "1",
     "true",

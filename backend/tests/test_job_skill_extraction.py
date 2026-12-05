@@ -174,9 +174,9 @@ def test_no_identifiable_skills_remains_empty():
 
 
 def test_invalid_or_unavailable_llm_output_does_not_create_garbage(monkeypatch):
-    monkeypatch.setenv("GROQ_API_KEY_1", "test-key")
+    monkeypatch.setenv("SARVAM_API_KEY", "test-key")
     monkeypatch.setattr(
-        "groq_client.GroqClientPool",
+        "sarvam_client.SarvamClient",
         lambda: (_ for _ in ()).throw(RuntimeError("test")),
     )
     job = {
@@ -203,7 +203,7 @@ def test_provider_and_llm_skills_are_monotonically_enriched(monkeypatch):
         chat=types.SimpleNamespace(completions=Completions())
     )
     monkeypatch.setitem(
-        sys.modules, "groq_client", types.SimpleNamespace(GroqClientPool=lambda: client)
+        sys.modules, "sarvam_client", types.SimpleNamespace(SarvamClient=lambda: client)
     )
     job = {
         "ats_job_id": "f",
@@ -241,7 +241,7 @@ def test_llm_smaller_result_cannot_reduce_existing_skills(monkeypatch):
         chat=types.SimpleNamespace(completions=Completions())
     )
     monkeypatch.setitem(
-        sys.modules, "groq_client", types.SimpleNamespace(GroqClientPool=lambda: client)
+        sys.modules, "sarvam_client", types.SimpleNamespace(SarvamClient=lambda: client)
     )
     original = ["Python", "FastAPI", "PostgreSQL", "Docker"]
     job = {
@@ -259,9 +259,9 @@ def test_llm_smaller_result_cannot_reduce_existing_skills(monkeypatch):
 def test_theirstack_usable_technology_skills_skip_llm(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
-        "groq_client",
+        "sarvam_client",
         types.SimpleNamespace(
-            GroqClientPool=lambda: (_ for _ in ()).throw(
+            SarvamClient=lambda: (_ for _ in ()).throw(
                 AssertionError("LLM should not be called")
             )
         ),
@@ -295,7 +295,7 @@ def test_theirstack_missing_technology_skills_uses_mocked_llm(monkeypatch):
         chat=types.SimpleNamespace(completions=Completions())
     )
     monkeypatch.setitem(
-        sys.modules, "groq_client", types.SimpleNamespace(GroqClientPool=lambda: client)
+        sys.modules, "sarvam_client", types.SimpleNamespace(SarvamClient=lambda: client)
     )
     job = normalize_theirstack(
         {"id": "ts-extract", "title": "Engineer", "description": "Build APIs"}
@@ -322,7 +322,7 @@ def test_theirstack_pending_retry_with_usable_skills_uses_mocked_llm(monkeypatch
         chat=types.SimpleNamespace(completions=Completions())
     )
     monkeypatch.setitem(
-        sys.modules, "groq_client", types.SimpleNamespace(GroqClientPool=lambda: client)
+        sys.modules, "sarvam_client", types.SimpleNamespace(SarvamClient=lambda: client)
     )
     job = normalize_theirstack(
         {
@@ -369,9 +369,9 @@ def test_complete_global_provider_with_both_usable_canonical_arrays_skips_llm(
 ):
     monkeypatch.setitem(
         sys.modules,
-        "groq_client",
+        "sarvam_client",
         types.SimpleNamespace(
-            GroqClientPool=lambda: (_ for _ in ()).throw(
+            SarvamClient=lambda: (_ for _ in ()).throw(
                 AssertionError("LLM should not be called")
             )
         ),
@@ -426,7 +426,7 @@ def _mock_llm(monkeypatch, skills=("Docker",)):
         chat=types.SimpleNamespace(completions=Completions())
     )
     monkeypatch.setitem(
-        sys.modules, "groq_client", types.SimpleNamespace(GroqClientPool=lambda: client)
+        sys.modules, "sarvam_client", types.SimpleNamespace(SarvamClient=lambda: client)
     )
     return calls
 
@@ -467,9 +467,9 @@ def test_deterministically_complete_ats_metadata_skips_llm(
 ):
     monkeypatch.setitem(
         sys.modules,
-        "groq_client",
+        "sarvam_client",
         types.SimpleNamespace(
-            GroqClientPool=lambda: (_ for _ in ()).throw(
+            SarvamClient=lambda: (_ for _ in ()).throw(
                 AssertionError("LLM should not be called")
             )
         ),
@@ -552,9 +552,9 @@ def test_explicitly_undisclosed_ats_metadata_skips_llm(
 ):
     monkeypatch.setitem(
         sys.modules,
-        "groq_client",
+        "sarvam_client",
         types.SimpleNamespace(
-            GroqClientPool=lambda: (_ for _ in ()).throw(
+            SarvamClient=lambda: (_ for _ in ()).throw(
                 AssertionError("LLM should not be called")
             )
         ),
