@@ -1,0 +1,364 @@
+"""Photo and candidate-document HTTP routes.
+
+The router receives application services explicitly so storage ownership does
+not depend on importing the FastAPI composition module.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from sqlalchemy import text
+
+from app.storage.documents import read_upload_limited
+from app.storage.paths import (
+    MAX_PROFILE_PHOTO_BYTES,
+    candidate_photo_dir,
+    delete_candidate_photo,
+    document_media_type,
+    photo_view_url,
+    resolve_candidate_document_path,
+    resolve_candidate_photo_path,
+    restore_candidate_photo,
+    validate_candidate_photo_upload,
+)
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api")
+
+
+@dataclass(frozen=True)
+class StorageRouteDependencies:
+    session_local: Any
+    profile_cache: Any
+    docs_dir: Path
+    get_candidate_row: Callable[[str], Awaitable[dict]]
+    authorize_candidate: Callable[[str, str | None], None]
+    verify_candidate_session: Callable[[str, str], None]
+    get_bearer_token: Callable[[str | None], str]
+    parse_raw_data: Callable[[Any], dict]
+    resolve_application_resume_path: Callable[..., Path | None]
+
+
+_dependencies: StorageRouteDependencies | None = None
+
+
+def configure_dependencies(dependencies: StorageRouteDependencies) -> None:
+    global _dependencies
+    _dependencies = dependencies
+
+
+def _deps() -> StorageRouteDependencies:
+    if _dependencies is None:
+        raise RuntimeError("Storage route dependencies are not configured.")
+    return _dependencies
+
+
+@router.post("/candidate/{candidate_id}/photo")
+async def upload_profile_photo(
+    candidate_id: str,
+    file: UploadFile = File(...),  # noqa: B008
+    authorization: str | None = Header(default=None),
+):
+    deps = _deps()
+    deps.authorize_candidate(candidate_id, authorization)
+    existing = await deps.get_candidate_row(candidate_id)
+    canonical_candidate_id = str(
+        existing.get("id") or existing.get("candidate_id") or candidate_id
+    )
+    file_bytes = await read_upload_limited(file, MAX_PROFILE_PHOTO_BYTES)
+    ext = validate_candidate_photo_upload(file.content_type or "", file_bytes)
+    photo_version = uuid.uuid4().hex
+
+    dest_dir = candidate_photo_dir(deps.docs_dir, canonical_candidate_id)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / f"{photo_version}{ext}"
+
+    raw_data = deps.parse_raw_data(existing.get("raw_data"))
+    old_path = raw_data.get("photo_file_path")
+    previous_photo_path = resolve_candidate_photo_path(
+        deps.docs_dir, canonical_candidate_id, old_path
+    )
+
+    try:
+        dest_path.write_bytes(file_bytes)
+        raw_data["photo_url"] = photo_view_url(canonical_candidate_id, photo_version)
+        raw_data["photo_file_path"] = str(dest_path)
+        raw_data["photo_version"] = photo_version
+        raw_data["photo_content_base64"] = base64.b64encode(file_bytes).decode("ascii")
+        async with deps.session_local() as db:
+            await db.execute(
+                text(
+                    "UPDATE candidates SET raw_data = CAST(:rd AS jsonb), updated_at = "
+                    "now() WHERE id = :cid"
+                ),
+                {"rd": json.dumps(raw_data), "cid": canonical_candidate_id},
+            )
+            await db.commit()
+        await deps.profile_cache.invalidate(canonical_candidate_id)
+        logger.info(
+            "[candidate-photo] candidate=%s persisted_path=%s exists=%s bytes=%d version=%s",
+            canonical_candidate_id,
+            dest_path,
+            dest_path.exists(),
+            len(file_bytes),
+            photo_version,
+        )
+    except Exception:
+        try:
+            dest_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+    if previous_photo_path and previous_photo_path != dest_path:
+        await delete_candidate_photo(
+            deps.docs_dir, canonical_candidate_id, str(previous_photo_path)
+        )
+    return {"photo_url": raw_data["photo_url"]}
+
+
+@router.get("/candidate/{candidate_id}/photo/view")
+async def view_profile_photo(
+    candidate_id: str,
+    authorization: str | None = Header(default=None),
+):
+    deps = _deps()
+    deps.authorize_candidate(candidate_id, authorization)
+    existing = await deps.get_candidate_row(candidate_id)
+    canonical_candidate_id = str(
+        existing.get("id") or existing.get("candidate_id") or candidate_id
+    )
+    raw_data = deps.parse_raw_data(existing.get("raw_data"))
+    file_path = resolve_candidate_photo_path(
+        deps.docs_dir, canonical_candidate_id, raw_data.get("photo_file_path")
+    )
+    logger.info(
+        "[candidate-photo] candidate=%s persisted_path=%s resolved_path=%s exists=%s",
+        canonical_candidate_id,
+        raw_data.get("photo_file_path"),
+        file_path,
+        bool(file_path and file_path.exists()),
+    )
+    if file_path and not file_path.exists():
+        file_path = restore_candidate_photo(deps.docs_dir, canonical_candidate_id, raw_data)
+    if not file_path or not file_path.exists():
+        raise HTTPException(status_code=404, detail="No profile photo.")
+    media_type = {
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "png": "image/png",
+        "webp": "image/webp",
+        "gif": "image/gif",
+    }.get(Path(file_path).suffix.lower().lstrip("."), "image/jpeg")
+    return FileResponse(
+        file_path,
+        media_type=media_type,
+        headers={"Cache-Control": "no-store, max-age=0, must-revalidate"},
+    )
+
+
+@router.delete("/candidate/{candidate_id}/photo")
+async def delete_profile_photo(
+    candidate_id: str,
+    authorization: str | None = Header(default=None),
+):
+    deps = _deps()
+    deps.authorize_candidate(candidate_id, authorization)
+    existing = await deps.get_candidate_row(candidate_id)
+    raw_data = deps.parse_raw_data(existing.get("raw_data"))
+    photo_path = raw_data.get("photo_file_path")
+    raw_data.pop("photo_url", None)
+    raw_data.pop("photo_file_path", None)
+    raw_data.pop("photo_version", None)
+    raw_data.pop("photo_content_base64", None)
+
+    async with deps.session_local() as db:
+        await db.execute(
+            text(
+                "UPDATE candidates SET raw_data = CAST(:rd AS jsonb), updated_at = "
+                "now() WHERE id = :cid"
+            ),
+            {"rd": json.dumps(raw_data), "cid": candidate_id},
+        )
+        await db.commit()
+    await deps.profile_cache.invalidate(candidate_id)
+    await delete_candidate_photo(deps.docs_dir, candidate_id, photo_path)
+    return {"photo_url": None, "status": "deleted"}
+
+
+@router.get("/candidate/{candidate_id}/documents")
+async def get_candidate_documents(
+    candidate_id: str, authorization: str | None = Header(default=None)
+):
+    deps = _deps()
+    deps.verify_candidate_session(
+        deps.get_bearer_token(authorization), candidate_id
+    )
+    await deps.get_candidate_row(candidate_id)
+    async with deps.session_local() as db:
+        resume_row = await db.execute(
+            text(
+                "SELECT source_filename, resume_fingerprint FROM "
+                "internal_candidate_resumes WHERE candidate_id = :cid ORDER BY "
+                "created_at DESC LIMIT 1"
+            ),
+            {"cid": candidate_id},
+        )
+        resume = resume_row.fetchone()
+        certs_rows = await db.execute(
+            text(
+                "SELECT id, file_name FROM candidate_certificates WHERE candidate_id "
+                "= :cid ORDER BY created_at ASC"
+            ),
+            {"cid": candidate_id},
+        )
+        certs = certs_rows.fetchall()
+        application_rows = await db.execute(
+            text(
+                "SELECT id, file_name, company_name, recommendation_id FROM "
+                "candidate_application_resumes WHERE candidate_id = :cid ORDER BY "
+                "created_at DESC"
+            ),
+            {"cid": candidate_id},
+        )
+        application_resumes = application_rows.fetchall()
+    return {
+        "resume": {"filename": resume[0], "fingerprint": resume[1]} if resume else None,
+        "certificates": [{"id": str(r[0]), "filename": r[1]} for r in certs],
+        "application_resumes": [
+            {
+                "id": str(r[0]),
+                "filename": r[1],
+                "company": r[2],
+                "recommendation_id": str(r[3]),
+            }
+            for r in application_resumes
+        ],
+    }
+
+
+@router.get("/candidate/{candidate_id}/resume/view")
+@router.post("/candidate/{candidate_id}/resume/view")
+async def view_resume(
+    candidate_id: str,
+    download: bool = False,
+    authorization: str | None = Header(default=None),
+    candidate_token: str | None = Form(default=None),
+):
+    deps = _deps()
+    deps.verify_candidate_session(
+        deps.get_bearer_token(authorization) or (candidate_token or ""), candidate_id
+    )
+    candidate = await deps.get_candidate_row(candidate_id)
+    async with deps.session_local() as db:
+        row = await db.execute(
+            text(
+                "SELECT source_filename, source_path FROM internal_candidate_resumes "
+                "WHERE candidate_id = :cid ORDER BY created_at DESC LIMIT 1"
+            ),
+            {"cid": candidate_id},
+        )
+        result = row.fetchone()
+    if not result:
+        raise HTTPException(status_code=404, detail="No resume found.")
+    filename = result[0]
+    file_path = resolve_candidate_document_path(
+        deps.docs_dir, candidate_id, "resume", result[1]
+    )
+    if not file_path or not file_path.exists():
+        file_path = resolve_candidate_document_path(
+            deps.docs_dir, candidate_id, "resume", candidate.get("resume_file_path")
+        )
+    if not file_path or not file_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Resume file is referenced in your profile but is unavailable in document storage.",
+        )
+    disposition = "attachment" if download else "inline"
+    return FileResponse(
+        str(file_path),
+        media_type=document_media_type(file_path),
+        filename=filename,
+        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    )
+
+
+@router.get("/candidate/{candidate_id}/application-resumes/{resume_id}/view")
+@router.post("/candidate/{candidate_id}/application-resumes/{resume_id}/view")
+async def view_application_resume(
+    candidate_id: str,
+    resume_id: str,
+    download: bool = False,
+    authorization: str | None = Header(default=None),
+    candidate_token: str | None = Form(default=None),
+):
+    deps = _deps()
+    deps.verify_candidate_session(
+        deps.get_bearer_token(authorization) or (candidate_token or ""), candidate_id
+    )
+    await deps.get_candidate_row(candidate_id)
+    async with deps.session_local() as db:
+        row = await db.execute(
+            text(
+                "SELECT file_name, file_path, recommendation_id, company_name FROM "
+                "candidate_application_resumes WHERE id = :id AND candidate_id = :cid "
+                "LIMIT 1"
+            ),
+            {"id": resume_id, "cid": candidate_id},
+        )
+        result = row.fetchone()
+    if not result:
+        logger.info(
+            "[application-resume-view] candidate_id=%s application_resume_id=%s db_record_exists=false",
+            candidate_id,
+            resume_id,
+        )
+        raise HTTPException(status_code=404, detail="Application resume not found.")
+    filename, storage_key, recommendation_id = result[0], result[1], str(result[2])
+    company_name = str(result[3] or "") if len(result) > 3 else ""
+    diagnostics: dict[str, Any] = {}
+    path = deps.resolve_application_resume_path(
+        candidate_id,
+        storage_key,
+        recommendation_id=recommendation_id,
+        resume_id=resume_id,
+        filename=filename,
+        recover_legacy=True,
+        diagnostics=diagnostics,
+    )
+    exists = bool(path and path.exists())
+    size = path.stat().st_size if exists and path.is_file() else None
+    logger.info(
+        "[application-resume-view] candidate_id=%s application_resume_id=%s db_record_exists=true db_file_path=%r db_filename=%r recommendation_id=%s company_name=%r canonical_relative_path=%r persistent_root=%s final_absolute_path=%s exists=%s bytes=%s legacy_fallbacks=%s selected_path=%s",
+        candidate_id,
+        resume_id,
+        storage_key,
+        filename,
+        recommendation_id,
+        company_name,
+        diagnostics.get("canonical_relative_path"),
+        diagnostics.get("persistent_root"),
+        path,
+        exists,
+        size,
+        diagnostics.get("legacy_fallbacks", []),
+        diagnostics.get("selected_path"),
+    )
+    if not exists:
+        raise HTTPException(status_code=404, detail="Application resume file is not available.")
+    disposition = "attachment" if download else "inline"
+    return FileResponse(
+        str(path),
+        media_type="application/pdf",
+        filename=filename,
+        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    )
