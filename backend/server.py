@@ -3,18 +3,14 @@ import base64
 import hashlib
 import hmac
 import html
-import io
 import itertools
 import json
 import logging
 import math
-import mimetypes
 import os
 import re
 import secrets
 import shutil
-import subprocess
-import textwrap
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
@@ -27,7 +23,6 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import jwt as pyjwt
-import pypdf
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -55,6 +50,56 @@ from app.config import DATABASE_URL, ROOT_DIR
 from app.db.infrastructure import SessionLocal, engine
 from app.job_ingestion.lifecycle import candidate_visible_where
 from app.providers.registry import SARVAM_MODEL, openai_client
+from app.storage.paths import (
+    ALLOWED_PROFILE_PHOTO_CONTENT_TYPES,
+    DOCS_DIR,
+    MAX_PROFILE_PHOTO_BYTES,
+    candidate_photo_dir,
+    candidate_storage_dir,
+    delete_candidate_photo,
+    document_media_type,
+    photo_view_url,
+    resolve_candidate_document_path,
+    resolve_candidate_photo_path,
+    restore_candidate_photo,
+    validate_candidate_photo_upload,
+)
+from app.storage.documents import (
+    CERTIFICATE_EXTENSIONS,
+    extract_pdf_text as _extract_pdf_text,
+    extract_word_text as _extract_word_text,
+    read_upload_limited as _read_upload_limited,
+    store_certificate_file,
+    subprocess as subprocess,
+)
+from app.storage.router import (
+    StorageRouteDependencies,
+    configure_dependencies as configure_storage_route_dependencies,
+    delete_profile_photo as _storage_delete_profile_photo,
+    get_candidate_documents as _storage_get_candidate_documents,
+    router as storage_router,
+    upload_profile_photo as _storage_upload_profile_photo,
+    view_application_resume as _storage_view_application_resume,
+    view_profile_photo as _storage_view_profile_photo,
+    view_resume as _storage_view_resume,
+)
+from app.pdf.profile import (
+    _ats_clean_description,
+    _build_candidate_profile_pdf,
+    _build_candidate_profile_pdf_fallback,
+    _candidate_profile_header,
+    _candidate_profile_pdf_blocks,
+    _candidate_profile_pdf_skill_groups,
+    _candidate_profile_pdf_skills,
+    _candidate_profile_social_links,
+    _format_pdf_date,
+    _format_pdf_date_range,
+    _pdf_filename,
+    _pdf_safe_text,
+    _pdf_story_from_profile,
+    _repair_known_pdf_mojibake,
+    configure_dependencies as configure_pdf_dependencies,
+)
 # LEGACY GROQ IMPLEMENTATION - INACTIVE
 # from groq_client import AllKeysRateLimitedError, GroqClientPool
 from sarvam_client import (
@@ -69,36 +114,6 @@ from profile_extraction_schemas import ExtractionResult
 from profile_extraction_service import extract_profile_field
 from skill_normalization import canonical_skill_key
 from vapi_config import vapi_configuration_status
-
-try:  # pragma: no cover - optional dependency
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import letter
-    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-    from reportlab.lib.units import inch
-    from reportlab.pdfgen import canvas as reportlab_canvas
-    from reportlab.platypus import (
-        KeepTogether,
-        ListFlowable,
-        ListItem,
-        Paragraph,
-        SimpleDocTemplate,
-        Spacer,
-        Table,
-        TableStyle,
-    )
-
-    REPORTLAB_AVAILABLE = True
-except (
-    Exception
-):  # pragma: no cover - fallback path is exercised when reportlab is absent
-    colors = None
-    letter = (612.0, 792.0)
-    ParagraphStyle = getSampleStyleSheet = inch = KeepTogether = ListFlowable = (
-        ListItem
-    ) = Paragraph = SimpleDocTemplate = Spacer = Table = TableStyle = (
-        reportlab_canvas
-    ) = None
-    REPORTLAB_AVAILABLE = False
 
 try:
     import resend
@@ -141,24 +156,11 @@ class _KeyedAsyncGate:
 
 _voice_intake_gate = _KeyedAsyncGate()
 
-# Deployments should set EVE_DOCS_DIR to a mounted/persistent document volume.
-# Keep the development default outside the OS temporary directory as well: the
-# database stores references to files in this directory for later viewing.
-DOCS_DIR = Path(os.environ.get("EVE_DOCS_DIR", str(ROOT_DIR / "data" / "documents")))
-DOCS_DIR.mkdir(parents=True, exist_ok=True)
-MAX_PROFILE_PHOTO_BYTES = 5 * 1024 * 1024
 MAX_RESUME_BYTES = 10 * 1024 * 1024
-MAX_RESUME_PAGES = 12
-MAX_UPLOAD_READ_CHUNK = 1024 * 1024
 RESUME_REQUESTS_PER_WINDOW = 8
 RESUME_RATE_WINDOW_SECONDS = 300
 RESUME_PROCESSING_CONCURRENCY = 2
 RESUME_PROCESSING_TIMEOUT_SECONDS = 180
-ALLOWED_PROFILE_PHOTO_CONTENT_TYPES = {
-    "image/jpeg": ".jpg",
-    "image/png": ".png",
-    "image/webp": ".webp",
-}
 _PRODUCTION_ENVIRONMENTS = {"production", "prod"}
 _DEVELOPMENT_ENVIRONMENTS = {"development", "dev", "local"}
 _INSECURE_CANDIDATE_SESSION_SECRETS = {
@@ -247,6 +249,22 @@ api_router = APIRouter(prefix="/api")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
+
+
+def _configure_storage_route_dependencies() -> None:
+    configure_storage_route_dependencies(
+        StorageRouteDependencies(
+            session_local=SessionLocal,
+            profile_cache=profile_cache,
+            docs_dir=DOCS_DIR,
+            get_candidate_row=_get_candidate_row,
+            authorize_candidate=_authorize_candidate,
+            verify_candidate_session=_verify_candidate_session_token,
+            get_bearer_token=_get_bearer_token,
+            parse_raw_data=_parse_raw_data,
+            resolve_application_resume_path=_resolve_application_resume_path,
+        )
+    )
 
 
 def _safe_http_error_detail(status_code: int, detail: Any = None) -> str:
@@ -750,77 +768,6 @@ class CouponApplyRequest(BaseModel):
 
 
 # ---------- Helpers ----------
-
-
-def _extract_pdf_text(file_bytes: bytes) -> tuple[str, bool]:
-    """Extract text from PDF; fall back to OCR if text layer is thin."""
-    reader = pypdf.PdfReader(io.BytesIO(file_bytes))
-    if len(reader.pages) > MAX_RESUME_PAGES:
-        raise HTTPException(status_code=413, detail="Resume has too many pages.")
-    text = "\n".join((p.extract_text() or "") for p in reader.pages).strip()
-    if len(text) >= 100:
-        return text, False
-    # OCR fallback
-    try:
-        import pytesseract
-        from pdf2image import convert_from_bytes
-
-        images = convert_from_bytes(file_bytes, dpi=200)
-        text = "\n".join(pytesseract.image_to_string(img) for img in images).strip()
-        return text, True
-    except Exception as e:
-        logger.warning("OCR fallback failed: %s", e)
-        return text, False
-
-
-def _extract_word_text(file_bytes: bytes, extension: str) -> str:
-    """Extract text from a Microsoft Word document for the normal resume flow."""
-    if extension == ".docx":
-        from docx import Document
-
-        document = Document(io.BytesIO(file_bytes))
-        parts = [paragraph.text for paragraph in document.paragraphs]
-        for table in document.tables:
-            parts.extend(cell.text for row in table.rows for cell in row.cells)
-        return "\n".join(parts).strip()
-
-    # Legacy .doc files require a binary Word reader. antiword is the small,
-    # standard system utility used by the backend image for this format.
-    result = subprocess.run(
-        ["antiword", "-"],
-        input=file_bytes,
-        capture_output=True,
-        check=False,
-        timeout=30,
-    )
-    if result.returncode != 0:
-        raise ValueError("Unable to read the Word document")
-    return result.stdout.decode("utf-8", errors="replace").strip()
-
-
-async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes:
-    """Read an upload in bounded chunks and reject oversized content early."""
-    chunks = []
-    total = 0
-    while True:
-        used_unbounded_compat_read = False
-        try:
-            chunk = await file.read(min(MAX_UPLOAD_READ_CHUNK, max_bytes - total + 1))
-        except TypeError:
-            # Small unit-test fakes and older UploadFile-compatible wrappers
-            # may expose only read(). The production Starlette UploadFile
-            # supports bounded reads.
-            chunk = await file.read()
-            used_unbounded_compat_read = True
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            raise HTTPException(status_code=413, detail="Uploaded file is too large.")
-        chunks.append(chunk)
-        if used_unbounded_compat_read:
-            break
-    return b"".join(chunks)
 
 
 def _extract_resume_text(file_bytes: bytes, extension: str) -> tuple[str, bool]:
@@ -1444,991 +1391,6 @@ def _normalize_for_frontend(c: dict) -> dict:
     return profile
 
 
-def _repair_known_pdf_mojibake(text: str) -> str:
-    """Repair only unmistakable UTF-8-as-Latin-1 artifacts at the PDF edge."""
-    # Stored candidate content is otherwise left untouched. These markers are
-    # produced when punctuation has been decoded with the wrong encoding.
-    if not any(
-        marker in text
-        for marker in (
-            "\u251c\u00e2",
-            "\u251c\u00e9",
-            "\u251c\u00f3\u20ac",
-            "\u251c\u00f3\u20ac\u00a7",
-        )
-    ):
-        return text
-    repaired = text
-    # Older saved values can contain two successive bad decodes in addition to
-    # the original UTF-8 punctuation, so allow the bounded third repair pass.
-    for _ in range(3):
-        candidate = None
-        for legacy_encoding in ("latin-1", "cp1252"):
-            try:
-                candidate = repaired.encode(legacy_encoding).decode("utf-8")
-                break
-            except (UnicodeEncodeError, UnicodeDecodeError):
-                continue
-        if candidate is None:
-            break
-        if candidate == repaired:
-            break
-        repaired = candidate
-    return repaired
-
-
-def _pdf_safe_text(value: Any) -> str:
-    dash_translation = str.maketrans(
-        {
-            "\u2010": "-",  # hyphen
-            "\u2011": "-",  # non-breaking hyphen
-            "\u2012": "-",  # figure dash
-            "\u2013": "-",  # en dash
-            "\u2014": "-",  # em dash
-            "\u2212": "-",  # minus sign
-            "\ufe58": "-",  # small em dash
-            "\ufe63": "-",  # small hyphen-minus
-            "\uff0d": "-",  # fullwidth hyphen-minus
-        }
-    )
-    if value is None:
-        return ""
-    if isinstance(value, (int, float)):
-        return str(value)
-    if isinstance(value, str):
-        return _repair_known_pdf_mojibake(value).strip().translate(dash_translation)
-    if isinstance(value, list):
-        return ", ".join(_pdf_safe_text(item) for item in value if _pdf_safe_text(item))
-    if isinstance(value, dict):
-        parts = []
-        for key in (
-            "title",
-            "degree",
-            "company",
-            "institution",
-            "name",
-            "value",
-            "description",
-        ):
-            cleaned = _pdf_safe_text(value.get(key))
-            if cleaned:
-                parts.append(cleaned)
-        return (
-            " - ".join(parts)
-            if parts
-            else json.dumps(value, ensure_ascii=True, default=str)
-        )
-    return str(value).strip()
-
-
-def _pdf_filename(candidate_name: str, candidate_id: str) -> str:
-    base = _pdf_safe_text(candidate_name) or f"candidate_{candidate_id}"
-    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-")
-    if not base:
-        base = f"candidate_{candidate_id}"
-    if base.lower().endswith(".pdf"):
-        return base
-    if not base.lower().endswith("_profile"):
-        base += "_profile"
-    return f"{base}.pdf"
-
-
-def _candidate_profile_social_links(profile: dict) -> list[tuple[str, str]]:
-    raw_data = _parse_raw_data(profile.get("raw_data"))
-    sources = [profile]
-    if raw_data:
-        sources.append(raw_data)
-
-    label_map = [
-        ("linkedin_url", "LinkedIn"),
-        ("linkedin", "LinkedIn"),
-        ("github_url", "GitHub"),
-        ("github", "GitHub"),
-        ("portfolio_url", "Portfolio"),
-        ("portfolio", "Portfolio"),
-        ("website_url", "Website"),
-        ("website", "Website"),
-        ("personal_website", "Website"),
-        ("twitter_url", "X"),
-        ("x_url", "X"),
-        ("instagram_url", "Instagram"),
-        ("facebook_url", "Facebook"),
-    ]
-
-    links: list[tuple[str, str]] = []
-    seen: set[str] = set()
-
-    def add_link(label: str, url: Any) -> None:
-        cleaned = _pdf_safe_text(url)
-        if not cleaned:
-            return
-        normalized = cleaned.lower()
-        if normalized in seen:
-            return
-        seen.add(normalized)
-        links.append((label, cleaned))
-
-    for source in sources:
-        for field, label in label_map:
-            value = source.get(field)
-            if isinstance(value, str):
-                add_link(label, value)
-
-        social_links = (
-            source.get("social_links")
-            or source.get("socialLinks")
-            or source.get("links")
-        )
-        if isinstance(social_links, list):
-            for item in social_links:
-                if isinstance(item, str):
-                    add_link("Link", item)
-                elif isinstance(item, dict):
-                    add_link(
-                        _pdf_safe_text(
-                            item.get("label") or item.get("name") or item.get("type")
-                        )
-                        or "Link",
-                        item.get("url")
-                        or item.get("href")
-                        or item.get("link")
-                        or item.get("value"),
-                    )
-
-    return links
-
-
-# Noisy/conversational skill entries that must never appear in the resume PDF.
-_NOISY_SKILL_PATTERNS = re.compile(
-    "^(?:some\\s+more\\s+skills?|more\\s+skills?|additional\\s+"
-    "skills?|other\\s+skills?|skills?\\s+include|i\\s+(?:also\\"
-    "s+)?(?:know|have|use)|voice\\s+intake|resume\\s+processi"
-    "ng)\\b",
-    re.IGNORECASE,
-)
-
-
-def _candidate_profile_pdf_skills(profile: dict) -> list[str]:
-    """Return all explicit, deduplicated skill values used by the resume PDF.
-
-    Resume imports have used several shapes over time (a flat ``skills`` list,
-    category-specific lists, and the raw parser payload).  The download must
-    not silently omit a skill merely because it was stored in one of those
-    older shapes.  This intentionally reads only explicit skill fields; it
-    never mines prose, job titles, certificates, or education.
-    """
-    raw_skills: list[Any] = []
-    category_keys = (
-        "keySkills",
-        "key_skills",
-        "skills",
-        "technical_skills",
-        "programming_languages",
-        "languages",
-        "frameworks",
-        "libraries",
-        "databases",
-        "tools",
-        "platforms",
-        "tools_and_platforms",
-        "apis",
-        "backend_skills",
-        "testing",
-        "testing_skills",
-        "other_technical_skills",
-    )
-    for source in (
-        profile,
-        _parse_raw_data(profile.get("raw_data")),
-        _parse_raw_data(profile.get("parsed_resume_json")),
-    ):
-        if not isinstance(source, dict):
-            continue
-        for key in category_keys:
-            value = source.get(key)
-            if isinstance(value, (list, tuple, set)):
-                raw_skills.extend(value)
-            elif isinstance(value, str):
-                raw_skills.extend(
-                    part.strip()
-                    for part in re.split(r"[,;|\\n]", value)
-                    if part.strip()
-                )
-    seen: set[str] = set()
-    result: list[str] = []
-    for skill in raw_skills:
-        text = _pdf_safe_text(skill).strip()
-        if not text:
-            continue
-        if _NOISY_SKILL_PATTERNS.match(text):
-            continue
-        key = text.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(text)
-    return result
-
-
-def _candidate_profile_pdf_skill_groups(profile: dict) -> list[tuple[str, list[str]]]:
-    """Organize explicit skills into compact, ATS-readable Core Skills rows."""
-    groups: dict[str, list[str]] = {}
-    labels = {
-        "programming_languages": "Programming Languages",
-        "languages": "Programming Languages",
-        "frameworks": "Frameworks & Libraries",
-        "libraries": "Frameworks & Libraries",
-        "databases": "Databases",
-        "tools": "Tools & Platforms",
-        "platforms": "Tools & Platforms",
-        "tools_and_platforms": "Tools & Platforms",
-        "apis": "APIs & Backend",
-        "backend_skills": "APIs & Backend",
-        "testing": "Testing",
-        "testing_skills": "Testing",
-        "technical_skills": "Other Technical Skills",
-        "other_technical_skills": "Other Technical Skills",
-    }
-    sources = (
-        profile,
-        _parse_raw_data(profile.get("raw_data")),
-        _parse_raw_data(profile.get("parsed_resume_json")),
-    )
-    for source in sources:
-        if not isinstance(source, dict):
-            continue
-        for key, label in labels.items():
-            values = source.get(key)
-            if isinstance(values, str):
-                values = re.split(r"[,;|\\n]", values)
-            if not isinstance(values, (list, tuple, set)):
-                continue
-            groups.setdefault(label, []).extend(values)
-
-    categorized = {
-        canonical_skill_key(skill)
-        for values in groups.values()
-        for skill in values
-        if _pdf_safe_text(skill)
-    }
-    fallback = [
-        skill
-        for skill in _candidate_profile_pdf_skills(profile)
-        if canonical_skill_key(skill) not in categorized
-    ]
-    if fallback:
-        groups.setdefault("Other Technical Skills", []).extend(fallback)
-
-    result: list[tuple[str, list[str]]] = []
-    seen: set[str] = set()
-    order = (
-        "Programming Languages",
-        "Frameworks & Libraries",
-        "Databases",
-        "Tools & Platforms",
-        "APIs & Backend",
-        "Testing",
-        "Other Technical Skills",
-    )
-    for label in order:
-        values = groups.get(label, [])
-        cleaned: list[str] = []
-        for value in values:
-            skill = _pdf_safe_text(value).strip()
-            key = canonical_skill_key(skill)
-            if (
-                not skill
-                or _NOISY_SKILL_PATTERNS.match(skill)
-                or not key
-                or key in seen
-            ):
-                continue
-            seen.add(key)
-            cleaned.append(skill)
-        if cleaned:
-            result.append((label, cleaned))
-    return result
-
-
-def _ats_clean_description(description: Any) -> list[str]:
-    """Return plain, display-deduplicated responsibility text for one bullet list."""
-    values = description if isinstance(description, (list, tuple)) else [description]
-    raw_sentences: list[str] = []
-    for value in values:
-        if isinstance(value, (list, tuple)):
-            raw_sentences.extend(_ats_clean_description(value))
-            continue
-        text = _pdf_safe_text(value)
-        if not text:
-            continue
-        # Source bullet markers are deliberately removed: ListFlowable owns
-        # the one and only visual marker and its hanging indent.
-        for line in re.split(r"\r?\n+", text):
-            line = re.sub(r"^\s*(?:[•*\-]+|\d+[.)])\s*", "", line).strip()
-            if line:
-                raw_sentences.extend(re.split(r"(?<=[.!?])\s+(?=[A-Z])", line))
-    seen: set[str] = set()
-    bullets: list[str] = []
-    for sentence in raw_sentences:
-        cleaned = re.sub(r"\s+", " ", sentence).strip().strip("•*- \t").rstrip(".")
-        if not cleaned:
-            continue
-        key = cleaned.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        bullets.append(cleaned)
-    return bullets
-
-
-def _format_pdf_date(value: Any) -> str:
-    """Format a date value for display in the resume PDF.
-
-    Converts raw ISO dates (2023-11-01) or timestamps to 'Nov 2023' format.
-    Passes through already-human-readable strings (e.g. 'Present', '2022 - Present').
-    """
-    text = _pdf_safe_text(value).strip()
-    if not text:
-        return ""
-    # Already human-readable (contains letters or slash-separated years)
-    if re.search(r"[A-Za-z]", text):
-        return text
-    # ISO date: YYYY-MM-DD or YYYY/MM/DD
-    m = re.match(r"^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$", text)
-    if m:
-        try:
-            dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=UTC)
-            return dt.strftime("%b %Y")
-        except ValueError:
-            pass
-    # YYYY-MM only
-    m2 = re.match(r"^(\d{4})[/-](\d{1,2})$", text)
-    if m2:
-        try:
-            dt = datetime(int(m2.group(1)), int(m2.group(2)), 1, tzinfo=UTC)
-            return dt.strftime("%b %Y")
-        except ValueError:
-            pass
-    return text
-
-
-def _format_pdf_date_range(item: dict) -> str:
-    """Build a human-readable date range string for an experience/education item."""
-    # Prefer the pre-built 'dates' field if it looks human-readable
-    dates = _pdf_safe_text(item.get("dates") or item.get("duration") or "")
-    if dates and re.search(r"[A-Za-z]", dates):
-        return dates
-    # Build from start_date / end_date
-    start = _format_pdf_date(item.get("start_date") or item.get("startDate") or "")
-    end_raw = item.get("end_date") or item.get("endDate") or ""
-    end = (
-        "Present"
-        if _is_open_ended_experience_value(end_raw)
-        else _format_pdf_date(end_raw)
-    )
-    if start and end:
-        return f"{start} - {end}"
-    if start:
-        return start
-    # Fall back to raw dates field
-    return dates
-
-
-def _candidate_profile_header(profile: dict) -> list[Paragraph]:
-    styles = getSampleStyleSheet()
-    title_style = ParagraphStyle(
-        "CandidateProfileTitle",
-        parent=styles["Title"],
-        fontName="Helvetica-Bold",
-        fontSize=22,
-        leading=26,
-        textColor=colors.HexColor("#17365D"),
-        spaceAfter=6,
-    )
-    subtitle_style = ParagraphStyle(
-        "CandidateProfileSubtitle",
-        parent=styles["BodyText"],
-        fontName="Helvetica",
-        fontSize=10.5,
-        leading=14,
-        textColor=colors.HexColor("#4A4A48"),
-        spaceAfter=6,
-    )
-
-    def p(text: Any, style=subtitle_style) -> Paragraph:
-        clean = _pdf_safe_text(text)
-        if not clean:
-            clean = " "
-        return Paragraph(html.escape(clean).replace("\n", "<br/>"), style)
-
-    story: list[Paragraph] = [
-        p(profile.get("name") or "Candidate Profile", title_style)
-    ]
-    role = _pdf_safe_text(profile.get("headline") or profile.get("current_role"))
-    if role:
-        story.append(
-            p(
-                role,
-                ParagraphStyle(
-                    "CandidateProfileRole",
-                    parent=subtitle_style,
-                    fontName="Helvetica-Bold",
-                    textColor=colors.HexColor("#333333"),
-                    spaceAfter=4,
-                ),
-            )
-        )
-
-    contact_bits = [profile.get("location"), profile.get("email"), profile.get("phone")]
-    contact_line = " | ".join(
-        _pdf_safe_text(bit) for bit in contact_bits if _pdf_safe_text(bit)
-    )
-    if contact_line:
-        story.append(p(contact_line))
-
-    social_links = _candidate_profile_social_links(profile)
-    if social_links:
-        story.append(
-            p(
-                " | ".join(f"{label}: {url}" for label, url in social_links),
-                ParagraphStyle(
-                    "CandidateProfileSocial",
-                    parent=subtitle_style,
-                    textColor=colors.HexColor("#5A5A57"),
-                    spaceAfter=10,
-                ),
-            )
-        )
-    elif story:
-        story[-1].style.spaceAfter = 10
-
-    story.append(
-        Table(
-            [[""]],
-            colWidths=[6.55 * inch],
-            rowHeights=[0.8],
-            style=TableStyle(
-                [
-                    ("LINEABOVE", (0, 0), (-1, -1), 1, colors.HexColor("#2F75B5")),
-                ]
-            ),
-        )
-    )
-
-    return story
-
-
-def _pdf_story_from_profile(profile: dict) -> list:
-    """Build an ATS-friendly single-column resume story for ReportLab."""
-    styles = getSampleStyleSheet()
-    # Section heading: bold, uppercase-style, with a thin rule via spaceBefore
-    section_style = ParagraphStyle(
-        "ATSSection",
-        parent=styles["Heading2"],
-        fontName="Helvetica-Bold",
-        fontSize=11,
-        leading=14,
-        textColor=colors.HexColor("#2F75B5"),
-        spaceBefore=14,
-        spaceAfter=4,
-        borderPadding=(0, 0, 2, 0),
-    )
-    body_style = ParagraphStyle(
-        "ATSBody",
-        parent=styles["BodyText"],
-        fontName="Helvetica",
-        fontSize=10,
-        leading=14,
-        textColor=colors.HexColor("#1A1A1A"),
-    )
-    job_title_style = ParagraphStyle(
-        "ATSJobTitle",
-        parent=body_style,
-        fontName="Helvetica-Bold",
-        fontSize=10,
-        leading=13,
-        spaceAfter=1,
-    )
-    meta_style = ParagraphStyle(
-        "ATSMeta",
-        parent=body_style,
-        fontName="Helvetica",
-        fontSize=9,
-        leading=12,
-        textColor=colors.HexColor("#444444"),
-        spaceAfter=3,
-    )
-    bullet_style = ParagraphStyle(
-        "ATSBullet",
-        parent=body_style,
-        leftIndent=14,
-        firstLineIndent=0,
-        spaceAfter=2,
-    )
-    skill_label_style = ParagraphStyle(
-        "ATSSkillLabel",
-        parent=body_style,
-        fontName="Helvetica-Bold",
-        fontSize=9,
-        leading=12,
-        textColor=colors.HexColor("#17365D"),
-    )
-    skill_value_style = ParagraphStyle(
-        "ATSSkillValue", parent=body_style, fontSize=9, leading=12
-    )
-
-    def p(text: Any, style=body_style) -> Paragraph:
-        clean = _pdf_safe_text(text)
-        if not clean:
-            clean = " "
-        return Paragraph(html.escape(clean).replace("\n", "<br/>"), style)
-
-    def bullet_list(items: list[str]) -> list:
-        cleaned = [_pdf_safe_text(i) for i in items if _pdf_safe_text(i)]
-        if not cleaned:
-            return []
-        return [
-            ListFlowable(
-                [ListItem(p(i, bullet_style), leftIndent=6) for i in cleaned],
-                bulletType="bullet",
-                leftIndent=14,
-                bulletFontName="Helvetica",
-                bulletFontSize=8,
-                bulletOffsetY=2,
-            )
-        ]
-
-    story: list = []
-    story.extend(_candidate_profile_header(profile))
-
-    def add_section(title: str, body: list) -> None:
-        if not body:
-            return
-        story.append(p(title.upper(), section_style))
-        story.extend(body)
-        story.append(Spacer(1, 0.08 * inch))
-
-    # --- Summary ---
-    summary = _pdf_safe_text(profile.get("bio") or profile.get("summary"))
-    if summary:
-        add_section("Professional Summary", [p(summary)])
-
-    # --- Core Skills ---
-    skill_groups = _candidate_profile_pdf_skill_groups(profile)
-    if skill_groups:
-        rows = [
-            [p(label, skill_label_style), p(", ".join(skills), skill_value_style)]
-            for label, skills in skill_groups
-        ]
-        skills_table = Table(rows, colWidths=[1.45 * inch, 5.1 * inch], hAlign="LEFT")
-        skills_table.setStyle(
-            TableStyle(
-                [
-                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                    ("TOPPADDING", (0, 0), (-1, -1), 1),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-                ]
-            )
-        )
-        add_section("Core Skills", [skills_table])
-
-    # --- Professional Experience ---
-    experience = _sort_experience_for_display(
-        profile.get("experience") or profile.get("work_experience") or []
-    )
-    if experience:
-        exp_blocks: list = []
-        for item in experience:
-            if not isinstance(item, dict):
-                continue
-            job_title = _pdf_safe_text(item.get("title"))
-            company = _pdf_safe_text(item.get("company"))
-            location = _pdf_safe_text(item.get("location"))
-            dates = _format_pdf_date_range(item)
-            if not job_title and not company:
-                continue
-            # Meta line: Company | Location | Dates
-            meta_parts = [part for part in [company, location, dates] if part]
-            block: list = [p(job_title, job_title_style)]
-            if meta_parts:
-                block.append(p(" | ".join(meta_parts), meta_style))
-            bullets = _ats_clean_description(
-                [
-                    item.get("description") or item.get("summary"),
-                    item.get("responsibilities"),
-                ]
-            )
-            if bullets:
-                block.extend(bullet_list(bullets))
-            exp_blocks.append(KeepTogether(block))
-            exp_blocks.append(Spacer(1, 0.06 * inch))
-        add_section("Professional Experience", exp_blocks)
-
-    # --- Education ---
-    education = profile.get("education") or []
-    if education:
-        edu_blocks: list = []
-        for item in education:
-            if not isinstance(item, dict):
-                continue
-            degree = _pdf_safe_text(item.get("degree"))
-            institution = _pdf_safe_text(item.get("institution"))
-            dates = _format_pdf_date_range(item)
-            if not degree and not institution:
-                continue
-            block = [p(degree or institution, job_title_style)]
-            meta_parts = [
-                part for part in [institution if degree else "", dates] if part
-            ]
-            if meta_parts:
-                block.append(p(" | ".join(meta_parts), meta_style))
-            edu_blocks.append(KeepTogether(block))
-            edu_blocks.append(Spacer(1, 0.04 * inch))
-        add_section("Education", edu_blocks)
-
-    # --- Projects ---
-    projects = _normalize_projects(
-        profile.get("projects")
-        or _parse_raw_data(profile.get("raw_data")).get("projects")
-    )
-    if projects:
-        project_blocks: list = []
-        for item in projects:
-            title = _pdf_safe_text(item.get("title"))
-            if not title:
-                continue
-            block = [p(title, job_title_style)]
-            project_bullets = _ats_clean_description(
-                [
-                    item.get("description") or item.get("summary"),
-                    item.get("responsibilities"),
-                    item.get("outcomes"),
-                ]
-            )
-            if project_bullets:
-                block.extend(bullet_list(project_bullets))
-            technologies = [
-                skill
-                for skill in item.get("technologies") or []
-                if _pdf_safe_text(skill)
-            ]
-            if technologies:
-                block.append(
-                    p(
-                        "Technologies: "
-                        + ", ".join(_pdf_safe_text(skill) for skill in technologies),
-                        meta_style,
-                    )
-                )
-            project_blocks.append(KeepTogether(block))
-            project_blocks.append(Spacer(1, 0.04 * inch))
-        add_section("Projects", project_blocks)
-
-    # --- Certifications ---
-    certifications = profile.get("certifications") or []
-    if certifications:
-        add_section(
-            "Certifications",
-            bullet_list(
-                [_pdf_safe_text(c) for c in certifications if _pdf_safe_text(c)]
-            ),
-        )
-
-    return story
-
-
-def _build_candidate_profile_pdf(profile: dict) -> bytes:
-    if not REPORTLAB_AVAILABLE:
-        return _build_candidate_profile_pdf_fallback(profile)
-
-    buffer = io.BytesIO()
-    doc = SimpleDocTemplate(
-        buffer,
-        pagesize=letter,
-        leftMargin=0.72 * inch,
-        rightMargin=0.72 * inch,
-        topMargin=0.72 * inch,
-        bottomMargin=0.72 * inch,
-        title=f"{_pdf_safe_text(profile.get('name')) or 'Candidate'} Profile",
-        author="Eve",
-    )
-
-    class ResumeCanvas(reportlab_canvas.Canvas):
-        """Add footer page numbers only when the resume naturally spans pages."""
-
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self._saved_page_states = []
-
-        def showPage(self):
-            self._saved_page_states.append(dict(self.__dict__))
-            self._startPage()
-
-        def save(self):
-            page_count = len(self._saved_page_states)
-            for state in self._saved_page_states:
-                self.__dict__.update(state)
-                if page_count > 1:
-                    self.setFillColor(colors.HexColor("#9A9A98"))
-                    self.setFont("Helvetica", 8)
-                    self.drawRightString(
-                        doc.pagesize[0] - doc.rightMargin,
-                        0.42 * inch,
-                        f"Page {self._pageNumber}",
-                    )
-                super().showPage()
-            super().save()
-
-    doc.build(_pdf_story_from_profile(profile), canvasmaker=ResumeCanvas)
-    buffer.seek(0)
-    return buffer.getvalue()
-
-
-def _candidate_profile_pdf_blocks(profile: dict) -> list[dict]:
-    """Build ATS-friendly text blocks for the fallback (non-ReportLab) PDF renderer."""
-    blocks: list[dict] = []
-
-    def add(
-        text: Any,
-        *,
-        size: int = 10,
-        bold: bool = False,
-        indent: int = 0,
-        after: float = 0.0,
-    ) -> None:
-        clean = _pdf_safe_text(text)
-        if clean:
-            blocks.append(
-                {
-                    "text": clean,
-                    "size": size,
-                    "bold": bold,
-                    "indent": indent,
-                    "after": after,
-                }
-            )
-
-    add(profile.get("name") or "Resume", size=20, bold=True, after=4)
-
-    role = _pdf_safe_text(profile.get("headline") or profile.get("current_role"))
-    if role:
-        add(role, size=10, bold=True, after=2)
-
-    contact_bits = [profile.get("location"), profile.get("email"), profile.get("phone")]
-    contact_line = " | ".join(
-        _pdf_safe_text(bit) for bit in contact_bits if _pdf_safe_text(bit)
-    )
-    if contact_line:
-        add(contact_line, size=10, after=3)
-
-    social_links = _candidate_profile_social_links(profile)
-    if social_links:
-        add(
-            " | ".join(f"{label}: {url}" for label, url in social_links),
-            size=9,
-            after=5,
-        )
-
-    summary = _pdf_safe_text(profile.get("bio") or profile.get("summary"))
-    if summary:
-        add("PROFESSIONAL SUMMARY", size=11, bold=True, after=2)
-        add(summary, size=10, after=4)
-
-    skill_groups = _candidate_profile_pdf_skill_groups(profile)
-    if skill_groups:
-        add("CORE SKILLS", size=11, bold=True, after=2)
-        for label, skills in skill_groups:
-            add(f"{label}: {', '.join(skills)}", size=10, after=1)
-        blocks.append({"blank": True, "after": 3})
-
-    experience = _sort_experience_for_display(
-        profile.get("experience") or profile.get("work_experience") or []
-    )
-    if experience:
-        add("PROFESSIONAL EXPERIENCE", size=11, bold=True, after=2)
-        for item in experience:
-            if not isinstance(item, dict):
-                continue
-            job_title = _pdf_safe_text(item.get("title"))
-            company = _pdf_safe_text(item.get("company"))
-            location = _pdf_safe_text(item.get("location"))
-            dates = _format_pdf_date_range(item)
-            if not job_title and not company:
-                continue
-            add(job_title or company, size=10, bold=True, after=1)
-            meta_parts = [part for part in [company, location, dates] if part]
-            if meta_parts:
-                add(" | ".join(meta_parts), size=9, after=1)
-            for bullet in _ats_clean_description(
-                [
-                    item.get("description") or item.get("summary"),
-                    item.get("responsibilities"),
-                ]
-            ):
-                add(f"- {bullet}", size=10, indent=12, after=1)
-            blocks.append({"blank": True, "after": 3})
-        blocks.append({"blank": True, "after": 2})
-
-    education = profile.get("education") or []
-    if education:
-        add("EDUCATION", size=11, bold=True, after=2)
-        for item in education:
-            if not isinstance(item, dict):
-                continue
-            degree = _pdf_safe_text(item.get("degree"))
-            institution = _pdf_safe_text(item.get("institution"))
-            dates = _format_pdf_date_range(item)
-            if not degree and not institution:
-                continue
-            add(degree or institution, size=10, bold=True, after=1)
-            meta_parts = [
-                part for part in [institution if degree else "", dates] if part
-            ]
-            if meta_parts:
-                add(" | ".join(meta_parts), size=9, after=2)
-        blocks.append({"blank": True, "after": 2})
-
-    certifications = profile.get("certifications") or []
-    if certifications:
-        add("CERTIFICATIONS", size=11, bold=True, after=2)
-        for cert in certifications:
-            add(f"- {_pdf_safe_text(cert)}", size=10, indent=12, after=1)
-        blocks.append({"blank": True, "after": 4})
-
-    return blocks
-
-
-def _build_candidate_profile_pdf_fallback(profile: dict) -> bytes:
-    page_width, page_height = letter
-    left_margin = 54
-    right_margin = 54
-    top_margin = 54
-    bottom_margin = 54
-    usable_width = page_width - left_margin - right_margin
-
-    def escape_pdf_text(value: str) -> str:
-        cleaned = value.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        return cleaned.encode("latin-1", "replace").decode("latin-1")
-
-    def font_name(is_bold: bool) -> str:
-        return "Helvetica-Bold" if is_bold else "Helvetica"
-
-    def wrap_text(text: str, size: int, indent: int) -> list[str]:
-        available = max(120.0, usable_width - indent)
-        max_chars = max(18, int(available / max(size * 0.52, 1)))
-        paragraphs = text.splitlines() or [text]
-        wrapped: list[str] = []
-        for paragraph in paragraphs:
-            if not paragraph.strip():
-                wrapped.append("")
-                continue
-            wrapped.extend(
-                textwrap.wrap(
-                    paragraph,
-                    width=max_chars,
-                    break_long_words=False,
-                    break_on_hyphens=False,
-                )
-                or [paragraph]
-            )
-        return wrapped
-
-    blocks = _candidate_profile_pdf_blocks(profile)
-    pages: list[list[str]] = []
-    commands: list[str] = []
-    current_y = page_height - top_margin
-
-    def flush_page() -> None:
-        nonlocal commands, current_y
-        if commands:
-            pages.append(commands)
-        commands = []
-        current_y = page_height - top_margin
-
-    for block in blocks:
-        if block.get("blank"):
-            current_y -= float(block.get("after") or 12)
-            continue
-
-        text = _pdf_safe_text(block.get("text"))
-        size = int(block.get("size") or 10)
-        indent = int(block.get("indent") or 0)
-        bold = bool(block.get("bold"))
-        after = float(block.get("after") or 0)
-        line_height = max(size * 1.35, 12)
-        for line in wrap_text(text, size, indent):
-            if current_y < bottom_margin + line_height:
-                flush_page()
-            commands.append(
-                f"BT /{font_name(bold)} {size} Tf {left_margin + indent} "
-                f"{current_y:.2f} Td ({escape_pdf_text(line)}) Tj ET"
-            )
-            current_y -= line_height
-        current_y -= after
-
-    if commands or not pages:
-        pages.append(commands)
-
-    objects: list[tuple[int, str]] = []
-    total_pages = len(pages)
-    page_ids = [5 + index for index in range(total_pages)]
-    content_ids = [5 + total_pages + index for index in range(total_pages)]
-
-    objects.append((1, "<< /Type /Catalog /Pages 2 0 R >>"))
-    objects.append(
-        (
-            2,
-            (
-                f"<< /Type /Pages /Kids "
-                f"[{' '.join(f'{page_id} 0 R' for page_id in page_ids)}] "
-                f"/Count {total_pages} >>"
-            ),
-        )
-    )
-    objects.append((3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"))
-    objects.append((4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>"))
-
-    for page_id, content_id, page_commands in zip(
-        page_ids, content_ids, pages, strict=True
-    ):
-        content = "\n".join(page_commands)
-        content_bytes = content.encode("latin-1", "replace")
-        stream = f"<< /Length {len(content_bytes)} >>\nstream\n{content}\nendstream"
-        page_obj = (
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width} {page_height}] "
-            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> "
-            f"/Contents {content_id} 0 R >>"
-        )
-        objects.append((page_id, page_obj))
-        objects.append((content_id, stream))
-
-    objects.sort(key=lambda item: item[0])
-
-    header = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"
-    parts = [header]
-    offsets = {0: 0}
-    position = len(header)
-    for obj_id, body in objects:
-        chunk = f"{obj_id} 0 obj\n{body}\nendobj\n".encode("latin-1", "replace")
-        offsets[obj_id] = position
-        parts.append(chunk)
-        position += len(chunk)
-
-    max_id = max(offsets)
-    xref_offset = position
-    xref_lines = [f"xref\n0 {max_id + 1}\n", "0000000000 65535 f \n"]
-    for obj_id in range(1, max_id + 1):
-        xref_lines.append(f"{offsets.get(obj_id, 0):010d} 00000 n \n")
-    trailer = (
-        f"trailer\n<< /Size {max_id + 1} /Root 1 0 R >>\n"
-        f"startxref\n{xref_offset}\n%%EOF\n"
-    )
-    parts.append("".join(xref_lines).encode("latin-1"))
-    parts.append(trailer.encode("latin-1"))
-    return b"".join(parts)
-
 
 async def _get_candidate_profile_payload(candidate_id: str) -> dict:
     row = await _get_candidate_row(candidate_id)
@@ -2489,54 +1451,19 @@ def _parse_raw_data(raw_data: Any) -> dict:
 
 
 def _candidate_storage_dir(candidate_id: str) -> Path:
-    return (DOCS_DIR / candidate_id).resolve()
+    return candidate_storage_dir(DOCS_DIR, candidate_id)
 
 
 def _resolve_candidate_document_path(
     candidate_id: str, document_type: str, stored_reference: Any
 ) -> Path | None:
-    """Resolve a document reference inside the configured persistent volume.
-
-    Database rows created before a deployment may contain an absolute path from
-    the previous container/host.  That path is metadata, not an authority: a
-    candidate document may only be served from that candidate's directory in
-    ``EVE_DOCS_DIR``.  Rebuilding the final component under the current volume
-    keeps those rows portable across mount-path changes without ever consulting
-    the upload machine's filesystem.
-    """
-    if document_type not in {
-        "resume",
-        "certificates",
-        "application_resumes",
-    } or not isinstance(stored_reference, str):
-        return None
-    reference = stored_reference.strip()
-    if not reference:
-        return None
-    root = (_candidate_storage_dir(candidate_id) / document_type).resolve()
-    try:
-        stored_path = Path(reference).resolve()
-        stored_path.relative_to(root)
-        return stored_path
-    except (OSError, ValueError):
-        pass
-
-    # Legacy absolute paths are portable by their generated storage key (the
-    # basename), not by their old machine-specific parent path. Split both
-    # separator styles: pathlib treats Windows paths as one filename on Linux.
-    filename = re.split(r"[\\\\/]", reference.rstrip("\\/"))[-1]
-    if not filename or filename in {".", ".."}:
-        return None
-    candidate = (root / filename).resolve()
-    try:
-        candidate.relative_to(root)
-    except ValueError:
-        return None
-    return candidate
+    return resolve_candidate_document_path(
+        DOCS_DIR, candidate_id, document_type, stored_reference
+    )
 
 
 def _document_media_type(path: Path) -> str:
-    return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    return document_media_type(path)
 
 
 def _issue_candidate_session_token(candidate_id: str) -> str:
@@ -2755,52 +1682,23 @@ async def _send_support_email(
 
 
 def _candidate_photo_dir(candidate_id: str) -> Path:
-    return (DOCS_DIR / candidate_id / "photo").resolve()
+    return candidate_photo_dir(DOCS_DIR, candidate_id)
 
 
 def _photo_view_url(candidate_id: str, cache_key: str | None = None) -> str:
-    url = f"/api/candidate/{candidate_id}/photo/view"
-    if cache_key:
-        return f"{url}?rev={cache_key}"
-    return url
+    return photo_view_url(candidate_id, cache_key)
 
 
 def _resolve_candidate_photo_path(candidate_id: str, file_path: Any) -> Path | None:
-    if not isinstance(file_path, str) or not file_path.strip():
-        return None
-    try:
-        resolved = Path(file_path).resolve()
-    except Exception:
-        return None
-    photo_dir = _candidate_photo_dir(candidate_id)
-    try:
-        resolved.relative_to(photo_dir)
-    except Exception:
-        return None
-    return resolved
+    return resolve_candidate_photo_path(DOCS_DIR, candidate_id, file_path)
 
 
 async def _delete_candidate_photo(candidate_id: str, file_path: Any = None) -> None:
-    resolved = _resolve_candidate_photo_path(candidate_id, file_path)
-    if resolved and resolved.exists():
-        try:
-            resolved.unlink(missing_ok=True)
-        except Exception as e:
-            logger.warning("Could not delete candidate photo %s: %s", resolved, e)
+    await delete_candidate_photo(DOCS_DIR, candidate_id, file_path)
 
 
 def _validate_candidate_photo_upload(content_type: str, file_bytes: bytes) -> str:
-    normalized = (content_type or "").lower().strip()
-    if normalized not in ALLOWED_PROFILE_PHOTO_CONTENT_TYPES:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Unsupported image type. Please upload a JPG, JPEG, PNG, or WEBP image."
-            ),
-        )
-    if len(file_bytes) > MAX_PROFILE_PHOTO_BYTES:
-        raise HTTPException(status_code=400, detail="Image must be smaller than 5 MB.")
-    return ALLOWED_PROFILE_PHOTO_CONTENT_TYPES[normalized]
+    return validate_candidate_photo_upload(content_type, file_bytes)
 
 
 def _candidate_photo_url(candidate: dict, raw_data: dict) -> str | None:
@@ -2825,46 +1723,7 @@ def _candidate_photo_url(candidate: dict, raw_data: dict) -> str | None:
 
 
 def _restore_candidate_photo(candidate_id: str, raw_data: dict) -> Path | None:
-    """Restore a persisted photo when ephemeral local document storage changed."""
-    encoded = raw_data.get("photo_content_base64")
-    destination = _resolve_candidate_photo_path(
-        candidate_id, raw_data.get("photo_file_path")
-    )
-    if not isinstance(encoded, str) or not encoded or not destination:
-        return None
-    try:
-        content = base64.b64decode(encoded.encode("ascii"), validate=True)
-    except (ValueError, UnicodeEncodeError):
-        logger.warning(
-            "[candidate-photo] candidate=%s invalid persisted photo content",
-            candidate_id,
-        )
-        return None
-    if not content or len(content) > MAX_PROFILE_PHOTO_BYTES:
-        logger.warning(
-            "[candidate-photo] candidate=%s invalid persisted photo size=%s",
-            candidate_id,
-            len(content),
-        )
-        return None
-    try:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(content)
-    except OSError as exc:
-        logger.warning(
-            "[candidate-photo] candidate=%s could not restore path=%s: %s",
-            candidate_id,
-            destination,
-            exc,
-        )
-        return None
-    logger.info(
-        "[candidate-photo] candidate=%s restored path=%s bytes=%d",
-        candidate_id,
-        destination,
-        len(content),
-    )
-    return destination
+    return restore_candidate_photo(DOCS_DIR, candidate_id, raw_data)
 
 
 def _has_text(value: Any) -> bool:
@@ -6416,144 +5275,29 @@ async def _seed_employment_gaps_after_parse(candidate_id: str, parsed: dict) -> 
         logger.warning("[gap-seed] failed for candidate %s: %s", candidate_id, exc)
 
 
-@api_router.post("/candidate/{candidate_id}/photo")
 async def upload_profile_photo(
     candidate_id: str,
     file: UploadFile = File(...),  # noqa: B008
     authorization: str | None = Header(default=None),
 ):
-    _authorize_candidate(candidate_id, authorization)
-    existing = await _get_candidate_row(candidate_id)
-    # Always derive storage and URLs from the row we found.  This prevents an
-    # alias/stale client-side id from writing a photo under a different
-    # candidate directory than the profile GET endpoint reads.
-    canonical_candidate_id = str(
-        existing.get("id") or existing.get("candidate_id") or candidate_id
-    )
-    file_bytes = await _read_upload_limited(file, MAX_PROFILE_PHOTO_BYTES)
-    ext = _validate_candidate_photo_upload(file.content_type or "", file_bytes)
-    photo_version = uuid.uuid4().hex
-
-    dest_dir = _candidate_photo_dir(canonical_candidate_id)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = dest_dir / f"{photo_version}{ext}"
-
-    raw_data = _parse_raw_data(existing.get("raw_data"))
-    old_path = raw_data.get("photo_file_path")
-    previous_photo_path = _resolve_candidate_photo_path(
-        canonical_candidate_id, old_path
-    )
-
-    try:
-        dest_path.write_bytes(file_bytes)
-        raw_data["photo_url"] = _photo_view_url(canonical_candidate_id, photo_version)
-        raw_data["photo_file_path"] = str(dest_path)
-        raw_data["photo_version"] = photo_version
-        # The path is an optimization; /tmp storage can disappear between requests.
-        raw_data["photo_content_base64"] = base64.b64encode(file_bytes).decode("ascii")
-        async with SessionLocal() as db:
-            await db.execute(
-                text(
-                    "UPDATE candidates SET raw_data = CAST(:rd AS jsonb), updated_at = "
-                    "now() WHERE id = :cid"
-                ),
-                {"rd": json.dumps(raw_data), "cid": canonical_candidate_id},
-            )
-            await db.commit()
-        await profile_cache.invalidate(canonical_candidate_id)
-        logger.info(
-            (
-                "[candidate-photo] candidate=%s persisted_path=%s exists=%s bytes=%d "
-                "version=%s"
-            ),
-            canonical_candidate_id,
-            dest_path,
-            dest_path.exists(),
-            len(file_bytes),
-            photo_version,
-        )
-    except Exception:
-        try:
-            dest_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
-
-    if previous_photo_path and previous_photo_path != dest_path:
-        await _delete_candidate_photo(canonical_candidate_id, str(previous_photo_path))
-
-    return {"photo_url": raw_data["photo_url"]}
+    _configure_storage_route_dependencies()
+    return await _storage_upload_profile_photo(candidate_id, file, authorization)
 
 
-@api_router.get("/candidate/{candidate_id}/photo/view")
 async def view_profile_photo(
     candidate_id: str,
     authorization: str | None = Header(default=None),
 ):
-    _authorize_candidate(candidate_id, authorization)
-    existing = await _get_candidate_row(candidate_id)
-    canonical_candidate_id = str(
-        existing.get("id") or existing.get("candidate_id") or candidate_id
-    )
-    raw_data = _parse_raw_data(existing.get("raw_data"))
-    file_path = _resolve_candidate_photo_path(
-        canonical_candidate_id, raw_data.get("photo_file_path")
-    )
-    logger.info(
-        "[candidate-photo] candidate=%s persisted_path=%s resolved_path=%s exists=%s",
-        canonical_candidate_id,
-        raw_data.get("photo_file_path"),
-        file_path,
-        bool(file_path and file_path.exists()),
-    )
-    if file_path and not file_path.exists():
-        file_path = _restore_candidate_photo(canonical_candidate_id, raw_data)
-    if not file_path or not file_path.exists():
-        raise HTTPException(status_code=404, detail="No profile photo.")
-    suffix = Path(file_path).suffix.lower()
-    media_type = {
-        "jpg": "image/jpeg",
-        "jpeg": "image/jpeg",
-        "png": "image/png",
-        "webp": "image/webp",
-        "gif": "image/gif",
-    }.get(suffix.lstrip("."), "image/jpeg")
-    return FileResponse(
-        file_path,
-        media_type=media_type,
-        headers={"Cache-Control": "no-store, max-age=0, must-revalidate"},
-    )
+    _configure_storage_route_dependencies()
+    return await _storage_view_profile_photo(candidate_id, authorization)
 
 
-@api_router.delete("/candidate/{candidate_id}/photo")
 async def delete_profile_photo(
     candidate_id: str,
     authorization: str | None = Header(default=None),
 ):
-    _authorize_candidate(candidate_id, authorization)
-    existing = await _get_candidate_row(candidate_id)
-    raw_data = _parse_raw_data(existing.get("raw_data"))
-    photo_path = raw_data.get("photo_file_path")
-
-    raw_data.pop("photo_url", None)
-    raw_data.pop("photo_file_path", None)
-    raw_data.pop("photo_version", None)
-    raw_data.pop("photo_content_base64", None)
-
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "UPDATE candidates SET raw_data = CAST(:rd AS jsonb), updated_at = "
-                "now() WHERE id = :cid"
-            ),
-            {"rd": json.dumps(raw_data), "cid": candidate_id},
-        )
-        await db.commit()
-
-    await profile_cache.invalidate(candidate_id)
-
-    await _delete_candidate_photo(candidate_id, photo_path)
-    return {"photo_url": None, "status": "deleted"}
+    _configure_storage_route_dependencies()
+    return await _storage_delete_profile_photo(candidate_id, authorization)
 
 
 @api_router.delete("/candidate/{candidate_id}/account")
@@ -6942,99 +5686,25 @@ async def download_candidate_profile(
     )
 
 
-@api_router.get("/candidate/{candidate_id}/documents")
 async def get_candidate_documents(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        resume_row = await db.execute(
-            text(
-                "SELECT source_filename, resume_fingerprint FROM "
-                "internal_candidate_resumes WHERE candidate_id = :cid ORDER BY "
-                "created_at DESC LIMIT 1"
-            ),
-            {"cid": candidate_id},
-        )
-        resume = resume_row.fetchone()
-        certs_rows = await db.execute(
-            text(
-                "SELECT id, file_name FROM candidate_certificates WHERE candidate_id "
-                "= :cid ORDER BY created_at ASC"
-            ),
-            {"cid": candidate_id},
-        )
-        certs = certs_rows.fetchall()
-        application_rows = await db.execute(
-            text(
-                "SELECT id, file_name, company_name, recommendation_id FROM "
-                "candidate_application_resumes WHERE candidate_id = :cid ORDER BY "
-                "created_at DESC"
-            ),
-            {"cid": candidate_id},
-        )
-        application_resumes = application_rows.fetchall()
-    return {
-        "resume": {"filename": resume[0], "fingerprint": resume[1]} if resume else None,
-        "certificates": [{"id": str(r[0]), "filename": r[1]} for r in certs],
-        "application_resumes": [
-            {
-                "id": str(r[0]),
-                "filename": r[1],
-                "company": r[2],
-                "recommendation_id": str(r[3]),
-            }
-            for r in application_resumes
-        ],
-    }
+    _configure_storage_route_dependencies()
+    return await _storage_get_candidate_documents(candidate_id, authorization)
 
 
-@api_router.get("/candidate/{candidate_id}/resume/view")
-@api_router.post("/candidate/{candidate_id}/resume/view")
 async def view_resume(
     candidate_id: str,
     download: bool = False,
     authorization: str | None = Header(default=None),
     candidate_token: str | None = Form(default=None),
 ):
-    _verify_document_view_session(candidate_id, authorization, candidate_token)
-    candidate = await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT source_filename, source_path FROM internal_candidate_resumes "
-                "WHERE candidate_id = :cid ORDER BY created_at DESC LIMIT 1"
-            ),
-            {"cid": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="No resume found.")
-    filename = result[0]
-    persisted_path = candidate.get("resume_file_path")
-    file_path = _resolve_candidate_document_path(candidate_id, "resume", result[1])
-    if not file_path or not file_path.exists():
-        file_path = _resolve_candidate_document_path(
-            candidate_id, "resume", persisted_path
-        )
-    if not file_path or not file_path.exists():
-        raise HTTPException(
-            status_code=404,
-            detail="Resume file is referenced in your profile but is unava"
-            "ilable in document storage.",
-        )
-    disposition = "attachment" if download else "inline"
-    return FileResponse(
-        str(file_path),
-        media_type=_document_media_type(file_path),
-        filename=filename,
-        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    _configure_storage_route_dependencies()
+    return await _storage_view_resume(
+        candidate_id, download, authorization, candidate_token
     )
 
 
-@api_router.get("/candidate/{candidate_id}/application-resumes/{resume_id}/view")
-@api_router.post("/candidate/{candidate_id}/application-resumes/{resume_id}/view")
 async def view_application_resume(
     candidate_id: str,
     resume_id: str,
@@ -7042,75 +5712,9 @@ async def view_application_resume(
     authorization: str | None = Header(default=None),
     candidate_token: str | None = Form(default=None),
 ):
-    _verify_document_view_session(candidate_id, authorization, candidate_token)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT file_name, file_path, recommendation_id, company_name FROM "
-                "candidate_application_resumes WHERE id = :id AND candidate_id = :cid "
-                "LIMIT 1"
-            ),
-            {"id": resume_id, "cid": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        logger.info(
-            (
-                "[application-resume-view] candidate_id=%s application_resume_id=%s "
-                "db_record_exists=false"
-            ),
-            candidate_id,
-            resume_id,
-        )
-        raise HTTPException(status_code=404, detail="Application resume not found.")
-    filename, storage_key, recommendation_id = result[0], result[1], str(result[2])
-    company_name = str(result[3] or "") if len(result) > 3 else ""
-    diagnostics: dict[str, Any] = {}
-    # Always resolve the DB's canonical relative key beneath the candidate's
-    # persistent application-resume volume.  The recovery branch only supports
-    # deterministic legacy names; it never follows an old host/browser path.
-    path = _resolve_application_resume_path(
-        candidate_id,
-        storage_key,
-        recommendation_id=recommendation_id,
-        resume_id=resume_id,
-        filename=filename,
-        recover_legacy=True,
-        diagnostics=diagnostics,
-    )
-    exists = bool(path and path.exists())
-    size = path.stat().st_size if exists and path.is_file() else None
-    logger.info(
-        "[application-resume-view] candidate_id=%s application_resume_id=%s "
-        "db_record_exists=true "
-        "db_file_path=%r db_filename=%r recommendation_id=%s company_name=%r "
-        "canonical_relative_path=%r persistent_root=%s final_absolute_path=%s "
-        "exists=%s bytes=%s legacy_fallbacks=%s selected_path=%s",
-        candidate_id,
-        resume_id,
-        storage_key,
-        filename,
-        recommendation_id,
-        company_name,
-        diagnostics.get("canonical_relative_path"),
-        diagnostics.get("persistent_root"),
-        path,
-        exists,
-        size,
-        diagnostics.get("legacy_fallbacks", []),
-        diagnostics.get("selected_path"),
-    )
-    if not exists:
-        raise HTTPException(
-            status_code=404, detail="Application resume file is not available."
-        )
-    disposition = "attachment" if download else "inline"
-    return FileResponse(
-        str(path),
-        media_type="application/pdf",
-        filename=filename,
-        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    _configure_storage_route_dependencies()
+    return await _storage_view_application_resume(
+        candidate_id, resume_id, download, authorization, candidate_token
     )
 
 
@@ -7230,16 +5834,16 @@ async def upload_certificate(
 ):
     _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
     await _get_candidate_row(candidate_id)
-    allowed = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg")
-    if not any((file.filename or "").lower().endswith(ext) for ext in allowed):
+    if not any(
+        (file.filename or "").lower().endswith(ext)
+        for ext in CERTIFICATE_EXTENSIONS
+    ):
         raise HTTPException(status_code=400, detail="Unsupported file type.")
 
     file_bytes = await file.read()
-    dest_dir = DOCS_DIR / candidate_id / "certificates"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    ext = Path(file.filename or "cert").suffix
-    dest_path = dest_dir / f"{uuid.uuid4()}{ext}"
-    dest_path.write_bytes(file_bytes)
+    dest_path = store_certificate_file(
+        DOCS_DIR, candidate_id, file.filename or "cert", file_bytes
+    )
 
     cert_id = str(uuid.uuid4())
     async with SessionLocal() as db:
@@ -7341,8 +5945,10 @@ async def replace_certificate(
 ):
     _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
     await _get_candidate_row(candidate_id)
-    allowed = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg")
-    if not any((file.filename or "").lower().endswith(ext) for ext in allowed):
+    if not any(
+        (file.filename or "").lower().endswith(ext)
+        for ext in CERTIFICATE_EXTENSIONS
+    ):
         raise HTTPException(status_code=400, detail="Unsupported file type.")
 
     async with SessionLocal() as db:
@@ -7362,11 +5968,9 @@ async def replace_certificate(
         old_path.unlink(missing_ok=True)
 
     file_bytes = await file.read()
-    dest_dir = DOCS_DIR / candidate_id / "certificates"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    ext = Path(file.filename or "cert").suffix
-    dest_path = dest_dir / f"{uuid.uuid4()}{ext}"
-    dest_path.write_bytes(file_bytes)
+    dest_path = store_certificate_file(
+        DOCS_DIR, candidate_id, file.filename or "cert", file_bytes
+    )
 
     async with SessionLocal() as db:
         await db.execute(
@@ -21998,6 +20602,14 @@ async def reset_test_candidate(
     }
 
 
+configure_pdf_dependencies(
+    parse_raw_data=_parse_raw_data,
+    is_open_ended_experience_value=_is_open_ended_experience_value,
+    sort_experience_for_display=_sort_experience_for_display,
+    normalize_projects=_normalize_projects,
+)
+_configure_storage_route_dependencies()
+app.include_router(storage_router)
 app.include_router(api_router)
 
 app.add_middleware(
