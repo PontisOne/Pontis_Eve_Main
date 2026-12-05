@@ -16,7 +16,7 @@ from typing import Any
 import httpx
 import jwt as pyjwt
 from fastapi import HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from jose import JWTError, jwt
 from pydantic import BaseModel
 from sqlalchemy import text
