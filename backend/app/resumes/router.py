@@ -1,0 +1,158 @@
+"""HTTP routes for resume upload, verification, replacement, and processing."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from fastapi import APIRouter, BackgroundTasks, File, Header, HTTPException, UploadFile
+from sqlalchemy import text
+
+from app.resumes.service import ResumeProcessingDependencies, run_resume_parse_in_background
+from app.storage.paths import DOCS_DIR
+
+router = APIRouter()
+
+
+@dataclass(frozen=True)
+class ResumeRouteDependencies:
+    processing: ResumeProcessingDependencies
+    extract_resume_text: Callable[[bytes, str], tuple[str, bool]]
+    extract_pdf_text: Callable[[bytes], tuple[str, bool]]
+    parse_resume_with_llm: Callable[..., Awaitable[dict]]
+    active_candidates: set[str]
+
+
+_dependencies: ResumeRouteDependencies | None = None
+
+
+def configure_dependencies(dependencies: ResumeRouteDependencies) -> None:
+    global _dependencies
+    _dependencies = dependencies
+
+
+def _deps() -> ResumeRouteDependencies:
+    if _dependencies is None:
+        raise RuntimeError("Resume route dependencies are not configured")
+    return _dependencies
+
+
+@router.post("/onboarding/parse-resume")
+async def parse_resume(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    existing_id: str | None = None,
+    authorization: str | None = Header(default=None),
+    google_registration: str | None = Header(default=None, alias="X-Google-Registration"),
+):
+    deps = _deps()
+    processing = deps.processing
+    if existing_id:
+        processing.verify_candidate_session(processing.get_bearer_token(authorization), existing_id)
+    elif google_registration:
+        processing.verify_google_registration(google_registration)
+    else:
+        raise HTTPException(status_code=401, detail="A candidate session is required before uploading a resume.")
+    filename = file.filename or "resume.pdf"
+    extension = Path(filename).suffix.lower()
+    if extension not in {".pdf", ".doc", ".docx"}:
+        raise HTTPException(status_code=400, detail="Unsupported resume type. Please upload a PDF, DOC, or DOCX file.")
+    file_bytes = await processing.read_upload_limited(file, processing.max_resume_bytes)
+    if extension == ".pdf" and not file_bytes.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
+    async with processing.session_local() as db:
+        candidate = await db.execute(text("SELECT id FROM candidates WHERE id = :cid LIMIT 1"), {"cid": existing_id})
+        if not candidate.fetchone():
+            raise HTTPException(status_code=404, detail="Candidate was not found.")
+        await db.execute(text("UPDATE candidates SET parsing_status = 'pending', updated_at = now() WHERE id = :cid"), {"cid": existing_id})
+        await db.commit()
+    background_tasks.add_task(
+        run_resume_parse_in_background,
+        existing_id,
+        file_bytes,
+        filename,
+        dependencies=processing,
+        active_candidates=deps.active_candidates,
+        parse_resume=deps.parse_resume_with_llm,
+    )
+    return {"success": True, "candidate_id": existing_id, "candidate_token": processing.issue_candidate_session_token(existing_id), "parsing_status": "pending"}
+
+
+@router.post("/candidate/{candidate_id}/resume-processing/retry")
+async def retry_resume_processing(candidate_id: str, background_tasks: BackgroundTasks, authorization: str | None = Header(default=None)):
+    deps = _deps().processing
+    deps.verify_candidate_session(deps.get_bearer_token(authorization), candidate_id)
+    candidate = await deps.get_candidate_row(candidate_id)
+    stored_name = candidate.get("resume_file_path")
+    if not stored_name:
+        raise HTTPException(status_code=404, detail="No stored resume is available to retry.")
+    resume_path = (DOCS_DIR / candidate_id / "resume" / Path(stored_name).name).resolve()
+    if DOCS_DIR.resolve() not in resume_path.parents or not resume_path.is_file():
+        raise HTTPException(status_code=404, detail="Stored resume file was not found.")
+    file_bytes = await asyncio.to_thread(resume_path.read_bytes)
+    async with deps.session_local() as db:
+        await db.execute(text("UPDATE candidates SET parsing_status = 'pending', updated_at = now() WHERE id = :cid"), {"cid": candidate_id})
+        await db.commit()
+    background_tasks.add_task(run_resume_parse_in_background, candidate_id, file_bytes, stored_name, dependencies=deps, active_candidates=_deps().active_candidates, parse_resume=_deps().parse_resume_with_llm)
+    return {"success": True, "candidate_id": candidate_id, "parsing_status": "pending"}
+
+
+@router.delete("/candidate/{candidate_id}/resume")
+async def delete_resume(candidate_id: str, authorization: str | None = Header(default=None)):
+    deps = _deps().processing
+    deps.verify_candidate_session(deps.get_bearer_token(authorization), candidate_id)
+    await deps.get_candidate_row(candidate_id)
+    async with deps.session_local() as db:
+        row = await db.execute(text("SELECT id, source_path FROM internal_candidate_resumes WHERE candidate_id = :cid ORDER BY created_at DESC LIMIT 1"), {"cid": candidate_id})
+        result = row.fetchone()
+    if not result:
+        raise HTTPException(status_code=404, detail="No resume found.")
+    resume_id, source_path = result[0], result[1]
+    async with deps.session_local() as db:
+        await db.execute(text("DELETE FROM internal_candidate_resumes WHERE id = :rid AND candidate_id = :cid"), {"rid": resume_id, "cid": candidate_id})
+        await db.commit()
+        await deps.profile_cache.invalidate(candidate_id)
+    stored_file_path = deps.resolve_candidate_document_path(candidate_id, "resume", source_path)
+    if stored_file_path:
+        try:
+            stored_file_path.unlink(missing_ok=True)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("Could not delete resume file %s: %s", source_path, exc)
+    return {"status": "deleted"}
+
+
+@router.post("/candidate/{candidate_id}/resume/verify")
+async def verify_resume_identity(candidate_id: str, file: UploadFile = File(...), authorization: str | None = Header(default=None)):
+    deps = _deps().processing
+    deps.authorize_candidate(candidate_id, authorization)
+    if not (file.filename or "").lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
+    file_bytes = await deps.read_upload_limited(file, deps.max_resume_bytes)
+    resume_text, _ = _deps().extract_pdf_text(file_bytes)
+    if len(resume_text.strip()) < 50:
+        raise HTTPException(status_code=400, detail="Resume appears empty or unreadable.")
+    parsed = await _deps().parse_resume_with_llm(resume_text, candidate_id=candidate_id, endpoint=f"/api/candidate/{candidate_id}/resume/verify")
+    return {"name": parsed.get("name") or "", "email": parsed.get("email") or ""}
+
+
+@router.post("/candidate/{candidate_id}/resume/replace")
+async def replace_resume(candidate_id: str, file: UploadFile = File(...), authorization: str | None = Header(default=None)):
+    deps = _deps().processing
+    deps.verify_candidate_session(deps.get_bearer_token(authorization), candidate_id)
+    await deps.get_candidate_row(candidate_id)
+    if not (file.filename or "").lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
+    file_bytes = await file.read()
+    resume_text, _ = _deps().extract_pdf_text(file_bytes)
+    if len(resume_text.strip()) < 50:
+        raise HTTPException(status_code=400, detail="Resume appears empty or unreadable.")
+    parsed = await _deps().parse_resume_with_llm(resume_text, candidate_id=candidate_id, endpoint=f"/api/candidate/{candidate_id}/resume/replace")
+    await deps.upsert_candidate(parsed, hashlib.sha256(file_bytes).hexdigest(), file_bytes, file.filename or "resume.pdf", resume_text=resume_text, existing_id=candidate_id)
+    asyncio.ensure_future(deps.trigger_matching(candidate_id))
+    profile_row = {**parsed, "id": candidate_id}
+    profile_row["candidate_certificates"] = await deps.load_candidate_certificates(candidate_id)
+    return {"status": "replaced", "filename": file.filename, "profile": deps.normalize_for_frontend(profile_row)}

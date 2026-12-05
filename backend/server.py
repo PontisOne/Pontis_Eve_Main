@@ -50,6 +50,23 @@ from app.config import DATABASE_URL, ROOT_DIR
 from app.db.infrastructure import SessionLocal, engine
 from app.job_ingestion.lifecycle import candidate_visible_where
 from app.providers.registry import SARVAM_MODEL, openai_client
+from app.resumes.router import (
+    ResumeRouteDependencies,
+    configure_dependencies as configure_resume_route_dependencies,
+    parse_resume as _resume_parse_resume,
+    replace_resume as _resume_replace_resume,
+    retry_resume_processing as _resume_retry_resume_processing,
+    router as resume_router,
+    verify_resume_identity as _resume_verify_resume_identity,
+    delete_resume as _resume_delete_resume,
+)
+from app.resumes.service import (
+    ResumeProcessingDependencies,
+    extract_resume_text as _resume_extract_resume_text,
+    parse_resume_with_llm as _resume_parse_with_llm,
+    run_resume_parse_in_background as _resume_run_resume_parse_in_background,
+    seed_employment_gaps_after_parse as _resume_seed_employment_gaps_after_parse,
+)
 from app.storage.paths import (
     ALLOWED_PROFILE_PHOTO_CONTENT_TYPES,
     DOCS_DIR,
@@ -794,16 +811,6 @@ class CouponApplyRequest(BaseModel):
 # ---------- Helpers ----------
 
 
-def _extract_resume_text(file_bytes: bytes, extension: str) -> tuple[str, bool]:
-    if extension == ".pdf":
-        return _extract_pdf_text(file_bytes)
-    try:
-        return _extract_word_text(file_bytes, extension), False
-    except Exception as exc:
-        logger.warning("Word resume extraction failed: %s", exc)
-        return "", False
-
-
 _EXPERIENCE_OPEN_ENDED_MARKERS = {"present", "current", "ongoing", "now"}
 
 
@@ -1118,115 +1125,6 @@ def _employment_gap_answered(profile: dict) -> dict | None:
     return None
 
 
-PARSE_SYSTEM = (
-    "You are a resume parser. Extract structured data from the "
-    "resume text and return ONLY valid JSON with these exact ke"
-    'ys:\n{\n  "name": "",\n  "email": "",\n  "phone": "",\n  "headl'
-    'ine": "",\n  "current_role": "",\n  "current_company": "",\n '
-    ' "location": "",\n  "country": "",\n  "country_code": "",\n  '
-    '"bio": "",\n  "experience_years": 0,\n  "skills": ["skill1"]'
-    ',\n  "work_experience": [{"title":"","company":"","start_da'
-    'te":"","end_date":"","description":""}],\n  "projects": [{"'
-    'title":"","description":"","technologies":[]}],\n  "educati'
-    'on": [{"degree":"","institution":"","start_date":"","end_d'
-    'ate":""}],\n  "certifications": ["cert1"]\n}\nFor education, '
-    "extract the actual stated start and completion dates. Do n"
-    'ot use "Present" for a completed degree; use it only when '
-    "the resume explicitly says the course is current or ongoin"
-    "g. If only a completion year is stated, place it in end_da"
-    'te and leave start_date empty.\n"current_role" must be an a'
-    'ctual job title (for example, "Python Developer"), never a'
-    ' skill, technology, database, company, or date range. "loc'
-    "ation\" must be the candidate's actual geographic location "
-    'or "Remote", never an education/employment date or timelin'
-    "e.\nFor projects, extract only explicitly described named p"
-    "rojects or products. Keep the candidate's project title, t"
-    "heir stated work, and explicitly named technologies. Do no"
-    "t turn a general job responsibility into a project and do "
-    "not infer a title.\nReturn only the JSON object, no markdow"
-    "n, no explanation."
-)
-
-
-async def _parse_resume_with_llm(
-    resume_text: str,
-    *,
-    candidate_id: str | None = None,
-    endpoint: str = "/api/onboarding/parse-resume",
-    request_id: str | None = None,
-) -> dict:
-    telemetry = {
-        "workflow": "resume_parsing",
-        "function_name": "_parse_resume_with_llm",
-        "candidate_id": candidate_id,
-        "endpoint": endpoint,
-        "request_id": request_id or str(uuid.uuid4()),
-    }
-    request_kwargs = {
-        "model": SARVAM_MODEL,
-        "messages": [
-            {"role": "system", "content": PARSE_SYSTEM},
-            {"role": "user", "content": resume_text[:12000]},
-        ],
-        "temperature": 0,
-        "response_format": {"type": "json_object"},
-        "_telemetry": telemetry,
-    }
-    try:
-        resp = await openai_client.chat.completions.create(**request_kwargs)
-        raw = resp.choices[0].message.content or "{}"
-        return _sanitize_profile_field_mapping(json.loads(raw))
-    except BadRequestError:
-        # Some Sarvam model deployments reject structured-output parameters even
-        # though the chat request itself is valid. Retry as plain JSON and keep
-        # the provider error observable if that request also fails.
-        request_kwargs.pop("response_format", None)
-        telemetry["is_fallback"] = True
-        try:
-            resp = await openai_client.chat.completions.create(**request_kwargs)
-            raw = resp.choices[0].message.content or "{}"
-            raw = re.sub(
-                r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE
-            )
-            return _sanitize_profile_field_mapping(json.loads(raw))
-        except Exception as retry_exc:
-            _log_sarvam_chat_exception(retry_exc, str(uuid.uuid4()))
-            raise HTTPException(
-                status_code=502, detail="Resume parsing provider rejected the request."
-            ) from retry_exc
-    except (json.JSONDecodeError, IndexError, AttributeError) as exc:
-        logger.warning("[parse-resume] malformed Sarvam response: %s", type(exc).__name__)
-        raise HTTPException(
-            status_code=502,
-            detail="Resume parsing returned an invalid response. Please retry.",
-        ) from exc
-    except (SarvamRateLimitError, AllKeysRateLimitedError, OpenAIRateLimitError) as exc:
-        logger.warning("[parse-resume] Sarvam rate limit exhausted")
-        raise HTTPException(
-            status_code=429,
-            detail=(
-                "Resume parsing is temporarily unavailable due to high demand. "
-                "Please try again in a moment."
-            ),
-        ) from exc
-    except SarvamAuthenticationError as exc:
-        logger.warning("[parse-resume] Sarvam authentication failed")
-        raise HTTPException(
-            status_code=502,
-            detail="Resume parsing provider authentication failed.",
-        ) from exc
-    except SarvamTimeoutError as exc:
-        logger.warning("[parse-resume] Sarvam request timed out")
-        raise HTTPException(
-            status_code=502,
-            detail="Resume parsing provider timed out. Please retry.",
-        ) from exc
-    except SarvamError as exc:
-        logger.warning("[parse-resume] Sarvam provider failure: %s", type(exc).__name__)
-        raise HTTPException(
-            status_code=502,
-            detail="Resume parsing provider is temporarily unavailable. Please retry.",
-        ) from exc
 
 
 def _build_career_gap_vapi_vars(profile: dict) -> dict:
@@ -4479,184 +4377,6 @@ async def root():
     return {"message": "Pontis / Eve API is running"}
 
 
-async def _run_resume_parse_in_background(
-    candidate_id: str,
-    file_bytes: bytes,
-    filename: str,
-) -> None:
-    if candidate_id in _active_resume_background_candidates:
-        return
-    _active_resume_background_candidates.add(candidate_id)
-    try:
-        extension = Path(filename).suffix.lower()
-        resume_text, _ = _extract_resume_text(file_bytes, extension)
-        if len(resume_text.strip()) < 50:
-            raise ValueError("Resume appears empty or unreadable")
-        parsed = await _parse_resume_with_llm(
-            resume_text,
-            candidate_id=candidate_id,
-            endpoint="/api/onboarding/parse-resume/background",
-        )
-        await _upsert_candidate(
-            parsed,
-            hashlib.sha256(file_bytes).hexdigest(),
-            file_bytes,
-            filename,
-            resume_text=resume_text,
-            existing_id=candidate_id,
-        )
-        logger.info("[resume-background] completed candidate_id=%s", candidate_id)
-        asyncio.ensure_future(_trigger_matching(candidate_id))
-        asyncio.ensure_future(_seed_employment_gaps_after_parse(candidate_id, parsed))
-    except Exception as exc:
-        logger.exception("[resume-background] failed candidate_id=%s", candidate_id)
-        async with SessionLocal() as db:
-            await db.execute(
-                text("UPDATE candidates SET parsing_status = 'failed', updated_at = now() WHERE id = :cid"),
-                {"cid": candidate_id},
-            )
-            await db.commit()
-    finally:
-        _active_resume_background_candidates.discard(candidate_id)
-
-
-@api_router.post("/onboarding/parse-resume")
-async def parse_resume(
-    background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),  # noqa: B008
-    existing_id: str | None = None,
-    authorization: str | None = Header(default=None),
-    google_registration: str | None = Header(default=None, alias="X-Google-Registration"),
-):
-    if existing_id:
-        _verify_candidate_session_token(_get_bearer_token(authorization), existing_id)
-    elif google_registration:
-        _verify_google_registration_token(google_registration)
-    else:
-        raise HTTPException(status_code=401, detail="A candidate session is required before uploading a resume.")
-
-    filename = file.filename or "resume.pdf"
-    extension = Path(filename).suffix.lower()
-    if extension not in {".pdf", ".doc", ".docx"}:
-        raise HTTPException(status_code=400, detail="Unsupported resume type. Please upload a PDF, DOC, or DOCX file.")
-    file_bytes = await _read_upload_limited(file, MAX_RESUME_BYTES)
-    if extension == ".pdf" and not file_bytes.startswith(b"%PDF"):
-        raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
-
-    async with SessionLocal() as db:
-        candidate = await db.execute(text("SELECT id FROM candidates WHERE id = :cid LIMIT 1"), {"cid": existing_id})
-        if not candidate.fetchone():
-            raise HTTPException(status_code=404, detail="Candidate was not found.")
-        await db.execute(
-            text("UPDATE candidates SET parsing_status = 'pending', updated_at = now() WHERE id = :cid"),
-            {"cid": existing_id},
-        )
-        await db.commit()
-
-    background_tasks.add_task(_run_resume_parse_in_background, existing_id, file_bytes, filename)
-    return {
-        "success": True,
-        "candidate_id": existing_id,
-        "candidate_token": _issue_candidate_session_token(existing_id),
-        "parsing_status": "pending",
-    }
-
-
-@api_router.post("/candidate/{candidate_id}/resume-processing/retry")
-async def retry_resume_processing(
-    candidate_id: str,
-    background_tasks: BackgroundTasks,
-    authorization: str | None = Header(default=None),
-):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    candidate = await _get_candidate_row(candidate_id)
-    stored_name = candidate.get("resume_file_path")
-    if not stored_name:
-        raise HTTPException(status_code=404, detail="No stored resume is available to retry.")
-    resume_path = (DOCS_DIR / candidate_id / "resume" / Path(stored_name).name).resolve()
-    if DOCS_DIR.resolve() not in resume_path.parents or not resume_path.is_file():
-        raise HTTPException(status_code=404, detail="Stored resume file was not found.")
-    file_bytes = await asyncio.to_thread(resume_path.read_bytes)
-    async with SessionLocal() as db:
-        await db.execute(
-            text("UPDATE candidates SET parsing_status = 'pending', updated_at = now() WHERE id = :cid"),
-            {"cid": candidate_id},
-        )
-        await db.commit()
-    background_tasks.add_task(
-        _run_resume_parse_in_background,
-        candidate_id,
-        file_bytes,
-        stored_name,
-    )
-    return {"success": True, "candidate_id": candidate_id, "parsing_status": "pending"}
-
-
-async def _seed_employment_gaps_after_parse(candidate_id: str, parsed: dict) -> None:
-    """Persist parsed-resume career gaps as unanswered voice-intake items."""
-    profile_for_gap = {
-        "experience": [
-            {
-                "title": w.get("title", ""),
-                "company": w.get("company", ""),
-                "start_date": w.get("start_date", ""),
-                "end_date": w.get("end_date", ""),
-            }
-            for w in (parsed.get("work_experience") or [])
-        ]
-    }
-    gap = _detect_employment_gap(profile_for_gap)
-    if not gap:
-        return
-    try:
-        async with SessionLocal() as db:
-            row = await db.execute(
-                text("SELECT raw_data FROM candidates WHERE id = :cid LIMIT 1"),
-                {"cid": candidate_id},
-            )
-            result = row.fetchone()
-        if not result:
-            return
-        raw_data = _parse_raw_data(result[0])
-        voice_intake = _parse_raw_data(raw_data.get("voice_intake"))
-        existing_gaps = voice_intake.get("employment_gaps") or []
-        already = any(
-            _normalize_profile_key(g.get("gap_key"))
-            == _normalize_profile_key(gap["gap_key"])
-            for g in existing_gaps
-            if isinstance(g, dict)
-        )
-        if already:
-            return
-        existing_gaps.append(
-            {
-                "gap_key": gap["gap_key"],
-                "question": gap["question"],
-                "gap_days": gap["gap_days"],
-                "previous_label": gap["previous_label"],
-                "current_label": gap["current_label"],
-                "previous_end_label": gap["previous_end_label"],
-                "current_start_label": gap["current_start_label"],
-                "status": "unanswered",
-            }
-        )
-        voice_intake["employment_gaps"] = existing_gaps
-        raw_data["voice_intake"] = voice_intake
-        async with SessionLocal() as db:
-            await db.execute(
-                text(
-                    "UPDATE candidates SET raw_data = CAST(:rd AS jsonb), updated_at = "
-                    "now() WHERE id = :cid"
-                ),
-                {"rd": json.dumps(raw_data), "cid": candidate_id},
-            )
-            await db.commit()
-        await profile_cache.invalidate(candidate_id)
-        logger.info("[gap-seed] seeded unanswered gap for candidate %s", candidate_id)
-    except Exception as exc:
-        logger.warning("[gap-seed] failed for candidate %s: %s", candidate_id, exc)
-
-
 async def upload_profile_photo(
     candidate_id: str,
     file: UploadFile = File(...),  # noqa: B008
@@ -4925,114 +4645,6 @@ async def view_application_resume(
     return await _storage_view_application_resume(
         candidate_id, resume_id, download, authorization, candidate_token
     )
-
-
-@api_router.delete("/candidate/{candidate_id}/resume")
-async def delete_resume(
-    candidate_id: str, authorization: str | None = Header(default=None)
-):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT id, source_path FROM internal_candidate_resumes WHERE "
-                "candidate_id = :cid ORDER BY created_at DESC LIMIT 1"
-            ),
-            {"cid": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="No resume found.")
-    resume_id, source_path = result[0], result[1]
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "DELETE FROM internal_candidate_resumes WHERE id = :rid AND "
-                "candidate_id = :cid"
-            ),
-            {"rid": resume_id, "cid": candidate_id},
-        )
-        await db.commit()
-        await profile_cache.invalidate(candidate_id)
-    stored_file_path = _resolve_candidate_document_path(
-        candidate_id, "resume", source_path
-    )
-    if stored_file_path:
-        try:
-            stored_file_path.unlink(missing_ok=True)
-        except Exception as e:
-            logger.warning("Could not delete resume file %s: %s", source_path, e)
-    return {"status": "deleted"}
-
-
-@api_router.post("/candidate/{candidate_id}/resume/verify")
-async def verify_resume_identity(
-    candidate_id: str,
-    file: UploadFile = File(...),  # noqa: B008
-    authorization: str | None = Header(default=None),
-):
-    """Extract name and email from a resume PDF for identity pre-check."""
-    _authorize_candidate(candidate_id, authorization)
-    if not (file.filename or "").lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
-    file_bytes = await _read_upload_limited(file, MAX_RESUME_BYTES)
-    resume_text, _ = _extract_pdf_text(file_bytes)
-    if len(resume_text.strip()) < 50:
-        raise HTTPException(
-            status_code=400, detail="Resume appears empty or unreadable."
-        )
-    parsed = await _parse_resume_with_llm(
-        resume_text,
-        candidate_id=candidate_id,
-        endpoint=f"/api/candidate/{candidate_id}/resume/verify",
-    )
-    return {"name": parsed.get("name") or "", "email": parsed.get("email") or ""}
-
-
-@api_router.post("/candidate/{candidate_id}/resume/replace")
-async def replace_resume(
-    candidate_id: str,
-    file: UploadFile = File(...),  # noqa: B008
-    authorization: str | None = Header(default=None),
-):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    if not (file.filename or "").lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
-
-    file_bytes = await file.read()
-    resume_text, _ = _extract_pdf_text(file_bytes)
-
-    if len(resume_text.strip()) < 50:
-        raise HTTPException(
-            status_code=400, detail="Resume appears empty or unreadable."
-        )
-
-    parsed = await _parse_resume_with_llm(
-        resume_text,
-        candidate_id=candidate_id,
-        endpoint=f"/api/candidate/{candidate_id}/resume/replace",
-    )
-    fingerprint = hashlib.sha256(file_bytes).hexdigest()
-
-    await _upsert_candidate(
-        parsed,
-        fingerprint,
-        file_bytes,
-        file.filename or "resume.pdf",
-        resume_text=resume_text,
-        existing_id=candidate_id,
-    )
-
-    asyncio.ensure_future(_trigger_matching(candidate_id))
-
-    profile_row = {**parsed, "id": candidate_id}
-    profile_row["candidate_certificates"] = await _load_candidate_certificates(
-        candidate_id
-    )
-    profile = _normalize_for_frontend(profile_row)
-    return {"status": "replaced", "filename": file.filename, "profile": profile}
 
 
 @api_router.post("/candidate/{candidate_id}/certificates/upload")
@@ -18466,8 +18078,139 @@ async def _upsert_candidate_preferences(*args, **kwargs):
     _refresh_profile_workflow_dependencies()
     return await _profile_upsert_candidate_preferences(*args, **kwargs)
 
+
+def _resume_processing_dependencies(
+    *, extract_resume_text: Any | None = None
+) -> ResumeProcessingDependencies:
+    return ResumeProcessingDependencies(
+        session_local=SessionLocal,
+        profile_cache=profile_cache,
+        openai_client=openai_client,
+        sarvam_model=SARVAM_MODEL,
+        bad_request_error=BadRequestError,
+        openai_rate_limit_error=OpenAIRateLimitError,
+        all_keys_rate_limited_error=AllKeysRateLimitedError,
+        sarvam_authentication_error=SarvamAuthenticationError,
+        sarvam_error=SarvamError,
+        sarvam_rate_limit_error=SarvamRateLimitError,
+        sarvam_timeout_error=SarvamTimeoutError,
+        sanitize_profile_mapping=_sanitize_profile_field_mapping,
+        log_provider_exception=_log_sarvam_chat_exception,
+        upsert_candidate=_upsert_candidate,
+        trigger_matching=_trigger_matching,
+        detect_employment_gap=_detect_employment_gap,
+        parse_raw_data=_parse_raw_data,
+        normalize_profile_key=_normalize_profile_key,
+        extract_resume_text=extract_resume_text or _resume_extract_resume_text,
+        get_candidate_row=_get_candidate_row,
+        read_upload_limited=_read_upload_limited,
+        max_resume_bytes=MAX_RESUME_BYTES,
+        docs_dir=DOCS_DIR,
+        verify_candidate_session=_verify_candidate_session_token,
+        verify_google_registration=_verify_google_registration_token,
+        authorize_candidate=_authorize_candidate,
+        get_bearer_token=_get_bearer_token,
+        issue_candidate_session_token=_issue_candidate_session_token,
+        load_candidate_certificates=_load_candidate_certificates,
+        normalize_for_frontend=_normalize_for_frontend,
+        resolve_candidate_document_path=_resolve_candidate_document_path,
+        seed_employment_gaps=_seed_employment_gaps_after_parse,
+    )
+
+
+def _configure_resume_route_dependencies() -> None:
+    dependencies = _resume_processing_dependencies()
+    configure_resume_route_dependencies(
+        ResumeRouteDependencies(
+            processing=dependencies,
+            extract_resume_text=_resume_extract_resume_text,
+            extract_pdf_text=_extract_pdf_text,
+            parse_resume_with_llm=_parse_resume_with_llm,
+            active_candidates=_active_resume_background_candidates,
+        )
+    )
+
+
+def _extract_resume_text(file_bytes: bytes, extension: str) -> tuple[str, bool]:
+    return _resume_extract_resume_text(
+        file_bytes,
+        extension,
+        pdf_extractor=_extract_pdf_text,
+        word_extractor=_extract_word_text,
+    )
+
+
+async def _parse_resume_with_llm(
+    resume_text: str,
+    *,
+    candidate_id: str | None = None,
+    endpoint: str = "/api/onboarding/parse-resume",
+    request_id: str | None = None,
+) -> dict:
+    _configure_resume_route_dependencies()
+    return await _resume_parse_with_llm(
+        resume_text,
+        dependencies=_resume_processing_dependencies(),
+        candidate_id=candidate_id,
+        endpoint=endpoint,
+        request_id=request_id,
+    )
+
+
+async def _run_resume_parse_in_background(
+    candidate_id: str, file_bytes: bytes, filename: str
+) -> None:
+    _configure_resume_route_dependencies()
+    await _resume_run_resume_parse_in_background(
+        candidate_id,
+        file_bytes,
+        filename,
+        dependencies=_resume_processing_dependencies(
+            extract_resume_text=_extract_resume_text
+        ),
+        active_candidates=_active_resume_background_candidates,
+        parse_resume=_parse_resume_with_llm,
+    )
+
+
+async def _seed_employment_gaps_after_parse(candidate_id: str, parsed: dict) -> None:
+    await _resume_seed_employment_gaps_after_parse(
+        candidate_id,
+        parsed,
+        dependencies=_resume_processing_dependencies(),
+    )
+
+
+async def parse_resume(*args, **kwargs):
+    if "background_tasks" not in kwargs:
+        kwargs["background_tasks"] = BackgroundTasks()
+    _configure_resume_route_dependencies()
+    return await _resume_parse_resume(*args, **kwargs)
+
+
+async def retry_resume_processing(*args, **kwargs):
+    _configure_resume_route_dependencies()
+    return await _resume_retry_resume_processing(*args, **kwargs)
+
+
+async def delete_resume(*args, **kwargs):
+    _configure_resume_route_dependencies()
+    return await _resume_delete_resume(*args, **kwargs)
+
+
+async def verify_resume_identity(*args, **kwargs):
+    _configure_resume_route_dependencies()
+    return await _resume_verify_resume_identity(*args, **kwargs)
+
+
+async def replace_resume(*args, **kwargs):
+    _configure_resume_route_dependencies()
+    return await _resume_replace_resume(*args, **kwargs)
+
+_configure_resume_route_dependencies()
 _configure_storage_route_dependencies()
 configure_profile_route_dependencies(_profile_route_dependencies())
+api_router.include_router(resume_router)
 app.include_router(storage_router)
 app.include_router(profile_router)
 app.include_router(api_router)
