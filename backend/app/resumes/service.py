@@ -1,0 +1,252 @@
+"""Resume extraction and processing services.
+
+This module owns resume-specific processing while receiving application
+infrastructure and domain callbacks explicitly from the composition layer.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from fastapi import HTTPException
+from sqlalchemy import text
+
+from app.storage.documents import extract_pdf_text, extract_word_text
+
+logger = logging.getLogger(__name__)
+
+@dataclass(frozen=True)
+class ResumeProcessingDependencies:
+    session_local: Any
+    profile_cache: Any
+    openai_client: Any
+    sarvam_model: str
+    bad_request_error: type[Exception]
+    openai_rate_limit_error: type[Exception]
+    all_keys_rate_limited_error: type[Exception]
+    sarvam_authentication_error: type[Exception]
+    sarvam_error: type[Exception]
+    sarvam_rate_limit_error: type[Exception]
+    sarvam_timeout_error: type[Exception]
+    sanitize_profile_mapping: Callable[[dict], dict]
+    log_provider_exception: Callable[[Exception, str], None]
+    upsert_candidate: Callable[..., Awaitable[Any]]
+    trigger_matching: Callable[[str], Awaitable[Any]]
+    detect_employment_gap: Callable[[dict], dict | None]
+    parse_raw_data: Callable[[Any], dict]
+    normalize_profile_key: Callable[[Any], str]
+    extract_resume_text: Callable[[bytes, str], tuple[str, bool]]
+    get_candidate_row: Callable[[str], Awaitable[dict]]
+    read_upload_limited: Callable[..., Awaitable[bytes]]
+    max_resume_bytes: int
+    docs_dir: Path
+    verify_candidate_session: Callable[[str, str], None]
+    verify_google_registration: Callable[[str], tuple[str, str]]
+    authorize_candidate: Callable[[str, str | None], None]
+    get_bearer_token: Callable[[str | None], str]
+    issue_candidate_session_token: Callable[[str], str]
+    load_candidate_certificates: Callable[[str], Awaitable[list[dict]]]
+    normalize_for_frontend: Callable[[dict], dict]
+    resolve_candidate_document_path: Callable[[str, str, str | None], Path | None]
+    seed_employment_gaps: Callable[[str, dict], Awaitable[None]] | None = None
+
+
+def extract_resume_text(
+    file_bytes: bytes,
+    extension: str,
+    *,
+    pdf_extractor: Callable[[bytes], tuple[str, bool]] = extract_pdf_text,
+    word_extractor: Callable[[bytes, str], str] = extract_word_text,
+) -> tuple[str, bool]:
+    if extension == ".pdf":
+        return pdf_extractor(file_bytes)
+    try:
+        return word_extractor(file_bytes, extension), False
+    except Exception as exc:
+        logger.warning("Word resume extraction failed: %s", exc)
+        return "", False
+
+
+PARSE_SYSTEM = (
+    "You are a resume parser. Extract structured data from the "
+    "resume text and return ONLY valid JSON with these exact keys:\n{\n"
+    '  "name": "",\n  "email": "",\n  "phone": "",\n  "headline": "",\n'
+    '  "current_role": "",\n  "current_company": "",\n  "location": "",\n'
+    '  "country": "",\n  "country_code": "",\n  "bio": "",\n'
+    '  "experience_years": 0,\n  "skills": ["skill1"],\n'
+    '  "work_experience": [{"title":"","company":"","start_date":"",'
+    '"end_date":"","description":""}],\n  "projects": [{"title":"",'
+    '"description":"","technologies":[]}],\n  "education": [{"degree":"",'
+    '"institution":"","start_date":"","end_date":""}],\n'
+    '  "certifications": ["cert1"]\n}\nFor education, extract the actual '
+    "stated start and completion dates. Do not use \"Present\" for a completed "
+    "degree; use it only when the resume explicitly says the course is current "
+    "or ongoing. If only a completion year is stated, place it in end_date and "
+    "leave start_date empty.\n\"current_role\" must be an actual job title "
+    "(for example, \"Python Developer\"), never a skill, technology, database, "
+    "company, or date range. \"location\" must be the candidate's actual "
+    "geographic location or \"Remote\", never an education/employment date or "
+    "timeline.\nFor projects, extract only explicitly described named projects "
+    "or products. Keep the candidate's project title, their stated work, and "
+    "explicitly named technologies. Do not turn a general job responsibility "
+    "into a project and do not infer a title.\nReturn only the JSON object, "
+    "no markdown, no explanation."
+)
+
+
+async def parse_resume_with_llm(
+    resume_text: str,
+    *,
+    dependencies: ResumeProcessingDependencies,
+    candidate_id: str | None = None,
+    endpoint: str = "/api/onboarding/parse-resume",
+    request_id: str | None = None,
+) -> dict:
+    telemetry = {
+        "workflow": "resume_parsing",
+        "function_name": "_parse_resume_with_llm",
+        "candidate_id": candidate_id,
+        "endpoint": endpoint,
+        "request_id": request_id or str(uuid.uuid4()),
+    }
+    request_kwargs = {
+        "model": dependencies.sarvam_model,
+        "messages": [
+            {"role": "system", "content": PARSE_SYSTEM},
+            {"role": "user", "content": resume_text[:12000]},
+        ],
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "_telemetry": telemetry,
+    }
+    try:
+        resp = await dependencies.openai_client.chat.completions.create(**request_kwargs)
+        raw = resp.choices[0].message.content or "{}"
+        return dependencies.sanitize_profile_mapping(json.loads(raw))
+    except dependencies.bad_request_error:
+        request_kwargs.pop("response_format", None)
+        telemetry["is_fallback"] = True
+        try:
+            resp = await dependencies.openai_client.chat.completions.create(**request_kwargs)
+            raw = resp.choices[0].message.content or "{}"
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
+            return dependencies.sanitize_profile_mapping(json.loads(raw))
+        except Exception as retry_exc:
+            dependencies.log_provider_exception(retry_exc, str(uuid.uuid4()))
+            raise HTTPException(status_code=502, detail="Resume parsing provider rejected the request.") from retry_exc
+    except (json.JSONDecodeError, IndexError, AttributeError) as exc:
+        logger.warning("[parse-resume] malformed Sarvam response: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Resume parsing returned an invalid response. Please retry.") from exc
+    except (dependencies.sarvam_rate_limit_error, dependencies.all_keys_rate_limited_error, dependencies.openai_rate_limit_error) as exc:
+        logger.warning("[parse-resume] Sarvam rate limit exhausted")
+        raise HTTPException(status_code=429, detail="Resume parsing is temporarily unavailable due to high demand. Please try again in a moment.") from exc
+    except dependencies.sarvam_authentication_error as exc:
+        logger.warning("[parse-resume] Sarvam authentication failed")
+        raise HTTPException(status_code=502, detail="Resume parsing provider authentication failed.") from exc
+    except dependencies.sarvam_timeout_error as exc:
+        logger.warning("[parse-resume] Sarvam request timed out")
+        raise HTTPException(status_code=502, detail="Resume parsing provider timed out. Please retry.") from exc
+    except dependencies.sarvam_error as exc:
+        logger.warning("[parse-resume] Sarvam provider failure: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Resume parsing provider is temporarily unavailable. Please retry.") from exc
+
+
+async def run_resume_parse_in_background(
+    candidate_id: str,
+    file_bytes: bytes,
+    filename: str,
+    *,
+    dependencies: ResumeProcessingDependencies,
+    active_candidates: set[str],
+    parse_resume: Callable[..., Awaitable[dict]],
+) -> None:
+    if candidate_id in active_candidates:
+        return
+    active_candidates.add(candidate_id)
+    try:
+        extension = Path(filename).suffix.lower()
+        resume_text, _ = dependencies.extract_resume_text(file_bytes, extension)
+        if len(resume_text.strip()) < 50:
+            raise ValueError("Resume appears empty or unreadable")
+        parsed = await parse_resume(
+            resume_text,
+            candidate_id=candidate_id,
+            endpoint="/api/onboarding/parse-resume/background",
+        )
+        await dependencies.upsert_candidate(
+            parsed,
+            hashlib.sha256(file_bytes).hexdigest(),
+            file_bytes,
+            filename,
+            resume_text=resume_text,
+            existing_id=candidate_id,
+        )
+        logger.info("[resume-background] completed candidate_id=%s", candidate_id)
+        asyncio.ensure_future(dependencies.trigger_matching(candidate_id))
+        if dependencies.seed_employment_gaps:
+            asyncio.ensure_future(dependencies.seed_employment_gaps(candidate_id, parsed))
+    except Exception:
+        logger.exception("[resume-background] failed candidate_id=%s", candidate_id)
+        async with dependencies.session_local() as db:
+            await db.execute(
+                text("UPDATE candidates SET parsing_status = 'failed', updated_at = now() WHERE id = :cid"),
+                {"cid": candidate_id},
+            )
+            await db.commit()
+    finally:
+        active_candidates.discard(candidate_id)
+
+
+async def seed_employment_gaps_after_parse(
+    candidate_id: str,
+    parsed: dict,
+    *,
+    dependencies: ResumeProcessingDependencies,
+) -> None:
+    profile_for_gap = {
+        "experience": [
+            {
+                "title": w.get("title", ""),
+                "company": w.get("company", ""),
+                "start_date": w.get("start_date", ""),
+                "end_date": w.get("end_date", ""),
+            }
+            for w in (parsed.get("work_experience") or [])
+        ]
+    }
+    gap = dependencies.detect_employment_gap(profile_for_gap)
+    if not gap:
+        return
+    try:
+        async with dependencies.session_local() as db:
+            row = await db.execute(text("SELECT raw_data FROM candidates WHERE id = :cid LIMIT 1"), {"cid": candidate_id})
+            result = row.fetchone()
+        if not result:
+            return
+        raw_data = dependencies.parse_raw_data(result[0])
+        voice_intake = dependencies.parse_raw_data(raw_data.get("voice_intake"))
+        existing_gaps = voice_intake.get("employment_gaps") or []
+        if any(
+            dependencies.normalize_profile_key(g.get("gap_key")) == dependencies.normalize_profile_key(gap["gap_key"])
+            for g in existing_gaps
+            if isinstance(g, dict)
+        ):
+            return
+        existing_gaps.append({**{key: gap[key] for key in ("gap_key", "question", "gap_days", "previous_label", "current_label", "previous_end_label", "current_start_label")}, "status": "unanswered"})
+        voice_intake["employment_gaps"] = existing_gaps
+        raw_data["voice_intake"] = voice_intake
+        async with dependencies.session_local() as db:
+            await db.execute(text("UPDATE candidates SET raw_data = CAST(:rd AS jsonb), updated_at = now() WHERE id = :cid"), {"rd": json.dumps(raw_data), "cid": candidate_id})
+            await db.commit()
+        await dependencies.profile_cache.invalidate(candidate_id)
+        logger.info("[gap-seed] seeded unanswered gap for candidate %s", candidate_id)
+    except Exception as exc:
+        logger.warning("[gap-seed] failed for candidate %s: %s", candidate_id, exc)
