@@ -35,6 +35,7 @@ from groq_client import (
     _call_metadata,
     _load_api_keys,
 )
+from sarvam_client import SarvamClient, SarvamRateLimitError
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -583,7 +584,7 @@ class TestServerIntegration:
 
         import server
 
-        all_keys_err = AllKeysRateLimitedError("all keys rate limited")
+        all_keys_err = SarvamRateLimitError("Sarvam rate limit exceeded")
 
         with patch.object(
             server.openai_client,
@@ -623,11 +624,11 @@ class TestServerIntegration:
 
         assert exc_info.value.status_code == 429
 
-    def test_server_uses_groq_client_pool(self):
-        """server.openai_client must be a GroqClientPool instance."""
+    def test_server_uses_sarvam_client(self):
+        """server.openai_client is the current Sarvam singleton."""
         import server
 
-        assert isinstance(server.openai_client, GroqClientPool)
+        assert isinstance(server.openai_client, SarvamClient)
 
     def test_api_key_not_exposed_in_parse_resume_error(self):
         """The 429 error detail must not contain any API key value."""
@@ -635,7 +636,7 @@ class TestServerIntegration:
 
         import server
 
-        all_keys_err = AllKeysRateLimitedError("all keys rate limited")
+        all_keys_err = SarvamRateLimitError("Sarvam rate limit exceeded")
 
         with patch.object(
             server.openai_client,
