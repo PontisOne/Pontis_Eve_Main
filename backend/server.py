@@ -8660,7 +8660,6 @@ _AUTH_IMPLEMENTATION_NAMES = (
     "_verify_document_view_session",
 )
 _AUTH_HELPER_NAMES = (
-    "_has_wrapping_quotes",
     "_oauth_lookup_hash",
     "_oauth_storage_error",
     "_create_oauth_transaction",
@@ -8673,7 +8672,6 @@ _AUTH_HELPER_NAMES = (
     "_oauth_cookie_secure",
     "_oauth_state_response",
     "_consume_oauth_state",
-    "_find_or_create_local_candidate",
     "_linkedin_token_error_category",
     "_linkedin_configuration_status",
     "_log_linkedin_configuration_status",
