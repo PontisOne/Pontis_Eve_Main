@@ -28,7 +28,6 @@ from zoneinfo import ZoneInfo
 import httpx
 import jwt as pyjwt
 import pypdf
-from dotenv import load_dotenv
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -48,11 +47,12 @@ from openai import RateLimitError as OpenAIRateLimitError
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request as StarletteRequest
 
 import profile_cache
+from app.config import DATABASE_URL, ROOT_DIR
+from app.db.infrastructure import SessionLocal, engine
 from app.job_ingestion.lifecycle import candidate_visible_where
 # LEGACY GROQ IMPLEMENTATION - INACTIVE
 # from groq_client import AllKeysRateLimitedError, GroqClientPool
@@ -106,13 +106,6 @@ except (
     ImportError
 ):  # pragma: no cover - exercised in environments without the SDK installed
     resend = None
-
-ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / ".env")
-
-DATABASE_URL = os.environ["DATABASE_URL"]
-engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
-SessionLocal = async_sessionmaker(bind=engine, expire_on_commit=False)
 
 # LEGACY GROQ IMPLEMENTATION - INACTIVE
 # openai_client = GroqClientPool(base_url="https://api.groq.com/openai/v1")
