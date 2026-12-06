@@ -116,7 +116,7 @@ def test_server_uses_adam_internal_token_for_outbound():
     """ADAM_INTERNAL_TOKEN must be the env var used when Eve calls Adam."""
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
+    src = (pathlib.Path(__file__).parent.parent / "app/outbound_events/service.py").read_text()
     assert "ADAM_INTERNAL_TOKEN" in src
     # The delivery function must use ADAM_INTERNAL_TOKEN, not a shared token
     assert 'f"Bearer {ADAM_INTERNAL_TOKEN}"' in src
@@ -468,7 +468,9 @@ def test_respond_to_opportunity_inserts_eve_outbound_events():
     """respond_to_opportunity must INSERT into eve_outbound_events."""
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
+    src = (pathlib.Path(__file__).parent.parent / "app/jobs/router.py").read_text(encoding="utf-8")
+    src += (pathlib.Path(__file__).parent.parent / "app/outbound_events/router.py").read_text(encoding="utf-8")
+    src += (pathlib.Path(__file__).parent.parent / "app/outbound_events/service.py").read_text(encoding="utf-8")
     # The respond endpoint must reference eve_outbound_events
     assert "eve_outbound_events" in src
     # It must generate a new eve_event_id
@@ -481,7 +483,8 @@ def test_outbound_event_uses_adam_event_id_from_rir():
     """The outbound event must read adam_event_id from recruiter_interest_requests."""
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
+    src = (pathlib.Path(__file__).parent.parent / "app/jobs/router.py").read_text(encoding="utf-8")
+    src += (pathlib.Path(__file__).parent.parent / "app/outbound_events/router.py").read_text(encoding="utf-8")
     # respond_to_opportunity must select adam_event_id from the RIR row
     assert "adam_event_id" in src
     # Must not use email for candidate identity in the internal path
@@ -543,8 +546,8 @@ def test_retry_delays_schedule():
     import ast
     import pathlib
 
-    src = pathlib.Path(__file__).parent.parent / "server.py"
-    tree = ast.parse(src.read_text())
+    src = pathlib.Path(__file__).parent.parent / "app/outbound_events/service.py"
+    tree = ast.parse(src.read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for t in node.targets:
@@ -552,22 +555,22 @@ def test_retry_delays_schedule():
                     actual = ast.literal_eval(node.value)
                     assert actual == [10, 30, 120, 600, 1800], f"got {actual}"
                     return
-    pytest.fail("_RETRY_DELAYS not found in server.py")
+    pytest.fail("_RETRY_DELAYS not found in outbound_events/service.py")
 
 
 def test_max_attempts_is_five():
     import ast
     import pathlib
 
-    src = pathlib.Path(__file__).parent.parent / "server.py"
-    tree = ast.parse(src.read_text())
+    src = pathlib.Path(__file__).parent.parent / "app/outbound_events/service.py"
+    tree = ast.parse(src.read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for t in node.targets:
                 if isinstance(t, ast.Name) and t.id == "_MAX_ATTEMPTS":
                     assert ast.literal_eval(node.value) == 5
                     return
-    pytest.fail("_MAX_ATTEMPTS not found in server.py")
+    pytest.fail("_MAX_ATTEMPTS not found in outbound_events/service.py")
 
 
 def test_retry_worker_started_on_startup():
@@ -582,7 +585,8 @@ def test_outbound_payload_fields():
     """Eve → Adam payload must contain all required fields and use adam_event_id."""
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
+    src = (pathlib.Path(__file__).parent.parent / "app/outbound_events/router.py").read_text(encoding="utf-8")
+    src += (pathlib.Path(__file__).parent.parent / "app/outbound_events/service.py").read_text(encoding="utf-8")
     for field in (
         '"eve_event_id"',
         '"adam_event_id"',
@@ -601,7 +605,7 @@ def test_outbound_event_persisted_before_delivery():
     """
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
+    src = (pathlib.Path(__file__).parent.parent / "app/outbound_events/router.py").read_text(encoding="utf-8")
     insert_pos = src.find("INSERT INTO eve_outbound_events")
     delivery_pos = src.find("await _attempt_delivery")
     assert insert_pos != -1, "INSERT INTO eve_outbound_events not found"
@@ -778,7 +782,7 @@ def test_candidate_notification_uses_candidates_id():
     """Test 4: candidate_id is candidates.id (UUID PK, not email)"""
     import pathlib
 
-    src = (pathlib.Path(__file__).parent.parent / "server.py").read_text()
+    src = (pathlib.Path(__file__).parent.parent / "app/notifications/router.py").read_text(encoding="utf-8")
     assert "candidates WHERE id = :cid" in src
 
 
@@ -801,8 +805,8 @@ def test_candidate_notification_event_id_stored():
 
 
 @_skip
-def test_candidate_notification_duplicate_event_id_409():
-    """Test 6: Duplicate event_id → 409"""
+def test_candidate_notification_duplicate_event_id_201():
+    """Test 6: Duplicate event_id → HTTP 201 duplicate response."""
     event_id = str(uuid.uuid4())
     payload = _slot_payload(event_id=event_id)
     r1 = requests.post(CN_URL, json=payload, headers=AUTH_HEADERS, timeout=15)
@@ -810,7 +814,7 @@ def test_candidate_notification_duplicate_event_id_409():
     notif_id = r1.json()["notification_id"]
 
     r2 = requests.post(CN_URL, json=payload, headers=AUTH_HEADERS, timeout=15)
-    assert r2.status_code == 409, r2.text
+    assert r2.status_code == 201, r2.text
     assert r2.json()["status"] == "duplicate"
     assert r2.json()["notification_id"] == notif_id
 
@@ -824,7 +828,7 @@ def test_candidate_notification_duplicate_does_not_create_row():
     assert r1.status_code == 201
 
     r2 = requests.post(CN_URL, json=payload, headers=AUTH_HEADERS, timeout=15)
-    assert r2.status_code == 409
+    assert r2.status_code == 201
 
     feed = requests.get(
         f"{BASE_URL}/api/candidate/{TEST_CANDIDATE_ID}/notifications",
