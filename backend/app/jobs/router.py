@@ -1,0 +1,1105 @@
+"""Jobs, matching and recommendation API routes."""
+
+import asyncio
+import json
+import logging
+import os
+import uuid
+from pathlib import Path
+from typing import Any, Literal
+
+import profile_cache
+from fastapi import APIRouter, Header, HTTPException, Response
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+
+from app.job_ingestion.lifecycle import candidate_visible_where
+from app.job_ingestion.normalize import normalize_opportunity_type as _normalize_opportunity_type
+from location_matching import country_eligible
+from skill_normalization import canonical_skill_key
+from .service import (
+    _application_resume_filename,
+    _application_resume_path,
+    _application_resume_storage_key,
+    _candidate_profile_skills,
+    _get_job_match_improvement_row,
+    _job_missing_requirements,
+    _job_required_skills,
+    _resolve_application_resume_path,
+)
+
+router = APIRouter()
+
+SessionLocal = None
+_authorize_candidate = None
+_get_candidate_row = None
+_effective_profile_strength_percent = None
+_parse_raw_data = None
+_candidate_storage_dir = None
+_is_candidate_resume_path = None
+_clean_str = None
+_get_candidate_profile_payload = None
+_resume_editor_payload = None
+_save_resume_editor_updates = None
+_get_job_match_improvement = None
+_trigger_matching = None
+_validate_resume_fix_credit_claim = None
+_voice_intake_completed_for_matching = None
+_has_active_subscription = None
+_claim_daily_job_access = None
+_product_current_date = None
+_attempt_delivery = None
+logger = logging.getLogger(__name__)
+
+
+def configure_dependencies(dependencies: dict[str, Any]) -> None:
+    globals().update(dependencies)
+
+
+class JobSearchStatusRequest(BaseModel):
+    status: Literal["happy_where_i_am", "actively_looking"]
+
+class JobMatchImprovementRequest(BaseModel):
+    """Edits to the uploaded resume's canonical representation."""
+
+    profile_updates: dict[str, Any] = Field(default_factory=dict)
+    fix_credit_claim_id: str | None = None
+    confirmed_skills: list[str] = Field(default_factory=list)
+
+@router.put("/candidate/{candidate_id}/job-search-status")
+async def update_job_search_status(
+    candidate_id: str,
+    body: JobSearchStatusRequest,
+    authorization: str | None = Header(default=None),
+):
+    _authorize_candidate(candidate_id, authorization)
+    await _get_candidate_row(candidate_id)
+    async with SessionLocal() as db:
+        await db.execute(
+            text(
+                """
+                INSERT INTO candidate_preferences
+                    (id, candidate_id, job_search_status, created_at, updated_at)
+                VALUES
+                    (:id, :cid, :status, now(), now())
+                ON CONFLICT (candidate_id) DO UPDATE SET
+                    job_search_status = EXCLUDED.job_search_status,
+                    updated_at = now()
+                """
+            ),
+            {"id": str(uuid.uuid4()), "cid": candidate_id, "status": body.status},
+        )
+        await db.commit()
+    await profile_cache.invalidate(candidate_id)
+    return {
+        "success": True,
+        "candidate_id": candidate_id,
+        "job_search_status": body.status,
+    }
+
+@router.get("/candidate/{candidate_id}/jobs/{rec_id}/resume/download")
+async def download_application_resume(
+    candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
+):
+    _authorize_candidate(candidate_id, authorization)
+    """Persist and download the edited PDF for the selected application."""
+    candidate = await _get_candidate_row(candidate_id)
+    # Ownership and job/company lookup are server-authoritative; never trust a
+    # company name supplied by the browser for a persisted document.
+    job = await _get_job_match_improvement_row(candidate_id, rec_id)
+    raw_data = _parse_raw_data(candidate.get("raw_data"))
+    source = raw_data.get("updated_resume_file_path")
+    source_path = Path(source).resolve() if isinstance(source, str) and source else None
+    if (
+        not _is_candidate_resume_path(candidate_id, source_path)
+        or not source_path.exists()
+    ):
+        raise HTTPException(status_code=404, detail="Updated resume PDF not found.")
+    # The ownership-checked JOIN returns job_descriptions.company_name.  Do
+    # not read a presentation alias: it was the route by which valid jobs were
+    # previously persisted as generic ``company_<candidate>.pdf`` artifacts.
+    company_name = str(job.get("company_name") or "").strip() or "Company"
+    filename = _application_resume_filename(
+        company_name, str(candidate.get("name") or "Candidate")
+    )
+    storage_key = _application_resume_storage_key(rec_id, filename)
+    destination = _application_resume_path(candidate_id, rec_id, filename)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Persist the exact generated artifact before returning its download.  A
+    # same-volume replace prevents View from ever observing a partial PDF.
+    generated_pdf = source_path.read_bytes()
+    temporary_destination = destination.with_name(
+        f".{destination.name}.{uuid.uuid4().hex}.tmp"
+    )
+    try:
+        temporary_destination.write_bytes(generated_pdf)
+        os.replace(temporary_destination, destination)
+    finally:
+        if temporary_destination.exists():
+            temporary_destination.unlink()
+    logger.info(
+        "[application-resume-save] candidate_id=%s recommendation_id=%s "
+        "company_name=%r "
+        "generated_pdf_written_to=%s canonical_relative_path=%r persistent_root=%s "
+        "final_absolute_path=%s exists_after_write=%s bytes=%s",
+        candidate_id,
+        rec_id,
+        company_name,
+        destination,
+        storage_key,
+        (_candidate_storage_dir(candidate_id) / "application_resumes").resolve(),
+        destination,
+        destination.exists(),
+        destination.stat().st_size if destination.exists() else None,
+    )
+    async with SessionLocal() as db:
+        await db.execute(
+            text(
+                "\n            INSERT INTO candidate_application_resumes\n       "
+                "         (candidate_id, recommendation_id, job_id, company_nam"
+                "e, file_name, file_path)\n            VALUES (:cid, :rid, :jid,"
+                " :company, :filename, :path)\n            ON CONFLICT (candidat"
+                "e_id, recommendation_id) DO UPDATE SET\n                company"
+                "_name=EXCLUDED.company_name, file_name=EXCLUDED.file_name,\n   "
+                "             file_path=EXCLUDED.file_path, updated_at=now()\n  "
+                "      "
+            ),
+            {
+                "cid": candidate_id,
+                "rid": rec_id,
+                "jid": str(job.get("job_id") or "") or None,
+                "company": company_name,
+                "filename": filename,
+                "path": storage_key,
+            },
+        )
+        await db.commit()
+    return FileResponse(
+        str(destination),
+        media_type="application/pdf",
+        filename=filename,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+@router.get("/candidate/{candidate_id}/opportunities")
+async def get_opportunities(
+    candidate_id: str, authorization: str | None = Header(default=None)
+):
+    _authorize_candidate(candidate_id, authorization)
+    """
+    Return recruiter-interested job opportunities for the given candidate.
+    Scoped strictly by candidate_id â€” never returns another candidate's data.
+    """
+    candidate = await _get_candidate_row(candidate_id)
+    if await _effective_profile_strength_percent(candidate_id, candidate) < 90:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "profile_strength_required",
+                "message": "Profile Strength must be at least 90% to view opport"
+                "unities.",
+            },
+        )
+    async with SessionLocal() as db:
+        rows = await db.execute(
+            text("""
+                SELECT
+                    rir.id,
+                    rir.job_id,
+                    rir.request_status,
+                    rir.recruiter_message,
+                    rir.candidate_response,
+                    rir.candidate_response_at,
+                    rir.created_at,
+                    jd.title,
+                    jd.company_name,
+                    jd.location,
+                    jd.city,
+                    jd.state,
+                    jd.country,
+                    jd.remote,
+                    jd.description,
+                    jd.requirements,
+                    jd.skills
+                FROM recruiter_interest_requests rir
+                LEFT JOIN job_descriptions jd ON jd.id = rir.job_id
+                WHERE rir.candidate_id = :cid
+                  AND rir.request_status IN ('interested', 'pending')
+                ORDER BY rir.created_at DESC
+            """),
+            {"cid": candidate_id},
+        )
+        results = rows.mappings().fetchall()
+    # Defense in depth: recommendations are revalidated against the current
+    # candidate location so stale rows cannot bypass the country boundary.
+    results = [r for r in results if country_eligible(candidate, dict(r))]
+    return [
+        {
+            "id": str(r["id"]),
+            "job_id": str(r["job_id"]) if r["job_id"] else None,
+            "request_status": r["request_status"],
+            "recruiter_message": r["recruiter_message"],
+            "candidate_response": r["candidate_response"],
+            "candidate_response_at": r["candidate_response_at"].isoformat()
+            if r["candidate_response_at"]
+            else None,
+            "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+            "job": {
+                "title": r["title"],
+                "company": r["company_name"],
+                "location": r["location"],
+                "description": r["description"],
+                "requirements": r["requirements"],
+                "skills": r["skills"],
+            },
+        }
+        for r in results
+    ]
+
+class OpportunityResponseIn(BaseModel):
+    response: Literal["interested", "not_interested"]
+
+class JobDismissRequest(BaseModel):
+    reason: str | None = None
+
+@router.post("/candidate/{candidate_id}/opportunities/{rec_id}/respond")
+async def respond_to_opportunity(
+    candidate_id: str,
+    rec_id: str,
+    body: OpportunityResponseIn,
+    authorization: str | None = Header(default=None),
+):
+    _authorize_candidate(candidate_id, authorization)
+    """
+    Store the candidate's interest/rejection for a specific opportunity.
+    Enforces candidate_id ownership â€” a candidate cannot respond on behalf of another.
+    Prevents duplicate responses.
+    On first response, durably enqueues an eve_outbound_events row and triggers delivery to Adam.
+    """
+    await _get_candidate_row(candidate_id)
+
+    async with SessionLocal() as db:
+        row = await db.execute(
+            text("""
+                SELECT id, candidate_response, adam_event_id, job_id, agency_id
+                FROM recruiter_interest_requests
+                WHERE id = :rid AND candidate_id = :cid
+                LIMIT 1
+            """),
+            {"rid": rec_id, "cid": candidate_id},
+        )
+        rec = row.mappings().fetchone()
+        if not rec:
+            raise HTTPException(status_code=404, detail="Opportunity not found.")
+        if rec["candidate_response"] is not None:
+            return {
+                "status": "already_responded",
+                "candidate_response": rec["candidate_response"],
+            }
+
+        # Update candidate response state (existing logic â€” unchanged)
+        await db.execute(
+            text("""
+                UPDATE recruiter_interest_requests
+                SET candidate_response = :resp,
+                    candidate_response_at = now(),
+                    updated_at = now()
+                WHERE id = :rid AND candidate_id = :cid
+            """),
+            {"resp": body.response, "rid": rec_id, "cid": candidate_id},
+        )
+        if body.response == "interested":
+            if rec["job_id"]:
+                await db.execute(
+                    text(
+                        "\n                        UPDATE candidate_job_recommendati"
+                        "ons\n                        SET tracked_at = now()\n       "
+                        "                 WHERE candidate_id = :cid AND job_id = :j"
+                        "id AND tracked_at IS NULL\n                    "
+                    ),
+                    {"cid": candidate_id, "jid": str(rec["job_id"])},
+                )
+
+        # Enqueue outbound event to Adam â€” only if adam_event_id is present
+        eve_event_id: str | None = None
+        if rec["adam_event_id"] and rec["job_id"] and rec["agency_id"]:
+            eve_event_id = str(uuid.uuid4())
+            await db.execute(
+                text("""
+                    INSERT INTO eve_outbound_events
+                        (eve_event_id, adam_event_id, candidate_id, job_id, agency_id,
+                         response, status, attempt_count, next_retry_at, created_at)
+                    VALUES
+                        (:eid, :aeid, :cid, :jid, :aid,
+                         :resp, 'pending', 0, now(), now())
+                """),
+                {
+                    "eid": eve_event_id,
+                    "aeid": str(rec["adam_event_id"]),
+                    "cid": candidate_id,
+                    "jid": str(rec["job_id"]),
+                    "aid": str(rec["agency_id"]),
+                    "resp": body.response,
+                },
+            )
+
+        await db.commit()
+
+    # Trigger immediate delivery attempt (fire-and-forget; retry worker handles failures)
+    if eve_event_id:
+        asyncio.ensure_future(_attempt_delivery(eve_event_id))
+
+    return {"status": "ok", "candidate_response": body.response}
+
+@router.get("/candidate/{candidate_id}/jobs")
+async def get_candidate_jobs(
+    candidate_id: str,
+    request_more: bool = False,
+    type: str | None = None,
+    response: Response = None,
+    authorization: str | None = Header(default=None),
+):
+    _authorize_candidate(candidate_id, authorization)
+    """Return semantic job recommendations for this candidate, joined with job_descriptions."""
+    candidate = await _get_candidate_row(candidate_id)
+    from profile_strength_service import get_canonical_preferences
+
+    # The stored candidate preference is authoritative; clients cannot switch
+    # recommendation categories through the query parameter.
+    opportunity_type = (
+        _normalize_opportunity_type(
+            candidate.get("opportunity_type")
+            or get_canonical_preferences(candidate, candidate.get("_prefs_row")).get(
+                "opportunity_type"
+            )
+        )
+        or "jobs"
+    )
+    if not _voice_intake_completed_for_matching(candidate):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "voice_intake_required",
+                "message": "Complete Voice Intake before personalized job recomm"
+                "endations are available.",
+            },
+        )
+    if await _effective_profile_strength_percent(candidate_id, candidate) < 90:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "profile_strength_required",
+                "message": "Profile Strength must be at least 90% to view jobs.",
+            },
+        )
+
+    from candidate_job_matching_service import (
+        stored_recommendation_relevance,
+        stored_recommendation_experience_eligibility,
+    )
+
+    # A stored row is not current until a full refresh has successfully
+    # committed for the candidate's latest matching profile revision. Return
+    # an empty current set while that refresh is pending or failed rather than
+    # exposing recommendations produced from an older profile.
+    current_revision = int(candidate.get("matching_profile_revision") or 0)
+    refreshed_revision = candidate.get("last_full_recommendation_revision")
+    if current_revision and int(refreshed_revision or -1) != current_revision:
+        if response is not None:
+            response.headers["X-Recommendations-Pending"] = "true"
+        return []
+
+    async def eligible_recommendation_ids(db):
+        rows = await db.execute(
+            text("""
+            SELECT cjr.id, jd.title, jd.description, jd.requirements,
+                   jd.skills, jd.skills_required, jd.experience_required,
+                   jd.location, jd.city, jd.state, jd.country,
+                   jd.employment_type, jd.remote, jd.remote_policy,
+                   jd.structured_data, jd.industry, jd.salary_range
+            FROM candidate_job_recommendations cjr
+            JOIN job_descriptions jd ON jd.id = cjr.job_id
+            WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
+              AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+        """),
+            {"cid": candidate_id, "opportunity_type": opportunity_type},
+        )
+        eligible = []
+        for row in rows.mappings().all():
+            job = dict(row)
+            if stored_recommendation_relevance(candidate, job)["eligible"]:
+                eligible.append(str(job["id"]))
+        return eligible
+
+    async with SessionLocal() as db:
+        eligible_ids = await eligible_recommendation_ids(db)
+    eligible_clause = "cjr.id = ANY(CAST(:eligible_ids AS uuid[]))"
+    eligible_params = {"eligible_ids": eligible_ids}
+
+    async with SessionLocal() as db:
+        stored_count_row = await db.execute(
+            text("""
+                SELECT COUNT(*)
+                FROM candidate_job_recommendations cjr
+                JOIN job_descriptions jd ON jd.id = cjr.job_id
+                WHERE cjr.candidate_id = :cid
+                  AND cjr.hidden_at IS NULL
+                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+            """),
+            {"cid": candidate_id, "opportunity_type": opportunity_type},
+        )
+        stored_recommendation_count = stored_count_row.scalar() or 0
+
+    # A free candidate only needs a new match run after exhausting every visible
+    # recommendation.  Historical daily-access rows deliberately make a
+    # recommendation ineligible for another free allocation, even on a later
+    # calendar date.
+    async with SessionLocal() as db:
+        available_row = await db.execute(
+            text(f"""
+                SELECT COUNT(*)
+                FROM candidate_job_recommendations cjr JOIN job_descriptions jd ON jd.id = cjr.job_id
+                WHERE cjr.candidate_id = :cid
+                  AND cjr.hidden_at IS NULL
+                  AND {eligible_clause}
+                  AND {candidate_visible_where("jd")}
+              AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM candidate_daily_job_access access
+                    WHERE access.candidate_id = cjr.candidate_id
+                      AND access.recommendation_id = cjr.id
+                  )
+            """),
+            {
+                "cid": candidate_id,
+                "opportunity_type": opportunity_type,
+                **eligible_params,
+            },
+        )
+        unaccessed_visible_count = available_row.scalar() or 0
+
+    # Generate the initial recommendation set when none exists. For an
+    # existing set, preserve the established refresh behavior: only refresh a
+    # free candidate when all eligible recommendations have been accessed.
+    if (
+        not _has_active_subscription(candidate)
+        and (
+            stored_recommendation_count == 0
+            or (unaccessed_visible_count == 0 and bool(eligible_ids))
+        )
+    ):
+        try:
+            from candidate_job_matching_service import refresh_candidate_job_matches
+
+            refreshed = await refresh_candidate_job_matches(
+                candidate_id, candidate, SessionLocal
+            )
+            if refreshed:
+                async with SessionLocal() as db:
+                    eligible_ids = await eligible_recommendation_ids(db)
+                eligible_params = {"eligible_ids": eligible_ids}
+        except Exception as e:
+            logger.warning(
+                "[matching] On-demand matching failed for %s: %s", candidate_id, e
+            )
+
+    # The free-plan allowance controls which recommendations may be opened,
+    # not how many matches the candidate can see are available.
+    async with SessionLocal() as db:
+        total_row = await db.execute(
+            text(f"""
+                SELECT COUNT(*)
+                FROM candidate_job_recommendations cjr JOIN job_descriptions jd ON jd.id = cjr.job_id
+                WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
+                  AND {eligible_clause}
+                  AND {candidate_visible_where("jd")}
+              AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+            """),
+            {
+                "cid": candidate_id,
+                "opportunity_type": opportunity_type,
+                **eligible_params,
+            },
+        )
+        total_matching_jobs = total_row.scalar() or 0
+
+    # Capture once so a request which happens to span midnight has one coherent
+    # product-calendar date for both its claim and response.
+    access_date = _product_current_date()
+    limited = await _claim_daily_job_access(
+        candidate_id, candidate, request_more, access_date
+    )
+
+    async with SessionLocal() as db:
+        rows = await db.execute(
+            text(f"""
+                SELECT
+                    cjr.id AS rec_id,
+                    cjr.job_id,
+                    cjr.match_score,
+                    cjr.recommendation_rank,
+                    cjr.match_reason,
+                    cjr.tracked_at,
+                    cjr.applied_at,
+                    cjr.hidden_at,
+                    cjr.viewed_at,
+                    cjr.status      AS application_status,
+                    cjr.agency_id   AS application_agency_id,
+                    cjr.job_role    AS application_job_role,
+                    jd.title,
+                    jd.company_name,
+                    jd.location,
+                    jd.salary_range,
+                    jd.employment_type,
+                    jd.remote_policy,
+                    jd.experience_level,
+                    jd.experience_required,
+                    jd.created_at,
+                    jd.skills_required,
+                    jd.description,
+                    jd.requirements,
+                    jd.skills,
+                    jd.company_logo_url,
+                    jd.job_url,
+                    jd.opportunity_type
+                FROM candidate_job_recommendations cjr
+                LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
+                WHERE cjr.candidate_id = :cid
+                  AND cjr.hidden_at IS NULL
+                  AND {eligible_clause}
+                  AND {candidate_visible_where("jd")}
+                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+                -- Return the complete ranked list so the client can render
+                -- locked placeholders.  The access predicate is projected
+                -- below instead of filtering the rows out: free candidates
+                -- must not receive details for rows they have not claimed.
+                ORDER BY cjr.recommendation_rank ASC NULLS LAST, cjr.match_score DESC NULLS LAST
+            """),
+            {
+                "cid": candidate_id,
+                "opportunity_type": opportunity_type,
+                **eligible_params,
+            },
+        )
+        results = rows.mappings().fetchall()
+    if response is not None:
+        response.headers["X-Total-Matching-Jobs"] = str(total_matching_jobs)
+    accessible_ids = set()
+    if limited:
+        async with SessionLocal() as db:
+            access_rows = await db.execute(
+                text("""
+                SELECT recommendation_id
+                FROM candidate_daily_job_access
+                WHERE candidate_id = :cid AND access_date = :access_date
+            """),
+                {"cid": candidate_id, "access_date": access_date},
+            )
+            accessible_ids = {str(row[0]) for row in access_rows.fetchall()}
+
+    def serialize_job(r):
+        accessible = not limited or str(r["rec_id"]) in accessible_ids
+        if not accessible:
+            # Deliberately omit all job metadata.  These identifiers exist
+            # only to keep the UI list stable; the locked card renders generic
+            # content and cannot invoke job actions.
+            return {
+                "id": str(r["rec_id"]),
+                "locked": True,
+                "recommendation_rank": r["recommendation_rank"],
+            }
+        return {
+            "id": str(r["rec_id"]),
+            "job_id": str(r["job_id"]) if r["job_id"] else None,
+            "title": r["title"] or "",
+            "company": r["company_name"] or "",
+            "location": r["location"] or "",
+            "salary": r["salary_range"] or "",
+            "salary_range": r["salary_range"] or "",
+            "employment_type": r["employment_type"] or None,
+            "remote_policy": r["remote_policy"] or None,
+            "experience_level": r["experience_level"]
+            or r["experience_required"]
+            or None,
+            "posted_at": r["created_at"].isoformat()
+            if r["created_at"] is not None and hasattr(r["created_at"], "isoformat")
+            else r["created_at"],
+            "created_at": r["created_at"].isoformat()
+            if r["created_at"] is not None and hasattr(r["created_at"], "isoformat")
+            else r["created_at"],
+            "skills_required": r["skills_required"] or r["skills"] or [],
+            "description": r["description"] or "",
+            "requirements": r["requirements"] or "",
+            "skills": r["skills"] or [],
+            "logo": r["company_logo_url"] or None,
+            "match_score": float(r["match_score"])
+            if r["match_score"] is not None
+            else None,
+            "recommendation_rank": r["recommendation_rank"],
+            "match_reason": r["match_reason"],
+            "tracked": r["tracked_at"] is not None,
+            "applied": r["applied_at"] is not None,
+            "viewed": r["viewed_at"] is not None,
+            "application_status": r["application_status"],
+            "job_url": r["job_url"] or None,
+            "opportunity_type": _normalize_opportunity_type(r["opportunity_type"])
+            or "jobs",
+            "locked": False,
+        }
+
+    return [serialize_job(r) for r in results]
+
+@router.get("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")
+async def get_job_match_improvement(
+    candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
+):
+    _authorize_candidate(candidate_id, authorization)
+    """Return only the selected job's gaps, scoped to an existing recommendation."""
+    candidate = await _get_candidate_row(candidate_id)
+    row = await _get_job_match_improvement_row(candidate_id, rec_id)
+    # Return the canonical payload used by GET /profile so callers can refresh
+    # their profile without trusting their local editor snapshot.
+    gaps = _job_missing_requirements(
+        row["skills"],
+        row["requirements"],
+        candidate,
+        row["experience_required"],
+        skills_required=row.get("skills_required"),
+        description=row.get("description"),
+        structured_data=row.get("structured_data"),
+        job_fields=row,
+    )
+    required_skills = _job_required_skills(
+        row.get("skills"),
+        row.get("skills_required"),
+        row.get("description"),
+        row.get("requirements"),
+        row.get("structured_data"),
+        row,
+    )
+    response_payload = {
+        "match_score": float(row["match_score"])
+        if row["match_score"] is not None
+        else None,
+        "resume": _resume_editor_payload(candidate),
+        "job_url": row.get("job_url") or None,
+        "required_skills": required_skills,
+        **gaps,
+    }
+    # This trace deliberately follows the UI request boundary.  It lets a
+    # production report be tied to the selected recommendation, the exact DB
+    # row, the extraction result, and the JSON handed back to the modal.
+    logger.info(
+        "match_improvement_trace=%s",
+        json.dumps(
+            {
+                "implementation": "match-improvement-jd-competencies-v1",
+                "candidate_id": candidate_id,
+                "recommendation_id": rec_id,
+                "selected_job_id": str(row.get("id") or ""),
+                "backend_endpoint": "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
+                "provement",
+                "job_from_db": {
+                    "title": row.get("title"),
+                    "skills": row.get("skills"),
+                    "skills_required": row.get("skills_required"),
+                    "structured_data": row.get("structured_data"),
+                    "requirements": row.get("requirements"),
+                    "description": row.get("description"),
+                },
+                "extracted_required_skills": required_skills,
+                "candidate_skills": _candidate_profile_skills(candidate),
+                "missing_skills": gaps["missing_skills"],
+                "api_response": response_payload,
+            },
+            default=str,
+        ),
+    )
+    return response_payload
+
+@router.post("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")
+async def improve_job_match(
+    candidate_id: str,
+    rec_id: str,
+    request: JobMatchImprovementRequest,
+    authorization: str | None = Header(default=None),
+):
+    _authorize_candidate(candidate_id, authorization)
+    """Persist candidate-confirmed profile edits, then reuse the normal matcher."""
+    guidance = await _get_job_match_improvement(
+        candidate_id, rec_id, authorization=authorization
+    )  # ownership check; no daily-limit mutation
+    job_context = await _get_job_match_improvement_row(candidate_id, rec_id)
+    previous_score = guidance["match_score"]
+    before = await _get_candidate_row(candidate_id)
+    await _validate_resume_fix_credit_claim(
+        candidate_id, before, request.fix_credit_claim_id, rec_id
+    )
+    proposed_skills = (
+        request.profile_updates.get("skills")
+        if isinstance(request.profile_updates, dict)
+        else None
+    )
+    if isinstance(proposed_skills, list):
+        existing_keys = {
+            canonical_skill_key(skill) for skill in _candidate_profile_skills(before)
+        }
+        missing_by_key = {
+            canonical_skill_key(skill): skill
+            for skill in guidance.get("missing_skills", [])
+        }
+        confirmed_keys = {
+            canonical_skill_key(skill) for skill in request.confirmed_skills
+        }
+        unsupported_confirmations = confirmed_keys - set(missing_by_key)
+        if unsupported_confirmations:
+            raise HTTPException(
+                status_code=422,
+                detail="Confirmed skills must come from this job's current missing-skill list.",
+            )
+        added_missing = {
+            canonical_skill_key(skill)
+            for skill in proposed_skills
+            if canonical_skill_key(skill) not in existing_keys
+            and canonical_skill_key(skill) in missing_by_key
+        }
+        if not added_missing.issubset(confirmed_keys):
+            raise HTTPException(
+                status_code=422,
+                detail="Confirm each missing job skill before adding it to your resume.",
+            )
+    # Save the complete, candidate-edited uploaded-resume representation into
+    # both its parsed snapshot and the canonical candidate profile.
+    profile_updates = request.profile_updates
+    update_result = await _save_resume_editor_updates(candidate_id, profile_updates)
+    if update_result.get("matching_changed"):
+        asyncio.ensure_future(_trigger_matching(candidate_id))
+    candidate = await _get_candidate_row(candidate_id)
+    # Re-read the canonical profile after the resume transaction commits.  This
+    # is deliberately separate from parsed_resume_json so the response matches
+    # GET /profile and includes canonical fields such as merged skills.
+    profile = await _get_candidate_profile_payload(candidate_id)
+    try:
+        from candidate_job_matching_service import refresh_candidate_job_match
+
+        await refresh_candidate_job_match(candidate_id, rec_id, candidate, SessionLocal)
+    except Exception as exc:
+        logger.warning(
+            "[matching] Match refresh failed after candidate update for %s: %s",
+            candidate_id,
+            exc,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Your profile was updated, but the match could not be recalculated yet.",
+        ) from exc
+    async with SessionLocal() as db:
+        result = await db.execute(
+            text("""
+            SELECT match_score FROM candidate_job_recommendations
+            WHERE id = :rid AND candidate_id = :cid LIMIT 1
+        """),
+            {"rid": rec_id, "cid": candidate_id},
+        )
+        score = result.scalar()
+    current_skills = {
+        canonical_skill_key(skill)
+        for skill in _candidate_profile_skills(before)
+        if str(skill).strip()
+    }
+    changed_skills = [
+        str(skill)
+        for skill in (candidate.get("skills") or [])
+        if str(skill).strip() and canonical_skill_key(skill) not in current_skills
+    ]
+    remaining = _job_missing_requirements(
+        # Re-use the selected job's guidance rather than creating a new job or
+        # substituting a recommendation from a fresh retrieval.
+        job_context["skills"],
+        job_context["requirements"],
+        candidate,
+        job_context["experience_required"],
+        skills_required=job_context.get("skills_required"),
+        description=job_context.get("description"),
+        structured_data=job_context.get("structured_data"),
+        job_fields=job_context,
+    )
+    return {
+        "updated": bool(update_result.get("updated")),
+        "previous_match_score": previous_score,
+        "match_score": float(score) if score is not None else None,
+        "changed_skills": changed_skills,
+        "newly_added_skills": changed_skills,
+        "changes": {"skills_added": changed_skills},
+        "changes_applied": update_result.get("changed", []),
+        "remaining_missing_skills": remaining["missing_skills"],
+        "remaining_requirements": remaining["requirements"],
+        # Authoritative current state for clients that keep an editor open
+        # across multiple saves.
+        "missing_skills": remaining["missing_skills"],
+        "missing_requirements": remaining["requirements"],
+        "experience_requirement": remaining["experience_requirement"],
+        "required_skills": _job_required_skills(
+            job_context.get("skills"),
+            job_context.get("skills_required"),
+            job_context.get("description"),
+            job_context.get("requirements"),
+            job_context.get("structured_data"),
+            job_context,
+        ),
+        "profile": profile,
+        # API is already included by the frontend client base URL.  Returning
+        # an API-prefixed path here produced /api/api/... and a 404.
+        "resume_download_url": f"/candidate/{candidate_id}/jobs/{rec_id}/resume/download",
+    }
+
+@router.get("/candidate/{candidate_id}/tracked-jobs")
+async def get_tracked_jobs(
+    candidate_id: str, authorization: str | None = Header(default=None)
+):
+    _authorize_candidate(candidate_id, authorization)
+    """Return only jobs the candidate has explicitly tracked."""
+    await _get_candidate_row(candidate_id)
+    async with SessionLocal() as db:
+        rows = await db.execute(
+            text(f"""
+                SELECT
+                    cjr.id AS rec_id,
+                    cjr.job_id,
+                    cjr.match_score,
+                    cjr.tracked_at,
+                    jd.title,
+                    jd.company_name,
+                    jd.location,
+                    jd.salary_range,
+                    jd.description,
+                    jd.requirements,
+                    jd.skills,
+                    jd.company_logo_url
+                FROM candidate_job_recommendations cjr
+                LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
+                WHERE cjr.candidate_id = :cid
+                  AND cjr.tracked_at IS NOT NULL
+                  AND {candidate_visible_where("jd")}
+                ORDER BY cjr.tracked_at DESC
+            """),
+            {"cid": candidate_id},
+        )
+        results = rows.mappings().fetchall()
+    return [
+        {
+            "id": str(r["rec_id"]),
+            "job_id": str(r["job_id"]) if r["job_id"] else None,
+            "title": r["title"] or "",
+            "company": r["company_name"] or "",
+            "location": r["location"] or "",
+            "salary": r["salary_range"] or "",
+            "description": r["description"] or "",
+            "logo": r["company_logo_url"] or None,
+            "match_score": float(r["match_score"])
+            if r["match_score"] is not None
+            else None,
+            "tracked": True,
+        }
+        for r in results
+    ]
+
+@router.post("/candidate/{candidate_id}/jobs/{rec_id}/track")
+async def track_job(
+    candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
+):
+    _authorize_candidate(candidate_id, authorization)
+    """Mark a recommendation as tracked by this candidate."""
+    await _get_candidate_row(candidate_id)
+    async with SessionLocal() as db:
+        row = await db.execute(
+            text(
+                "SELECT id FROM candidate_job_recommendations WHERE id = :rid AND "
+                "candidate_id = :cid LIMIT 1"
+            ),
+            {"rid": rec_id, "cid": candidate_id},
+        )
+        if not row.fetchone():
+            raise HTTPException(status_code=404, detail="Recommendation not found.")
+        await db.execute(
+            text(
+                "UPDATE candidate_job_recommendations SET tracked_at = now() WHERE id "
+                "= :rid AND candidate_id = :cid"
+            ),
+            {"rid": rec_id, "cid": candidate_id},
+        )
+        await db.commit()
+    return {"status": "tracked"}
+
+@router.delete("/candidate/{candidate_id}/jobs/{rec_id}/track")
+async def untrack_job(
+    candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
+):
+    _authorize_candidate(candidate_id, authorization)
+    """Remove tracking for a recommendation."""
+    await _get_candidate_row(candidate_id)
+    async with SessionLocal() as db:
+        row = await db.execute(
+            text(
+                "SELECT id FROM candidate_job_recommendations WHERE id = :rid AND "
+                "candidate_id = :cid LIMIT 1"
+            ),
+            {"rid": rec_id, "cid": candidate_id},
+        )
+        if not row.fetchone():
+            raise HTTPException(status_code=404, detail="Recommendation not found.")
+        await db.execute(
+            text(
+                "UPDATE candidate_job_recommendations SET tracked_at = NULL WHERE id "
+                "= :rid AND candidate_id = :cid"
+            ),
+            {"rid": rec_id, "cid": candidate_id},
+        )
+        await db.commit()
+    return {"status": "untracked"}
+
+@router.post("/candidate/{candidate_id}/jobs/{rec_id}/view")
+async def view_job(
+    candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
+):
+    _authorize_candidate(candidate_id, authorization)
+    """Mark a recommendation as viewed by this candidate."""
+    await _get_candidate_row(candidate_id)
+    async with SessionLocal() as db:
+        row = await db.execute(
+            text(
+                "SELECT id FROM candidate_job_recommendations WHERE id = :rid AND "
+                "candidate_id = :cid LIMIT 1"
+            ),
+            {"rid": rec_id, "cid": candidate_id},
+        )
+        if not row.fetchone():
+            raise HTTPException(status_code=404, detail="Recommendation not found.")
+        await db.execute(
+            text(
+                "UPDATE candidate_job_recommendations SET viewed_at = "
+                "COALESCE(viewed_at, now()) WHERE id = :rid AND candidate_id = :cid"
+            ),
+            {"rid": rec_id, "cid": candidate_id},
+        )
+        await db.commit()
+    return {"status": "viewed"}
+
+@router.post("/candidate/{candidate_id}/jobs/{rec_id}/dismiss")
+async def dismiss_job(
+    candidate_id: str,
+    rec_id: str,
+    body: JobDismissRequest | None = None,
+    authorization: str | None = Header(default=None),
+):
+    _authorize_candidate(candidate_id, authorization)
+    """Hide a recommendation (Not for me)."""
+    await _get_candidate_row(candidate_id)
+    hidden_reason = _clean_str(body.reason) if body else ""
+    async with SessionLocal() as db:
+        row = await db.execute(
+            text(
+                "SELECT id FROM candidate_job_recommendations WHERE id = :rid AND "
+                "candidate_id = :cid LIMIT 1"
+            ),
+            {"rid": rec_id, "cid": candidate_id},
+        )
+        if not row.fetchone():
+            raise HTTPException(status_code=404, detail="Recommendation not found.")
+        await db.execute(
+            text("""
+                UPDATE candidate_job_recommendations
+                SET hidden_at = now(),
+                    hidden_reason = COALESCE(:reason, hidden_reason)
+                WHERE id = :rid AND candidate_id = :cid
+            """),
+            {"rid": rec_id, "cid": candidate_id, "reason": hidden_reason or None},
+        )
+        await db.commit()
+    return {"status": "dismissed"}
+
+@router.post("/candidate/{candidate_id}/jobs/{rec_id}/apply")
+async def apply_job(
+    candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
+):
+    _authorize_candidate(candidate_id, authorization)
+    """Record application and update its timestamps, status, agency, and role on this
+    recommendation row only. Never touches candidates.job_id / agency_id / stage.
+    One candidate may apply to many jobs; each row is independent.
+    """
+    await _get_candidate_row(candidate_id)
+    async with SessionLocal() as db:
+        row = await db.execute(
+            text(
+                "SELECT id, job_id FROM candidate_job_recommendations WHERE id = :rid "
+                "AND candidate_id = :cid LIMIT 1"
+            ),
+            {"rid": rec_id, "cid": candidate_id},
+        )
+        rec = row.mappings().fetchone()
+        if not rec:
+            raise HTTPException(status_code=404, detail="Recommendation not found.")
+
+        # Fetch agency_id and title from the job â€” never from the candidate row
+        job_agency_id = None
+        job_role = None
+        if rec["job_id"]:
+            jd_row = await db.execute(
+                text(
+                    "SELECT agency_id, title FROM job_descriptions WHERE id = :jid LIMIT "
+                    "1"
+                ),
+                {"jid": str(rec["job_id"])},
+            )
+            jd = jd_row.mappings().fetchone()
+            if jd:
+                job_agency_id = str(jd["agency_id"]) if jd["agency_id"] else None
+                job_role = jd["title"]
+
+        await db.execute(
+            text("""
+                UPDATE candidate_job_recommendations
+                SET applied_at  = COALESCE(applied_at, now()),
+                    tracked_at  = COALESCE(tracked_at, now()),
+                    status      = 'applied',
+                    agency_id   = COALESCE(agency_id, :agency_id),
+                    job_role    = COALESCE(job_role, :job_role),
+                    updated_at  = now()
+                WHERE id = :rid AND candidate_id = :cid
+            """),
+            {
+                "rid": rec_id,
+                "cid": candidate_id,
+                "agency_id": job_agency_id,
+                "job_role": job_role,
+            },
+        )
+        await db.commit()
+    return {"status": "applied"}
