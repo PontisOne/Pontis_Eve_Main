@@ -36,8 +36,8 @@ def test_retry_worker_claim_uses_fencing_and_recovery_constants():
 
 
 def test_retry_worker_has_independent_subsystem_exception_boundaries():
-    source = Path(server.__file__).read_text(encoding="utf-8")
-    worker = source[source.index("async def _retry_worker") :]
+    source = (Path(__file__).parents[1] / "app/workers/retry.py").read_text(encoding="utf-8")
+    worker = source[source.index("async def retry_worker") :]
     assert worker.count("except asyncio.CancelledError") == 2
     assert "outbound event worker error" in worker
     assert "recommendation refresh worker error" in worker
@@ -46,8 +46,8 @@ def test_retry_worker_has_independent_subsystem_exception_boundaries():
 
 
 def test_retry_worker_handles_each_recommendation_failure_individually():
-    source = Path(server.__file__).read_text(encoding="utf-8")
-    worker = source[source.index("async def _retry_worker") :]
+    source = (Path(__file__).parents[1] / "app/workers/retry.py").read_text(encoding="utf-8")
+    worker = source[source.index("async def retry_worker") :]
     individual_block = worker[worker.index("for retry in await") :]
     assert "try:" in individual_block
     assert "except Exception as exc:" in individual_block

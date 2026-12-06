@@ -13,7 +13,7 @@ import secrets
 import shutil
 import time
 import uuid
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
@@ -43,12 +43,14 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.cors import CORSMiddleware
-from starlette.requests import Request as StarletteRequest
 
 import profile_cache
 from app.config import DATABASE_URL, ROOT_DIR
 from app.db.infrastructure import SessionLocal, engine
 from app.job_ingestion.lifecycle import candidate_visible_where
+from app.lifecycle import middleware as _lifecycle_middleware
+from app.lifecycle import runtime as _lifecycle_runtime
+from app.lifecycle.schema import ensure_schema as _lifecycle_ensure_schema
 from app.providers.registry import SARVAM_MODEL, openai_client
 from app.auth import service as _auth_service
 from app.auth import router as _auth_router_module
@@ -71,6 +73,7 @@ from app.jobs.router import (
     configure_dependencies as configure_jobs_route_dependencies,
     router as jobs_router,
 )
+from app.workers import retry as _retry_worker_module
 from app.notifications import service as _notifications_service
 from app.notifications.router import (
     configure_dependencies as configure_notifications_route_dependencies,
@@ -462,104 +465,12 @@ def _log_sarvam_chat_exception(exc: Exception, request_id: str) -> None:
     )
 
 
-@app.middleware("http")
-async def reject_empty_voice_transcript_early(request: StarletteRequest, call_next):
-    """Reject empty intake bodies before route dependencies or handler work."""
-    if request.method == "POST" and request.url.path == "/api/voice/candidate-intake":
-        body = await request.body()
-        try:
-            payload = json.loads(body or b"{}")
-        except (TypeError, ValueError):
-            payload = {}
-        transcript = payload.get("transcript") if isinstance(payload, dict) else None
-        if not isinstance(transcript, str) or not transcript.strip():
-            return JSONResponse(
-                status_code=400, content={"detail": "Transcript is empty."}
-            )
-
-        # Replay the body because Starlette request bodies are normally consumed once.
-        async def replay_body():
-            return {"type": "http.request", "body": body, "more_body": False}
-
-        request = StarletteRequest(request.scope, receive=replay_body)
-    return await call_next(request)
 
 
-@app.middleware("http")
-async def protect_resume_processing(request: StarletteRequest, call_next):
-    resume_route = request.method == "POST" and (
-        request.url.path == "/api/onboarding/parse-resume"
-        or bool(
-            re.match(
-                r"^/api/candidate/[0-9a-fA-F-]{36}/resume/replace$", request.url.path
-            )
-        )
-    )
-    if resume_route and request.url.path == "/api/onboarding/parse-resume":
-        client_key = request.client.host if request.client else "unknown"
-        if _resume_rate_limited(client_key):
-            return JSONResponse(
-                status_code=429,
-                content={
-                    "detail": (
-                        "Too many resume-processing requests. Please try again later."
-                    )
-                },
-            )
-    if not resume_route:
-        return await call_next(request)
-    try:
-        await asyncio.wait_for(_resume_processing_semaphore.acquire(), timeout=1)
-    except TimeoutError:
-        return JSONResponse(
-            status_code=503,
-            content={"detail": "Resume processing is busy. Please retry shortly."},
-        )
-    try:
-        return await asyncio.wait_for(
-            call_next(request), timeout=RESUME_PROCESSING_TIMEOUT_SECONDS
-        )
-    except TimeoutError:
-        return JSONResponse(
-            status_code=504,
-            content={"detail": "Resume processing timed out. Please retry."},
-        )
-    finally:
-        _resume_processing_semaphore.release()
 
 
-@app.middleware("http")
-async def enforce_candidate_route_ownership(request: StarletteRequest, call_next):
-    """Protect every /candidate/{id}/ resource, including newly added routes.
-
-    Document/image view routes retain their existing form-token handling because
-    browser navigation cannot attach an Authorization header.
-    """
-    match = re.match(r"^/api/candidate/([0-9a-fA-F-]{36})(?:/|$)", request.url.path)
-    view_route = request.url.path.endswith("/view")
-    if match and not view_route:
-        try:
-            _verify_candidate_session_token(
-                _get_bearer_token(request.headers.get("authorization")), match.group(1)
-            )
-        except HTTPException as exc:
-            return JSONResponse(
-                status_code=exc.status_code, content={"detail": exc.detail}
-            )
-    return await call_next(request)
 
 
-@app.middleware("http")
-async def add_security_headers(request: StarletteRequest, call_next):
-    response = await call_next(request)
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Referrer-Policy", "same-origin")
-    if _runtime_environment() in _PRODUCTION_ENVIRONMENTS:
-        response.headers.setdefault(
-            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
-        )
-    return response
 
 
 # ---------- Pydantic models ----------
@@ -4427,64 +4338,10 @@ async def _ensure_voice_intake_table():
         await db.commit()
 
 
-async def _ensure_schema():
-    async with SessionLocal() as db:
-        await db.execute(text(CREATE_VOICE_INTAKES_TABLE))
-        await db.execute(text(CREATE_VOICE_INTAKES_INDEX))
-        await db.execute(text(CREATE_CANDIDATE_INTAKE_LEDGER))
-        await db.execute(text(CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX))
-        await db.execute(text(CREATE_VAPI_EVENTS_TABLE))
-        await db.execute(text(CREATE_VAPI_EVENTS_CALL_INDEX))
-        await db.execute(text(ALTER_CANDIDATE_JOB_RECS_ADD_REASON))
-        await db.execute(text(CREATE_DAILY_JOB_ACCESS_TABLE))
-        await db.execute(text(CREATE_DAILY_JOB_ACCESS_INDEX))
-        await db.execute(text(CREATE_RESUME_FIX_CREDITS_TABLE))
-        await db.execute(text(CREATE_RESUME_FIX_CREDIT_BALANCES_TABLE))
-        await db.execute(text(ALTER_RESUME_FIX_CREDITS_ADD_CONSUMED_AT))
-        await db.execute(text(ALTER_RESUME_FIX_CREDITS_ADD_SOURCE))
-        await db.execute(text(CREATE_RESUME_FIX_ENTITLEMENTS_TABLE))
-        await db.execute(text(ALTER_RESUME_FIX_CLAIMS_ADD_ENTITLEMENT))
-        await db.execute(text(ALTER_RESUME_FIX_CLAIMS_ADD_KIND))
-        await db.execute(text(ALTER_RESUME_FIX_CLAIMS_ADD_COST))
-        await db.execute(text(CREATE_RESUME_FIX_CREDITS_INDEX))
-        await db.execute(text(CREATE_APPLICATION_RESUMES_TABLE))
-        await db.execute(text(CREATE_APPLICATION_RESUMES_INDEX))
-        await db.execute(text(CREATE_CHAT_SESSIONS_TABLE))
-        await db.execute(text(CREATE_CHAT_SESSIONS_IDX))
-        await db.commit()
 
 
-@app.on_event("startup")
-async def on_startup():
-    global _retry_worker_task
-
-    _validated_candidate_session_secret()
-    if LOCAL_TESTING_MODE:
-        logger.info(
-            "Local testing mode enabled; skipping schema initialization, retry worker, "
-            "and job-ingestion scheduler"
-        )
-        return
-
-    await _ensure_schema()
-    _retry_worker_task = asyncio.create_task(_retry_worker())
-    from app.job_ingestion.scheduler import start_scheduler
-
-    start_scheduler()
 
 
-@app.on_event("shutdown")
-async def on_shutdown():
-    global _retry_worker_task
-
-    from app.job_ingestion.scheduler import stop_scheduler
-
-    stop_scheduler()
-    if _retry_worker_task is not None:
-        _retry_worker_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await _retry_worker_task
-        _retry_worker_task = None
 
 
 def _updated_resume_pdf_path(candidate_id: str) -> Path:
@@ -5223,88 +5080,6 @@ async def internal_recruiter_interest(
 
 
 
-async def _retry_worker() -> None:
-    """Retry outbound events and durable recommendation refreshes."""
-    logger.info("[retry] worker started")
-    while True:
-        # Outbound delivery and recommendation refresh retries intentionally
-        # have independent failure domains. A database/provider failure in one
-        # subsystem must not suppress the other subsystem for this iteration.
-        try:
-            async with SessionLocal() as db:
-                rows = await db.execute(
-                    text("""
-                        SELECT eve_event_id FROM eve_outbound_events
-                        WHERE status = 'pending'
-                          AND next_retry_at <= now()
-                          AND attempt_count < :max_attempts
-                        ORDER BY next_retry_at
-                        LIMIT 50
-                    """),
-                    {"max_attempts": _MAX_ATTEMPTS},
-                )
-                due = [str(r[0]) for r in rows.fetchall()]
-
-            for eid in due:
-                await _attempt_delivery(eid)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.warning("[retry] outbound event worker error: %s", e)
-
-        try:
-            for retry in await _claim_due_recommendation_refreshes():
-                candidate_id = str(retry["candidate_id"])
-                target_revision = int(retry["target_revision"])
-                attempt_count = int(retry["attempt_count"]) + 1
-                claim_token = str(retry["claim_token"])
-                try:
-                    candidate = await _get_candidate_row(candidate_id)
-                    current_revision = int(
-                        candidate.get("matching_profile_revision") or 0
-                    )
-                    if current_revision != target_revision:
-                        await _schedule_recommendation_refresh_retry(
-                            candidate_id,
-                            current_revision,
-                            "superseded_by_newer_revision",
-                            immediate=True,
-                        )
-                        await _complete_recommendation_refresh_retry(
-                            candidate_id, target_revision, claim_token
-                        )
-                        continue
-                    refreshed = await _trigger_matching(candidate_id)
-                    if refreshed:
-                        await _complete_recommendation_refresh_retry(
-                            candidate_id, target_revision, claim_token
-                        )
-                    elif refreshed is None:
-                        await _reschedule_contention_retry(
-                            candidate_id, target_revision
-                        )
-                    else:
-                        await _fail_recommendation_refresh_retry(
-                            candidate_id,
-                            target_revision,
-                            attempt_count,
-                            claim_token,
-                            "refresh_not_completed",
-                        )
-                except Exception as exc:
-                    await _fail_recommendation_refresh_retry(
-                        candidate_id,
-                        target_revision,
-                        attempt_count,
-                        claim_token,
-                        type(exc).__name__,
-                    )
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.warning("[retry] recommendation refresh worker error: %s", e)
-
-        await asyncio.sleep(5)
 
 
 # ---------- Test candidate reset (dev/testing only) ----------
@@ -5996,6 +5771,118 @@ _RETRY_DELAYS = _outbound_events_service._RETRY_DELAYS
 _MAX_ATTEMPTS = _outbound_events_service._MAX_ATTEMPTS
 
 
+async def _ensure_schema() -> None:
+    await _lifecycle_ensure_schema(
+        SessionLocal,
+        text,
+        (
+            CREATE_VOICE_INTAKES_TABLE,
+            CREATE_VOICE_INTAKES_INDEX,
+            CREATE_CANDIDATE_INTAKE_LEDGER,
+            CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX,
+            CREATE_VAPI_EVENTS_TABLE,
+            CREATE_VAPI_EVENTS_CALL_INDEX,
+            ALTER_CANDIDATE_JOB_RECS_ADD_REASON,
+            CREATE_DAILY_JOB_ACCESS_TABLE,
+            CREATE_DAILY_JOB_ACCESS_INDEX,
+            CREATE_RESUME_FIX_CREDITS_TABLE,
+            CREATE_RESUME_FIX_CREDIT_BALANCES_TABLE,
+            ALTER_RESUME_FIX_CREDITS_ADD_CONSUMED_AT,
+            ALTER_RESUME_FIX_CREDITS_ADD_SOURCE,
+            CREATE_RESUME_FIX_ENTITLEMENTS_TABLE,
+            ALTER_RESUME_FIX_CLAIMS_ADD_ENTITLEMENT,
+            ALTER_RESUME_FIX_CLAIMS_ADD_KIND,
+            ALTER_RESUME_FIX_CLAIMS_ADD_COST,
+            CREATE_RESUME_FIX_CREDITS_INDEX,
+            CREATE_APPLICATION_RESUMES_TABLE,
+            CREATE_APPLICATION_RESUMES_INDEX,
+            CREATE_CHAT_SESSIONS_TABLE,
+            CREATE_CHAT_SESSIONS_IDX,
+        ),
+    )
+
+
+def _configure_retry_worker_dependencies() -> None:
+    _retry_worker_module.configure_dependencies(
+        {
+            "SessionLocal": SessionLocal,
+            "_MAX_ATTEMPTS": _MAX_ATTEMPTS,
+            "_attempt_delivery": _attempt_delivery,
+            "_claim_due_recommendation_refreshes": _claim_due_recommendation_refreshes,
+            "_get_candidate_row": _get_candidate_row,
+            "_schedule_recommendation_refresh_retry": _schedule_recommendation_refresh_retry,
+            "_complete_recommendation_refresh_retry": _complete_recommendation_refresh_retry,
+            "_reschedule_contention_retry": _reschedule_contention_retry,
+            "_fail_recommendation_refresh_retry": _fail_recommendation_refresh_retry,
+            "_trigger_matching": _trigger_matching,
+            "logger": logger,
+        }
+    )
+
+
+async def _retry_worker() -> None:
+    _configure_retry_worker_dependencies()
+    await _retry_worker_module.retry_worker()
+
+
+def _start_scheduler() -> None:
+    from app.job_ingestion.scheduler import start_scheduler
+
+    start_scheduler()
+
+
+def _stop_scheduler() -> None:
+    from app.job_ingestion.scheduler import stop_scheduler
+
+    stop_scheduler()
+
+
+def _configure_lifecycle_dependencies() -> None:
+    _configure_retry_worker_dependencies()
+    _lifecycle_middleware.configure_dependencies(
+        {
+            "_verify_candidate_session_token": _verify_candidate_session_token,
+            "_get_bearer_token": _get_bearer_token,
+            "_resume_rate_limited": _resume_rate_limited,
+            "_resume_processing_semaphore": _resume_processing_semaphore,
+            "_resume_processing_timeout_seconds": RESUME_PROCESSING_TIMEOUT_SECONDS,
+            "_runtime_environment": _runtime_environment,
+            "_production_environments": _PRODUCTION_ENVIRONMENTS,
+        }
+    )
+    _lifecycle_runtime.configure_dependencies(
+        {
+            "_validated_candidate_session_secret": _validated_candidate_session_secret,
+            "_local_testing_mode": LOCAL_TESTING_MODE,
+            "_ensure_schema": _ensure_schema,
+            "_retry_worker": _retry_worker,
+            "_start_scheduler": _start_scheduler,
+            "_stop_scheduler": _stop_scheduler,
+        }
+    )
+
+
+async def on_startup() -> None:
+    global _retry_worker_task
+    _configure_lifecycle_dependencies()
+    await _lifecycle_runtime.on_startup()
+    _retry_worker_task = _lifecycle_runtime.get_retry_worker_task()
+
+
+async def on_shutdown() -> None:
+    global _retry_worker_task
+    _configure_lifecycle_dependencies()
+    _lifecycle_runtime.set_retry_worker_task(_retry_worker_task)
+    await _lifecycle_runtime.on_shutdown()
+    _retry_worker_task = _lifecycle_runtime.get_retry_worker_task()
+
+
+reject_empty_voice_transcript_early = _lifecycle_middleware.reject_empty_voice_transcript_early
+protect_resume_processing = _lifecycle_middleware.protect_resume_processing
+enforce_candidate_route_ownership = _lifecycle_middleware.enforce_candidate_route_ownership
+add_security_headers = _lifecycle_middleware.add_security_headers
+
+
 _configure_notifications_dependencies()
 _configure_outbound_events_dependencies()
 
@@ -6160,6 +6047,13 @@ _configure_voice_dependencies()
 _configure_resume_route_dependencies()
 _configure_storage_route_dependencies()
 configure_profile_route_dependencies(_profile_route_dependencies())
+_configure_lifecycle_dependencies()
+app.on_event("startup")(on_startup)
+app.on_event("shutdown")(on_shutdown)
+app.middleware("http")(_lifecycle_middleware.reject_empty_voice_transcript_early)
+app.middleware("http")(_lifecycle_middleware.protect_resume_processing)
+app.middleware("http")(_lifecycle_middleware.enforce_candidate_route_ownership)
+app.middleware("http")(_lifecycle_middleware.add_security_headers)
 api_router.include_router(resume_router)
 api_router.include_router(auth_router)
 api_router.include_router(billing_router)
