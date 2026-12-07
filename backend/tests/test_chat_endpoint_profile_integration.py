@@ -92,6 +92,9 @@ def _install_chat_fixture(
             if field in {"skills", "employment_types", "preferred_roles", "preferred_locations"}:
                 candidate[field] = list(dict.fromkeys((candidate.get(field) or []) + value))
                 candidate.setdefault("raw_data", {})[field] = candidate[field]
+            else:
+                candidate[field] = value
+                candidate.setdefault("raw_data", {})[field] = value
 
     async def invalidate(candidate_id):
         invalidated.append(candidate_id)
@@ -906,3 +909,102 @@ async def test_reply_claiming_unsaved_change_is_replaced_by_truthful_template(mo
 
     assert persisted == []
     assert "added" not in response.reply.lower()
+
+
+def test_chat_extraction_accepts_list_items_and_empty_updates():
+    assert chat_service._parse_chat_extraction(
+        '{"updates":["preferred_locations: pune"]}'
+    )[1]["updates"] == {"preferred_locations": ["pune"]}
+    assert chat_service._parse_chat_extraction(
+        '{"updates":[]}'
+    )[1]["updates"] == {}
+
+
+@pytest.mark.asyncio
+async def test_newly_added_value_cannot_be_described_as_already_present(monkeypatch):
+    candidate = {"id": "candidate-new-reply", "raw_data": {}}
+    persisted, _ = _install_chat_fixture(
+        monkeypatch,
+        candidate,
+        completion=[
+            '{"updates":{"preferred_locations":["Pune"]}}',
+            "I already have Pune in your profile. Should I keep it or update it?",
+        ],
+    )
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-new-reply",
+            session_id="session-new-reply",
+            messages=[server.ChatMessageIn(role="user", content="pune")],
+        )
+    )
+
+    assert persisted == [("candidate-new-reply", {"preferred_locations": ["Pune"]})]
+    assert "already" not in response.reply.lower()
+    assert "Pune" in response.reply
+    assert "keep" not in response.reply.lower()
+
+
+@pytest.mark.asyncio
+async def test_answered_scalar_is_updated_without_confirmation(monkeypatch):
+    candidate = {
+        "id": "candidate-remote-update",
+        "raw_data": {"remote_preference": "flexible"},
+    }
+    persisted, _ = _install_chat_fixture(
+        monkeypatch,
+        candidate,
+        history=[
+            {"role": "assistant", "content": "Do you prefer remote, hybrid, or on-site work?"}
+        ],
+        questions=[
+            {"topic_id": "remote_preference", "question": "Do you prefer remote, hybrid, or on-site work?"}
+        ],
+        completion=[
+            '{"updates":{"remote_preference":"on-site"}}',
+            "I already have on-site. Should I keep it or update it?",
+        ],
+    )
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-remote-update",
+            session_id="session-remote-update",
+            messages=[server.ChatMessageIn(role="user", content="on site")],
+        )
+    )
+
+    assert persisted == [("candidate-remote-update", {"remote_preference": "on-site"})]
+    assert candidate["raw_data"]["remote_preference"] == "on-site"
+    assert "updated remote preference from flexible to on-site" in response.reply.lower()
+    assert response.confirmation is None
+
+
+@pytest.mark.asyncio
+async def test_bare_acknowledgement_without_pending_confirmation_moves_on(monkeypatch):
+    candidate = {"id": "candidate-ack", "raw_data": {}}
+    persisted, _ = _install_chat_fixture(
+        monkeypatch,
+        candidate,
+        history=[
+            {"role": "assistant", "content": "Which locations would you prefer to work in?"}
+        ],
+        questions=[
+            {"topic_id": "preferred_locations", "question": "Which locations would you prefer to work in?"},
+            {"topic_id": "employment_types", "question": "Which employment type do you prefer?"},
+        ],
+        completion=["{}", "Should I keep it or update it?"],
+    )
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-ack",
+            session_id="session-ack",
+            messages=[server.ChatMessageIn(role="user", content="keep it")],
+        )
+    )
+
+    assert persisted == []
+    assert "keep" not in response.reply.lower()
+    assert "update" not in response.reply.lower()

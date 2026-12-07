@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ast
+from copy import deepcopy
 from contextvars import ContextVar
 import hashlib
 import json
@@ -151,6 +152,10 @@ def _deterministic_chat_field_fallback(
 ) -> dict[str, Any]:
     if not field or field not in _CHAT_EXTRACTION_FIELDS:
         return {}
+    if message.strip().casefold() in {
+        "keep", "keep it", "yes", "yes.", "ok", "okay", "no", "no.",
+    }:
+        return {}
     if field in _LIST_PROFILE_FIELDS:
         values = [
             item.title()
@@ -179,8 +184,21 @@ def _parse_chat_extraction(raw_output: Any) -> tuple[dict[str, Any], dict[str, A
         return {}, {"updates": {}, "remove": {}, "is_confirmation": False}
     if not isinstance(payload, dict):
         return {}, {"updates": {}, "remove": {}, "is_confirmation": False}
+    def field_items(value: Any) -> list[tuple[str, Any]]:
+        if isinstance(value, dict):
+            return list(value.items())
+        if isinstance(value, list):
+            items = []
+            for item in value:
+                if not isinstance(item, str) or ":" not in item:
+                    continue
+                field, item_value = item.split(":", 1)
+                items.append((field.strip(), item_value.strip()))
+            return items
+        return []
+
     updates: dict[str, Any] = {}
-    for field, value in (payload.get("updates") or {}).items() if isinstance(payload.get("updates"), dict) else []:
+    for field, value in field_items(payload.get("updates")):
         if field not in _CHAT_EXTRACTION_FIELDS:
             continue
         if field in _LIST_PROFILE_FIELDS:
@@ -191,7 +209,7 @@ def _parse_chat_extraction(raw_output: Any) -> tuple[dict[str, Any], dict[str, A
             if not isinstance(value, str) or value.strip():
                 updates[field] = value.strip() if isinstance(value, str) else value
     removals: dict[str, Any] = {}
-    for field, value in (payload.get("remove") or {}).items() if isinstance(payload.get("remove"), dict) else []:
+    for field, value in field_items(payload.get("remove")):
         if field not in _CHAT_EXTRACTION_FIELDS:
             continue
         value = _coerce_list_field_value(value) if field in _LIST_PROFILE_FIELDS else value
@@ -206,6 +224,19 @@ def _parse_chat_extraction(raw_output: Any) -> tuple[dict[str, Any], dict[str, A
     }
 
 
+def _empty_chat_extraction(raw_output: str) -> bool:
+    try:
+        payload = json.loads(raw_output)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("updates", {}) in ({}, [])
+        and payload.get("remove", {}) in ({}, [])
+        and payload.get("is_confirmation") in (None, False)
+    )
+
+
 def _mutation_result(
     before: dict[str, Any] | None,
     after: dict[str, Any] | None,
@@ -216,6 +247,7 @@ def _mutation_result(
     failed: list[str] | None = None,
 ) -> MutationResult:
     added: dict[str, list[Any]] = {}
+    updated: dict[str, dict[str, Any]] = {}
     for field, values in requested.items():
         old = _chat_field_values(before, field)
         new = _chat_field_values(after, field)
@@ -226,9 +258,13 @@ def _mutation_result(
             if actual:
                 added[field] = actual
         elif old != new and new == values:
-            added[field] = [values]
+            if old not in (None, "", []):
+                updated[field] = {"from": old, "to": new}
+            else:
+                added[field] = [values]
     return {
         "added": added,
+        "updated": updated,
         "already_present": already_present,
         "removed": removed or {},
         "pending_confirmation": pending,
@@ -242,6 +278,10 @@ def _chat_template_reply(result: dict[str, Any], next_topic: dict[str, Any] | No
         parts.append(f"Added {', '.join(map(str, values))} to your {field.replace('_', ' ')}.")
     for field, values in result.get("already_present", {}).items():
         parts.append(f"{', '.join(map(str, values))} is already in your {field.replace('_', ' ')}.")
+    for field, change in result.get("updated", {}).items():
+        parts.append(
+            f"Updated {field.replace('_', ' ')} from {change['from']} to {change['to']}."
+        )
     if result.get("pending_confirmation"):
         parts.append("I have a profile change ready for your confirmation.")
     if result.get("failed"):
@@ -249,6 +289,70 @@ def _chat_template_reply(result: dict[str, Any], next_topic: dict[str, Any] | No
     if next_topic and not result.get("pending_confirmation"):
         parts.append(f"Next: {next_topic['question']}")
     return " ".join(parts) or "Got it. What would you like to work on next?"
+
+
+_CHAT_CONTEXT_LABELS = {
+    "preferred_roles": "preferred roles",
+    "preferred_locations": "location",
+    "employment_types": "employment",
+    "preferred_industries": "industr",
+    "skills": "skills",
+    "remote_preference": "work type preference",
+    "notice_period": "notice period",
+    "expected_salary": "salary",
+}
+
+
+def _reply_profile_context(
+    profile: dict[str, Any] | None,
+    mutation: MutationResult,
+) -> str:
+    base = _build_profile_context(profile or {})[0]
+    pending = mutation.get("pending_confirmation")
+    touched = (
+        set(mutation.get("added", {}))
+        | set(mutation.get("updated", {}))
+        | set(mutation.get("already_present", {}))
+        | ({str(pending["field"])} if isinstance(pending, dict) and pending.get("field") else set())
+    )
+    lines = [
+        line for line in base.splitlines()
+        if not any(
+            _CHAT_CONTEXT_LABELS.get(field, field.replace("_", " ")).casefold()
+            in line.casefold()
+            for field in touched
+        )
+    ]
+    for field, values in mutation.get("added", {}).items():
+        lines.append(f"- {field}: NEWLY ADDED this turn: {', '.join(map(str, values))}")
+    for field, values in mutation.get("already_present", {}).items():
+        lines.append(f"- {field}: ALREADY EXISTED before this turn: {', '.join(map(str, values))}")
+    for field, change in mutation.get("updated", {}).items():
+        lines.append(f"- {field}: UPDATED: {change['from']} -> {change['to']}")
+    if pending:
+        lines.append(f"- PENDING CONFIRMATION: {json.dumps(pending, default=str)}")
+    return "\n".join(lines)
+
+
+def _reply_guard_reason(reply: str, mutation: MutationResult) -> str | None:
+    lower = reply.casefold()
+    if (mutation.get("added") or mutation.get("updated")) and any(
+        marker in lower for marker in ("already have", "already had", "already in", "existing", "keep it")
+    ):
+        return "reply contradicted newly saved value"
+    if not mutation.get("pending_confirmation") and re.search(
+        r"\b(?:keep|update|replace)\b.*\?", reply, re.I
+    ):
+        return "reply asked for confirmation without pending confirmation"
+    if re.search(r"\b(?:added|saved)\b", reply, re.I) and not mutation.get("added"):
+        return "reply claimed a save absent from MutationResult.added"
+    if re.search(r"\bupdated\b", reply, re.I) and not (
+        mutation.get("added") or mutation.get("updated")
+    ):
+        return "reply claimed an update absent from MutationResult"
+    if re.search(r"\bremoved\b", reply, re.I) and not mutation.get("removed"):
+        return "reply claimed a removal absent from MutationResult"
+    return None
 
 
 @dataclass(frozen=True)
@@ -6304,7 +6408,7 @@ async def _llm_driven_chat_turn(
         )
         extraction_raw = extraction_response.choices[0].message.content or ""
         _, extracted = _parse_chat_extraction(extraction_raw)
-        if extraction_raw.strip() and extraction_raw.strip() != "{}" and not (
+        if extraction_raw.strip() and not _empty_chat_extraction(extraction_raw) and not (
             extracted["updates"] or extracted["remove"] or extracted["is_confirmation"]
         ):
             logger.warning("[chat-extract] unusable output raw=%s", extraction_raw[:1000])
@@ -6325,7 +6429,7 @@ async def _llm_driven_chat_turn(
     }:
         extracted["is_confirmation"] = True
 
-    before = profile or {}
+    before = deepcopy(profile or {})
     requested: dict[str, Any] = {}
     already_present: dict[str, list[str]] = {}
     pending: dict[str, Any] | None = None
@@ -6356,7 +6460,13 @@ async def _llm_driven_chat_turn(
                 requested[field] = new_values
         else:
             existing = _chat_field_values(before, field)
-            if existing not in (None, "", []) and existing != value:
+            if existing not in (None, "", []) and existing == value:
+                already_present.setdefault(field, []).append(str(value))
+            elif (
+                existing not in (None, "", [])
+                and existing != value
+                and field != answered_field
+            ):
                 pending = {
                     "field": field,
                     "existing_value": existing,
@@ -6468,7 +6578,13 @@ async def _llm_driven_chat_turn(
     if actual_result.get("updated"):
         for field, values in requested.items():
             if field not in mutation["added"] and field not in mutation["already_present"]:
-                mutation["added"][field] = values if isinstance(values, list) else [values]
+                if field in _CHAT_SCALAR_FIELDS and _chat_field_values(before, field) not in (None, "", []):
+                    mutation["updated"][field] = {
+                        "from": _chat_field_values(before, field),
+                        "to": values,
+                    }
+                else:
+                    mutation["added"][field] = values if isinstance(values, list) else [values]
     excluded = set(requested) | set(extracted["updates"]) | ({answered_field} if answered_field else set())
     next_topic = _next_chat_topic(current_questions, excluded=excluded)
     if request.candidate_id:
@@ -6481,7 +6597,7 @@ async def _llm_driven_chat_turn(
             pass
 
     reply_system = EVE_SYSTEM_TEMPLATE.format(
-        profile_context=_build_profile_context(after)[0],
+        profile_context=_reply_profile_context(after, mutation),
         missing_fields="None",
         profile_completion_guidance="Use only the NEXT TOPIC supplied below.",
     )
@@ -6489,7 +6605,9 @@ async def _llm_driven_chat_turn(
         "\n\nREPLY MODE: Return free-text only, never JSON or profile_updates markers. "
         "Only claim a detail was saved when it appears under SAVED THIS TURN. Ask at most "
         "one question. If NEXT TOPIC is none, do not ask a profile question. Keep it short "
-        "and friendly.\nSAVED THIS TURN: " + json.dumps(mutation["added"], default=str) +
+        "and friendly. Never say 'already have' for NEWLY ADDED values. Never ask "
+        "'keep or update?' unless PENDING CONFIRMATION exists.\nSAVED THIS TURN: " + json.dumps(mutation["added"], default=str) +
+        "\nUPDATED THIS TURN: " + json.dumps(mutation["updated"], default=str) +
         "\nALREADY IN PROFILE: " + json.dumps(mutation["already_present"], default=str) +
         "\nPENDING CONFIRMATION: " + json.dumps(mutation["pending_confirmation"], default=str) +
         "\nFAILED: " + json.dumps(mutation["failed"], default=str) +
@@ -6513,13 +6631,10 @@ async def _llm_driven_chat_turn(
         reply_raw = reply_response.choices[0].message.content or ""
         if not reply_raw.strip() or reply_raw.lstrip().startswith(("{", "```")):
             raise ValueError("reply call did not return free text")
-        if (
-            re.search(r"\b(?:added|saved|updated|removed)\b", reply_raw, re.I)
-            and not mutation["added"]
-            and not mutation["removed"]
-            and not mutation["pending_confirmation"]
-        ):
-            raise ValueError("reply claimed a mutation not present in MutationResult")
+        guard_reason = _reply_guard_reason(reply_raw, mutation)
+        if guard_reason:
+            logger.warning("[chat-reply] reply_guard_triggered reason=%s", guard_reason)
+            raise ValueError(guard_reason)
         if mutation["pending_confirmation"] and not re.search(
             r"\b(?:confirm|confirmation|reject|replace)\b", reply_raw, re.I
         ):
@@ -6542,11 +6657,23 @@ async def _llm_driven_chat_turn(
             )
         except Exception as intake_error:
             logger.warning("Chat voice intake advance failed: %s", intake_error)
+    touched_fields = (
+        set(extracted["updates"])
+        | set(extracted["remove"])
+        | set(mutation.get("added", {}))
+        | set(mutation.get("updated", {}))
+        | set(mutation.get("already_present", {}))
+    )
+    pre_write = {
+        field: _chat_field_values(before, field) for field in sorted(touched_fields)
+    }
     logger.info(
-        "[chat-turn] extracted=%s mutation=%s next_topic=%s reply_source=%s",
-        extracted["updates"], mutation, next_topic, reply_source,
+        "[chat-turn] extracted=%s pre_write=%s mutation=%s next_topic=%s reply_source=%s",
+        extracted["updates"], pre_write, mutation, next_topic, reply_source,
     )
     profile_payload = dict(mutation["added"])
+    for field, change in mutation.get("updated", {}).items():
+        profile_payload[field] = change["to"]
     if mutation["removed"]:
         profile_payload["profile_deletions"] = mutation["removed"]
     return ChatResponse(
