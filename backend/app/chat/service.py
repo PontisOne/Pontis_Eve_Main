@@ -518,10 +518,14 @@ async def _chat_completion_with_search_tools(
             "messages": _without_chat_search_context(working),
             "tools": _chat_search_tool_definitions(),
             "tool_choice": "auto",
+            # The final chat decision must remain structured even when the
+            # candidate request also has access to job-search tools. Without
+            # this on the initial call, Sarvam returns prose and the profile
+            # mutation pipeline correctly (but undesirably) has nothing to
+            # validate or persist.
+            "response_format": {"type": "json_object"},
             "_telemetry": {"workflow": "chat_generation", "function_name": "chat_tool_loop", "candidate_id": candidate_id, "endpoint": "/api/chat", "session_id": session_id},
         }
-        if any(message.get("role") == "tool" for message in working):
-            request_kwargs["response_format"] = {"type": "json_object"}
         response = await openai_client.chat.completions.create(
             **request_kwargs,
         )

@@ -31,7 +31,9 @@ class _Session:
         return _EmptyResult()
 
 
-def _install_chat_fixture(monkeypatch, candidate, *, completion="I saved that."):
+def _install_chat_fixture(
+    monkeypatch, candidate, *, completion="I saved that.", captured_requests=None
+):
     persisted = []
     invalidated = []
 
@@ -51,6 +53,8 @@ def _install_chat_fixture(monkeypatch, candidate, *, completion="I saved that.")
         return []
 
     async def complete(**_kwargs):
+        if captured_requests is not None:
+            captured_requests.append(_kwargs)
         return SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content=completion))]
         )
@@ -118,6 +122,34 @@ async def test_chat_endpoint_persists_only_validated_sarvam_operation(monkeypatc
 
     assert response.profile_updates == {"skills": ["Python"]}
     assert persisted == [("candidate-sarvam", {"skills": ["Python"]})]
+
+
+@pytest.mark.asyncio
+async def test_candidate_chat_requests_structured_sarvam_output_with_tools(monkeypatch):
+    candidate = {"id": "candidate-structured", "raw_data": {}}
+    captured_requests = []
+    persisted, _ = _install_chat_fixture(
+        monkeypatch,
+        candidate,
+        captured_requests=captured_requests,
+    )
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-structured",
+            session_id="session-structured",
+            messages=[
+                server.ChatMessageIn(
+                    role="user", content="I am looking for Python developer roles"
+                )
+            ],
+        )
+    )
+
+    assert response.reply == "I saved that."
+    assert captured_requests
+    assert captured_requests[0]["tools"]
+    assert captured_requests[0]["response_format"] == {"type": "json_object"}
 
 
 @pytest.mark.asyncio
