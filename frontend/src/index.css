@@ -205,13 +205,47 @@ code {
     30% { box-shadow: 0 0 0 4px rgba(123, 111, 184, 0.18); }
 }
 
+/* Continuous profile-completion guidance marquee. */
+.profile-completion-guidance {
+  display: block;
+  width: min(60vw, 28rem);
+  max-width: 100%;
+}
+
+.profile-completion-guidance__viewport {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.profile-completion-guidance__track {
+  display: flex;
+  width: max-content;
+  animation: profile-completion-guidance-marquee 18s linear infinite;
+  will-change: transform;
+}
+
+.profile-completion-guidance__text {
+  display: block;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+@keyframes profile-completion-guidance-marquee {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}
+
 @media (prefers-reduced-motion: reduce) {
-    .profile-strength-meter__fill,
-    .profile-strength-meter__label,
-    .profile-strength-meter__track {
-        transition-duration: 0.01ms;
-        animation-duration: 0.01ms;
-    }
+  .profile-strength-meter__fill,
+  .profile-strength-meter__label,
+  .profile-strength-meter__track,
+  .profile-completion-guidance__track {
+    transition-duration: 0.01ms;
+    animation: none;
+    will-change: auto;
+  }
 }
 
 @layer base {
