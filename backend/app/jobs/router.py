@@ -426,8 +426,33 @@ async def get_candidate_jobs(
             {"cid": candidate_id, "opportunity_type": opportunity_type},
         )
         eligible = []
-        for row in rows.mappings().all():
-            job = dict(row)
+        # ``fetchall`` is supported by SQLAlchemy's MappingResult and keeps
+        # this boundary compatible with lightweight async-session test doubles.
+        selected_job_fields = (
+            "id",
+            "title",
+            "description",
+            "requirements",
+            "skills",
+            "skills_required",
+            "experience_required",
+            "location",
+            "city",
+            "state",
+            "country",
+            "employment_type",
+            "remote",
+            "remote_policy",
+            "structured_data",
+            "industry",
+            "salary_range",
+        )
+        for row in rows.mappings().fetchall():
+            job = (
+                dict(row)
+                if hasattr(row, "keys")
+                else dict(zip(selected_job_fields, row))
+            )
             if stored_recommendation_relevance(candidate, job)["eligible"]:
                 eligible.append(str(job["id"]))
         return eligible

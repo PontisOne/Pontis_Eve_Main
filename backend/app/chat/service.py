@@ -2435,19 +2435,46 @@ def _parse_eve_chat_decision(raw_reply: str) -> EveChatDecision | None:
     function only validates the response envelope; profile updates are still
     sanitized and validated by the existing chat persistence pipeline.
     """
-    text_value = (raw_reply or "").strip()
+    if not isinstance(raw_reply, str):
+        logger.warning(
+            "[chat-parse] rejected Sarvam decision reason=non_string_content type=%s",
+            type(raw_reply).__name__,
+        )
+        return None
+    text_value = raw_reply.strip()
+    if not text_value:
+        logger.warning("[chat-parse] rejected Sarvam decision reason=empty_content")
+        return None
     if text_value.startswith("```") and text_value.endswith("```"):
         text_value = re.sub(
             r"^```(?:json)?\s*|\s*```$", "", text_value, flags=re.IGNORECASE
         ).strip()
     if not text_value.startswith("{") or not text_value.endswith("}"):
+        logger.warning("[chat-parse] rejected Sarvam decision reason=not_json_object")
         return None
     try:
         payload = json.loads(text_value)
         if not isinstance(payload, dict):
             return None
         return EveChatDecision.model_validate(payload)
-    except (TypeError, ValueError, ValidationError, json.JSONDecodeError):
+    except json.JSONDecodeError as exc:
+        logger.warning(
+            "[chat-parse] rejected Sarvam decision reason=invalid_json error=%s",
+            exc.msg,
+        )
+        return None
+    except ValidationError as exc:
+        logger.warning(
+            "[chat-parse] rejected Sarvam decision reason=schema_validation "
+            "errors=%s",
+            exc.errors(include_url=False),
+        )
+        return None
+    except (TypeError, ValueError) as exc:
+        logger.warning(
+            "[chat-parse] rejected Sarvam decision reason=invalid_payload type=%s",
+            type(exc).__name__,
+        )
         return None
 
 
@@ -6499,6 +6526,20 @@ async def _chat_impl(
             clean_reply, profile_updates = _extract_profile_updates(
                 raw_reply, last_user.content
             )
+
+    elif (
+        isinstance(raw_reply, str)
+        and raw_reply.strip()
+        and not raw_reply.lstrip().startswith(("{", "```"))
+    ):
+        # Preserve a nonempty conversational answer from Sarvam without
+        # inferring or persisting profile changes from unstructured text.
+        clean_reply = raw_reply.strip()[:4000]
+        profile_updates = None
+        response_path = "unstructured provider response"
+        logger.warning(
+            "[chat-parse] using nonempty Sarvam text without profile operations"
+        )
 
     else:
         clean_reply = (
