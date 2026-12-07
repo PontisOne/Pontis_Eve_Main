@@ -72,7 +72,13 @@ class _Session:
 
 
 def _install_chat_fixture(
-    monkeypatch, candidate, *, completion="I saved that.", captured_requests=None
+    monkeypatch,
+    candidate,
+    *,
+    completion="I saved that.",
+    captured_requests=None,
+    history=None,
+    questions=None,
 ):
     persisted = []
     invalidated = []
@@ -82,6 +88,10 @@ def _install_chat_fixture(
 
     async def persist(candidate_id, updates):
         persisted.append((candidate_id, updates))
+        for field, value in updates.items():
+            if field in {"skills", "employment_types", "preferred_roles", "preferred_locations"}:
+                candidate[field] = list(dict.fromkeys((candidate.get(field) or []) + value))
+                candidate.setdefault("raw_data", {})[field] = candidate[field]
 
     async def invalidate(candidate_id):
         invalidated.append(candidate_id)
@@ -90,13 +100,16 @@ def _install_chat_fixture(
         return None
 
     async def load_empty(*_args, **_kwargs):
-        return []
+        return history or [] if len(_args) > 1 else []
 
     async def complete(**_kwargs):
+        response_content = completion
+        if isinstance(completion, list):
+            response_content = completion.pop(0) if completion else ""
         if captured_requests is not None:
             captured_requests.append(_kwargs)
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=completion))]
+            choices=[SimpleNamespace(message=SimpleNamespace(content=response_content))]
         )
 
     monkeypatch.setattr(server, "SessionLocal", lambda: _Session())
@@ -122,7 +135,7 @@ def _install_chat_fixture(
     monkeypatch.setattr(server, "_missing_canonical_preference_fields", lambda *_a: [])
 
     async def no_missing_questions(*_args):
-        return []
+        return questions or []
 
     monkeypatch.setattr(
         server, "_build_authoritative_missing_questions", no_missing_questions
@@ -140,14 +153,10 @@ def _install_chat_fixture(
 @pytest.mark.asyncio
 async def test_chat_endpoint_persists_only_validated_sarvam_operation(monkeypatch):
     candidate = {"id": "candidate-sarvam", "raw_data": {"skills": []}}
-    completion = (
-        '{"reply":"I can add Python to your skills.",'
-        '"intent":"profile_update","operations":[{"operation":"add",'
-        '"field":"skills","existing_value":null,"proposed_value":["Python"],'
-        '"evidence":"I use Python","confidence":0.95,'
-        '"requires_confirmation":false}],"confidence":0.95,'
-        '"needs_clarification":false,"next_question":null}'
-    )
+    completion = [
+        '{"updates":{"skills":["Python"]},"remove":{},"is_confirmation":false}',
+        "I can add Python to your skills.",
+    ]
     persisted, _ = _install_chat_fixture(
         monkeypatch, candidate, completion=completion
     )
@@ -188,23 +197,20 @@ async def test_profile_chat_requests_structured_sarvam_output_without_search_too
         )
     )
 
-    assert response.reply == "I saved that."
+    assert response.reply == "Got it. What would you like to work on next?"
     assert captured_requests
     assert "tools" not in captured_requests[0]
     assert captured_requests[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in captured_requests[1]
 
 
 @pytest.mark.asyncio
 async def test_full_time_preference_is_persisted_as_profile_update(monkeypatch):
     candidate = {"id": "candidate-employment", "raw_data": {}}
-    completion = (
-        '{"reply":"I saved your full-time preference.",'
-        '"intent":"profile_update","operations":[{"operation":"add",'
-        '"field":"employment_types","existing_value":null,'
-        '"proposed_value":["Full-time"],"evidence":"full time",'
-        '"confidence":0.95,"requires_confirmation":false}],'
-        '"confidence":0.95,"needs_clarification":false,"next_question":null}'
-    )
+    completion = [
+        '{"updates":{"employment_types":["Full-time"]},"remove":{},"is_confirmation":false}',
+        "I saved your full-time preference.",
+    ]
     persisted, _ = _install_chat_fixture(
         monkeypatch, candidate, completion=completion
     )
@@ -765,3 +771,138 @@ async def test_subsequent_chat_request_uses_updated_profile_without_reextracting
     assert len(extraction_calls) == 0
     assert second.profile_updates is None
     assert persisted == []
+
+
+@pytest.mark.asyncio
+async def test_short_answer_after_location_question_is_saved_and_moves_next_topic(monkeypatch):
+    candidate = {"id": "candidate-location", "raw_data": {}}
+    persisted, _ = _install_chat_fixture(
+        monkeypatch,
+        candidate,
+        history=[
+            {"role": "assistant", "content": "Which locations would you prefer to work in?"}
+        ],
+        questions=[
+            {"topic_id": "preferred_locations", "question": "Which locations would you prefer to work in?"},
+            {"topic_id": "employment_types", "question": "Which employment type do you prefer?"},
+        ],
+        completion=["not json", "Added Pune to your preferred locations. Next: Which employment type do you prefer?"],
+    )
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-location",
+            session_id="session-location",
+            messages=[server.ChatMessageIn(role="user", content="pune")],
+        )
+    )
+
+    assert candidate["raw_data"]["preferred_locations"] == ["Pune"]
+    assert persisted == [("candidate-location", {"preferred_locations": ["Pune"]})]
+    assert "Pune" in response.reply
+    assert "employment type" in response.reply.lower()
+    assert "locations" not in response.reply.lower().split("next:")[-1]
+
+
+@pytest.mark.asyncio
+async def test_extraction_accepts_comma_and_and_lists(monkeypatch):
+    candidate = {"id": "candidate-multi-location", "raw_data": {}}
+    persisted, _ = _install_chat_fixture(
+        monkeypatch,
+        candidate,
+        completion=[
+            '{"updates":{"preferred_locations":"hyderabad, pune and bangalore"},"remove":{},"is_confirmation":false}',
+            "Added Hyderabad, Pune, and Bangalore.",
+        ],
+    )
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-multi-location",
+            session_id="session-multi-location",
+            messages=[server.ChatMessageIn(role="user", content="hyderabad, pune and bangalore")],
+        )
+    )
+
+    assert {item.casefold() for item in candidate["raw_data"]["preferred_locations"]} == {
+        "hyderabad", "pune", "bangalore"
+    }
+    assert persisted
+    assert "Bangalore" in response.reply
+
+
+@pytest.mark.asyncio
+async def test_invalid_extraction_falls_back_to_asked_field(monkeypatch):
+    candidate = {"id": "candidate-invalid-extraction", "raw_data": {}}
+    persisted, _ = _install_chat_fixture(
+        monkeypatch,
+        candidate,
+        history=[
+            {"role": "assistant", "content": "Which locations would you prefer to work in?"}
+        ],
+        questions=[
+            {"topic_id": "preferred_locations", "question": "Which locations would you prefer to work in?"}
+        ],
+        completion=["{broken", "Added Banglore to your preferred locations."],
+    )
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-invalid-extraction",
+            session_id="session-invalid-extraction",
+            messages=[server.ChatMessageIn(role="user", content="banglore")],
+        )
+    )
+
+    assert candidate["raw_data"]["preferred_locations"] == ["Banglore"]
+    assert persisted
+    assert "Banglore" in response.reply
+
+
+@pytest.mark.asyncio
+async def test_existing_list_value_is_not_duplicated(monkeypatch):
+    candidate = {"id": "candidate-existing-location", "raw_data": {"preferred_locations": ["Pune"]}}
+    persisted, _ = _install_chat_fixture(
+        monkeypatch,
+        candidate,
+        completion=[
+            '{"updates":{"preferred_locations":["pune"]},"remove":{},"is_confirmation":false}',
+            "Pune is already in your preferred locations.",
+        ],
+    )
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-existing-location",
+            session_id="session-existing-location",
+            messages=[server.ChatMessageIn(role="user", content="pune")],
+        )
+    )
+
+    assert candidate["raw_data"]["preferred_locations"] == ["Pune"]
+    assert persisted == []
+    assert "already" in response.reply.lower()
+
+
+@pytest.mark.asyncio
+async def test_reply_claiming_unsaved_change_is_replaced_by_truthful_template(monkeypatch):
+    candidate = {"id": "candidate-truthful-reply", "raw_data": {"preferred_locations": ["Pune"]}}
+    persisted, _ = _install_chat_fixture(
+        monkeypatch,
+        candidate,
+        completion=[
+            '{"updates":{"preferred_locations":["pune"]},"remove":{},"is_confirmation":false}',
+            "I added Pune to your profile.",
+        ],
+    )
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-truthful-reply",
+            session_id="session-truthful-reply",
+            messages=[server.ChatMessageIn(role="user", content="pune")],
+        )
+    )
+
+    assert persisted == []
+    assert "added" not in response.reply.lower()

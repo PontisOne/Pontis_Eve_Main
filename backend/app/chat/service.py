@@ -39,6 +39,14 @@ _LIST_PROFILE_FIELDS = {
     "skills", "preferred_roles", "preferred_locations", "preferred_industries",
     "employment_types", "certifications", "hobbies",
 }
+_CHAT_SCALAR_FIELDS = {
+    "name", "location", "headline", "current_role", "bio", "experience_years",
+    "availability", "notice_period", "salary_expectation", "expected_salary",
+    "remote_preference", "willing_to_relocate", "open_to_opportunities",
+    "additional_information",
+}
+_CHAT_EXTRACTION_FIELDS = _LIST_PROFILE_FIELDS | _CHAT_SCALAR_FIELDS
+MutationResult = dict[str, Any]
 
 
 def _coerce_list_field_value(value: Any, *, allow_none: bool = False) -> Any:
@@ -73,6 +81,174 @@ def sanitize_llm_text(value: str) -> str:
     for source, target in replacements.items():
         value = value.replace(source, target)
     return value
+
+
+def _chat_field_values(profile: dict[str, Any] | None, field: str) -> Any:
+    profile = profile or {}
+    raw = profile.get("raw_data") or {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            raw = {}
+    prefs = profile.get("_prefs_row") or {}
+    if field in _LIST_PROFILE_FIELDS:
+        if field == "preferred_locations":
+            return prefs.get(field) or raw.get(field) or raw.get("location_preferences") or []
+        if field == "preferred_industries":
+            return prefs.get(field) or raw.get(field) or raw.get("target_industries") or []
+        return profile.get(field) or prefs.get(field) or raw.get(field) or []
+    if field in {"expected_salary", "notice_period"}:
+        return prefs.get(field) or raw.get(field) or raw.get(
+            "salary_expectation" if field == "expected_salary" else "availability"
+        )
+    return profile.get(field) or raw.get(field)
+
+
+def _next_chat_topic(
+    questions: list[dict] | None, *, excluded: set[str] | None = None
+) -> dict[str, Any] | None:
+    excluded = excluded or set()
+    for item in questions or []:
+        field = str(item.get("topic_id") or item.get("field") or "")
+        if field and field not in excluded and item.get("question"):
+            return {"field": field, "question": str(item["question"]).strip()}
+    return None
+
+
+def _chat_answered_field(
+    messages: list[dict[str, Any]], questions: list[dict] | None
+) -> str | None:
+    previous_assistant = next(
+        (str(message.get("content") or "") for message in reversed(messages)
+         if message.get("role") == "assistant"),
+        "",
+    ).casefold()
+    tokens = {
+        "preferred_locations": ("location", "where would you prefer"),
+        "preferred_roles": ("role", "job", "position"),
+        "employment_types": ("full-time", "part-time", "contract", "freelance"),
+        "preferred_industries": ("industr",),
+        "skills": ("skill", "technology", "technical"),
+        "remote_preference": ("remote", "hybrid", "on-site", "work mode"),
+        "expected_salary": ("salary", "compensation"),
+        "notice_period": ("notice period", "start"),
+        "willing_to_relocate": ("relocat",),
+    }
+    for item in questions or []:
+        field = str(item.get("topic_id") or item.get("field") or "")
+        question = str(item.get("question") or "").casefold()
+        markers = tokens.get(field, (field.replace("_", " "),))
+        if question and question in previous_assistant:
+            return field
+        if field and any(marker in previous_assistant for marker in markers):
+            return field
+    return None
+
+
+def _deterministic_chat_field_fallback(
+    message: str, field: str | None
+) -> dict[str, Any]:
+    if not field or field not in _CHAT_EXTRACTION_FIELDS:
+        return {}
+    if field in _LIST_PROFILE_FIELDS:
+        values = [
+            item.title()
+            for item in _coerce_list_field_value(message)
+            if isinstance(item, str)
+            and item.strip().casefold() not in {"any", "yes", "no"}
+        ]
+        return {field: values} if values else {}
+    if field in _CHAT_SCALAR_FIELDS:
+        value = message.strip()
+        if value.casefold() in {"any", "yes", "no"}:
+            return {}
+        return {field: value}
+    return {}
+
+
+def _parse_chat_extraction(raw_output: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    if not isinstance(raw_output, str):
+        return {}, {"updates": {}, "remove": {}, "is_confirmation": False}
+    text_value = raw_output.strip()
+    if text_value.startswith("```") and text_value.endswith("```"):
+        text_value = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_value, flags=re.I).strip()
+    try:
+        payload = json.loads(text_value)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}, {"updates": {}, "remove": {}, "is_confirmation": False}
+    if not isinstance(payload, dict):
+        return {}, {"updates": {}, "remove": {}, "is_confirmation": False}
+    updates: dict[str, Any] = {}
+    for field, value in (payload.get("updates") or {}).items() if isinstance(payload.get("updates"), dict) else []:
+        if field not in _CHAT_EXTRACTION_FIELDS:
+            continue
+        if field in _LIST_PROFILE_FIELDS:
+            value = _coerce_list_field_value(value)
+            if isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value):
+                updates[field] = value
+        elif field in _CHAT_SCALAR_FIELDS and isinstance(value, (str, bool, int, float)) and not isinstance(value, list):
+            if not isinstance(value, str) or value.strip():
+                updates[field] = value.strip() if isinstance(value, str) else value
+    removals: dict[str, Any] = {}
+    for field, value in (payload.get("remove") or {}).items() if isinstance(payload.get("remove"), dict) else []:
+        if field not in _CHAT_EXTRACTION_FIELDS:
+            continue
+        value = _coerce_list_field_value(value) if field in _LIST_PROFILE_FIELDS else value
+        if field in _LIST_PROFILE_FIELDS and isinstance(value, list) and value:
+            removals[field] = value
+        elif field in _CHAT_SCALAR_FIELDS and value not in (None, ""):
+            removals[field] = value
+    return updates, {
+        "updates": updates,
+        "remove": removals,
+        "is_confirmation": payload.get("is_confirmation") is True,
+    }
+
+
+def _mutation_result(
+    before: dict[str, Any] | None,
+    after: dict[str, Any] | None,
+    requested: dict[str, Any],
+    already_present: dict[str, list[str]],
+    removed: dict[str, list[str]] | None = None,
+    pending: dict[str, Any] | None = None,
+    failed: list[str] | None = None,
+) -> MutationResult:
+    added: dict[str, list[Any]] = {}
+    for field, values in requested.items():
+        old = _chat_field_values(before, field)
+        new = _chat_field_values(after, field)
+        if field in _LIST_PROFILE_FIELDS:
+            old_keys = {str(item).casefold() for item in (old or [])}
+            actual = [item for item in (new or []) if str(item).casefold() not in old_keys]
+            actual = [item for item in actual if any(str(item).casefold() == str(value).casefold() for value in values)]
+            if actual:
+                added[field] = actual
+        elif old != new and new == values:
+            added[field] = [values]
+    return {
+        "added": added,
+        "already_present": already_present,
+        "removed": removed or {},
+        "pending_confirmation": pending,
+        "failed": failed or [],
+    }
+
+
+def _chat_template_reply(result: dict[str, Any], next_topic: dict[str, Any] | None) -> str:
+    parts = []
+    for field, values in result.get("added", {}).items():
+        parts.append(f"Added {', '.join(map(str, values))} to your {field.replace('_', ' ')}.")
+    for field, values in result.get("already_present", {}).items():
+        parts.append(f"{', '.join(map(str, values))} is already in your {field.replace('_', ' ')}.")
+    if result.get("pending_confirmation"):
+        parts.append("I have a profile change ready for your confirmation.")
+    if result.get("failed"):
+        parts.append("I could not save that profile detail yet.")
+    if next_topic and not result.get("pending_confirmation"):
+        parts.append(f"Next: {next_topic['question']}")
+    return " ".join(parts) or "Got it. What would you like to work on next?"
 
 
 @dataclass(frozen=True)
@@ -5880,13 +6056,11 @@ def _profile_improvement_preflight(
         re.IGNORECASE,
     ):
         return None
-    next_question = next(
-        (
-            str(item.get("question") or "").strip()
-            for item in eligible_questions
-            if item.get("question")
-        ),
-        "Which profile detail would you like to improve first?",
+    next_topic = _next_chat_topic(eligible_questions)
+    next_question = (
+        next_topic["question"]
+        if next_topic
+        else "Which profile detail would you like to improve first?"
     )
     return {
         "status": "HANDLED_DETERMINISTICALLY",
@@ -6037,7 +6211,7 @@ def _format_voice_intake_resume_context(resume: dict) -> str:
 async def _persist_chat_profile_update_background(
     candidate_id: str,
     updates: dict,
-) -> None:
+) -> dict[str, Any]:
     """Persist a validated chat update after the chat response is returned."""
     request = _active_chat_request.get()
     try:
@@ -6055,7 +6229,7 @@ async def _persist_chat_profile_update_background(
             logger.info(
                 "[chat-update] no database change for candidate=%s", candidate_id
             )
-            return
+            return result
         if request is not None and request.candidate_id == candidate_id:
             await _complete_chat_profile_side_effects(request, updates)
         else:
@@ -6066,11 +6240,324 @@ async def _persist_chat_profile_update_background(
             "[chat-update] background persistence completed for candidate=%s",
             candidate_id,
         )
+        return result
     except Exception:
         logger.exception(
             "[chat-update] background persistence failed for candidate=%s", candidate_id
         )
         raise
+
+
+async def _llm_driven_chat_turn(
+    *,
+    request: ChatRequest,
+    combined: list[dict[str, Any]],
+    last_user: ChatMessageIn,
+    profile: dict[str, Any] | None,
+    current_questions: list[dict],
+    pending_confirmation: dict[str, Any] | None,
+    authorization: str | None,
+    profile_mutation_committed: bool = False,
+    committed_profile_updates: dict[str, Any] | None = None,
+) -> ChatResponse:
+    list_values = {
+        field: _chat_field_values(profile, field) or [] for field in _LIST_PROFILE_FIELDS
+    }
+    extraction_messages = [
+        {
+            "role": "system",
+            "content": (
+                "Extract only explicit candidate profile changes from the latest message. "
+                "Return one small JSON object with updates, remove, and is_confirmation. "
+                "Use only these fields: " + ", ".join(sorted(_CHAT_EXTRACTION_FIELDS)) + ". "
+                "Updates and remove may contain strings or arrays; never invent values. "
+                "Return {} when there is no explicit profile detail."
+            ),
+        },
+        {
+            "role": "user",
+            "content": json.dumps(
+                {
+                    "latest_message": last_user.content,
+                    "recent_messages": combined[-4:],
+                    "current_list_values": list_values,
+                },
+                default=str,
+            ),
+        },
+    ]
+    extraction_raw = ""
+    extracted: dict[str, Any] = {"updates": {}, "remove": {}, "is_confirmation": False}
+    try:
+        extraction_response = await openai_client.chat.completions.create(
+            model=SARVAM_MODEL,
+            messages=extraction_messages,
+            temperature=0,
+            response_format={"type": "json_object"},
+            _telemetry={
+                "workflow": "chat_extraction",
+                "function_name": "chat",
+                "candidate_id": request.candidate_id,
+                "endpoint": "/api/chat",
+                "session_id": request.session_id,
+            },
+        )
+        extraction_raw = extraction_response.choices[0].message.content or ""
+        _, extracted = _parse_chat_extraction(extraction_raw)
+        if extraction_raw.strip() and extraction_raw.strip() != "{}" and not (
+            extracted["updates"] or extracted["remove"] or extracted["is_confirmation"]
+        ):
+            logger.warning("[chat-extract] unusable output raw=%s", extraction_raw[:1000])
+    except Exception as extraction_error:
+        logger.warning(
+            "[chat-extract] failed error=%s raw=%s",
+            extraction_error,
+            extraction_raw[:1000],
+        )
+
+    answered_field = _chat_answered_field(combined[:-1], current_questions)
+    if not extracted["updates"] and not extracted["remove"] and not extracted["is_confirmation"]:
+        extracted["updates"] = _deterministic_chat_field_fallback(
+            last_user.content, answered_field
+        )
+    if pending_confirmation and last_user.content.strip().casefold() in {
+        "yes", "yes.", "y", "confirm", "confirmed", "do it", "go ahead"
+    }:
+        extracted["is_confirmation"] = True
+
+    before = profile or {}
+    requested: dict[str, Any] = {}
+    already_present: dict[str, list[str]] = {}
+    pending: dict[str, Any] | None = None
+    failed: list[str] = []
+    for field, value in extracted["updates"].items():
+        try:
+            operation_value = value if field in _LIST_PROFILE_FIELDS else value
+            ProfileOperation(
+                operation="add",
+                field=field,
+                proposed_value=operation_value,
+                evidence="candidate detail",
+                confidence=1.0,
+            )
+        except (ValidationError, TypeError, ValueError):
+            failed.append(field)
+            continue
+        if field in _LIST_PROFILE_FIELDS:
+            existing = _chat_field_values(before, field) or []
+            existing_keys = {str(item).casefold() for item in existing}
+            new_values = []
+            for item in value:
+                if str(item).casefold() in existing_keys:
+                    already_present.setdefault(field, []).append(item)
+                elif not any(str(item).casefold() == str(other).casefold() for other in new_values):
+                    new_values.append(item)
+            if new_values:
+                requested[field] = new_values
+        else:
+            existing = _chat_field_values(before, field)
+            if existing not in (None, "", []) and existing != value:
+                pending = {
+                    "field": field,
+                    "existing_value": existing,
+                    "proposed_value": value,
+                    "operation": "update",
+                }
+                break
+            requested[field] = value
+
+    valid_removals = {}
+    for field, value in extracted["remove"].items():
+        try:
+            ProfileOperation(
+                operation="remove",
+                field=field,
+                proposed_value=value,
+                evidence="candidate detail",
+                confidence=1.0,
+            )
+            valid_removals[field] = value
+        except (ValidationError, TypeError, ValueError):
+            failed.append(field)
+    extracted["remove"] = valid_removals
+    if not pending and extracted["remove"]:
+        field, value = next(iter(extracted["remove"].items()))
+        pending = {
+            "field": field,
+            "existing_value": _chat_field_values(before, field),
+            "proposed_value": value,
+            "operation": "remove",
+        }
+
+    confirmation_id = None
+    confirmation_status = None
+    confirmed_removed: dict[str, list[str]] = {}
+    actual_result: dict[str, Any] = {"updated": False, "deleted": {}}
+    if pending_confirmation and extracted["is_confirmation"] and request.candidate_id:
+        confirmed = await _confirm_pending_confirmation_transaction(
+            request.candidate_id,
+            request.session_id,
+            str(pending_confirmation["id"]),
+            authorization,
+        )
+        confirmation_id = str(pending_confirmation["id"])
+        confirmation_status = confirmed.get("status")
+        pending = None if confirmation_status == "confirmed" else pending_confirmation
+        actual_result = {"updated": confirmation_status == "confirmed", "deleted": {}}
+        confirmed_updates = confirmed.get("profile_updates") or {}
+        confirmed_removed = confirmed_updates.get("profile_deletions") or {}
+        requested = {
+            field: value
+            for field, value in confirmed_updates.items()
+            if field != "profile_deletions"
+        }
+    elif pending_confirmation:
+        pending = pending_confirmation
+        requested = {}
+    elif pending and request.candidate_id:
+        confirmation_id = await _save_pending_confirmation(
+            request.candidate_id,
+            request.session_id,
+            pending["field"],
+            pending["existing_value"],
+            pending["proposed_value"],
+            pending["operation"],
+            str(uuid.uuid4()),
+        )
+        pending = {**pending, "id": confirmation_id, "status": "pending"}
+    elif requested and request.candidate_id and not profile_mutation_committed:
+        actual_result = await _persist_chat_profile_update_background(
+            request.candidate_id, requested
+        ) or {"updated": True, "deleted": {}}
+    elif requested and request.candidate_id and profile_mutation_committed:
+        actual_result = {"updated": True, "deleted": {}}
+    if profile_mutation_committed and committed_profile_updates:
+        requested = committed_profile_updates
+        actual_result = {"updated": True, "deleted": {}}
+    elif requested and not request.candidate_id:
+        failed.extend(requested)
+
+    after = profile or {}
+    if request.candidate_id:
+        try:
+            after_row = await _get_candidate_row(request.candidate_id)
+            after = _normalize_for_frontend(after_row)
+            after["raw_data"] = after_row.get("raw_data") or {}
+            async with SessionLocal() as db:
+                prefs_result = await db.execute(
+                    text(
+                        "SELECT * FROM candidate_preferences WHERE candidate_id = :cid LIMIT 1"
+                    ),
+                    {"cid": request.candidate_id},
+                )
+                prefs_row = prefs_result.mappings().fetchone()
+            after["_prefs_row"] = dict(prefs_row) if prefs_row else None
+        except Exception as refresh_error:
+            logger.warning("[chat-extract] profile refresh failed: %s", refresh_error)
+            failed.extend(field for field in requested if field not in failed)
+
+    mutation = _mutation_result(
+        before,
+        after,
+        requested,
+        already_present,
+        removed=confirmed_removed or (actual_result.get("deleted") or {}),
+        pending=pending,
+        failed=failed,
+    )
+    if actual_result.get("updated"):
+        for field, values in requested.items():
+            if field not in mutation["added"] and field not in mutation["already_present"]:
+                mutation["added"][field] = values if isinstance(values, list) else [values]
+    excluded = set(requested) | set(extracted["updates"]) | ({answered_field} if answered_field else set())
+    next_topic = _next_chat_topic(current_questions, excluded=excluded)
+    if request.candidate_id:
+        try:
+            fresh_questions = await _build_authoritative_missing_questions(
+                after_row, after.get("_prefs_row")
+            )
+            next_topic = _next_chat_topic(fresh_questions, excluded=excluded)
+        except Exception:
+            pass
+
+    reply_system = EVE_SYSTEM_TEMPLATE.format(
+        profile_context=_build_profile_context(after)[0],
+        missing_fields="None",
+        profile_completion_guidance="Use only the NEXT TOPIC supplied below.",
+    )
+    reply_system += (
+        "\n\nREPLY MODE: Return free-text only, never JSON or profile_updates markers. "
+        "Only claim a detail was saved when it appears under SAVED THIS TURN. Ask at most "
+        "one question. If NEXT TOPIC is none, do not ask a profile question. Keep it short "
+        "and friendly.\nSAVED THIS TURN: " + json.dumps(mutation["added"], default=str) +
+        "\nALREADY IN PROFILE: " + json.dumps(mutation["already_present"], default=str) +
+        "\nPENDING CONFIRMATION: " + json.dumps(mutation["pending_confirmation"], default=str) +
+        "\nFAILED: " + json.dumps(mutation["failed"], default=str) +
+        "\nNEXT TOPIC TO ASK: " + json.dumps(next_topic, default=str)
+    )
+    reply_raw = ""
+    reply_source = "reply_call"
+    try:
+        reply_response = await openai_client.chat.completions.create(
+            model=SARVAM_MODEL,
+            messages=[{"role": "system", "content": reply_system}] + _without_chat_search_context(combined),
+            temperature=0.4,
+            _telemetry={
+                "workflow": "chat_reply",
+                "function_name": "chat",
+                "candidate_id": request.candidate_id,
+                "endpoint": "/api/chat",
+                "session_id": request.session_id,
+            },
+        )
+        reply_raw = reply_response.choices[0].message.content or ""
+        if not reply_raw.strip() or reply_raw.lstrip().startswith(("{", "```")):
+            raise ValueError("reply call did not return free text")
+        if (
+            re.search(r"\b(?:added|saved|updated|removed)\b", reply_raw, re.I)
+            and not mutation["added"]
+            and not mutation["removed"]
+            and not mutation["pending_confirmation"]
+        ):
+            raise ValueError("reply claimed a mutation not present in MutationResult")
+        if mutation["pending_confirmation"] and not re.search(
+            r"\b(?:confirm|confirmation|reject|replace)\b", reply_raw, re.I
+        ):
+            raise ValueError("reply did not ask for confirmation")
+        reply = reply_raw.strip()
+    except Exception as reply_error:
+        reply_source = "template"
+        logger.warning("[chat-reply] failed error=%s", reply_error)
+        reply = _chat_template_reply(mutation, next_topic)
+    reply = sanitize_llm_text(_finalize_chat_reply(reply, response_path="reply composition"))
+    if request.candidate_id:
+        await _save_chat_window(
+            request.candidate_id,
+            request.session_id,
+            _without_chat_search_context(combined) + [{"role": "assistant", "content": reply}],
+        )
+        try:
+            await _advance_voice_intake_from_chat(
+                request.candidate_id, last_user.content, request.session_id
+            )
+        except Exception as intake_error:
+            logger.warning("Chat voice intake advance failed: %s", intake_error)
+    logger.info(
+        "[chat-turn] extracted=%s mutation=%s next_topic=%s reply_source=%s",
+        extracted["updates"], mutation, next_topic, reply_source,
+    )
+    profile_payload = dict(mutation["added"])
+    if mutation["removed"]:
+        profile_payload["profile_deletions"] = mutation["removed"]
+    return ChatResponse(
+        reply=reply,
+        session_id=request.session_id,
+        request_id=request.request_id,
+        profile_updates=profile_payload or None,
+        confirmation_id=confirmation_id,
+        confirmation_status=confirmation_status or ("pending" if pending else None),
+        confirmation=pending,
+    )
 
 
 def _authenticate_chat_request(
@@ -6493,6 +6980,19 @@ async def _chat_impl(
                 combined + [{"role": "assistant", "content": reply}],
             )
             return ChatResponse(reply=reply, session_id=request.session_id)
+
+    if not _is_job_search_request(last_user.content):
+        return await _llm_driven_chat_turn(
+            request=request,
+            combined=combined,
+            last_user=last_user,
+            profile=frontend_profile,
+            current_questions=current_eligible_questions,
+            pending_confirmation=pending_confirmation,
+            authorization=authorization,
+            profile_mutation_committed=profile_mutation_committed,
+            committed_profile_updates=committed_profile_updates,
+        )
 
     # If the user is explicitly asking for job matches, retrieve real jobs first
     job_context = ""
