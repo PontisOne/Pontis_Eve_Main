@@ -1008,3 +1008,46 @@ async def test_bare_acknowledgement_without_pending_confirmation_moves_on(monkey
     assert persisted == []
     assert "keep" not in response.reply.lower()
     assert "update" not in response.reply.lower()
+
+
+@pytest.mark.asyncio
+async def test_relocation_phrase_is_saved_as_boolean_and_followup_is_not_reextracted(monkeypatch):
+    candidate = {"id": "candidate-relocation", "raw_data": {}}
+    persisted, _ = _install_chat_fixture(
+        monkeypatch,
+        candidate,
+        history=[
+            {"role": "assistant", "content": "Are you open to relocating?"}
+        ],
+        questions=[
+            {"topic_id": "willing_to_relocate", "question": "Are you open to relocating?"}
+        ],
+        completion=[
+            '{"updates":{"willing_to_relocate":"flexible to relocate"}}',
+            "Relocation preference saved.",
+            '{"updates":{"willing_to_relocate":"flexible to relocate"}}',
+            "Why do you want to relocate?",
+        ],
+    )
+
+    first = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-relocation",
+            session_id="session-relocation",
+            messages=[server.ChatMessageIn(role="user", content="i am flexible to relocate")],
+        )
+    )
+    second = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-relocation",
+            session_id="session-relocation",
+            messages=[
+                server.ChatMessageIn(role="assistant", content=first.reply),
+                server.ChatMessageIn(role="user", content="why?"),
+            ],
+        )
+    )
+
+    assert candidate["raw_data"]["willing_to_relocate"] is True
+    assert persisted == [("candidate-relocation", {"willing_to_relocate": True})]
+    assert second.profile_updates is None

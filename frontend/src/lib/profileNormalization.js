@@ -109,6 +109,22 @@ function normalizeAvailabilityValue(value) {
   return cleaned;
 }
 
+function normalizeEmploymentTypes(values) {
+  const aliases = {
+    "full time": "Full-time",
+    "full-time": "Full-time",
+    "part time": "Part-time",
+    "part-time": "Part-time",
+    contract: "Contract",
+    "contract work": "Contract",
+    freelance: "Freelance",
+    "freelance work": "Freelance",
+  };
+  return toArray(values)
+    .map((value) => aliases[String(value).trim().toLowerCase()] || String(value).trim())
+    .filter(Boolean);
+}
+
 function relaxedCertificationKey(value) {
   const stripped = normalizeKey(value).replace(/[^\w\s]+/g, " ");
   const tokens = stripped
@@ -1256,7 +1272,21 @@ export function normalizeProfileForDisplay(profile = {}) {
   return {
     ...profile,
     availability: normalizeAvailabilityValue(profile.availability ?? raw.availability),
-    salary_expectation: pickFirstNonEmptyValue(profile.salary_expectation, raw.salary_expectation),
+    salary_expectation: pickFirstNonEmptyValue(
+      profile.salary_expectation,
+      raw.salary_expectation,
+      profile.expected_salary,
+      raw.expected_salary,
+    ),
+    employment_types: normalizeEmploymentTypes(profile.employment_types ?? raw.employment_types),
+    preferred_locations: toArray(
+      profile.preferred_locations ?? raw.preferred_locations ?? raw.location_preferences,
+    ),
+    remote_preference: pickFirstNonEmptyValue(
+      profile.remote_preference,
+      raw.remote_preference,
+      raw.work_type_preference,
+    ),
     keySkills,
     certifications,
     experience,

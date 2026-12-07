@@ -478,6 +478,35 @@ def normalize_for_frontend(
         preference_value("employment_types", raw_data.get("employment_types")) or [],
         {"willing_to_relocate": preference_value("willing_to_relocate", raw_data.get("willing_to_relocate"))},
     )
+    preferred_locations = preference_value(
+        "preferred_locations",
+        raw_data.get("preferred_locations") or raw_data.get("location_preferences"),
+    ) or []
+    if isinstance(preferred_locations, str):
+        preferred_locations = [preferred_locations]
+    preferred_locations = [
+        item for item in preferred_locations
+        if isinstance(item, str)
+        and not re.search(r"\bflexible\b.*\blocation|\banywhere\b|\bany location\b", item, re.I)
+    ]
+    remote_preference = preference_value(
+        "remote_preference", raw_data.get("remote_preference") or raw_data.get("work_type_preference")
+    )
+    if isinstance(remote_preference, str):
+        remote_preference = {
+            "remote only": "Remote",
+            "remote": "Remote",
+            "hybrid": "Hybrid",
+            "on site": "On-site",
+            "on-site": "On-site",
+            "onsite": "On-site",
+            "flexible": "Flexible",
+        }.get(" ".join(remote_preference.casefold().split()), remote_preference)
+    salary_expectation = raw_data.get("salary_expectation") or raw_data.get("expected_salary", "")
+    if isinstance(salary_expectation, str):
+        salary_expectation = re.sub(
+            r"\b(\d+(?:\.\d+)?)\s*lpa\b", r"\1 LPA", salary_expectation, flags=re.I
+        )
     location = candidate.get("location", "")
     if not dependencies.is_actual_location(location):
         location = raw_data.get("location", "")
@@ -499,11 +528,16 @@ def normalize_for_frontend(
         "keySkills": key_skills,
         "experience": experience,
         "education": education,
-        "availability": dependencies.normalize_availability(raw_data.get("availability", "")) or raw_data.get("availability", ""),
-        "notice_period": raw_data.get("notice_period", ""),
-        "salary_expectation": raw_data.get("salary_expectation", ""),
+        "availability": dependencies.normalize_availability(
+            raw_data.get("availability") or raw_data.get("notice_period", "")
+        ) or raw_data.get("availability") or raw_data.get("notice_period", ""),
+        "notice_period": raw_data.get("notice_period") or raw_data.get("availability", ""),
+        "salary_expectation": salary_expectation,
         "preferred_roles": preference_view.get("preferred_roles", []),
+        "preferred_locations": preferred_locations,
+        "open_to_any_location": bool(raw_data.get("open_to_any_location")),
         "employment_types": preference_view.get("employment_types", []),
+        "remote_preference": remote_preference,
         "job_search_status": preference_value("job_search_status"),
         "willing_to_relocate": preference_view.get("willing_to_relocate"),
         "certifications": certifications,

@@ -282,10 +282,22 @@ def _chat_template_reply(result: dict[str, Any], next_topic: dict[str, Any] | No
         parts.append(
             f"Updated {field.replace('_', ' ')} from {change['from']} to {change['to']}."
         )
+    for failure in result.get("failed", []):
+        if isinstance(failure, dict):
+            field = failure.get("field", "that detail")
+            reason = failure.get("reason", "the answer was not usable")
+        else:
+            field, reason = failure, "the answer was not usable"
+        question = (
+            "Are you open to relocating? Please answer yes or no."
+            if field == "willing_to_relocate"
+            else f"Please provide a usable {str(field).replace('_', ' ')} value."
+        )
+        parts.append(
+            f"I couldn't save {str(field).replace('_', ' ')}: {reason}. {question}"
+        )
     if result.get("pending_confirmation"):
         parts.append("I have a profile change ready for your confirmation.")
-    if result.get("failed"):
-        parts.append("I could not save that profile detail yet.")
     if next_topic and not result.get("pending_confirmation"):
         parts.append(f"Next: {next_topic['question']}")
     return " ".join(parts) or "Got it. What would you like to work on next?"
@@ -3399,6 +3411,8 @@ def _normalize_availability_value(value: Any) -> str:
         return ""
     if _IMMEDIATE_JOINER_PATTERN.search(cleaned):
         return "Immediately"
+    if re.search(r"\b(?:can|able to|available to)\s+start\s+immediately\b", cleaned, re.I):
+        return "Immediately"
     return cleaned
 
 
@@ -3409,6 +3423,7 @@ def _normalize_salary_expectation(value: Any) -> str:
     cleaned = " ".join(value.split()).strip(" .;:")
     if not cleaned:
         return ""
+    cleaned = re.sub(r"\b(\d+(?:\.\d+)?)\s*lpa\b", r"\1 LPA", cleaned, flags=re.I)
     # Some legacy payloads contain a replacement character where a range
     # hyphen was decoded incorrectly. Recover the unambiguous numeric range.
     cleaned = re.sub(r"(?<=\d)[�](?=\d)", "-", cleaned)
@@ -6371,7 +6386,8 @@ async def _llm_driven_chat_turn(
         {
             "role": "system",
             "content": (
-                "Extract only explicit candidate profile changes from the latest message. "
+                "Extract only explicit candidate profile changes from latest_message. "
+                "Never extract values from recent_messages; they are context only. "
                 "Return one small JSON object with updates, remove, and is_confirmation. "
                 "Use only these fields: " + ", ".join(sorted(_CHAT_EXTRACTION_FIELDS)) + ". "
                 "Updates and remove may contain strings or arrays; never invent values. "
@@ -6419,6 +6435,9 @@ async def _llm_driven_chat_turn(
             extraction_raw[:1000],
         )
 
+    if last_user.content.strip().casefold() in {"why", "why?", "ok", "okay", "keep it"}:
+        extracted = {"updates": {}, "remove": {}, "is_confirmation": False}
+
     answered_field = _chat_answered_field(combined[:-1], current_questions)
     if not extracted["updates"] and not extracted["remove"] and not extracted["is_confirmation"]:
         extracted["updates"] = _deterministic_chat_field_fallback(
@@ -6433,8 +6452,19 @@ async def _llm_driven_chat_turn(
     requested: dict[str, Any] = {}
     already_present: dict[str, list[str]] = {}
     pending: dict[str, Any] | None = None
-    failed: list[str] = []
+    failed: list[dict[str, Any]] = []
     for field, value in extracted["updates"].items():
+        if field == "willing_to_relocate":
+            normalized = str(value).strip().casefold()
+            if normalized in {
+                "yes", "open", "flexible", "willing", "willing to relocate",
+                "flexible to relocate",
+            } or re.search(r"\b(?:open|flexible|willing|ready)\b.*\brelocat", normalized):
+                value = True
+            elif normalized in {
+                "no", "not", "not open", "not willing", "cannot", "can't",
+            } or re.search(r"\b(?:not|cannot|can't|unable)\b.*\brelocat", normalized):
+                value = False
         try:
             operation_value = value if field in _LIST_PROFILE_FIELDS else value
             ProfileOperation(
@@ -6444,8 +6474,8 @@ async def _llm_driven_chat_turn(
                 evidence="candidate detail",
                 confidence=1.0,
             )
-        except (ValidationError, TypeError, ValueError):
-            failed.append(field)
+        except (ValidationError, TypeError, ValueError) as validation_error:
+            failed.append({"field": field, "value": value, "reason": str(validation_error)})
             continue
         if field in _LIST_PROFILE_FIELDS:
             existing = _chat_field_values(before, field) or []
@@ -6488,7 +6518,7 @@ async def _llm_driven_chat_turn(
             )
             valid_removals[field] = value
         except (ValidationError, TypeError, ValueError):
-            failed.append(field)
+            failed.append({"field": field, "value": value, "reason": "invalid removal value"})
     extracted["remove"] = valid_removals
     if not pending and extracted["remove"]:
         field, value = next(iter(extracted["remove"].items()))

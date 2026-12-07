@@ -747,6 +747,21 @@ async def _apply_profile_updates_in_transaction(
             if not isinstance(value, list):
                 continue
             has_preference_payload = True
+            if field == "preferred_locations":
+                if any(
+                    re.search(
+                        r"\bflexible\b.*\blocation|\banywhere\b|\bany location\b",
+                        str(item),
+                        re.I,
+                    )
+                    for item in value
+                ):
+                    existing_raw["open_to_any_location"] = True
+                    raw_data_changed = True
+                value = [
+                    item for item in value
+                    if not re.search(r"\bflexible\b.*\blocation|\banywhere\b|\bany location\b", str(item), re.I)
+                ]
             old_values = (
                 _normalize_employment_types(existing_raw.get(field) or [])
                 if field == "employment_types"
@@ -785,7 +800,16 @@ async def _apply_profile_updates_in_transaction(
             if field == "remote_preference":
                 if not isinstance(value, str) or not value.strip():
                     continue
-                value = value.strip()
+                remote_key = " ".join(value.casefold().replace("_", " ").split())
+                value = {
+                    "remote": "Remote",
+                    "remote only": "Remote",
+                    "hybrid": "Hybrid",
+                    "on site": "On-site",
+                    "on-site": "On-site",
+                    "onsite": "On-site",
+                    "flexible": "Flexible",
+                }.get(remote_key, value.strip())
             elif not isinstance(value, bool):
                 continue
             has_preference_payload = True
@@ -833,6 +857,9 @@ async def _apply_profile_updates_in_transaction(
             has_preference_payload = True
             if existing_raw.get("expected_salary") != salary_value:
                 existing_raw["expected_salary"] = salary_value
+                raw_data_changed = True
+            if existing_raw.get("salary_expectation") != salary_value:
+                existing_raw["salary_expectation"] = salary_value
                 raw_data_changed = True
         elif field == "additional_information":
             # This is free-form profile metadata, not a candidates table column.
@@ -1191,6 +1218,7 @@ def _normalize_certifications(certifications: Any) -> list[str]:
         cleaned = _normalize_profile_text(cert)
         if not cleaned:
             continue
+        lower_case_input = cleaned == cleaned.lower()
         # Extract the credential phrase from conversational statements without
         # assuming a particular domain, activity, vendor, or certificate type.
         cleaned = re.sub(
@@ -1267,6 +1295,9 @@ def _normalize_certifications(certifications: Any) -> list[str]:
         ).strip(" .,:;-\t")
         if not cleaned:
             continue
+        if lower_case_input:
+            cleaned = cleaned.title()
+            cleaned = re.sub(r"\bAws\b", "AWS", cleaned)
         # Drop bare conversational filler words (e.g. "any", "yes", "some")
         if cleaned.lower() in _CONVERSATIONAL_FILLER_WORDS or cleaned.lower() in {
             "none",
@@ -1828,13 +1859,13 @@ def _normalize_employment_types(values: Any) -> list[str]:
         canonical = _EMPLOYMENT_TYPE_ALIASES.get(key)
         if canonical is None:
             if re.search(r"\bfull\s*[- ]?time\b", key):
-                canonical = "full-time"
+                canonical = "Full-time"
             elif re.search(r"\bpart\s*[- ]?time\b", key):
-                canonical = "part-time"
+                canonical = "Part-time"
             elif re.search(r"\bcontract(?:\s+work)?\b", key):
-                canonical = "contract"
+                canonical = "Contract"
             elif re.search(r"\bfreelance(?:\s+work)?\b", key):
-                canonical = "freelance"
+                canonical = "Freelance"
         if canonical and canonical not in seen:
             normalized.append(canonical)
             seen.add(canonical)

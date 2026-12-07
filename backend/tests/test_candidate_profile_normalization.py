@@ -211,6 +211,33 @@ def test_profile_projection_hides_legacy_invalid_scalars_and_uses_valid_fallback
     assert profile["keySkills"] == ["Python"]
 
 
+def test_profile_projection_repairs_legacy_preference_aliases():
+    import server
+
+    profile = server._normalize_for_frontend(
+        {
+            "id": "candidate-legacy-preferences",
+            "raw_data": {
+                "employment_types": ["full time"],
+                "preferred_locations": ["Pune"],
+                "remote_preference": "remote only",
+                "expected_salary": "8lpa",
+                "certifications": ["aws solution arch certification"],
+            },
+            "skills": ["Python"],
+            "work_experience": [],
+            "education": [],
+            "_prefs_row": None,
+        }
+    )
+
+    assert profile["employment_types"] == ["Full-time"]
+    assert profile["preferred_locations"] == ["Pune"]
+    assert profile["remote_preference"] == "Remote"
+    assert profile["salary_expectation"] == "8 LPA"
+    assert profile["certifications"] == ["AWS Solution Architect"]
+
+
 def test_embedding_text_excludes_invalid_scalars_and_keeps_valid_data():
     from candidate_text import build_candidate_text
 
