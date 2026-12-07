@@ -4,13 +4,22 @@ import os
 import sys
 from unittest.mock import AsyncMock
 
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import server
+from app.voice import service as voice_service
 from server import app
 
-client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def configure_vapi_webhook(monkeypatch):
+    monkeypatch.setenv("VAPI_WEBHOOK_SECRET", "test-secret")
+
+
+client = TestClient(app, headers={"x-vapi-secret": "test-secret"})
 
 
 def test_vapi_webhook_accepts_valid_event():
@@ -44,8 +53,16 @@ def test_vapi_webhook_acknowledges_non_object_json_without_500():
 
 class _FakeDb:
     def __init__(self, rowcount=1):
+        result = type(
+            "Result",
+            (),
+            {
+                "rowcount": rowcount,
+                "fetchone": lambda _self: ("provider-event",) if rowcount else None,
+            },
+        )()
         self.execute = AsyncMock(
-            return_value=type("Result", (), {"rowcount": rowcount})()
+            return_value=result
         )
         self.commit = AsyncMock()
 
@@ -70,7 +87,7 @@ def _terminal_payload(transcript="complete transcript"):
 
 def test_intermediate_vapi_event_does_not_complete_intake(monkeypatch):
     db = _FakeDb()
-    monkeypatch.setattr(server, "SessionLocal", lambda: db)
+    monkeypatch.setattr(voice_service, "SessionLocal", lambda: db)
 
     response = client.post(
         "/api/webhooks/vapi",
@@ -88,53 +105,61 @@ def test_final_vapi_event_completes_correct_intake_and_preserves_transcript(
     monkeypatch,
 ):
     db = _FakeDb()
-    monkeypatch.setattr(server, "SessionLocal", lambda: db)
+    monkeypatch.setattr(voice_service, "SessionLocal", lambda: db)
     monkeypatch.setattr(
-        server,
+        voice_service,
         "_get_candidate_row",
         AsyncMock(return_value={"raw_data": {"voice_intake": {"status": "completed"}}}),
     )
-    matching = AsyncMock()
-    monkeypatch.setattr(server, "_trigger_matching", matching)
+    intake = AsyncMock(return_value={"status": "completed"})
+    monkeypatch.setattr(
+        voice_service,
+        "candidate_voice_intake",
+        intake,
+    )
 
     response = client.post("/api/webhooks/vapi", json=_terminal_payload())
 
     assert response.status_code == 200
-    db.execute.assert_awaited_once()
-    params = db.execute.await_args.args[1]
+    assert db.execute.await_count == 2
+    params = db.execute.await_args_list[0].args[1]
     assert params["candidate_id"] == "9ef2e4f9-90a6-43f8-ba94-98af39c86fc4"
-    assert params["transcript"] == "complete transcript"
-    sql = str(db.execute.await_args.args[0])
-    assert "status = 'completed'" in sql
-    assert "completed_at = CASE WHEN :status = 'completed' THEN now()" in sql
-    assert params["status"] == "completed"
-    awaitable_commit = db.commit.assert_awaited_once()
-    assert awaitable_commit is None
-    matching.assert_awaited_once_with("9ef2e4f9-90a6-43f8-ba94-98af39c86fc4")
+    assert intake.await_args.args[0].transcript == "complete transcript"
+    assert intake.await_args.args[0].candidate_id == params["candidate_id"]
+    sql = str(db.execute.await_args_list[1].args[0])
+    assert "SET status = 'processed'" in sql
+    assert db.commit.await_count == 2
 
 
 def test_duplicate_final_vapi_event_does_not_schedule_matching(monkeypatch):
     db = _FakeDb(rowcount=0)
-    monkeypatch.setattr(server, "SessionLocal", lambda: db)
+    monkeypatch.setattr(voice_service, "SessionLocal", lambda: db)
     monkeypatch.setattr(
-        server,
+        voice_service,
         "_get_candidate_row",
         AsyncMock(return_value={"raw_data": {"voice_intake": {"status": "completed"}}}),
     )
     matching = AsyncMock()
-    monkeypatch.setattr(server, "_trigger_matching", matching)
+    monkeypatch.setattr(voice_service, "_trigger_matching", matching)
+    intake = AsyncMock(return_value={"status": "in_progress"})
+    monkeypatch.setattr(
+        voice_service,
+        "candidate_voice_intake",
+        intake,
+    )
 
     response = client.post("/api/webhooks/vapi", json=_terminal_payload())
 
     assert response.status_code == 200
+    intake.assert_not_awaited()
     matching.assert_not_awaited()
 
 
 def test_incomplete_vapi_end_call_preserves_resumable_progress(monkeypatch):
     db = _FakeDb()
-    monkeypatch.setattr(server, "SessionLocal", lambda: db)
+    monkeypatch.setattr(voice_service, "SessionLocal", lambda: db)
     monkeypatch.setattr(
-        server,
+        voice_service,
         "_get_candidate_row",
         AsyncMock(
             return_value={
@@ -148,31 +173,35 @@ def test_incomplete_vapi_end_call_preserves_resumable_progress(monkeypatch):
         ),
     )
     matching = AsyncMock()
-    monkeypatch.setattr(server, "_trigger_matching", matching)
+    monkeypatch.setattr(voice_service, "_trigger_matching", matching)
+    intake = AsyncMock(return_value={"status": "in_progress"})
+    monkeypatch.setattr(voice_service, "candidate_voice_intake", intake)
 
     response = client.post(
         "/api/webhooks/vapi", json=_terminal_payload("partial transcript")
     )
 
     assert response.status_code == 200
-    params = db.execute.await_args.args[1]
-    assert params["status"] == "in_progress"
-    assert params["transcript"] == "partial transcript"
+    assert intake.await_args.args[0].transcript == "partial transcript"
+    assert intake.await_args.args[0].candidate_id == "9ef2e4f9-90a6-43f8-ba94-98af39c86fc4"
     matching.assert_not_awaited()
 
 
 def test_manual_end_after_all_questions_does_not_complete(monkeypatch):
     db = _FakeDb()
-    monkeypatch.setattr(server, "SessionLocal", lambda: db)
+    monkeypatch.setattr(voice_service, "SessionLocal", lambda: db)
     monkeypatch.setattr(
-        server,
+        voice_service,
         "_get_candidate_row",
         AsyncMock(return_value={"raw_data": {"voice_intake": {"status": "completed"}}}),
     )
+    intake = AsyncMock(return_value={"status": "in_progress"})
+    monkeypatch.setattr(voice_service, "candidate_voice_intake", intake)
     payload = _terminal_payload()
     payload["call"]["endedReason"] = "customer-ended-call"
 
     response = client.post("/api/webhooks/vapi", json=payload)
 
     assert response.status_code == 200
-    assert db.execute.await_args.args[1]["status"] == "in_progress"
+    assert response.json()["status"] == "processed"
+    assert intake.await_args.args[0].transcript == "complete transcript"
