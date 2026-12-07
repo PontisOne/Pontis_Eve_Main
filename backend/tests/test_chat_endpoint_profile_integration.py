@@ -10,6 +10,46 @@ from app.chat import service as chat_service
 from profile_extraction_schemas import ExtractionResult
 
 
+def _decision_payload(intent):
+    return {
+        "reply": "I can help with that.",
+        "intent": intent,
+        "operations": [],
+        "confidence": 0.9,
+        "needs_clarification": False,
+        "next_question": None,
+    }
+
+
+def test_profile_completion_intent_alias_is_normalized():
+    assert (
+        chat_service.EveChatDecision.model_validate(
+            _decision_payload("profile_completion")
+        ).intent
+        == "profile_update"
+    )
+
+
+def test_unknown_intent_becomes_clarify_without_raising():
+    assert (
+        chat_service.EveChatDecision.model_validate(
+            _decision_payload("totally_unknown")
+        ).intent
+        == "clarify"
+    )
+
+
+def test_profile_improvement_preflight_matches_without_llm():
+    result = chat_service._profile_improvement_preflight(
+        "i want to improve my profile",
+        [{"topic_id": "preferred_roles", "question": "What roles are you targeting?"}],
+    )
+
+    assert result["status"] == "HANDLED_DETERMINISTICALLY"
+    assert result["topic"] == "profile_completion"
+    assert "What roles are you targeting?" in result["reply"]
+
+
 class _EmptyMappings:
     def fetchone(self):
         return None

@@ -20,7 +20,7 @@ from types import FunctionType
 from typing import Any, Callable, Literal
 
 from fastapi import Header, HTTPException, Query
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request as StarletteRequest
@@ -347,6 +347,35 @@ class EveChatDecision(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     needs_clarification: bool
     next_question: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("intent", mode="before")
+    @classmethod
+    def normalize_intent(cls, value: Any) -> str:
+        original = value
+        normalized = re.sub(r"[\s-]+", "_", str(value or "").strip().lower())
+        aliases = {
+            "profile_completion": "profile_update",
+            "complete_profile": "profile_update",
+            "improve_profile": "profile_update",
+            "profile_improvement": "profile_update",
+            "update_profile": "profile_update",
+            "find_jobs": "job_search",
+            "job_matches": "job_search",
+            "job_recommendations": "job_search",
+            "small_talk": "conversation",
+            "greeting": "conversation",
+            "chitchat": "conversation",
+        }
+        normalized = aliases.get(normalized, normalized)
+        allowed = {
+            "conversation", "profile_update", "job_search", "confirm",
+            "confirm_update", "confirm_change", "reject_confirmation",
+            "decline_confirmation", "cancel", "clarify", "no_profile_change",
+        }
+        if normalized not in allowed:
+            logger.info("[chat-parse] normalized unknown intent original=%r", original)
+            return "clarify"
+        return normalized
 
 
 CHAT_TOOL_MAX_ROUNDS = 3
@@ -2496,7 +2525,9 @@ def _extract_profile_updates(
     return clean, None
 
 
-def _parse_eve_chat_decision(raw_reply: str) -> EveChatDecision | None:
+def _parse_eve_chat_decision(
+    raw_reply: str, *, return_error: bool = False
+) -> EveChatDecision | tuple[EveChatDecision | None, str | None] | None:
     """Parse the model's structured conversational decision safely.
 
     The model is not trusted to produce valid JSON or valid profile data. This
@@ -2508,42 +2539,51 @@ def _parse_eve_chat_decision(raw_reply: str) -> EveChatDecision | None:
             "[chat-parse] rejected Sarvam decision reason=non_string_content type=%s",
             type(raw_reply).__name__,
         )
-        return None
+        return (None, "response content was not a string") if return_error else None
     text_value = raw_reply.strip()
     if not text_value:
         logger.warning("[chat-parse] rejected Sarvam decision reason=empty_content")
-        return None
+        return (None, "response content was empty") if return_error else None
     if text_value.startswith("```") and text_value.endswith("```"):
         text_value = re.sub(
             r"^```(?:json)?\s*|\s*```$", "", text_value, flags=re.IGNORECASE
         ).strip()
     if not text_value.startswith("{") or not text_value.endswith("}"):
         logger.warning("[chat-parse] rejected Sarvam decision reason=not_json_object")
-        return None
+        return (None, "response was not a JSON object") if return_error else None
     try:
         payload = json.loads(text_value)
         if not isinstance(payload, dict):
-            return None
-        return EveChatDecision.model_validate(payload)
+            return (None, "JSON payload was not an object") if return_error else None
+        decision = EveChatDecision.model_validate(payload)
+        return (decision, None) if return_error else decision
     except json.JSONDecodeError as exc:
         logger.warning(
             "[chat-parse] rejected Sarvam decision reason=invalid_json error=%s",
             exc.msg,
         )
-        return None
+        return (None, f"invalid JSON: {exc.msg}") if return_error else None
     except ValidationError as exc:
         logger.warning(
             "[chat-parse] rejected Sarvam decision reason=schema_validation "
             "errors=%s",
             exc.errors(include_url=False),
         )
-        return None
+        return (
+            (None, f"schema validation: {exc.errors(include_url=False)}")
+            if return_error
+            else None
+        )
     except (TypeError, ValueError) as exc:
         logger.warning(
             "[chat-parse] rejected Sarvam decision reason=invalid_payload type=%s",
             type(exc).__name__,
         )
-        return None
+        return (
+            (None, f"invalid payload type: {type(exc).__name__}")
+            if return_error
+            else None
+        )
 
 
 def _apply_chat_decision_confidence(
@@ -5714,6 +5754,35 @@ def _is_search_only_chat_turn(text: str) -> bool:
     return has_search_language and not has_profile_language
 
 
+def _profile_improvement_preflight(
+    message: str, eligible_questions: list[dict]
+) -> dict | None:
+    """Handle an explicit request to improve the profile without an LLM call."""
+    if not re.search(
+        r"\b(?:improve|complete|update)\s+my\s+profile\b|"
+        r"\bmake\s+my\s+profile\s+better\b",
+        message or "",
+        re.IGNORECASE,
+    ):
+        return None
+    next_question = next(
+        (
+            str(item.get("question") or "").strip()
+            for item in eligible_questions
+            if item.get("question")
+        ),
+        "Which profile detail would you like to improve first?",
+    )
+    return {
+        "status": "HANDLED_DETERMINISTICALLY",
+        "updates": None,
+        "confidence": 1.0,
+        "topic": "profile_completion",
+        "confidence_reasons": ["explicit_profile_improvement_request"],
+        "reply": f"Sure - let's improve your profile one detail at a time. {next_question}",
+    }
+
+
 def _is_preference_update_with_job_search(text: str) -> bool:
     """Return whether the message updates role preferences and requests matches."""
     t = text.lower()
@@ -6178,7 +6247,9 @@ async def _chat_impl(
         # Every candidate message is interpreted by Sarvam with the current
         # profile and conversation context. Legacy keyword preflight is not a
         # decision source and cannot create a persistence shortcut.
-        cache_decision = {
+        cache_decision = _profile_improvement_preflight(
+            last_user.content, current_eligible_questions
+        ) or {
             "status": "SEND_TO_LLM",
             "updates": None,
             "confidence": 0.0,
@@ -6501,6 +6572,14 @@ async def _chat_impl(
         "Never return arbitrary field names, SQL, database instructions, or raw chat text as "
         "a profile value. Do not return the legacy profile_updates or extracted_fields keys."
     )
+    system_prompt += (
+        "\n\nINTENT VALUES: intent MUST be exactly one of these values; never invent new ones. "
+        "conversation = ordinary conversation or small talk; profile_update = a grounded profile change "
+        "or profile-improvement request; job_search = finding or inspecting jobs; confirm = explicit confirmation; "
+        "confirm_update = explicit confirmation of an update; confirm_change = explicit confirmation of a change; "
+        "reject_confirmation = explicit rejection; decline_confirmation = explicit decline; cancel = explicit cancellation; "
+        "clarify = insufficient or ambiguous information; no_profile_change = no profile mutation is requested."
+    )
 
     # The persisted session is the source of truth for the complete conversation.
     # The frontend sends only the new turn; `combined` therefore contains all
@@ -6571,7 +6650,43 @@ async def _chat_impl(
         )
         return ChatResponse(reply=clarification, session_id=request.session_id)
 
-    eve_decision = _parse_eve_chat_decision(raw_reply)
+    eve_decision, parse_error = _parse_eve_chat_decision(
+        raw_reply, return_error=True
+    )
+    if eve_decision is None and parse_error and parse_error.startswith("schema validation"):
+        allowed_intents = (
+            "conversation, profile_update, job_search, confirm, confirm_update, "
+            "confirm_change, reject_confirmation, decline_confirmation, cancel, "
+            "clarify, no_profile_change"
+        )
+        retry_messages = messages + [
+            {
+                "role": "system",
+                "content": (
+                    f"Your previous reply was invalid: {parse_error}. "
+                    f"intent must be one of: {allowed_intents}. Return only valid JSON."
+                ),
+            }
+        ]
+        logger.info("[chat-parse] retrying Sarvam decision after schema validation failure")
+        try:
+            retry_response, search_messages = await _chat_completion_with_search_tools(
+                messages=retry_messages,
+                candidate_id=request.candidate_id,
+                session_id=request.session_id,
+                enable_tools=_is_job_search_request(last_user.content),
+            )
+            retry_raw_reply = retry_response.choices[0].message.content or ""
+            eve_decision, retry_error = _parse_eve_chat_decision(
+                retry_raw_reply, return_error=True
+            )
+            if eve_decision is None:
+                logger.warning(
+                    "[chat-parse] retry rejected Sarvam decision reason=%s",
+                    retry_error or "unknown",
+                )
+        except Exception as retry_error:
+            logger.warning("[chat-parse] Sarvam validation retry failed: %s", retry_error)
     response_path = (
         "structured composition" if eve_decision is not None else "fallback composition"
     )
@@ -6637,7 +6752,7 @@ async def _chat_impl(
 
     else:
         clean_reply = (
-            "Iâ€™m not fully sure I understood that safely. Could you rephrase it "
+            "I'm not fully sure I understood that safely. Could you rephrase it "
             "briefly?"
         )
         profile_updates = None
