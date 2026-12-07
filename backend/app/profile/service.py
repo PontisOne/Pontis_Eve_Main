@@ -54,8 +54,21 @@ async def update_profile(
                 result.append(item)
         return result
 
+    fields_set = getattr(body, "model_fields_set", None)
+    if fields_set is None:
+        fields_set = getattr(body, "__fields_set__", set())
+    fields_set = set(fields_set)
+
+    def supplied(field: str, value: Any, fallback: Any) -> Any:
+        return value if field in fields_set else fallback
+
+    supplied_work_experience = "work_experience" in fields_set
     work_experience = []
-    for record in body.work_experience[:50]:
+    for record in (
+        body.work_experience[:50]
+        if supplied_work_experience
+        else (existing.get("work_experience") or [])
+    ):
         item = {
             key: clean_text(
                 record.get(key), 5000 if key in ("description", "summary") else 300
@@ -70,9 +83,16 @@ async def update_profile(
             item.setdefault(key, "")
         if item["title"] or item["company"]:
             work_experience.append(item)
+    if not supplied_work_experience:
+        work_experience = list(existing.get("work_experience") or [])
 
+    supplied_education = "education" in fields_set
     education = []
-    for record in body.education[:30]:
+    for record in (
+        body.education[:30]
+        if supplied_education
+        else (existing.get("education") or [])
+    ):
         item = {
             key: clean_text(record.get(key), 300)
             for key in (
@@ -85,20 +105,55 @@ async def update_profile(
             item.setdefault(key, "")
         if item["degree"] or item["institution"]:
             education.append(item)
+    if not supplied_education:
+        education = list(existing.get("education") or [])
 
-    skills = clean_list(body.skills)
-    certifications = clean_list(body.certifications)
-    preferred_roles = clean_list(body.preferred_roles)
-    hobbies = clean_list(body.hobbies)
-    availability = clean_text(body.availability, 200)
+    skills = clean_list(
+        supplied("skills", body.skills, existing.get("skills") or [])
+    )
+    certifications = clean_list(
+        supplied("certifications", body.certifications, raw.get("certifications") or [])
+    )
+    preferred_roles = clean_list(
+        supplied("preferred_roles", body.preferred_roles, raw.get("preferred_roles") or [])
+    )
+    hobbies = clean_list(
+        supplied("hobbies", body.hobbies, raw.get("hobbies") or raw.get("interests") or [])
+    )
+    availability = clean_text(
+        supplied("availability", body.availability, raw.get("availability") or ""), 200
+    )
+    salary_expectation = clean_text(
+        supplied("salary_expectation", body.salary_expectation, raw.get("expected_salary") or ""),
+        200,
+    )
+    additional_information = clean_text(
+        supplied(
+            "additional_information",
+            body.additional_information,
+            raw.get("additional_information") or "",
+        )
+    )
+    name = clean_text(supplied("name", body.name, existing.get("name") or ""), 300)
+    headline = clean_text(
+        supplied("headline", body.headline, existing.get("current_role") or ""), 300
+    )
+    location = clean_text(
+        supplied("location", body.location, existing.get("location") or ""), 300
+    )
+    bio = clean_text(supplied("bio", body.bio, existing.get("summary") or ""))
+    experience_input = body.experience_years
+    if experience_input is None:
+        experience_input = existing.get("experience_years")
+    previous_preferred_roles = raw.get("preferred_roles") or []
     raw.update(
         {
             "availability": availability,
             "notice_period": availability,
-            "expected_salary": clean_text(body.salary_expectation, 200),
+            "expected_salary": salary_expectation,
             "certifications": certifications,
             "preferred_roles": preferred_roles,
-            "additional_information": clean_text(body.additional_information),
+            "additional_information": additional_information,
             "hobbies": hobbies,
             "interests": hobbies,
         }
@@ -111,12 +166,12 @@ async def update_profile(
             "certifications": certifications,
         }
     )
-    years = max(0.0, min(float(body.experience_years or 0), 80.0))
+    years = max(0.0, min(float(experience_input or 0), 80.0))
     matching_changed = any(
         (
-            body.headline != (existing.get("current_role") or "")
+            headline != (existing.get("current_role") or "")
             if field == "current_role"
-            else body.location != (existing.get("location") or "")
+            else location != (existing.get("location") or "")
             if field == "location"
             else years != (existing.get("experience_years") or 0)
             if field == "experience_years"
@@ -125,7 +180,7 @@ async def update_profile(
             else work_experience != (existing.get("work_experience") or [])
         )
         for field in ("current_role", "location", "experience_years", "skills", "work_experience")
-    ) or preferred_roles != (raw.get("preferred_roles") or [])
+    ) or preferred_roles != previous_preferred_roles
 
     async with dependencies.persistence.session_local() as db:
         await db.execute(
@@ -139,11 +194,11 @@ async def update_profile(
             ),
             {
                 "cid": candidate_id,
-                "name": clean_text(body.name, 300),
-                "headline": clean_text(body.headline, 300),
-                "location": clean_text(body.location, 300),
+                "name": name,
+                "headline": headline,
+                "location": location,
                 "experience_years": years,
-                "bio": clean_text(body.bio),
+                "bio": bio,
                 "work_experience": json.dumps(work_experience),
                 "education": json.dumps(education),
                 "skills": json.dumps(skills),

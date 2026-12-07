@@ -3,8 +3,353 @@
 from __future__ import annotations
 
 import json
+import itertools
+import re
+from datetime import UTC, datetime
 from dataclasses import dataclass
 from typing import Any, Callable
+
+
+_EXPERIENCE_OPEN_ENDED_MARKERS = {"present", "current", "ongoing", "now"}
+
+
+def parse_raw_data(raw_data: Any) -> dict:
+    """Normalize a persisted JSON/dict value to a mapping."""
+    if isinstance(raw_data, dict):
+        return dict(raw_data)
+    if isinstance(raw_data, str):
+        try:
+            parsed = json.loads(raw_data)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _normalize_experience_text(value: Any) -> str:
+    if value is None:
+        return ""
+    return re.sub(r"\s+", " ", str(value)).strip()
+
+
+_PROFILE_NON_LOCATION_VALUES = {
+    "postgres",
+    "postgresql",
+    "mysql",
+    "python",
+    "java",
+    "javascript",
+    "typescript",
+    "resume",
+    "my resume",
+}
+
+
+def is_actual_location(value: Any) -> bool:
+    """Reject legacy parser values that are clearly not locations."""
+    normalized = _normalize_experience_text(value)
+    if not normalized or re.fullmatch(r"\d{4}\s*[-–—]\s*(?:present|current|\d{4})", normalized, re.I):
+        return False
+    return normalized.casefold() not in _PROFILE_NON_LOCATION_VALUES
+
+
+def _is_open_ended_experience_value(value: Any) -> bool:
+    normalized = _normalize_experience_text(value).lower()
+    if not normalized:
+        return False
+    if normalized in _EXPERIENCE_OPEN_ENDED_MARKERS:
+        return True
+    return bool(re.search(r"\b(?:present|current|ongoing|now)\b", normalized, re.I))
+
+
+def _parse_experience_date(value: Any, role: str = "end") -> int | None:
+    text = _normalize_experience_text(value)
+    if not text or _is_open_ended_experience_value(text):
+        return None
+
+    if m := re.match(r"^(\d{4})$", text):
+        year = int(m.group(1))
+        month = 12 if role == "end" else 1
+        day = 31 if role == "end" else 1
+        return int(datetime(year, month, day, tzinfo=UTC).timestamp())
+
+    for fmt in (
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+        "%m-%d-%Y",
+        "%m/%d/%Y",
+        "%Y-%m",
+        "%Y/%m",
+    ):
+        try:
+            parsed = datetime.strptime(text, fmt).replace(tzinfo=UTC)
+            if role == "end" and fmt in ("%Y-%m", "%Y/%m"):
+                import calendar as _cal
+
+                parsed = parsed.replace(day=_cal.monthrange(parsed.year, parsed.month)[1])
+            return int(parsed.timestamp())
+        except ValueError:
+            continue
+
+    for fmt in ("%B %Y", "%b %Y"):
+        try:
+            parsed = datetime.strptime(text, fmt).replace(tzinfo=UTC)
+            if role == "end":
+                import calendar as _cal
+
+                parsed = parsed.replace(day=_cal.monthrange(parsed.year, parsed.month)[1])
+            return int(parsed.timestamp())
+        except ValueError:
+            continue
+
+    if m := re.match(r"^(\d{4})[./](\d{1,2})[./](\d{1,2})$", text):
+        year, month, day = map(int, m.groups())
+        return int(datetime(year, month, day, tzinfo=UTC).timestamp())
+
+    return None
+
+
+def _experience_sort_values(item: Any) -> tuple[bool, int | None, int | None]:
+    if not isinstance(item, dict):
+        return False, None, None
+
+    raw_start = item.get("start_date") or item.get("startDate")
+    raw_end = item.get("end_date") or item.get("endDate")
+    has_explicit_end_field = "end_date" in item or "endDate" in item
+    start = _parse_experience_date(raw_start, "start")
+    end = _parse_experience_date(raw_end, "end")
+
+    dates_text = _normalize_experience_text(item.get("dates") or item.get("duration") or "")
+    open_ended = _is_open_ended_experience_value(raw_end)
+    if not open_ended and has_explicit_end_field and not _normalize_experience_text(raw_end):
+        open_ended = True
+
+    if dates_text:
+        separator = re.search(r"\s+[\u2013\u2014-]\s+", dates_text)
+        if separator:
+            left, right = [
+                part.strip()
+                for part in re.split(r"\s+[\u2013\u2014-]\s+", dates_text, maxsplit=1)
+            ]
+            if start is None:
+                start = _parse_experience_date(left, "start")
+            if right:
+                if _is_open_ended_experience_value(right):
+                    open_ended = True
+                    end = None
+                elif end is None:
+                    end = _parse_experience_date(right, "end")
+        else:
+            if start is None:
+                start = _parse_experience_date(dates_text, "start")
+            if end is None and not open_ended:
+                end = _parse_experience_date(dates_text, "end")
+            if _is_open_ended_experience_value(dates_text):
+                open_ended = True
+
+    return open_ended, start, end
+
+
+def _sort_experience_for_display(experience: Any) -> list[dict]:
+    if not isinstance(experience, list):
+        return []
+
+    indexed: list[tuple[bool, int | None, int | None, int, dict]] = []
+    for index, item in enumerate(experience):
+        if not isinstance(item, dict):
+            continue
+        open_ended, start, end = _experience_sort_values(item)
+        indexed.append((open_ended, start, end, index, item))
+
+    def sort_key(entry: tuple[bool, int | None, int | None, int, dict]) -> tuple[int, int, int, int]:
+        open_ended, start, end, index, _item = entry
+        primary = start if start is not None else end
+        secondary = end if end is not None else start
+        return (0 if open_ended else 1, -(primary or 0), -(secondary or 0), index)
+
+    indexed.sort(key=sort_key)
+    return [item for *_rest, item in indexed]
+
+
+sort_experience_for_display = _sort_experience_for_display
+
+
+def _truncate_date_to_month(value: Any) -> str:
+    """Return YYYY-MM from a YYYY-MM-DD string; pass other values through."""
+    text = str(value).strip() if value is not None else ""
+    match = re.match(r"^(\d{4}-\d{2})-\d{2}$", text)
+    return match.group(1) if match else text
+
+
+def _profile_text(value: Any) -> str:
+    return " ".join(str(value).split()) if value is not None else ""
+
+
+def _profile_key(value: Any) -> str:
+    return _profile_text(value).lower()
+
+
+def _format_month_year_from_timestamp(value: int | None) -> str:
+    if value is None:
+        return ""
+    return datetime.fromtimestamp(value, tz=UTC).strftime("%B %Y")
+
+
+def _employment_gap_key(
+    previous: dict, current: dict, previous_end: int | None, current_start: int | None
+) -> str:
+    parts = [
+        _profile_key(previous.get("company") or previous.get("company_name") or ""),
+        _profile_key(previous.get("title") or previous.get("role") or ""),
+        str(previous_end or ""),
+        _profile_key(current.get("company") or current.get("company_name") or ""),
+        _profile_key(current.get("title") or current.get("role") or ""),
+        str(current_start or ""),
+    ]
+    return "|".join(parts)
+
+
+def _describe_experience_item(exp: dict) -> str:
+    title = _profile_text(exp.get("title") or exp.get("role") or "")
+    company = _profile_text(exp.get("company") or exp.get("company_name") or "")
+    if title and company:
+        return f"{title} at {company}"
+    return title or company or "your previous role"
+
+
+def detect_employment_gap(profile: dict) -> dict | None:
+    """Return the latest unexplained employment gap, if one exists."""
+    experience = profile.get("experience") or profile.get("work_experience") or []
+    if not isinstance(experience, list) or len(experience) < 2:
+        return None
+
+    unique: list[dict] = []
+    seen: set[str] = set()
+    for item in sort_experience_for_display(experience):
+        if not isinstance(item, dict):
+            continue
+        key = _profile_key(
+            f"{item.get('title') or item.get('role') or ''}|"
+            f"{item.get('company') or item.get('company_name') or ''}"
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+
+    periods: list[dict] = []
+    for index, item in enumerate(unique):
+        open_ended, start, end = _experience_sort_values(item)
+        if start is None:
+            continue
+        periods.append(
+            {"item": item, "index": index, "open_ended": open_ended, "start": start, "end": end}
+        )
+
+    if len(periods) < 2:
+        return None
+    periods.sort(key=lambda p: (p["start"] or 0, p["end"] or p["start"] or 0))
+
+    raw_data = parse_raw_data(profile.get("raw_data"))
+    voice_intake = parse_raw_data(raw_data.get("voice_intake"))
+    explained = {
+        _profile_key(entry.get("gap_key"))
+        for entry in (voice_intake.get("employment_gaps") or [])
+        if isinstance(entry, dict) and _profile_text(entry.get("answer"))
+    }
+
+    candidates: list[dict] = []
+    for previous, current in itertools.pairwise(periods):
+        previous_end = previous["end"]
+        current_start = current["start"]
+        if previous["open_ended"] or previous_end is None or current_start is None:
+            continue
+        if current_start <= previous_end:
+            continue
+        gap_days = max(0, int((current_start - previous_end) / 86400) - 1)
+        if gap_days < 30:
+            continue
+        previous_item = previous["item"]
+        current_item = current["item"]
+        gap_key = _employment_gap_key(previous_item, current_item, previous_end, current_start)
+        if _profile_key(gap_key) in explained:
+            continue
+        candidates.append(
+            {
+                "gap_key": gap_key,
+                "gap_days": gap_days,
+                "previous": previous_item,
+                "current": current_item,
+                "previous_end": previous_end,
+                "current_start": current_start,
+            }
+        )
+
+    if not candidates:
+        return None
+    gap = candidates[-1]
+    previous_item = gap["previous"]
+    current_item = gap["current"]
+    previous_end_label = _format_month_year_from_timestamp(gap["previous_end"])
+    current_start_label = _format_month_year_from_timestamp(gap["current_start"])
+    previous_label = _describe_experience_item(previous_item)
+    current_label = _describe_experience_item(current_item)
+    return {
+        "gap_key": gap["gap_key"],
+        "gap_days": gap["gap_days"],
+        "previous_label": previous_label,
+        "current_label": current_label,
+        "previous_end_label": previous_end_label,
+        "current_start_label": current_start_label,
+        "question": (
+            f"I noticed a gap between {previous_label} ending in {previous_end_label} and "
+            f"{current_label} starting in {current_start_label}. What should I note for that period?"
+        ),
+    }
+
+
+def employment_gap_answered(profile: dict) -> dict | None:
+    if detect_employment_gap(profile):
+        return None
+    raw_data = parse_raw_data(profile.get("raw_data"))
+    voice_intake = parse_raw_data(raw_data.get("voice_intake"))
+    for entry in reversed(voice_intake.get("employment_gaps") or []):
+        if not isinstance(entry, dict):
+            continue
+        answer = _profile_text(entry.get("answer"))
+        if answer:
+            return {
+                "gap_key": _profile_text(entry.get("gap_key")),
+                "question": _profile_text(entry.get("question")),
+                "answer": answer,
+            }
+    return None
+
+
+def candidate_photo_url(
+    candidate: dict,
+    raw_data: dict,
+    *,
+    resolve_photo_path: Callable[[str, Any], Any],
+    build_photo_url: Callable[[str, str | None], str],
+) -> str | None:
+    """Project a stored candidate photo into its candidate-facing URL."""
+    candidate_id = str(candidate.get("id") or candidate.get("candidate_id") or "")
+    if not candidate_id:
+        stored_url = candidate.get("photo_url")
+        return _profile_text(stored_url) or None
+    stored_url = raw_data.get("photo_url")
+    if _profile_text(stored_url):
+        return stored_url
+    profile_url = candidate.get("photo_url")
+    if _profile_text(profile_url):
+        return profile_url
+    stored_path = raw_data.get("photo_file_path")
+    if resolve_photo_path(candidate_id, stored_path):
+        return build_photo_url(candidate_id, raw_data.get("photo_version"))
+    return None
 
 
 @dataclass(frozen=True)
@@ -24,6 +369,7 @@ class ProfileProjectionDependencies:
     public_opportunity_type: Callable[[Any], Any]
     candidate_photo_url: Callable[[dict, dict], Any]
     build_career_gap_vapi_vars: Callable[[dict], dict]
+    is_actual_location: Callable[[Any], bool]
 
 
 def normalize_for_frontend(
@@ -124,17 +470,24 @@ def normalize_for_frontend(
         preference_value("employment_types", raw_data.get("employment_types")) or [],
         {"willing_to_relocate": preference_value("willing_to_relocate", raw_data.get("willing_to_relocate"))},
     )
+    location = candidate.get("location", "")
+    if not dependencies.is_actual_location(location):
+        location = raw_data.get("location", "")
     profile = {
         "candidate_id": str(candidate.get("id") or candidate.get("candidate_id") or ""),
         "name": candidate.get("name", ""),
         "email": candidate.get("email", ""),
         "phone": candidate.get("phone", ""),
         "opportunity_type": dependencies.public_opportunity_type(candidate.get("opportunity_type")) or "job",
-        "location": candidate.get("location", ""),
-        "headline": candidate.get("current_role", "") or candidate.get("headline", ""),
+        "location": location,
+        "headline": candidate.get("headline", "") or candidate.get("current_role", ""),
         "current_company": candidate.get("current_company", ""),
         "bio": candidate.get("summary", ""),
-        "experience_years": candidate.get("experience_years") or candidate.get("total_experience_years"),
+        "experience_years": (
+            candidate.get("experience_years")
+            if candidate.get("experience_years") is not None
+            else candidate.get("total_experience_years")
+        ),
         "keySkills": key_skills,
         "experience": experience,
         "education": education,

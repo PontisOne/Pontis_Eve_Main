@@ -13,6 +13,7 @@ _ensure_schema: Callable[[], Awaitable[Any]] | None = None
 _retry_worker: Callable[[], Awaitable[Any]] | None = None
 _start_scheduler: Callable[[], Any] | None = None
 _stop_scheduler: Callable[[], Any] | None = None
+_shutdown_durable_indexing: Callable[[], Any] | None = None
 
 
 def configure_dependencies(dependencies: dict[str, Any]) -> None:
@@ -47,7 +48,15 @@ async def on_startup() -> None:
 async def on_shutdown() -> None:
     global _retry_worker_task
 
-    _stop_scheduler()
+    try:
+        _stop_scheduler()
+    except Exception:
+        logger.exception("scheduler shutdown failed")
+    if _shutdown_durable_indexing is not None:
+        try:
+            await asyncio.to_thread(_shutdown_durable_indexing)
+        except Exception:
+            logger.exception("durable indexing executor shutdown failed")
     if _retry_worker_task is not None:
         _retry_worker_task.cancel()
         with suppress(asyncio.CancelledError):

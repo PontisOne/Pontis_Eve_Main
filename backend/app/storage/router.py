@@ -18,7 +18,11 @@ from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import text
 
-from app.storage.documents import read_upload_limited
+from app.storage.documents import (
+    CERTIFICATE_EXTENSIONS,
+    read_upload_limited,
+    store_certificate_file,
+)
 from app.storage.paths import (
     MAX_PROFILE_PHOTO_BYTES,
     candidate_photo_dir,
@@ -46,6 +50,7 @@ class StorageRouteDependencies:
     get_bearer_token: Callable[[str | None], str]
     parse_raw_data: Callable[[Any], dict]
     resolve_application_resume_path: Callable[..., Path | None]
+    verify_document_view_session: Callable[[str, str | None, str | None], None]
 
 
 _dependencies: StorageRouteDependencies | None = None
@@ -362,3 +367,171 @@ async def view_application_resume(
         filename=filename,
         headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
     )
+
+
+@router.post("/candidate/{candidate_id}/certificates/upload")
+async def upload_certificate(
+    candidate_id: str,
+    file: UploadFile = File(...),  # noqa: B008
+    authorization: str | None = Header(default=None),
+):
+    deps = _deps()
+    deps.verify_candidate_session(deps.get_bearer_token(authorization), candidate_id)
+    await deps.get_candidate_row(candidate_id)
+    if not any(
+        (file.filename or "").lower().endswith(ext)
+        for ext in CERTIFICATE_EXTENSIONS
+    ):
+        raise HTTPException(status_code=400, detail="Unsupported file type.")
+
+    file_bytes = await file.read()
+    dest_path = store_certificate_file(
+        deps.docs_dir, candidate_id, file.filename or "cert", file_bytes
+    )
+    cert_id = str(uuid.uuid4())
+    async with deps.session_local() as db:
+        await db.execute(
+            text(
+                "INSERT INTO candidate_certificates (id, candidate_id, file_name, "
+                "file_path, created_at) VALUES (:id, :cid, :fn, :fp, now())"
+            ),
+            {
+                "id": cert_id,
+                "cid": candidate_id,
+                "fn": file.filename,
+                "fp": dest_path.name,
+            },
+        )
+        await db.commit()
+    return {"id": cert_id, "filename": file.filename}
+
+
+@router.get("/candidate/{candidate_id}/certificates/{cert_id}/view")
+@router.post("/candidate/{candidate_id}/certificates/{cert_id}/view")
+async def view_certificate(
+    candidate_id: str,
+    cert_id: str,
+    download: bool = False,
+    authorization: str | None = Header(default=None),
+    candidate_token: str | None = Form(default=None),
+):
+    deps = _deps()
+    deps.verify_document_view_session(candidate_id, authorization, candidate_token)
+    await deps.get_candidate_row(candidate_id)
+    async with deps.session_local() as db:
+        row = await db.execute(
+            text(
+                "SELECT file_name, file_path FROM candidate_certificates WHERE id = "
+                ":cid AND candidate_id = :owner LIMIT 1"
+            ),
+            {"cid": cert_id, "owner": candidate_id},
+        )
+        result = row.fetchone()
+    if not result:
+        raise HTTPException(status_code=404, detail="Certificate not found.")
+    filename, file_path = result[0], result[1]
+    path = resolve_candidate_document_path(
+        deps.docs_dir, candidate_id, "certificates", file_path
+    )
+    if not path or not path.exists():
+        raise HTTPException(status_code=404, detail="Certificate file not available.")
+    disposition = "attachment" if download else "inline"
+    return FileResponse(
+        str(path),
+        media_type=document_media_type(path),
+        filename=filename,
+        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    )
+
+
+@router.delete("/candidate/{candidate_id}/certificates/{cert_id}")
+async def delete_certificate(
+    candidate_id: str, cert_id: str, authorization: str | None = Header(default=None)
+):
+    deps = _deps()
+    deps.verify_candidate_session(deps.get_bearer_token(authorization), candidate_id)
+    await deps.get_candidate_row(candidate_id)
+    async with deps.session_local() as db:
+        row = await db.execute(
+            text(
+                "SELECT file_path FROM candidate_certificates WHERE id = :cid AND "
+                "candidate_id = :owner LIMIT 1"
+            ),
+            {"cid": cert_id, "owner": candidate_id},
+        )
+        result = row.fetchone()
+    if not result:
+        raise HTTPException(status_code=404, detail="Certificate not found.")
+    file_path = result[0]
+    async with deps.session_local() as db:
+        await db.execute(
+            text(
+                "DELETE FROM candidate_certificates WHERE id = :cid AND candidate_id "
+                "= :owner"
+            ),
+            {"cid": cert_id, "owner": candidate_id},
+        )
+        await db.commit()
+    stored_file_path = resolve_candidate_document_path(
+        deps.docs_dir, candidate_id, "certificates", file_path
+    )
+    if stored_file_path:
+        try:
+            stored_file_path.unlink(missing_ok=True)
+        except Exception as exc:
+            logger.warning("Could not delete certificate file %s: %s", file_path, exc)
+    return {"status": "deleted"}
+
+
+@router.post("/candidate/{candidate_id}/certificates/{cert_id}/replace")
+async def replace_certificate(
+    candidate_id: str,
+    cert_id: str,
+    file: UploadFile = File(...),  # noqa: B008
+    authorization: str | None = Header(default=None),
+):
+    deps = _deps()
+    deps.verify_candidate_session(deps.get_bearer_token(authorization), candidate_id)
+    await deps.get_candidate_row(candidate_id)
+    if not any(
+        (file.filename or "").lower().endswith(ext)
+        for ext in CERTIFICATE_EXTENSIONS
+    ):
+        raise HTTPException(status_code=400, detail="Unsupported file type.")
+
+    async with deps.session_local() as db:
+        row = await db.execute(
+            text(
+                "SELECT file_path FROM candidate_certificates WHERE id = :cid AND "
+                "candidate_id = :owner LIMIT 1"
+            ),
+            {"cid": cert_id, "owner": candidate_id},
+        )
+        result = row.fetchone()
+    if not result:
+        raise HTTPException(status_code=404, detail="Certificate not found.")
+
+    old_path = resolve_candidate_document_path(
+        deps.docs_dir, candidate_id, "certificates", result[0]
+    )
+    if old_path and old_path.exists():
+        old_path.unlink(missing_ok=True)
+    file_bytes = await file.read()
+    dest_path = store_certificate_file(
+        deps.docs_dir, candidate_id, file.filename or "cert", file_bytes
+    )
+    async with deps.session_local() as db:
+        await db.execute(
+            text(
+                "UPDATE candidate_certificates SET file_name=:fn, file_path=:fp WHERE "
+                "id=:cid AND candidate_id=:owner"
+            ),
+            {
+                "fn": file.filename,
+                "fp": dest_path.name,
+                "cid": cert_id,
+                "owner": candidate_id,
+            },
+        )
+        await db.commit()
+    return {"id": cert_id, "filename": file.filename}

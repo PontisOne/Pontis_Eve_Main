@@ -12,7 +12,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from sqlalchemy import text
 
-from server import SessionLocal
+from app.db.infrastructure import SessionLocal
 
 TARGET = """
  LOWER(jd.ats_type) IN ('ashby', 'lever')

@@ -3,6 +3,7 @@ import time
 
 import pytest
 from app.job_ingestion import durable_indexing
+from app.jobs import service as jobs_service
 
 
 class _WorkerResult:
@@ -79,9 +80,7 @@ async def _run_worker_failure(monkeypatch, *, fail_persistence=False, fail_relea
             raise RuntimeError("lock release failed")
 
     monkeypatch.setattr(durable_indexing, "_release_lock", release)
-    monkeypatch.setattr(
-        "server.engine", _WorkerEngine(), raising=False
-    )
+    monkeypatch.setattr(durable_indexing, "engine", _WorkerEngine())
     db = _WorkerDB(fail_persistence=fail_persistence)
     return await durable_indexing.process_one_work(lambda: db), release_calls
 
@@ -157,7 +156,7 @@ async def test_ownership_loss_never_finalizes_stale_claim(monkeypatch):
     monkeypatch.setattr(durable_indexing, "_heartbeat", heartbeat)
     monkeypatch.setattr(durable_indexing, "_run_sync_safely", processing)
     monkeypatch.setattr(durable_indexing, "_release_lock", release)
-    monkeypatch.setattr("server.engine", _WorkerEngine(), raising=False)
+    monkeypatch.setattr(durable_indexing, "engine", _WorkerEngine())
 
     result = await durable_indexing.process_one_work(lambda: db)
 
@@ -238,138 +237,123 @@ async def test_application_shutdown_drains_executor_when_scheduler_shutdown_fail
     assert "scheduler shutdown failed" in caplog.text
 
 
-@pytest.mark.asyncio
-async def test_matching_task_is_registered_and_removed(monkeypatch):
-    import server
+class _RetryResult:
+    def __init__(self, rows=None):
+        self.rows = rows or []
 
-    monkeypatch.setattr(server, "_MATCHING_TASKS", set())
-    monkeypatch.setattr(server, "_MATCHING_SHUTTING_DOWN", False)
+    def mappings(self):
+        return self
 
-    async def matching(_candidate_id):
-        return None
-
-    monkeypatch.setattr(server, "_trigger_matching", matching)
-    task = server._schedule_matching("candidate-1")
-    assert task in server._MATCHING_TASKS
-    await task
-    await asyncio.sleep(0)
-    assert not server._MATCHING_TASKS
+    def all(self):
+        return self.rows
 
 
-@pytest.mark.asyncio
-async def test_matching_task_done_callback_observes_unexpected_exception(
-    monkeypatch, caplog
-):
-    import server
+class _RetryDB:
+    def __init__(self, rows=None):
+        self.rows = rows
+        self.statements = []
+        self.params = []
+        self.commits = 0
 
-    monkeypatch.setattr(server, "_MATCHING_TASKS", set())
-    monkeypatch.setattr(server, "_MATCHING_SHUTTING_DOWN", False)
+    async def __aenter__(self):
+        return self
 
-    async def matching(_candidate_id):
-        raise RuntimeError("unexpected matching task failure")
+    async def __aexit__(self, *_args):
+        return False
 
-    monkeypatch.setattr(server, "_trigger_matching", matching)
-    with caplog.at_level("ERROR"):
-        server._schedule_matching("candidate-1")
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-    assert "unexpected background task failure" in caplog.text
-    assert not server._MATCHING_TASKS
+    async def execute(self, statement, params=None):
+        self.statements.append(str(statement))
+        self.params.append(params or {})
+        return _RetryResult(self.rows)
+
+    async def commit(self):
+        self.commits += 1
 
 
 @pytest.mark.asyncio
-async def test_matching_task_cancellation_is_logged_and_removed(monkeypatch, caplog):
-    import server
+async def test_recommendation_retry_is_enqueued_durably(monkeypatch):
+    db = _RetryDB()
+    monkeypatch.setattr(jobs_service, "SessionLocal", lambda: db)
 
-    monkeypatch.setattr(server, "_MATCHING_TASKS", set())
-    monkeypatch.setattr(server, "_MATCHING_SHUTTING_DOWN", False)
-    started = asyncio.Event()
-
-    async def matching(_candidate_id):
-        started.set()
-        await asyncio.Future()
-
-    monkeypatch.setattr(server, "_trigger_matching", matching)
-    with caplog.at_level("WARNING"):
-        task = server._schedule_matching("candidate-1")
-        await started.wait()
-        assert task is not None
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        await asyncio.sleep(0)
-    assert "background matching task cancelled" in caplog.text
-    assert not server._MATCHING_TASKS
-
-
-@pytest.mark.asyncio
-async def test_matching_shutdown_drains_and_rejects_new_tasks(monkeypatch):
-    import server
-
-    monkeypatch.setattr(server, "_MATCHING_TASKS", set())
-    monkeypatch.setattr(server, "_MATCHING_SHUTTING_DOWN", False)
-    finished = asyncio.Event()
-
-    async def matching(_candidate_id):
-        await asyncio.sleep(0)
-        finished.set()
-
-    monkeypatch.setattr(server, "_trigger_matching", matching)
-    task = server._schedule_matching("candidate-1")
-    assert task is not None
-    await server._shutdown_matching_tasks()
-    assert finished.is_set()
-    assert task.done()
-    assert server._schedule_matching("candidate-2") is None
-
-
-@pytest.mark.asyncio
-async def test_matching_shutdown_cancels_tasks_after_timeout(monkeypatch, caplog):
-    import server
-
-    monkeypatch.setattr(server, "_MATCHING_TASKS", set())
-    monkeypatch.setattr(server, "_MATCHING_SHUTTING_DOWN", False)
-    monkeypatch.setattr(server, "MATCHING_SHUTDOWN_TIMEOUT_SECONDS", 0.001)
-    started = asyncio.Event()
-
-    async def matching(_candidate_id):
-        started.set()
-        await asyncio.Future()
-
-    monkeypatch.setattr(server, "_trigger_matching", matching)
-    task = server._schedule_matching("candidate-1")
-    assert task is not None
-    await started.wait()
-    with caplog.at_level("WARNING"):
-        await server._shutdown_matching_tasks()
-    assert task.cancelled()
-    assert not server._MATCHING_TASKS
-    assert "shutdown timeout" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_shutdown_runs_scheduler_and_qdrant_cleanup_after_matching_failure(
-    monkeypatch, caplog
-):
-    import server
-    from app.job_ingestion import durable_indexing, scheduler
-
-    async def matching_cleanup():
-        raise RuntimeError("matching cleanup failed")
-
-    scheduler_calls = []
-    executor_calls = []
-    monkeypatch.setattr(server, "_shutdown_matching_tasks", matching_cleanup)
-    monkeypatch.setattr(scheduler, "stop_scheduler", lambda: scheduler_calls.append(True))
-    monkeypatch.setattr(
-        durable_indexing,
-        "shutdown_qdrant_executor",
-        lambda: executor_calls.append(True),
+    await jobs_service._schedule_recommendation_refresh_retry(
+        "candidate-1", 4, "refresh failed", immediate=True
     )
+
+    assert "INSERT INTO candidate_recommendation_refresh_retries" in db.statements[0]
+    assert db.params[0]["cid"] == "candidate-1"
+    assert db.params[0]["revision"] == 4
+    assert db.params[0]["delay"] == 0
+    assert db.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_recommendation_retry_claim_uses_durable_lease(monkeypatch):
+    db = _RetryDB([{"candidate_id": "candidate-1", "target_revision": 4}])
+    monkeypatch.setattr(jobs_service, "SessionLocal", lambda: db)
+    monkeypatch.setattr(jobs_service.uuid, "uuid4", lambda: "claim-token")
+
+    rows = await jobs_service._claim_due_recommendation_refreshes(limit=3)
+
+    assert rows == [{"candidate_id": "candidate-1", "target_revision": 4}]
+    assert "FOR UPDATE SKIP LOCKED" in db.statements[0]
+    assert db.params[0]["limit"] == 3
+    assert db.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_recommendation_retry_completion_is_persisted(monkeypatch):
+    db = _RetryDB()
+    monkeypatch.setattr(jobs_service, "SessionLocal", lambda: db)
+
+    await jobs_service._complete_recommendation_refresh_retry(
+        "candidate-1", 4, "claim-token"
+    )
+
+    assert "SET status = 'succeeded'" in db.statements[0]
+    assert db.params[0]["token"] == "claim-token"
+    assert db.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_recommendation_contention_is_rescheduled_without_attempt_loss(monkeypatch):
+    db = _RetryDB()
+    monkeypatch.setattr(jobs_service, "SessionLocal", lambda: db)
+
+    await jobs_service._reschedule_contention_retry("candidate-1", 4, 7)
+
+    assert "SET status = 'pending'" in db.statements[0]
+    assert db.params[0]["delay"] == 7
+    assert db.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_recommendation_retry_failure_keeps_retryable_state(monkeypatch):
+    db = _RetryDB()
+    monkeypatch.setattr(jobs_service, "SessionLocal", lambda: db)
+
+    await jobs_service._fail_recommendation_refresh_retry(
+        "candidate-1", 4, 1, "claim-token", "temporary failure"
+    )
+
+    assert db.params[0]["status"] == "pending"
+    assert db.params[0]["attempts"] == 1
+    assert db.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_recommendation_retry_exhaustion_is_persisted_as_failed(monkeypatch, caplog):
+    db = _RetryDB()
+    monkeypatch.setattr(jobs_service, "SessionLocal", lambda: db)
+
     with caplog.at_level("ERROR"):
-        await server.on_shutdown()
-    assert scheduler_calls == [True]
-    assert executor_calls == [True]
-    assert "matching task cleanup failed" in caplog.text
+        await jobs_service._fail_recommendation_refresh_retry(
+            "candidate-1", 4, jobs_service._RECOMMENDATION_RETRY_MAX_ATTEMPTS,
+            "claim-token", "permanent failure",
+        )
+
+    assert db.params[0]["status"] == "failed"
+    assert "permanently failed candidate=candidate-1" in caplog.text
+    assert db.commits == 1
 
 
 def test_worker_enabled_requires_all_rollout_flags(monkeypatch):

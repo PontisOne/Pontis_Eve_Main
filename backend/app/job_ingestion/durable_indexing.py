@@ -14,6 +14,7 @@ from app.job_ingestion.job_ingestion_service import (
     is_job_indexable,
     load_persisted_job_for_embedding,
 )
+from app.db.infrastructure import SessionLocal as DEFAULT_SESSION_LOCAL, engine
 from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
@@ -191,8 +192,6 @@ async def _release_lock(connection, job_id: str) -> None:
 @asynccontextmanager
 async def job_advisory_lock(job_id: str):
     """Hold the per-job session lock on a dedicated connection."""
-    from server import engine
-
     async with engine.connect() as connection:
         acquired = await _acquire_lock(connection, job_id)
         if not acquired:
@@ -343,8 +342,6 @@ async def process_one_work(SessionLocal) -> bool:
         return False
     job_id = str(work["target_job_id"])
     token = work["claim_token"]
-    from server import engine
-
     async with engine.connect() as lock_connection:
         if not await _acquire_lock(lock_connection, job_id):
             async with SessionLocal() as db:
@@ -586,8 +583,7 @@ async def run_worker_once(SessionLocal=None) -> int:
     if not worker_enabled():
         return 0
     if SessionLocal is None:
-        from server import SessionLocal as default_session
-        SessionLocal = default_session
+        SessionLocal = DEFAULT_SESSION_LOCAL
     processed = 0
     while await process_one_work(SessionLocal):
         processed += 1
@@ -599,8 +595,7 @@ async def replay_dead_letter(
 ) -> bool:
     """Return one dead-letter operation to the normal worker queue."""
     if SessionLocal is None:
-        from server import SessionLocal as default_session
-        SessionLocal = default_session
+        SessionLocal = DEFAULT_SESSION_LOCAL
     async with job_advisory_lock(str(job_id)):
         async with SessionLocal() as db:
             result = await db.execute(text("""

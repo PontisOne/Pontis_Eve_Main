@@ -12,10 +12,11 @@ import re
 import time
 import uuid
 from collections import Counter
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import FunctionType
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from fastapi import Header, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -26,11 +27,201 @@ from starlette.requests import Request as StarletteRequest
 logger = logging.getLogger(__name__)
 
 
-def configure_dependencies(dependencies: dict[str, Any]) -> None:
-    """Bind application-owned infrastructure and cross-domain callbacks."""
-    for name, value in dependencies.items():
-        if not name.startswith("__") and name not in {"configure_dependencies", "CHAT_IMPLEMENTATIONS"}:
-            globals()[name] = value
+@dataclass(frozen=True)
+class ChatDependencies:
+    """Explicit composition contract for conversational chat workflows."""
+
+    logger: logging.Logger
+    session_local: Any
+    profile_cache: Any
+    openai_client: Any
+    sarvam_model: str
+    validation_error: Any
+    country_code: Callable[..., str]
+    candidate_visible_where: Callable[..., str]
+    extract_profile_field: Callable[..., Any]
+    authenticated_candidate_id: Callable[..., str]
+    authorize_candidate: Callable[..., Any]
+    get_candidate_row: Callable[..., Any]
+    get_candidate_profile_payload: Callable[..., Any]
+    apply_profile_updates: Callable[..., Any]
+    effective_profile_strength_percent: Callable[..., Any]
+    parse_raw_data: Callable[..., dict]
+    normalize_for_frontend: Callable[..., dict]
+    normalize_profile_text: Callable[..., str]
+    normalize_profile_key: Callable[..., str]
+    normalize_skills: Callable[..., Any]
+    normalize_certifications: Callable[..., Any]
+    normalize_experience_text: Callable[..., str]
+    normalize_preference_list: Callable[..., Any]
+    normalize_preferred_roles: Callable[..., Any]
+    normalize_projects: Callable[..., Any]
+    merge_skills: Callable[..., Any]
+    merge_certifications: Callable[..., Any]
+    merge_projects: Callable[..., Any]
+    candidate_certification_sources: Callable[..., Any]
+    existing_profile_list: Callable[..., Any]
+    duplicate_profile_record: Callable[..., Any]
+    duplicate_profile_update: Callable[..., Any]
+    education_level: Callable[..., str]
+    same_education_level: Callable[..., bool]
+    experience_text_matches: Callable[..., bool]
+    parse_experience_window: Callable[..., Any]
+    timeline_collision: Callable[..., bool]
+    is_open_ended_experience_value: Callable[..., bool]
+    detect_employment_gap: Callable[..., Any]
+    employment_gap_answered: Callable[..., Any]
+    clean_str: Callable[..., str]
+    authoritative_chat_topic: Callable[..., Any]
+    route_authoritative_chat_answer: Callable[..., Any]
+    build_authoritative_missing_questions: Callable[..., Any]
+    build_voice_intake_resume: Callable[..., Any]
+    load_intake_ledger: Callable[..., Any]
+    sync_profile_updates_to_ledger: Callable[..., Any]
+    advance_voice_intake_from_chat: Callable[..., Any]
+    voice_intake_completed_for_matching: Callable[..., Any]
+    trigger_matching: Callable[..., Any]
+    certification_extraction_updates: Callable[..., Any]
+    certification_question: Callable[..., Any]
+    education_duplicate: Callable[..., Any]
+    education_extraction_updates: Callable[..., Any]
+    education_question: Callable[..., Any]
+    skills_extraction_updates: Callable[..., Any]
+    skills_question: Callable[..., Any]
+    obvious_certification_duplicate: Callable[..., Any]
+    obvious_education_duplicate: Callable[..., Any]
+    obvious_skill_duplicate: Callable[..., Any]
+    stable_intake_topic: Callable[..., Any]
+    log_sarvam_chat_diagnostic: Callable[..., Any]
+    log_sarvam_chat_exception: Callable[..., Any]
+    # These Chat-owned callbacks remain explicit compatibility seams because
+    # legacy tests and integrations patch them through ``server``.
+    load_chat_window: Callable[..., Any]
+    save_chat_window: Callable[..., Any]
+    build_profile_context: Callable[..., Any]
+    missing_canonical_preference_fields: Callable[..., Any]
+    chat_profile_preflight: Callable[..., Any]
+    persist_chat_profile_update_background: Callable[..., Any]
+    record_demonstrated_skill_usage: Callable[..., Any]
+
+
+_dependencies: ChatDependencies | None = None
+
+
+def _deps() -> ChatDependencies:
+    if _dependencies is None:
+        raise RuntimeError("Chat dependencies are not configured")
+    return _dependencies
+
+
+def configure_dependencies(dependencies: ChatDependencies) -> None:
+    """Bind the explicit Chat composition contract.
+
+    Internal helpers intentionally retain their established module-level names.
+    This preserves existing monkeypatch contracts while ensuring every value is
+    supplied by the typed composition boundary rather than ``globals()``.
+    """
+    global _dependencies
+    _dependencies = dependencies
+
+    global logger, SessionLocal, profile_cache, openai_client, SARVAM_MODEL
+    global ValidationError, country_code, candidate_visible_where
+    global extract_profile_field, _authenticated_candidate_id, _authorize_candidate
+    global _get_candidate_row, _get_candidate_profile_payload, _apply_profile_updates
+    global _effective_profile_strength_percent, _parse_raw_data, _normalize_for_frontend
+    global _normalize_profile_text, _normalize_profile_key, _normalize_skills
+    global _normalize_certifications, _normalize_experience_text
+    global _normalize_preference_list, _normalize_preferred_roles, _normalize_projects
+    global _merge_skills, _merge_certifications, _merge_projects
+    global _candidate_certification_sources, _existing_profile_list
+    global _duplicate_profile_record, _duplicate_profile_update, _education_level
+    global _same_education_level, _experience_text_matches, _parse_experience_window
+    global _timeline_collision, _is_open_ended_experience_value, _detect_employment_gap
+    global _employment_gap_answered, _clean_str, _authoritative_chat_topic
+    global _route_authoritative_chat_answer, _build_authoritative_missing_questions
+    global _build_voice_intake_resume, _load_intake_ledger
+    global _sync_profile_updates_to_ledger, _advance_voice_intake_from_chat
+    global _voice_intake_completed_for_matching, _trigger_matching
+    global _certification_extraction_updates, _certification_question
+    global _education_duplicate, _education_extraction_updates, _education_question
+    global _skills_extraction_updates, _skills_question
+    global _obvious_certification_duplicate, _obvious_education_duplicate
+    global _obvious_skill_duplicate, _stable_intake_topic
+    global _log_sarvam_chat_diagnostic, _log_sarvam_chat_exception
+    global _load_chat_window, _save_chat_window, _build_profile_context
+    global _missing_canonical_preference_fields, _chat_profile_preflight
+    global _persist_chat_profile_update_background, _record_demonstrated_skill_usage
+
+    logger = dependencies.logger
+    SessionLocal = dependencies.session_local
+    profile_cache = dependencies.profile_cache
+    openai_client = dependencies.openai_client
+    SARVAM_MODEL = dependencies.sarvam_model
+    ValidationError = dependencies.validation_error
+    country_code = dependencies.country_code
+    candidate_visible_where = dependencies.candidate_visible_where
+    extract_profile_field = dependencies.extract_profile_field
+    _authenticated_candidate_id = dependencies.authenticated_candidate_id
+    _authorize_candidate = dependencies.authorize_candidate
+    _get_candidate_row = dependencies.get_candidate_row
+    _get_candidate_profile_payload = dependencies.get_candidate_profile_payload
+    _apply_profile_updates = dependencies.apply_profile_updates
+    _effective_profile_strength_percent = dependencies.effective_profile_strength_percent
+    _parse_raw_data = dependencies.parse_raw_data
+    _normalize_for_frontend = dependencies.normalize_for_frontend
+    _normalize_profile_text = dependencies.normalize_profile_text
+    _normalize_profile_key = dependencies.normalize_profile_key
+    _normalize_skills = dependencies.normalize_skills
+    _normalize_certifications = dependencies.normalize_certifications
+    _normalize_experience_text = dependencies.normalize_experience_text
+    _normalize_preference_list = dependencies.normalize_preference_list
+    _normalize_preferred_roles = dependencies.normalize_preferred_roles
+    _normalize_projects = dependencies.normalize_projects
+    _merge_skills = dependencies.merge_skills
+    _merge_certifications = dependencies.merge_certifications
+    _merge_projects = dependencies.merge_projects
+    _candidate_certification_sources = dependencies.candidate_certification_sources
+    _existing_profile_list = dependencies.existing_profile_list
+    _duplicate_profile_record = dependencies.duplicate_profile_record
+    _duplicate_profile_update = dependencies.duplicate_profile_update
+    _education_level = dependencies.education_level
+    _same_education_level = dependencies.same_education_level
+    _experience_text_matches = dependencies.experience_text_matches
+    _parse_experience_window = dependencies.parse_experience_window
+    _timeline_collision = dependencies.timeline_collision
+    _is_open_ended_experience_value = dependencies.is_open_ended_experience_value
+    _detect_employment_gap = dependencies.detect_employment_gap
+    _employment_gap_answered = dependencies.employment_gap_answered
+    _clean_str = dependencies.clean_str
+    _authoritative_chat_topic = dependencies.authoritative_chat_topic
+    _route_authoritative_chat_answer = dependencies.route_authoritative_chat_answer
+    _build_authoritative_missing_questions = dependencies.build_authoritative_missing_questions
+    _build_voice_intake_resume = dependencies.build_voice_intake_resume
+    _load_intake_ledger = dependencies.load_intake_ledger
+    _sync_profile_updates_to_ledger = dependencies.sync_profile_updates_to_ledger
+    _advance_voice_intake_from_chat = dependencies.advance_voice_intake_from_chat
+    _voice_intake_completed_for_matching = dependencies.voice_intake_completed_for_matching
+    _trigger_matching = dependencies.trigger_matching
+    _certification_extraction_updates = dependencies.certification_extraction_updates
+    _certification_question = dependencies.certification_question
+    _education_duplicate = dependencies.education_duplicate
+    _education_extraction_updates = dependencies.education_extraction_updates
+    _education_question = dependencies.education_question
+    _skills_extraction_updates = dependencies.skills_extraction_updates
+    _skills_question = dependencies.skills_question
+    _obvious_certification_duplicate = dependencies.obvious_certification_duplicate
+    _obvious_education_duplicate = dependencies.obvious_education_duplicate
+    _obvious_skill_duplicate = dependencies.obvious_skill_duplicate
+    _stable_intake_topic = dependencies.stable_intake_topic
+    _log_sarvam_chat_diagnostic = dependencies.log_sarvam_chat_diagnostic
+    _log_sarvam_chat_exception = dependencies.log_sarvam_chat_exception
+    _load_chat_window = dependencies.load_chat_window
+    _save_chat_window = dependencies.save_chat_window
+    _build_profile_context = dependencies.build_profile_context
+    _missing_canonical_preference_fields = dependencies.missing_canonical_preference_fields
+    _chat_profile_preflight = dependencies.chat_profile_preflight
+    _persist_chat_profile_update_background = dependencies.persist_chat_profile_update_background
+    _record_demonstrated_skill_usage = dependencies.record_demonstrated_skill_usage
 
 class ChatMessageIn(BaseModel):
     role: Literal["user", "assistant"]

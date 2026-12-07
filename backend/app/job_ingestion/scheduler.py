@@ -356,9 +356,8 @@ def _complete_board_payload(jobs) -> tuple[bool, set[str]]:
 
 
 def _get_session_local():
-    """Import SessionLocal from server to reuse the existing DB setup."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from server import SessionLocal  # noqa: PLC0415
+    """Return the authoritative application database session factory."""
+    from app.db.infrastructure import SessionLocal
 
     return SessionLocal
 

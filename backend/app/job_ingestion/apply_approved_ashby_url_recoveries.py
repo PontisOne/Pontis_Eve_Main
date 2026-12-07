@@ -41,7 +41,7 @@ APPROVED_URLS = (
 
 def _get_session_local():
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from server import SessionLocal  # noqa: PLC0415
+    from app.db.infrastructure import SessionLocal
 
     return SessionLocal
 

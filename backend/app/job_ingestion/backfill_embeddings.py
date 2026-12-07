@@ -30,7 +30,7 @@ from app.job_ingestion.durable_indexing import (
     durable_indexing_enabled,
     enqueue_indexing_work,
 )
-from server import SessionLocal
+from app.db.infrastructure import SessionLocal
 
 BATCH_SIZE = 100
 logger = logging.getLogger(__name__)
