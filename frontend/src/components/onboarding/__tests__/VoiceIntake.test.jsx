@@ -197,6 +197,36 @@ describe("VoiceIntake completion boundary", () => {
     container.remove();
     jest.useRealTimers();
   });
+
+  it("pauses an interrupted call when the backend preserves it as in_progress", async () => {
+    jest.useFakeTimers();
+    const onComplete = vi.fn();
+    const onPause = vi.fn();
+    const container = document.createElement("div");
+    const root = ReactDOM.createRoot(container);
+    document.body.appendChild(container);
+    mockCallState = "error";
+    mockTranscript = [
+      { role: "assistant", text: "Tell me about yourself.", final: true },
+      { role: "user", text: "I build backend systems.", final: true },
+    ];
+    axios.post.mockResolvedValue({ data: { status: "in_progress", voice_intake_resume: { completed_turns: mockTranscript } } });
+
+    act(() => {
+      root.render(<VoiceIntake firstName="Alex" candidateId="cid-1" onComplete={onComplete} onPause={onPause} />);
+    });
+    act(() => {
+      jest.advanceTimersByTime(1000);
+    });
+    await act(async () => {});
+
+    expect(onPause).toHaveBeenCalledWith(expect.objectContaining({ status: "in_progress" }));
+    expect(onComplete).not.toHaveBeenCalled();
+
+    act(() => root.unmount());
+    container.remove();
+    jest.useRealTimers();
+  });
 });
 
 describe("VoiceIntake progress terminal guard", () => {

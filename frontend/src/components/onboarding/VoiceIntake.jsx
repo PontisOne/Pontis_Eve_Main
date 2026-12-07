@@ -476,8 +476,12 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
         })
           .then((res) => {
             recordVoiceTiming({ response_at_ms: performance.now(), outcome: "success" });
-            if (isSuccessfulVoiceIntakeResponse(res.data?.status)) onComplete(res.data);
-            else { toast.info("Your intake is saved and can be resumed from here."); resetCall?.(); }
+            if (isVoiceIntakeCompleteStatus(res.data?.status)) onComplete(res.data);
+            else {
+              toast.info("Your intake is saved and can be resumed from here.");
+              onPause?.(res.data);
+              resetCall?.();
+            }
           })
           .catch(() => {
             recordVoiceTiming({ response_at_ms: performance.now(), outcome: "error" });
@@ -534,7 +538,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
       })
       .then((res) => {
         recordVoiceTiming({ response_at_ms: performance.now(), outcome: "success" });
-        if (isSuccessfulVoiceIntakeResponse(res.data?.status)) {
+        if (isVoiceIntakeCompleteStatus(res.data?.status)) {
           onComplete(res.data);
         } else {
           toast.info("Your intake is saved and can be resumed from here.");
