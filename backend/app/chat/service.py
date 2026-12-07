@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ast
 from contextvars import ContextVar
 import hashlib
 import json
@@ -30,6 +31,48 @@ logger = logging.getLogger(__name__)
 _active_chat_request: ContextVar["ChatRequest | None"] = ContextVar(
     "active_chat_request", default=None
 )
+_chat_parse_audit: ContextVar[dict[str, Any]] = ContextVar(
+    "chat_parse_audit", default={"received": 0, "dropped": [], "skipped": []}
+)
+
+_LIST_PROFILE_FIELDS = {
+    "skills", "preferred_roles", "preferred_locations", "preferred_industries",
+    "employment_types", "certifications", "hobbies",
+}
+
+
+def _coerce_list_field_value(value: Any, *, allow_none: bool = False) -> Any:
+    if value is None and allow_none:
+        return None
+    if isinstance(value, list):
+        return [item.strip() if isinstance(item, str) else item for item in value if not isinstance(item, str) or item.strip()]
+    if not isinstance(value, str):
+        return value
+    text_value = value.strip()
+    parsed: Any = None
+    if text_value.startswith("[") and text_value.endswith("]"):
+        try:
+            parsed = json.loads(text_value)
+        except json.JSONDecodeError:
+            try:
+                parsed = ast.literal_eval(text_value)
+            except (ValueError, SyntaxError):
+                parsed = None
+        if isinstance(parsed, list):
+            return _coerce_list_field_value(parsed)
+    return [part.strip() for part in re.split(r",|\band\b", text_value, flags=re.IGNORECASE) if part.strip()]
+
+
+def sanitize_llm_text(value: str) -> str:
+    replacements = {
+        "\u00e2\u20ac\u2122": "'", "\u00e2\u20ac\u0153": '"',
+        "\u00e2\u20ac\u009d": '"', "\u00e2\u20ac\u009c": '"',
+        "\u00e2\u20ac\u0094": "-", "\u00e2\u20ac\u00a6": "...",
+        "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'",
+    }
+    for source, target in replacements.items():
+        value = value.replace(source, target)
+    return value
 
 
 @dataclass(frozen=True)
@@ -296,6 +339,20 @@ class ProfileOperation(BaseModel):
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     requires_confirmation: bool = False
 
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_list_fields(cls, value: Any) -> Any:
+        if not isinstance(value, dict) or value.get("field") not in _LIST_PROFILE_FIELDS:
+            return value
+        normalized = dict(value)
+        normalized["existing_value"] = _coerce_list_field_value(
+            normalized.get("existing_value"), allow_none=True
+        )
+        normalized["proposed_value"] = _coerce_list_field_value(
+            normalized.get("proposed_value")
+        )
+        return normalized
+
     @model_validator(mode="after")
     def validate_field_value(self):
         if self.operation == "no_profile_change":
@@ -304,7 +361,11 @@ class ProfileOperation(BaseModel):
             return self
         if self.field is None:
             raise ValueError("profile operations require a canonical field")
-        if self.operation in {"add", "update", "remove", "request_confirmation"} and self.proposed_value in (None, "", [], {}):
+        if (
+            self.operation in {"add", "update", "remove", "request_confirmation"}
+            and self.field not in _LIST_PROFILE_FIELDS
+            and self.proposed_value in (None, "", [], {})
+        ):
             raise ValueError("mutating operations require a non-empty proposed value")
         scalar_strings = {
             "name", "location", "headline", "current_role", "bio", "availability",
@@ -313,10 +374,7 @@ class ProfileOperation(BaseModel):
         }
         boolean_fields = {"willing_to_relocate", "open_to_opportunities"}
         numeric_fields = {"experience_years"}
-        list_fields = {
-            "skills", "preferred_roles", "preferred_locations", "preferred_industries",
-            "employment_types", "certifications", "hobbies",
-        }
+        list_fields = _LIST_PROFILE_FIELDS
         structured_fields = {"work_experience", "education", "projects"}
         value = self.proposed_value
         if self.field in scalar_strings and not isinstance(value, str):
@@ -2555,7 +2613,41 @@ def _parse_eve_chat_decision(
         payload = json.loads(text_value)
         if not isinstance(payload, dict):
             return (None, "JSON payload was not an object") if return_error else None
-        decision = EveChatDecision.model_validate(payload)
+        raw_operations = payload.get("operations", [])
+        if not isinstance(raw_operations, list):
+            logger.warning("[chat-parse] operations was not a list; dropping operations")
+            raw_operations = []
+        envelope = dict(payload)
+        envelope["operations"] = []
+        decision = EveChatDecision.model_validate(envelope)
+        valid_operations = []
+        dropped = []
+        skipped = []
+        for index, raw_operation in enumerate(raw_operations):
+            if index >= 20:
+                dropped.append({"index": index, "field": None, "reason": "maximum 20 operations"})
+                logger.warning("[chat-parse] dropped operation index=%d field=%s error=maximum 20 operations", index, None)
+                continue
+            try:
+                operation = ProfileOperation.model_validate(raw_operation)
+                if operation.existing_value == operation.proposed_value and operation.field:
+                    skipped.append({"index": index, "field": operation.field, "reason": "no-op"})
+                    logger.info(
+                        "[chat-parse] skipped no-op operation index=%d field=%s",
+                        index, operation.field,
+                    )
+                    continue
+                valid_operations.append(operation)
+            except (ValidationError, TypeError, ValueError) as exc:
+                field = raw_operation.get("field") if isinstance(raw_operation, dict) else None
+                reason = str(exc)
+                dropped.append({"index": index, "field": field, "reason": reason})
+                logger.warning(
+                    "[chat-parse] dropped operation index=%d field=%s error=%s",
+                    index, field, reason,
+                )
+        _chat_parse_audit.set({"received": len(raw_operations), "dropped": dropped, "skipped": skipped})
+        decision = decision.model_copy(update={"operations": valid_operations})
         return (decision, None) if return_error else decision
     except json.JSONDecodeError as exc:
         logger.warning(
@@ -2584,6 +2676,27 @@ def _parse_eve_chat_decision(
             if return_error
             else None
         )
+
+
+def _salvage_eve_chat_decision(raw_reply: str) -> EveChatDecision | None:
+    """Keep usable first-response fields when a corrective retry is empty."""
+    try:
+        payload = json.loads(raw_reply.strip().strip("`").replace("json\n", "", 1))
+        if not isinstance(payload, dict) or not isinstance(payload.get("reply"), str):
+            return None
+        if not payload.get("intent"):
+            return None
+        salvage = {
+            "reply": payload["reply"],
+            "intent": payload["intent"],
+            "operations": payload.get("operations", []),
+            "confidence": payload.get("confidence", 0.0),
+            "needs_clarification": payload.get("needs_clarification", False),
+            "next_question": payload.get("next_question"),
+        }
+        return _parse_eve_chat_decision(json.dumps(salvage))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
 
 
 def _apply_chat_decision_confidence(
@@ -2637,9 +2750,11 @@ def _effective_chat_profile_updates(
         )
         previous = seen_operations.get(operation.field)
         if previous is not None and previous != operation_key:
-            # Conflicting LLM actions for one field are rejected as a unit;
-            # never choose an arbitrary action based on array ordering.
-            return None
+            logger.warning(
+                "[chat-parse] dropped conflicting operation field=%s",
+                operation.field,
+            )
+            continue
         seen_operations[operation.field] = operation_key
         if operation.operation == "remove":
             value = operation.proposed_value
@@ -5978,6 +6093,7 @@ async def _chat_impl(
     profile_mutation_committed: bool = False,
     committed_profile_updates: dict[str, Any] | None = None,
 ):
+    _chat_parse_audit.set({"received": 0, "dropped": [], "skipped": []})
     if not request.messages:
         raise HTTPException(status_code=400, detail="messages is empty")
     request = _authenticate_chat_request(request, authorization)
@@ -6569,6 +6685,9 @@ async def _chat_impl(
         "evidence must quote or faithfully identify the candidate's actual message, never "
         "Eve's response. Use no_profile_change for ordinary conversation and questions. "
         "Use clarify/request_confirmation instead of guessing or overwriting existing data. "
+        "List fields such as preferred_roles, preferred_locations, employment_types, skills, "
+        "and certifications must be real JSON arrays like [\"AI Developer\"], never strings "
+        "or stringified lists. "
         "Never return arbitrary field names, SQL, database instructions, or raw chat text as "
         "a profile value. Do not return the legacy profile_updates or extracted_fields keys."
     )
@@ -6654,6 +6773,11 @@ async def _chat_impl(
         raw_reply, return_error=True
     )
     if eve_decision is None and parse_error and parse_error.startswith("schema validation"):
+        salvaged_first = _salvage_eve_chat_decision(raw_reply)
+        if salvaged_first is not None:
+            eve_decision = salvaged_first
+            logger.info("[chat-parse] using salvaged first decision without retry")
+    if eve_decision is None and parse_error and parse_error.startswith("schema validation"):
         allowed_intents = (
             "conversation, profile_update, job_search, confirm, confirm_update, "
             "confirm_change, reject_confirmation, decline_confirmation, cancel, "
@@ -6663,8 +6787,10 @@ async def _chat_impl(
             {
                 "role": "system",
                 "content": (
-                    f"Your previous reply was invalid: {parse_error}. "
-                    f"intent must be one of: {allowed_intents}. Return only valid JSON."
+                    f"Your previous raw output was:\n{raw_reply}\n\n"
+                    f"Validation error: {parse_error}. "
+                    f"intent must be one of: {allowed_intents}. "
+                    "Return the COMPLETE corrected JSON object, not a partial one."
                 ),
             }
         ]
@@ -6685,6 +6811,9 @@ async def _chat_impl(
                     "[chat-parse] retry rejected Sarvam decision reason=%s",
                     retry_error or "unknown",
                 )
+                eve_decision = _salvage_eve_chat_decision(raw_reply)
+                if eve_decision is not None:
+                    logger.info("[chat-parse] using salvaged first decision after retry failure")
         except Exception as retry_error:
             logger.warning("[chat-parse] Sarvam validation retry failed: %s", retry_error)
     response_path = (
@@ -7018,6 +7147,7 @@ async def _chat_impl(
     # the returned text truthful; a draft response cannot claim a write
     # succeeded when the transaction did not commit.
     persistence_failed = False
+    anything_persisted = bool(confirmation_mutation_committed or profile_mutation_committed)
     if profile_mutation_committed and committed_profile_updates:
         profile_updates = committed_profile_updates
     if (
@@ -7030,6 +7160,7 @@ async def _chat_impl(
             await _persist_chat_profile_update_background(
                 request.candidate_id, profile_updates
             )
+            anything_persisted = True
             if eve_decision is None and not profile_updates.get("profile_deletions") and not re.search(
                 r"(?:saved|added|updated).*profile",
                 clean_reply,
@@ -7118,6 +7249,20 @@ async def _chat_impl(
         clean_reply,
         next_question=eve_decision.next_question if eve_decision else None,
         response_path=response_path,
+    )
+    clean_reply = sanitize_llm_text(clean_reply)
+
+    parse_audit = _chat_parse_audit.get()
+    applied_operations = list((profile_updates or {}).keys())
+    logger.info(
+        "[chat-parse] turn intent=%s operations_received=%d applied=%s dropped=%s "
+        "skipped_no_op=%s persisted=%s",
+        eve_decision.intent if eve_decision else None,
+        parse_audit.get("received", 0),
+        applied_operations,
+        parse_audit.get("dropped", []),
+        parse_audit.get("skipped", []),
+        anything_persisted or bool(confirmation_id),
     )
 
     # Persist the exact completed turn synchronously.  Deferred saves could

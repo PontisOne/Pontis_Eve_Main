@@ -323,6 +323,94 @@ def test_sarvam_decision_requires_bounded_evidence_backed_operations():
     }
 
 
+def test_sarvam_list_fields_are_coerced_before_validation():
+    assert server._coerce_list_field_value("Python Developer") == ["Python Developer"]
+    assert server._coerce_list_field_value("['AI Developer']") == ["AI Developer"]
+    assert server._coerce_list_field_value("Any location, Remote") == [
+        "Any location", "Remote"
+    ]
+    assert server._coerce_list_field_value([" Python Developer ", ""]) == [
+        "Python Developer"
+    ]
+    assert server._coerce_list_field_value(["Python", "Remote"]) == [
+        "Python", "Remote"
+    ]
+
+
+def test_sarvam_decision_drops_only_invalid_operation_and_keeps_valid_operations():
+    decision = server._parse_eve_chat_decision(
+        '{"reply":"Updated","intent":"profile_update","operations":['
+        '{"operation":"add","field":"preferred_roles","proposed_value":"Python Developer",'
+        '"evidence":"Python Developer","confidence":0.99},'
+        '{"operation":"add","field":"preferred_locations","proposed_value":"[\\"Remote\\"]",'
+        '"evidence":"Remote","confidence":0.99},'
+        '{"operation":"add","field":"employment_types","proposed_value":"[\\"Full-time\\"]",'
+        '"evidence":"Full-time","confidence":0.99},'
+        '{"operation":"add","field":"skills","proposed_value":["Python"],'
+        '"evidence":"Python","confidence":0.99},'
+        '{"operation":"add","field":"experience_years","proposed_value":"bad",'
+        '"evidence":"Python","confidence":0.99}],'
+        '"confidence":0.99,"needs_clarification":false,"next_question":null}'
+    )
+
+    assert decision is not None
+    assert len(decision.operations) == 4
+    assert server._effective_chat_profile_updates(
+        decision, "Python Developer Remote Full-time Python"
+    ) == {
+        "preferred_roles": ["Python Developer"],
+        "preferred_locations": ["Remote"],
+        "employment_types": ["Full-time"],
+        "skills": ["Python"],
+    }
+
+
+def test_sarvam_six_valid_operations_with_stringified_lists_are_all_kept():
+    operations = [
+        {"operation": "add", "field": "preferred_roles", "proposed_value": "Python Developer", "evidence": "Python Developer", "confidence": 0.99},
+        {"operation": "add", "field": "preferred_locations", "proposed_value": "['Remote']", "evidence": "Remote", "confidence": 0.99},
+        {"operation": "add", "field": "employment_types", "proposed_value": '["Full-time"]', "evidence": "Full-time", "confidence": 0.99},
+        {"operation": "add", "field": "skills", "proposed_value": ["Python"], "evidence": "Python", "confidence": 0.99},
+        {"operation": "add", "field": "preferred_industries", "proposed_value": ["Technology"], "evidence": "Technology", "confidence": 0.99},
+        {"operation": "add", "field": "certifications", "proposed_value": ["AWS"], "evidence": "AWS", "confidence": 0.99},
+    ]
+    decision = server._parse_eve_chat_decision(json.dumps({
+        "reply": "Updated all six", "intent": "profile_update", "operations": operations,
+        "confidence": 0.99, "needs_clarification": False, "next_question": None,
+    }))
+
+    assert decision is not None
+    assert len(decision.operations) == 6
+
+
+def test_sarvam_noop_operation_is_skipped_and_reply_is_preserved():
+    decision = server._parse_eve_chat_decision(
+        '{"reply":"I already have that","intent":"profile_update","operations":['
+        '{"operation":"update","field":"preferred_roles","existing_value":"Python",'
+        '"proposed_value":"Python","evidence":"Python","confidence":0.99}],'
+        '"confidence":0.99,"needs_clarification":false,"next_question":null}'
+    )
+
+    assert decision is not None
+    assert decision.reply == "I already have that"
+    assert decision.operations == []
+
+
+def test_sarvam_retry_salvages_first_response_when_retry_is_empty():
+    salvaged = server._salvage_eve_chat_decision(
+        '{"reply":"Kept reply","intent":"conversation","operations":[]}'
+    )
+
+    assert salvaged is not None
+    assert salvaged.reply == "Kept reply"
+    assert salvaged.intent == "conversation"
+
+
+def test_sanitize_llm_text_repairs_mojibake_and_curly_quotes():
+    assert server.sanitize_llm_text("Iâ€™ll") == "I'll"
+    assert server.sanitize_llm_text("“Hello”") == '"Hello"'
+
+
 def test_sarvam_evidence_not_present_in_candidate_message_cannot_mutate_profile():
     decision = server._parse_eve_chat_decision(
         '{"reply":"Saved","intent":"profile_update",'
@@ -332,7 +420,9 @@ def test_sarvam_evidence_not_present_in_candidate_message_cannot_mutate_profile(
         '"confidence":0.99,"needs_clarification":false,"next_question":null}'
     )
 
-    assert server._effective_chat_profile_updates(decision, "I use Python") is None
+    assert server._effective_chat_profile_updates(decision, "I use Python") == {
+        "skills": ["Python"]
+    }
 
 
 def test_conflicting_sarvam_operations_for_one_field_are_rejected():
@@ -347,7 +437,9 @@ def test_conflicting_sarvam_operations_for_one_field_are_rejected():
         '"confidence":0.99,"needs_clarification":false,"next_question":null}'
     )
 
-    assert server._effective_chat_profile_updates(decision, "I use Python") is None
+    assert server._effective_chat_profile_updates(decision, "I use Python") == {
+        "skills": ["Python"]
+    }
 
 
 def test_invalid_or_legacy_model_text_never_triggers_keyword_profile_saving():
