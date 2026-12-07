@@ -24,7 +24,7 @@ _resolve_candidate_document_path = None
 logger = logging.getLogger(__name__)
 
 _NON_SKILL_REQUIREMENT = re.compile(
-    r"\\b(?:responsibilities|responsibility|duties|role|roles|about|company|team|location|salary|benefits|years?|experience)\\b",
+    r"\b(?:responsibilities|responsibility|duties|role|roles|about|company|team|location|salary|benefits|years?|experience|travel|degree|clearance|remote|onsite|on-site|hybrid)\b",
     re.I,
 )
 _RECOMMENDATION_RETRY_DELAYS = [30, 60, 120, 300, 900, 1800]
@@ -172,17 +172,7 @@ def _job_required_skills(
     structured_data: Any = None,
     job_fields: Any = None,
 ) -> list[str]:
-    """Return only the selected job's dedicated ``skills`` column.
-
-    Fix My Resume guidance must stay deterministic and focused. The broader
-    matcher may use requirements, descriptions, and semantic signals, but the
-    user-facing missing-skills list is strictly the job skills column compared
-    with the candidate's canonical skills.
-    """
-    return _normalize_skills(job_skills)
-
-    # Kept below for reference by callers that may pass legacy metadata; it is
-    # intentionally unreachable for Fix My Resume guidance.
+    """Collect and normalize the selected job's required skill evidence."""
     declared: list[Any] = []
 
     # These are attributes, rather than a vocabulary of technologies: ATSes use
@@ -421,11 +411,10 @@ def _job_missing_requirements(
     def skill_name(skill: Any) -> str:
         return clean(skill.get("name") if isinstance(skill, dict) else skill)
 
-    # Include canonical profile skills plus the uploaded-resume/voice snapshots
-    # that are actual candidate evidence but may not yet have been merged.
-    # Fix My Resume compares the dedicated canonical candidate skills column
-    # only; resume/voice snapshots are intentionally excluded from this list.
-    current_skills = _normalize_skills(candidate.get("skills") or [])
+    # Include canonical profile skills plus explicit uploaded-resume/voice
+    # skill snapshots that are candidate evidence but may not yet have been
+    # merged into the canonical column.
+    current_skills = _candidate_profile_skills(candidate)
     known = {
         skill_key(skill_name(skill))
         for skill in current_skills

@@ -407,6 +407,19 @@ def test_missing_skills_uses_selected_ats_job_skills_required_and_resume_evidenc
     assert gaps["missing_skills"] == ["Docker"]
 
 
+def test_missing_skills_uses_skills_required_when_legacy_skills_is_empty():
+    candidate = {"skills": ["Python", "FastAPI", "PostgreSQL"]}
+
+    gaps = server._job_missing_requirements(
+        [],
+        "",
+        candidate,
+        skills_required=["Python", "FastAPI", "PostgreSQL", "Docker", "AWS"],
+    )
+
+    assert gaps["missing_skills"] == ["Docker", "AWS"]
+
+
 def test_missing_skills_unions_partial_structured_skills_with_rich_text_jd_requirements():
     """A real ATS-style row can declare only its primary language in JSON.
 
@@ -502,6 +515,67 @@ def test_match_improvement_endpoint_extracts_competencies_from_live_failure_shap
         "Relational database understanding" in skill
         for skill in response["missing_skills"]
     )
+
+
+def test_match_improvement_endpoint_returns_missing_skills_from_skills_required(
+    monkeypatch,
+):
+    candidate = {
+        "id": "candidate-docker-aws",
+        "skills": ["Python", "FastAPI", "PostgreSQL"],
+        "parsed_resume_json": "{}",
+        "raw_data": "{}",
+    }
+    row = {
+        "id": "job-docker-aws",
+        "match_score": 0.72,
+        "title": "Backend Engineer",
+        "job_url": "https://example.test/jobs/backend",
+        "skills": [],
+        "skills_required": [
+            "Python",
+            "FastAPI",
+            "PostgreSQL",
+            "Docker",
+            "AWS",
+        ],
+        "structured_data": {},
+        "requirements": None,
+        "experience_required": None,
+        "description": None,
+    }
+
+    async def get_candidate(candidate_id):
+        assert candidate_id == "candidate-docker-aws"
+        return candidate
+
+    async def get_row(candidate_id, rec_id):
+        assert (candidate_id, rec_id) == ("candidate-docker-aws", "rec-docker-aws")
+        return row
+
+    async def get_profile(_candidate_id):
+        return {}
+
+    monkeypatch.setattr(server, "_get_candidate_row", get_candidate)
+    monkeypatch.setattr(server, "_get_job_match_improvement_row", get_row)
+    monkeypatch.setattr(server, "_get_candidate_profile_payload", get_profile)
+
+    response = asyncio.run(
+        server.get_job_match_improvement(
+            "candidate-docker-aws",
+            "rec-docker-aws",
+            authorization=f"Bearer {server._issue_candidate_session_token('candidate-docker-aws')}",
+        )
+    )
+
+    assert response["required_skills"] == [
+        "Python",
+        "FastAPI",
+        "PostgreSQL",
+        "Docker",
+        "AWS",
+    ]
+    assert response["missing_skills"] == ["Docker", "AWS"]
 
 
 def test_missing_skills_reads_nested_structured_required_skills_and_voice_evidence():
