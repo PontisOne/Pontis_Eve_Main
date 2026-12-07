@@ -151,6 +151,23 @@ describe("Dashboard chat flow regressions", () => {
     jest.useRealTimers();
   });
 
+  it("reuses the candidate chat session after a page refresh", async () => {
+    mockRequests([makeProfile()]);
+    renderResult = renderDashboard();
+    await waitForSelector(renderResult.container, '[data-testid="chat-hub"]');
+
+    const firstChatRequest = axios.get.mock.calls.find(([url]) => url.includes("/chat"));
+    expect(firstChatRequest?.[1]?.params?.session_id).toBeTruthy();
+    renderResult.unmount();
+    renderResult = renderDashboard();
+    await waitForSelector(renderResult.container, '[data-testid="chat-hub"]');
+
+    const chatRequests = axios.get.mock.calls.filter(([url]) => url.includes("/chat"));
+    expect(chatRequests.at(-1)?.[1]?.params?.session_id).toBe(
+      firstChatRequest[1].params.session_id,
+    );
+  });
+
   it("Maybe Later -> Jobs for You -> Chat with Eve shows ChatHub and mic, not VoiceIntake", async () => {
     saveOnboardingState({ candidateId: "cand-123", isOpenToMatches: true, activeTab: "jobs" });
     mockRequests([

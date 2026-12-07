@@ -129,7 +129,7 @@ async def test_tool_loop_executes_registered_tools_and_returns_final_response(
             choices=[
                 SimpleNamespace(
                     message=SimpleNamespace(
-                        content='{"reply":"Found jobs","intent":"job_search","profile_updates":{},"extracted_fields":{},"confidence":1,"needs_clarification":false,"next_question":null}'
+                        content='{"reply":"Found jobs","intent":"job_search","operations":[],"confidence":1,"needs_clarification":false,"next_question":null}'
                     )
                 )
             ]

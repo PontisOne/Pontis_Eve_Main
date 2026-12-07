@@ -458,8 +458,16 @@ def normalize_for_frontend(
     preferences = candidate.get("_prefs_row") or {}
 
     def preference_value(field: str, fallback: Any = None) -> Any:
+        """Read canonical preferences and repair legacy partial rows."""
         value = preferences.get(field)
-        return fallback if value is None else value
+        if value is None:
+            return fallback
+        # A pre-existing preferences row may still contain an empty JSON
+        # default while chat/voice has the durable value in raw_data.
+        # Explicit boolean False remains authoritative.
+        if isinstance(value, list) and not value and fallback:
+            return fallback
+        return value
 
     certifications = dependencies.normalize_certifications(raw_data.get("certifications") or [])
     key_skills = dependencies.normalize_skills(

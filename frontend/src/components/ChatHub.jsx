@@ -79,6 +79,12 @@ export default function ChatHub({
   onSuggestionClick,
   onMicClick,
   composerFocusToken,
+  pendingConfirmation,
+  confirmationState = "idle",
+  onConfirm,
+  onReject,
+  chatError,
+  onRetryChat,
 }) {
   const scrollRef = React.useRef(null);
   const inputRef = React.useRef(null);
@@ -151,6 +157,34 @@ export default function ChatHub({
           </div>
         )}
       </div>
+
+      {pendingConfirmation && (
+        <div data-testid="pending-confirmation" className="mx-6 mb-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-[12px] text-[#4A4A48]">
+          <p className="font-medium text-[#1F1F1F]">Confirm profile change</p>
+          <p className="mt-1">
+            {pendingConfirmation.field}: {String(pendingConfirmation.existing_value ?? "Not provided yet")} → {String(pendingConfirmation.proposed_value ?? "Not provided")}
+          </p>
+          {confirmationState === "processing" ? (
+            <p className="mt-2">Processing…</p>
+          ) : (
+            <div className="mt-2 flex gap-2">
+              <button type="button" data-testid="confirm-profile-change" onClick={onConfirm} className="rounded-full bg-[#1F1F1F] px-3 py-1.5 text-white">Confirm</button>
+              <button type="button" data-testid="reject-profile-change" onClick={onReject} className="rounded-full border border-black/[0.12] bg-white px-3 py-1.5">Reject</button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {chatError && (
+        <div data-testid="chat-error" className="mx-6 mb-3 rounded-xl border border-red-200 bg-red-50 p-3 text-[12px] text-red-800">
+          <span>{chatError}</span>
+          {onRetryChat && (
+            <button type="button" data-testid="retry-chat" onClick={onRetryChat} className="ml-3 underline">
+              Retry
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Quick actions */}
       <div className="px-6 pt-1 pb-2 flex flex-wrap gap-2">

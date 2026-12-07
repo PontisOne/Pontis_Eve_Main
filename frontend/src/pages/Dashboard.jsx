@@ -354,6 +354,10 @@ function Dashboard() {
   const [docsLoading, setDocsLoading] = React.useState(false);
   const [selectedJob, setSelectedJob] = React.useState(null);
   const [sending, setSending] = React.useState(false);
+  const [chatError, setChatError] = React.useState(null);
+  const [failedChatRequest, setFailedChatRequest] = React.useState(null);
+  const [pendingConfirmation, setPendingConfirmation] = React.useState(null);
+  const [confirmationState, setConfirmationState] = React.useState("idle");
   const [jobsLoading, setJobsLoading] = React.useState(true);
   const [jobsError, setJobsError] = React.useState(false);
   const [profileLoadError, setProfileLoadError] = React.useState(false);
@@ -585,16 +589,41 @@ function Dashboard() {
     });
   }, []);
 
-  const sessionIdRef = React.useRef(
-    `sess-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  );
+  const sessionIdRef = React.useRef(null);
+  const getChatSessionId = React.useCallback(() => {
+    if (sessionIdRef.current) return sessionIdRef.current;
+    const storageKey = candidateId ? `eve-chat-session:${candidateId}` : null;
+    let storedSessionId = null;
+    if (storageKey) {
+      try {
+        storedSessionId = window.localStorage.getItem(storageKey);
+      } catch {
+        storedSessionId = null;
+      }
+    }
+    sessionIdRef.current = storedSessionId ||
+      `sess-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    if (storageKey && !storedSessionId) {
+      try {
+        window.localStorage.setItem(storageKey, sessionIdRef.current);
+      } catch {
+        // The current page remains usable when browser storage is unavailable.
+      }
+    }
+    return sessionIdRef.current;
+  }, [candidateId]);
+
+  React.useEffect(() => {
+    sessionIdRef.current = null;
+  }, [candidateId]);
 
   // Restore persisted chat history from backend on mount
   React.useEffect(() => {
     if (!candidateId) return;
+    const chatSessionId = getChatSessionId();
     axios
       .get(`${API}/candidate/${candidateId}/chat`, {
-        params: { session_id: sessionIdRef.current },
+        params: { session_id: chatSessionId },
       })
       .then((res) => {
         const msgs = res.data?.messages;
@@ -608,8 +637,14 @@ function Dashboard() {
         setChatRestored(true);
       })
       .catch(() => {});
+    axios
+      .get(`${API}/candidate/${candidateId}/chat/confirmation`, {
+        params: { session_id: chatSessionId },
+      })
+      .then((res) => setPendingConfirmation(res.data || null))
+      .catch(() => setPendingConfirmation(null));
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [candidateId]);
+  }, [candidateId, getChatSessionId]);
 
   // Update greeting once real profile loads - personalise with name, never ask for already-known info
   React.useEffect(() => {
@@ -792,17 +827,27 @@ function Dashboard() {
   const chatMessageSequenceRef = React.useRef(0);
   const [profileNavigationRequest, setProfileNavigationRequest] = React.useState(null);
 
-  const _sendToEve = React.useCallback(async (historyPayload, turnId) => {
+  const _sendToEve = React.useCallback(async (historyPayload, turnId, requestId) => {
     setSending(true);
     try {
       const res = await axios.post(`${API}/chat`, {
         messages: historyPayload,
-        session_id: sessionIdRef.current,
+        session_id: getChatSessionId(),
+        request_id: requestId,
         candidate_id: candidateId,
       });
       if (turnId !== latestChatTurnRef.current) return;
+      setChatError(null);
+      setFailedChatRequest(null);
       const reply = res?.data?.reply?.trim();
       const profileUpdates = res?.data?.profile_updates;
+      if (res?.data?.confirmation_status === "pending" && res?.data?.confirmation_id) {
+        setPendingConfirmation(res.data.confirmation || {
+          id: res.data.confirmation_id,
+          status: "pending",
+        });
+        setConfirmationState("pending");
+      }
       const affectedSections = profileUpdateSections(profileUpdates);
       if (profileUpdates && Object.keys(profileUpdates).length > 0) {
         setUserProfile((previous) => {
@@ -838,11 +883,50 @@ function Dashboard() {
         }
       }
     } catch (err) {
-      console.error("chat request failed");
+      console.error("chat request failed", err);
+      setChatError("Eve could not complete that message. You can retry safely.");
+      setFailedChatRequest({ historyPayload, turnId, requestId });
     } finally {
       if (turnId === latestChatTurnRef.current) setSending(false);
     }
-  }, [candidateId, refreshProfile]);
+  }, [candidateId, getChatSessionId, refreshProfile]);
+
+  const retryLastChat = React.useCallback(() => {
+    if (!failedChatRequest || sending) return;
+    _sendToEve(
+      failedChatRequest.historyPayload,
+      failedChatRequest.turnId,
+      failedChatRequest.requestId,
+    );
+  }, [_sendToEve, failedChatRequest, sending]);
+
+  const resolveConfirmation = React.useCallback(async (action) => {
+    if (!candidateId || !pendingConfirmation?.id || confirmationState === "processing") return;
+    setConfirmationState("processing");
+    try {
+      const endpoint = action === "confirm" ? "confirm" : "reject";
+      const res = await axios.post(
+        `${API}/candidate/${candidateId}/chat/confirmation/${pendingConfirmation.id}/${endpoint}`,
+        null,
+        { params: { session_id: getChatSessionId() } },
+      );
+      const status = res?.data?.status;
+      if (status === "confirmed") {
+        await refreshProfile();
+        setConfirmationState("confirmed");
+        toast.success("Profile update confirmed");
+      } else if (status === "rejected") {
+        setConfirmationState("rejected");
+        toast.success("Profile update rejected");
+      } else if (status === "expired") {
+        setConfirmationState("expired");
+      }
+      setPendingConfirmation(null);
+    } catch {
+      setConfirmationState("failed");
+      toast.error("We could not process that confirmation. Please try again.");
+    }
+  }, [candidateId, confirmationState, getChatSessionId, pendingConfirmation, refreshProfile]);
 
   const handleSendMessage = async (e) => {
     e.preventDefault();
@@ -862,7 +946,9 @@ function Dashboard() {
       }));
     const turnId = latestChatTurnRef.current + 1;
     latestChatTurnRef.current = turnId;
-    await _sendToEve(historyPayload, turnId);
+    const requestId = globalThis.crypto?.randomUUID?.() ||
+      `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    await _sendToEve(historyPayload, turnId, requestId);
   };
 
   const handleSuggestionClick = React.useCallback((suggestion) => {
@@ -1198,6 +1284,12 @@ function Dashboard() {
                 quickActions={(userProfile.missing_questions || []).filter((item) => item.status !== "ANSWERED").map((item) => item.question)}
                 onSuggestionClick={handleSuggestionClick}
                 composerFocusToken={composerFocusToken}
+                pendingConfirmation={pendingConfirmation}
+                confirmationState={confirmationState}
+                onConfirm={() => resolveConfirmation("confirm")}
+                onReject={() => resolveConfirmation("reject")}
+                chatError={chatError}
+                onRetryChat={retryLastChat}
                 onMicClick={async () => {
                   userChoseCenterViewRef.current = true;
                   const fresh = await refreshProfile();
