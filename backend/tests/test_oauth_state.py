@@ -364,7 +364,7 @@ async def test_successful_linkedin_callback_creates_short_lived_exchange_code(
         }
 
     async def find_or_create(claims):
-        return "candidate-id", True
+        return "candidate-id", True, True
 
     monkeypatch.setattr(
         server, "_exchange_linkedin_authorization_code", successful_exchange
@@ -399,6 +399,8 @@ async def test_successful_linkedin_callback_creates_short_lived_exchange_code(
     assert captured["transaction_id"] == "transaction-id"
     assert captured["payload"]["candidate_id"] == "candidate-id"
     assert captured["payload"]["candidate_token"] == "candidate-token"
+    assert captured["payload"]["needs_onboarding"] is True
+    assert captured["payload"]["is_first_time"] is True
     assert captured["payload"]["profile"]["linkedin_id"] == "member-id"
 
 

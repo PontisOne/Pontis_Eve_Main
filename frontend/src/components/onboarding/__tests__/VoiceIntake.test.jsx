@@ -605,13 +605,20 @@ describe("E2E regression: partial call -> disconnect -> mic -> resumes at next q
     );
   });
 
-  it("no firstMessage when intake has not started (fresh start, not a resume)", () => {
+  it("starts fresh intake with the backend-selected missing profile question", () => {
     const overrides = buildVoiceIntakeAssistantOverrides({
       firstName: "Alex",
       candidateId: "cid-fresh",
-      candidateProfile: { name: "Alex Smith", voice_intake_resume: null },
+      candidateProfile: {
+        name: "Alex Smith",
+        voice_intake_resume: null,
+        missing_questions: [
+          { topic_id: "target_role", question: "What kind of role are you targeting next?" },
+        ],
+      },
     });
-    expect(overrides.firstMessage).toBeUndefined();
+    expect(overrides.firstMessage).toContain("Alex");
+    expect(overrides.firstMessage).toContain("What kind of role are you targeting next?");
   });
 
   it("firstMessage is welcome-back greeting when intake is completed (returning candidate)", () => {

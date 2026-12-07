@@ -5378,8 +5378,8 @@ api_router.include_router(jobs_router)
 api_router.include_router(notifications_router)
 api_router.include_router(outbound_events_router)
 api_router.include_router(voice_router)
+api_router.include_router(profile_router)
 app.include_router(storage_router)
-app.include_router(profile_router)
 app.include_router(api_router)
 
 app.add_middleware(

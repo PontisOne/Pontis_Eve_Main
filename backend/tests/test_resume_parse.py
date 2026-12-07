@@ -33,8 +33,8 @@ async def test_llm_resume_parse_returns_sanitized_groq_response():
         ]
     )
     with patch.object(
-        server.openai_client.chat.completions._pool,
-        "chat_completions_create",
+        server.openai_client.chat.completions,
+        "create",
         new=AsyncMock(return_value=response),
     ):
         parsed = await server._parse_resume_with_llm("Jane Doe\nPython developer")
@@ -61,8 +61,8 @@ async def test_resume_parse_passes_exact_candidate_correlation_metadata():
         )
 
     with patch.object(
-        server.openai_client.chat.completions._pool,
-        "chat_completions_create",
+        server.openai_client.chat.completions,
+        "create",
         new=fake_create,
     ):
         await server._parse_resume_with_llm(
@@ -96,8 +96,8 @@ async def test_intake_analysis_uses_explicit_chat_endpoint_and_session_id():
         )
 
     with patch.object(
-        server.openai_client.chat.completions._pool,
-        "chat_completions_create",
+        server.openai_client.chat.completions,
+        "create",
         new=fake_create,
     ):
         await server._llm_analyze_intake(
@@ -127,8 +127,8 @@ async def test_intake_analysis_uses_voice_progress_endpoint_and_call_id():
         )
 
     with patch.object(
-        server.openai_client.chat.completions._pool,
-        "chat_completions_create",
+        server.openai_client.chat.completions,
+        "create",
         new=fake_create,
     ):
         await server._llm_analyze_intake(
@@ -190,8 +190,8 @@ async def test_voice_extraction_passes_candidate_and_vapi_metadata():
         )
 
     with patch.object(
-        server.openai_client.chat.completions._pool,
-        "chat_completions_create",
+        server.openai_client.chat.completions,
+        "create",
         new=fake_create,
     ):
         assert (
@@ -221,8 +221,8 @@ async def test_chat_profile_extraction_passes_candidate_and_session_metadata():
         )
 
     with patch.object(
-        server.openai_client.chat.completions._pool,
-        "chat_completions_create",
+        server.openai_client.chat.completions,
+        "create",
         new=fake_create,
     ):
         result = await server._extract_multi_field_updates_from_answer(

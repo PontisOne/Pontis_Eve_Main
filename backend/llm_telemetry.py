@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import text
@@ -53,6 +54,8 @@ async def write_events(events: list[dict[str, Any]]) -> None:
         async with engine.begin() as conn:
             for event in events:
                 # Allow older callers that build event dictionaries directly.
+                if event.get("created_at") is None:
+                    event["created_at"] = datetime.now(UTC)
                 event.setdefault("session_id", None)
                 event.setdefault("vapi_call_id", None)
                 event.setdefault("is_fallback", False)

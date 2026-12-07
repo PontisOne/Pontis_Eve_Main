@@ -52,6 +52,11 @@ export function buildVoiceIntakeAssistantOverrides({ firstName, candidateId, can
   const projects = Array.isArray(p.projects) ? p.projects : [];
   const hobbies = Array.isArray(p.hobbies) ? p.hobbies : [];
   const vir = p.voice_intake_resume || {};
+  const firstMissingQuestion = Array.isArray(p.missing_questions)
+    ? p.missing_questions.find(
+      (item) => typeof item?.question === "string" && item.question.trim()
+    )?.question.trim()
+    : "";
 
   // Build structured intake context for LLM — no hardcoded question numbers
   const completedTopics = (vir.known_topics || []).join(", ");
@@ -70,7 +75,7 @@ export function buildVoiceIntakeAssistantOverrides({ firstName, candidateId, can
       candidate_phone: p.phone || "",
       candidate_location: p.location || "",
       experience_years: p.experience_years != null ? String(p.experience_years) : "",
-      current_role: p.headline || "",
+      current_role: p.current_role || p.headline || "",
       current_company: p.current_company || mostRecentExp?.company || "",
       skills,
       work_experience: workExp,
@@ -114,6 +119,11 @@ export function buildVoiceIntakeAssistantOverrides({ firstName, candidateId, can
   } else if (isVoiceIntakeCompleteStatus(vir.status)) {
     const completedName = p.name ? p.name.split(" ")[0] : (firstName || "");
     overrides.firstMessage = `Welcome back${completedName ? `, ${completedName}` : ""}. How can I help you improve your profile?`;
+  } else if (firstMissingQuestion) {
+    const freshName = p.name ? p.name.split(" ")[0] : (firstName || "");
+    overrides.firstMessage =
+      `Hi${freshName ? `, ${freshName}` : ""}! I’ve reviewed your resume. ` +
+      `I’ll ask a few focused questions to complete your profile. ${firstMissingQuestion}`;
   }
 
   return overrides;
