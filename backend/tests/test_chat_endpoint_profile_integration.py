@@ -125,7 +125,9 @@ async def test_chat_endpoint_persists_only_validated_sarvam_operation(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_candidate_chat_requests_structured_sarvam_output_with_tools(monkeypatch):
+async def test_profile_chat_requests_structured_sarvam_output_without_search_tools(
+    monkeypatch,
+):
     candidate = {"id": "candidate-structured", "raw_data": {}}
     captured_requests = []
     persisted, _ = _install_chat_fixture(
@@ -140,7 +142,7 @@ async def test_candidate_chat_requests_structured_sarvam_output_with_tools(monke
             session_id="session-structured",
             messages=[
                 server.ChatMessageIn(
-                    role="user", content="I am looking for Python developer roles"
+                    role="user", content="I want to add Python developer roles to my profile"
                 )
             ],
         )
@@ -148,7 +150,7 @@ async def test_candidate_chat_requests_structured_sarvam_output_with_tools(monke
 
     assert response.reply == "I saved that."
     assert captured_requests
-    assert captured_requests[0]["tools"]
+    assert "tools" not in captured_requests[0]
     assert captured_requests[0]["response_format"] == {"type": "json_object"}
 
 

@@ -503,12 +503,25 @@ async def _execute_chat_search_tool(
 
 
 async def _chat_completion_with_search_tools(
-    *, messages: list[dict[str, Any]], candidate_id: str | None, session_id: str | None
+    *,
+    messages: list[dict[str, Any]],
+    candidate_id: str | None,
+    session_id: str | None,
+    enable_tools: bool = False,
 ) -> tuple[Any, list[dict[str, Any]]]:
     """Run bounded Sarvam tool calls, returning the final completion and state."""
-    if not candidate_id:
+    if not candidate_id or not enable_tools:
         return await openai_client.chat.completions.create(
-            model=SARVAM_MODEL, messages=messages, response_format={"type": "json_object"}
+            model=SARVAM_MODEL,
+            messages=messages,
+            response_format={"type": "json_object"},
+            _telemetry={
+                "workflow": "chat_generation",
+                "function_name": "chat_structured_completion",
+                "candidate_id": candidate_id,
+                "endpoint": "/api/chat",
+                "session_id": session_id,
+            },
         ), messages
     working = list(messages)
     search_context = _extract_chat_search_context(working)
@@ -6525,6 +6538,7 @@ async def _chat_impl(
             messages=messages,
             candidate_id=request.candidate_id,
             session_id=request.session_id,
+            enable_tools=_is_job_search_request(last_user.content),
         )
         raw_reply = resp.choices[0].message.content or ""
     except Exception as e:
