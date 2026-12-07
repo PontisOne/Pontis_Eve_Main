@@ -158,22 +158,9 @@ export default function Sidebar({
                 `${guidanceItems.length} missing detail${guidanceItems.length === 1 ? "" : "s"}`
               )}
             </p>
-            {guidanceItems.length > 0 && (
-              <ul className="mt-3 space-y-2">
-                {guidanceItems.map((item) => (
-                  <li key={`${item.section}-${item.action}`} className="min-w-0">
-                    <button
-                      type="button"
-                      data-testid={`profile-guidance-${item.section}`}
-                      onClick={() => onGuidanceClick?.(item)}
-                      className="block w-full break-words text-left text-[12.5px] text-[#62578F] underline underline-offset-2 hover:text-[#4F437F]"
-                    >
-                      {item.action}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
+            <p className="mt-3 text-[12.5px] leading-5 text-[#62578F]">
+              Eve will ask for each missing detail one at a time as you chat.
+            </p>
           </section>
         )}
         

@@ -14,10 +14,16 @@ import server
 async def test_new_salary_turn_uses_current_message_not_previous_assistant_reply(
     monkeypatch,
 ):
-    saved_window = []
+    saved_window = [
+        {
+            "role": "user" if index % 2 == 0 else "assistant",
+            "content": f"Earlier conversation turn {index}",
+        }
+        for index in range(24)
+    ]
     llm_inputs = []
 
-    async def load_window(_candidate_id):
+    async def load_window(_candidate_id, _session_id=None):
         return list(saved_window)
 
     async def save_window(_candidate_id, _session_id, messages):
@@ -95,7 +101,7 @@ async def test_new_salary_turn_uses_current_message_not_previous_assistant_reply
     first = await server.chat(
         server.ChatRequest(
             candidate_id="cand-1",
-            session_id="s1",
+            session_id="session-1",
             messages=[
                 server.ChatMessageIn(
                     role="user", content="Remove AWS Certificate from Certifications"
@@ -106,7 +112,7 @@ async def test_new_salary_turn_uses_current_message_not_previous_assistant_reply
     second = await server.chat(
         server.ChatRequest(
             candidate_id="cand-1",
-            session_id="s1",
+            session_id="session-1",
             messages=[
                 server.ChatMessageIn(role="user", content="I am expecting 7-10 LPA")
             ],
@@ -115,6 +121,10 @@ async def test_new_salary_turn_uses_current_message_not_previous_assistant_reply
 
     assert first.reply == "AWS Certificate has been removed."
     assert second.reply == "I've noted your expected salary of 7-10 LPA."
+    assert any(
+        message["content"] == "Earlier conversation turn 0"
+        for message in llm_inputs[-1]
+    )
     assert llm_inputs[-1][-1] == {"role": "user", "content": "I am expecting 7-10 LPA"}
     assert saved_window[-1] == {"role": "assistant", "content": second.reply}
 
@@ -207,7 +217,7 @@ async def test_sanitized_completion_claim_is_persisted_and_returned(monkeypatch)
     response = await server.chat(
         server.ChatRequest(
             candidate_id="cand-87",
-            session_id="s87",
+                session_id="session-87",
             messages=[
                 server.ChatMessageIn(
                     role="user",

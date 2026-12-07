@@ -167,12 +167,11 @@ describe("Sidebar profile guidance", () => {
     expect(guidance.textContent).toContain("Reach 90% Profile");
     expect(guidance.textContent).toContain("82% complete · 8% to go");
     expect(billing.compareDocumentPosition(guidance) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    const suggestion = guidance.querySelector('[data-testid="profile-guidance-skills"]');
-    act(() => suggestion.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-    expect(onGuidanceClick).toHaveBeenCalledWith(expect.objectContaining({
-      section: "skills",
-      action: "What are your strongest professional and technical skills?",
-    }));
+    expect(guidance.textContent).toContain(
+      "Eve will ask for each missing detail one at a time as you chat."
+    );
+    expect(guidance.querySelector('[data-testid="profile-guidance-skills"]')).toBeNull();
+    expect(onGuidanceClick).not.toHaveBeenCalled();
   });
 });
 

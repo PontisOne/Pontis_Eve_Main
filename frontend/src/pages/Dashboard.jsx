@@ -890,7 +890,7 @@ function Dashboard() {
       // profile that was actually persisted by the backend.
       if (candidateId) {
         const refreshedProfile = await refreshProfile();
-        if (affectedSections.length > 0 && profileContainsUpdates(refreshedProfile, profileUpdates)) {
+        if (refreshedProfile && affectedSections.length > 0) {
           setProfileNavigationRequest({ sections: affectedSections, requestId: `${Date.now()}-${turnId}` });
         }
       }
@@ -950,12 +950,10 @@ function Dashboard() {
     setChats(nextChats);
     setInputValue("");
 
-    const historyPayload = nextChats
-      .filter((c) => c.sender === "user" || c.sender === "eve")
-      .map((c) => ({
-        role: c.sender === "user" ? "user" : "assistant",
-        content: c.content,
-      }));
+    // The backend owns the durable transcript and supplies the complete
+    // conversation to Sarvam. Send only this new turn so the request stays
+    // bounded even after a long-running conversation.
+    const historyPayload = [{ role: "user", content: text }];
     const turnId = latestChatTurnRef.current + 1;
     latestChatTurnRef.current = turnId;
     const requestId = globalThis.crypto?.randomUUID?.() ||
@@ -1293,8 +1291,6 @@ function Dashboard() {
                 setInputValue={setInputValue}
                 onSend={handleSendMessage}
                 sending={sending}
-                quickActions={(userProfile.missing_questions || []).filter((item) => item.status !== "ANSWERED").map((item) => item.question)}
-                onSuggestionClick={handleSuggestionClick}
                 composerFocusToken={composerFocusToken}
                 pendingConfirmation={pendingConfirmation}
                 confirmationState={confirmationState}
@@ -1485,11 +1481,6 @@ function Dashboard() {
                 setInputValue={setInputValue}
                 onSend={handleSendMessage}
                 sending={sending}
-                quickActions={(userProfile.missing_questions || [])
-                  .filter((item) => item.status !== "ANSWERED")
-                  .map((item) => item.question)
-                }
-                onSuggestionClick={handleSuggestionClick}
                 composerFocusToken={composerFocusToken}
                 onMicClick={async () => {
                   userChoseCenterViewRef.current = true;

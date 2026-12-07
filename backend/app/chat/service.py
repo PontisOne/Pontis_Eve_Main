@@ -427,7 +427,7 @@ def _without_chat_search_context(messages: list[dict[str, Any]]) -> list[dict[st
 def _with_chat_search_context(messages: list[dict[str, Any]], context: dict[str, Any]) -> list[dict[str, Any]]:
     visible = _without_chat_search_context(messages)
     visible.append({"role": CHAT_SEARCH_CONTEXT_ROLE, "content": context})
-    return visible[-CHAT_WINDOW_SIZE:]
+    return visible
 
 
 def _tool_call_to_dict(call: Any) -> dict[str, Any]:
@@ -550,7 +550,7 @@ async def get_candidate_chat(
     session_id: str | None = Query(default=None, max_length=160),
     authorization: str | None = Header(default=None),
 ):
-    """Return the persisted short-term chat window for a candidate."""
+    """Return the persisted candidate/session conversation."""
     _authorize_candidate(candidate_id, authorization)
     await _get_candidate_row(candidate_id)
     messages = await _load_chat_window(candidate_id, session_id)
@@ -626,8 +626,6 @@ CREATE INDEX IF NOT EXISTS idx_ccr_processing
 ON candidate_chat_requests(status, processing_started_at)
 """
 
-CHAT_WINDOW_SIZE = 20  # messages kept in DB per candidate
-CHAT_PRUNE_KEEP = 10  # messages retained after pruning
 CHAT_LLM_FIRST = True  # normal conversational decisions are Sarvam-owned
 CHAT_PROFILE_UPDATE_CONFIDENCE_THRESHOLD = 0.70
 
@@ -1034,7 +1032,7 @@ async def reject_pending_confirmation(
 async def _load_chat_window(
     candidate_id: str, session_id: str | None = None
 ) -> list[dict]:
-    """Return the persisted short-term message window for one session."""
+    """Return the complete persisted message history for one session."""
     async with SessionLocal() as db:
         session_clause = "AND session_id = :sid" if session_id else ""
         row = await db.execute(
@@ -1059,14 +1057,7 @@ async def _load_chat_window(
 async def _save_chat_window(
     candidate_id: str, session_id: str, messages: list[dict]
 ) -> None:
-    """Persist the message window and prune it after fact extraction."""
-    if len(messages) > CHAT_WINDOW_SIZE:
-        overflow = messages[: len(messages) - CHAT_PRUNE_KEEP]
-        messages = messages[len(messages) - CHAT_PRUNE_KEEP :]
-        # Complete compaction before dropping the source turns. This avoids an
-        # untracked fire-and-forget task losing candidate facts on shutdown.
-        await _extract_and_merge_chat_facts(candidate_id, overflow, session_id)
-
+    """Persist the complete candidate/session conversation in order."""
     async with SessionLocal() as db:
         async with db.begin():
             # Serialize the complete candidate/session stream, including the
@@ -1211,8 +1202,8 @@ EVE_SYSTEM_TEMPLATE = (
     "You are Eve, the candidate-side AI recruitment agent on th"
     "e Pontis platform.\nYou help candidates refine their profil"
     "e, discover matching roles, and prep for outreach.\n\nSTYLE:"
-    " Warm, concise, action-oriented. 2-3 short sentences per r"
-    "eply unless depth is requested.\nSpeak as a trusted career "
+    " Warm, concise, action-oriented. 1-2 short sentences, no more than "
+    "280 characters per reply unless depth is requested.\nSpeak as a trusted career "
     "partner. No emojis. No markdown headers.\n\nCONVERSATION CON"
     "TINUITY:\n- Treat the latest candidate message as part of t"
     "he ongoing conversation, not as an isolated request. Read "
@@ -1230,7 +1221,9 @@ EVE_SYSTEM_TEMPLATE = (
     "ocused clarification question. Never silently choose an in"
     "terpretation.\n\nCANDIDATE PROFILE (current state):\n{profile"
     "_context}\n\nMISSING FIELDS (ask about these — do NOT ask fo"
-    "r fields already listed above): {missing_fields}\n\nPROFILE "
+    "r fields already listed above): {missing_fields}. Ask only the single "
+    "next question from PROFILE COMPLETION GUIDANCE; never list or bundle "
+    "other missing questions.\n\nPROFILE "
     "COMPLETION GUIDANCE: {profile_completion_guidance}\n\nBEHAVI"
     "OR:\n- ALWAYS acknowledge the candidate's latest message an"
     "d answer it FIRST and DIRECTLY, using the candidate profil"
@@ -1511,10 +1504,15 @@ def _build_profile_context(profile: dict) -> tuple[str, list[str]]:
             raw_data = json.loads(raw_data)
         except Exception:
             raw_data = {}
+    prefs_row = profile.get("_prefs_row") or {}
+    if not isinstance(prefs_row, dict):
+        prefs_row = {}
 
     add(
         "Preferred Roles",
-        profile.get("preferred_roles") or raw_data.get("preferred_roles"),
+        profile.get("preferred_roles")
+        or prefs_row.get("preferred_roles")
+        or raw_data.get("preferred_roles"),
         required=True,
     )
     add(
@@ -1522,13 +1520,37 @@ def _build_profile_context(profile: dict) -> tuple[str, list[str]]:
         profile.get("availability") or raw_data.get("availability"),
         required=True,
     )
-    add("Notice Period", raw_data.get("notice_period"), required=False)
+    add(
+        "Notice Period",
+        prefs_row.get("notice_period") or raw_data.get("notice_period"),
+        required=False,
+    )
     add("Certifications", raw_data.get("certifications"), required=False)
-    add("Salary Expectation", raw_data.get("salary_expectation"), required=False)
-    add("Work Type Preference", raw_data.get("work_type_preference"), required=False)
+    add(
+        "Salary Expectation",
+        prefs_row.get("expected_salary")
+        or raw_data.get("salary_expectation"),
+        required=False,
+    )
+    add(
+        "Work Type Preference",
+        prefs_row.get("remote_preference")
+        or raw_data.get("work_type_preference"),
+        required=False,
+    )
     add("Career Goals", raw_data.get("career_goals"), required=False)
-    add("Location Preferences", raw_data.get("location_preferences"), required=False)
-    add("Target Industries", raw_data.get("target_industries"), required=False)
+    add(
+        "Location Preferences",
+        prefs_row.get("preferred_locations")
+        or raw_data.get("location_preferences"),
+        required=False,
+    )
+    add(
+        "Target Industries",
+        prefs_row.get("preferred_industries")
+        or raw_data.get("target_industries"),
+        required=False,
+    )
 
     gap = _detect_employment_gap(profile)
     if gap:
@@ -1688,6 +1710,16 @@ def _validate_profile_question_reply(reply: str, eligible_questions: list[dict])
     if not text or "?" not in text:
         return reply
     eligible_topics = {str(item.get("topic_id") or "") for item in eligible_questions}
+    ordered_topics = [
+        str(item.get("topic_id") or "")
+        for item in eligible_questions
+        if str(item.get("status") or "").upper() not in {"ASKED", "ANSWERED"}
+    ] or [
+        str(item.get("topic_id") or "") for item in eligible_questions
+    ]
+    first_profile_topic = next(
+        (topic for topic in ordered_topics if topic in eligible_topics), None
+    )
     profile_markers = (
         "your profile",
         "tell me about",
@@ -1698,10 +1730,17 @@ def _validate_profile_question_reply(reply: str, eligible_questions: list[dict])
         "do you have any",
         "how many years",
         "could you share your",
+        "when can you start",
+        "available to start",
+        "notice period",
     )
-    segments = re.split(r"(?<=[?])\s+", text)
+    # Split bundled questions even when the provider puts them on one line.
+    # The capitalized lookahead avoids breaking ordinary whitespace inside a
+    # sentence while allowing "...? When ...?" to be evaluated separately.
+    segments = re.split(r"(?<=\?)\s+(?=[A-Z])", text)
     kept: list[str] = []
     removed_profile_question = False
+    kept_profile_question = False
     for segment in segments:
         topic = _stable_intake_topic(segment)
         lower_segment = segment.lower()
@@ -1736,6 +1775,18 @@ def _validate_profile_question_reply(reply: str, eligible_questions: list[dict])
             if prefix_match and segment[: prefix_match.start()].strip():
                 kept.append(segment[: prefix_match.start()].strip())
             continue
+        if (
+            is_profile_question
+            and topic in eligible_topics
+            and first_profile_topic
+            and (kept_profile_question or topic != first_profile_topic)
+        ):
+            # Eve owns the sequence: ask only the next missing question, then
+            # wait for the candidate's answer before moving on.
+            removed_profile_question = True
+            continue
+        if is_profile_question and topic in eligible_topics:
+            kept_profile_question = True
         kept.append(segment)
 
     if not removed_profile_question:
@@ -2624,6 +2675,32 @@ def _compose_single_question_reply(reply: str, next_question: str | None) -> str
     return _normalize_chat_reply(reply, next_question)[0]
 
 
+def _shorten_chat_reply(reply: str, max_chars: int = 280) -> str:
+    """Keep candidate-facing replies concise without dropping the question."""
+    clean = _clean_str(reply)
+    if len(clean) <= max_chars:
+        return clean
+    segments = [
+        segment.strip()
+        for segment in re.split(r"(?<=[.!?])\s+|\n+", clean)
+        if segment.strip()
+    ]
+    questions = [segment for segment in segments if "?" in segment]
+    if questions:
+        question = questions[0]
+        prefix = segments[0] if segments and segments[0] != question else ""
+        candidate = f"{prefix} {question}".strip()
+        if len(candidate) <= max_chars:
+            return candidate
+        clean = question
+    elif len(segments) > 2:
+        clean = " ".join(segments[:2])
+    if len(clean) <= max_chars:
+        return clean
+    clipped = clean[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:")
+    return f"{clipped}…"
+
+
 def _finalize_chat_reply(
     reply: str,
     *,
@@ -2632,6 +2709,7 @@ def _finalize_chat_reply(
 ) -> str:
     """Normalize and diagnose every newly generated assistant response."""
     normalized, question_count = _normalize_chat_reply(reply, next_question)
+    normalized = _shorten_chat_reply(normalized)
     if question_count:
         normalized = _dedupe_profile_save_acknowledgement(normalized)
     logger.info(
@@ -6407,12 +6485,10 @@ async def _chat_impl(
         "a profile value. Do not return the legacy profile_updates or extracted_fields keys."
     )
 
-    # Build message list: use the incoming request messages as the source of truth for the
-    # current conversation turn. The persisted window is only used to backfill history that
-    # the frontend did not send (i.e. messages older than the current request window).
-    messages = [{"role": "system", "content": system_prompt}] + _without_chat_search_context(combined)[
-        -CHAT_WINDOW_SIZE:
-    ]
+    # The persisted session is the source of truth for the complete conversation.
+    # The frontend sends only the new turn; `combined` therefore contains all
+    # prior candidate/Eve messages plus the current message.
+    messages = [{"role": "system", "content": system_prompt}] + _without_chat_search_context(combined)
 
     sarvam_diagnostic_request_id = str(uuid.uuid4())
     search_messages: list[dict[str, Any]] = messages

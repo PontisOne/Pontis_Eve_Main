@@ -13,6 +13,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import server
+from app.chat import service as chat_service
 from profile_strength_service import calculate_profile_strength_v2
 
 # ---------------------------------------------------------------------------
@@ -261,6 +262,30 @@ class TestProfileAlreadyAt75:
         assert g1 == g2
 
 
+def test_chat_keeps_only_the_next_missing_profile_question():
+    reply = (
+        "Got it — you want a role that fits your goals. "
+        "What role are you looking to move into next? When can you start?"
+    )
+    eligible = [
+        {
+            "topic_id": "preferred_roles",
+            "question": "What role are you looking to move into next?",
+            "status": "NOT_ASKED",
+        },
+        {
+            "topic_id": "notice_period",
+            "question": "When can you start?",
+            "status": "NOT_ASKED",
+        },
+    ]
+
+    result = chat_service._validate_profile_question_reply(reply, eligible)
+
+    assert "What role are you looking to move into next?" in result
+    assert "When can you start?" not in result
+
+
 # ---------------------------------------------------------------------------
 # Unit: _build_profile_completion_guidance contract
 # ---------------------------------------------------------------------------
@@ -296,6 +321,17 @@ class TestGuidanceContract:
 
 
 class TestRequiredFieldsVersusProfileStrength:
+    def test_authoritative_preferences_are_visible_to_chat_context(self):
+        profile = {
+            **_base_candidate(),
+            "_prefs_row": {"preferred_roles": ["Python Developer"]},
+        }
+
+        context, missing = server._build_profile_context(profile)
+
+        assert "Preferred Roles: ['Python Developer']" in context
+        assert "Preferred Roles" not in missing
+
     def test_below_90_with_no_required_fields_never_claims_full_completion(self):
         profile = {
             "profile_strength_detail": {
@@ -392,6 +428,22 @@ class TestRequiredFieldsVersusProfileStrength:
             "Profile is at 40% (below 90%). Ask this one work-preference question naturally: "
             '"What kinds of roles are you looking for?"'
         )
+
+
+class TestChatReplyLength:
+    def test_reply_is_shortened_without_dropping_question(self):
+        reply = (
+            "Got it — you are looking for Python developer roles. "
+            "I already have your current role, skills, experience, education, and "
+            "other profile details available, so I can use those to personalize your "
+            "search. Would you prefer remote, hybrid, or on-site work?"
+        )
+
+        shortened = server._shorten_chat_reply(reply)
+
+        assert len(shortened) <= 280
+        assert shortened.endswith("?")
+        assert "remote, hybrid, or on-site" in shortened
 
 
 class TestCompletionClaimConsistency:

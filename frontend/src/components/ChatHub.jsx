@@ -75,8 +75,6 @@ export default function ChatHub({
   setInputValue,
   onSend,
   sending,
-  quickActions,
-  onSuggestionClick,
   onMicClick,
   composerFocusToken,
   pendingConfirmation,
@@ -185,20 +183,6 @@ export default function ChatHub({
           )}
         </div>
       )}
-
-      {/* Quick actions */}
-      <div className="px-6 pt-1 pb-2 flex flex-wrap gap-2">
-        {quickActions.map((q) => (
-          <button
-            key={q}
-            data-testid={`quick-action-${q.replace(/\s+/g, "-").toLowerCase()}`}
-            onClick={() => onSuggestionClick ? onSuggestionClick(q) : setInputValue(`${q.replace(/[?:\s]+$/, "")}: `)}
-            className="text-[12px] px-3 py-1.5 rounded-full bg-white border border-black/[0.06] text-[#4A4A48] hover:border-black/[0.14] hover:text-[#1F1F1F] transition-colors font-normal"
-          >
-            {q}
-          </button>
-        ))}
-      </div>
 
       {/* Composer */}
       <div className="px-6 pb-6 pt-2">

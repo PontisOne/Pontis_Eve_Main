@@ -2423,7 +2423,10 @@ _PROFILE_FIELD_TOPICS = {
 def _stable_intake_topic(question: str) -> str:
     q = _clean_str(question).lower()
     rules = (
-        ("notice_period", ("notice period", "available to start", "availability")),
+        (
+            "notice_period",
+            ("notice period", "available to start", "when can you start", "availability"),
+        ),
         (
             "employment_types",
             (

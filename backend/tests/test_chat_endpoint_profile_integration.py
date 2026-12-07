@@ -121,6 +121,37 @@ async def test_chat_endpoint_persists_only_validated_sarvam_operation(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_full_time_preference_is_persisted_as_profile_update(monkeypatch):
+    candidate = {"id": "candidate-employment", "raw_data": {}}
+    completion = (
+        '{"reply":"I saved your full-time preference.",'
+        '"intent":"profile_update","operations":[{"operation":"add",'
+        '"field":"employment_types","existing_value":null,'
+        '"proposed_value":["Full-time"],"evidence":"full time",'
+        '"confidence":0.95,"requires_confirmation":false}],'
+        '"confidence":0.95,"needs_clarification":false,"next_question":null}'
+    )
+    persisted, _ = _install_chat_fixture(
+        monkeypatch, candidate, completion=completion
+    )
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-employment",
+            session_id="session-employment",
+            messages=[
+                server.ChatMessageIn(role="user", content="I want full time work")
+            ],
+        )
+    )
+
+    assert response.profile_updates == {"employment_types": ["Full-time"]}
+    assert persisted == [
+        ("candidate-employment", {"employment_types": ["Full-time"]})
+    ]
+
+
+@pytest.mark.asyncio
 async def test_active_chat_never_invokes_legacy_keyword_extraction(monkeypatch):
     candidate = {"id": "candidate-legacy-isolation", "raw_data": {"skills": []}}
     persisted, _ = _install_chat_fixture(
@@ -152,7 +183,7 @@ async def test_active_chat_never_invokes_legacy_keyword_extraction(monkeypatch):
     )
 
     assert response.profile_updates is None
-    assert "rephrase" in response.reply.lower()
+    assert response.reply == "A plain unstructured provider response."
     assert persisted == []
 
 
