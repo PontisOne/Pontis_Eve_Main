@@ -9,17 +9,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import itertools
 import json
 import logging
+import math
 import os
 import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import FunctionType
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from fastapi import Header, HTTPException
 from pydantic import BaseModel, Field
@@ -29,11 +32,152 @@ from starlette.requests import Request as StarletteRequest
 logger = logging.getLogger(__name__)
 
 
-def configure_dependencies(dependencies: dict[str, Any]) -> None:
-    """Bind shared infrastructure and domain callbacks explicitly."""
-    for name, value in dependencies.items():
-        if not name.startswith("__") and name not in {"configure_dependencies", "VOICE_IMPLEMENTATIONS"}:
-            globals()[name] = value
+@dataclass(frozen=True)
+class VoiceDependencies:
+    """Explicit composition contract for the Voice intake service."""
+
+    logger: logging.Logger
+    session_local: Callable[..., Any]
+    profile_cache: Any
+    openai_client: Any
+    sarvam_model: str
+    authorize_candidate: Callable[..., Any]
+    get_bearer_token: Callable[..., Any]
+    get_candidate_row: Callable[..., Any]
+    issue_candidate_session_token: Callable[..., Any]
+    load_candidate_certificates: Callable[..., Any]
+    parse_raw_data: Callable[..., dict]
+    normalize_for_frontend: Callable[..., dict]
+    merge_voice_into_profile: Callable[..., dict]
+    upsert_candidate_preferences: Callable[..., Any]
+    increment_matching_profile_revision: Callable[..., Any]
+    trigger_matching: Callable[..., Any]
+    save_voice_intake_resume: Callable[..., Any]
+    schedule_voice_intake_matching: Callable[..., Any]
+    sync_voice_ledger: Callable[..., Any]
+    sync_profile_updates_to_ledger: Callable[..., Any]
+    build_voice_intake_resume_from_notes: Callable[..., Any]
+    llm_analyze_intake: Callable[..., Any]
+    extract_voice_info: Callable[..., Any]
+    persist_voice_intake_profile_state: Callable[..., Any]
+    voice_intake_timing: Callable[..., Any]
+    normalize_voice_notes: Callable[..., Any]
+    voice_intake_gate: Callable[..., Any]
+    voice_intake_turn_pairs: Callable[..., Any]
+    voice_intake_turns_to_transcript: Callable[..., Any]
+    append_demonstrated_skill_evidence: Callable[..., Any]
+    clean_str: Callable[..., str]
+    sanitize_profile_field_mapping: Callable[..., dict]
+    normalize_candidate_opportunity_type: Callable[..., Any]
+    normalize_certifications: Callable[..., Any]
+    normalize_employment_types: Callable[..., Any]
+    normalize_experience_text: Callable[..., str]
+    normalize_preference_list: Callable[..., Any]
+    normalize_preferred_roles: Callable[..., Any]
+    is_open_ended_experience_value: Callable[..., bool]
+    parse_experience_date: Callable[..., Any]
+    detect_employment_gap: Callable[..., Any]
+
+
+_dependencies: VoiceDependencies | None = None
+
+
+def _deps() -> VoiceDependencies:
+    if _dependencies is None:
+        raise RuntimeError("Voice dependencies are not configured")
+    return _dependencies
+
+
+def configure_dependencies(dependencies: VoiceDependencies) -> None:
+    """Bind the explicit Voice composition contract."""
+    global _dependencies
+    _dependencies = dependencies
+
+    # Keep the existing internal call sites and monkeypatch-compatible names,
+    # but populate them only from the typed contract rather than a namespace.
+    global logger, SessionLocal, profile_cache, openai_client, SARVAM_MODEL
+    global _authorize_candidate, _get_bearer_token, _get_candidate_row
+    global _issue_candidate_session_token, _load_candidate_certificates
+    global _parse_raw_data, _normalize_for_frontend, _merge_voice_into_profile
+    global _upsert_candidate_preferences, _increment_matching_profile_revision
+    global _trigger_matching, _save_voice_intake_resume, _schedule_voice_intake_matching
+    global _sync_voice_ledger, _sync_profile_updates_to_ledger
+    global _build_voice_intake_resume_from_notes, _llm_analyze_intake
+    global _extract_voice_info, _persist_voice_intake_profile_state
+    global _voice_intake_timing
+    global _normalize_voice_notes, _voice_intake_gate, _voice_intake_turn_pairs
+    global _voice_intake_turns_to_transcript, _append_demonstrated_skill_evidence
+    global _clean_str, _sanitize_profile_field_mapping
+    global _normalize_candidate_opportunity_type, _normalize_certifications
+    global _normalize_employment_types, _normalize_experience_text
+    global _normalize_preference_list, _normalize_preferred_roles
+    global _is_open_ended_experience_value, _parse_experience_date
+    global _detect_employment_gap
+
+    logger = dependencies.logger
+    SessionLocal = dependencies.session_local
+    profile_cache = dependencies.profile_cache
+    openai_client = dependencies.openai_client
+    SARVAM_MODEL = dependencies.sarvam_model
+    _authorize_candidate = dependencies.authorize_candidate
+    _get_bearer_token = dependencies.get_bearer_token
+    _get_candidate_row = dependencies.get_candidate_row
+    _issue_candidate_session_token = dependencies.issue_candidate_session_token
+    _load_candidate_certificates = dependencies.load_candidate_certificates
+    _parse_raw_data = dependencies.parse_raw_data
+    _normalize_for_frontend = dependencies.normalize_for_frontend
+    _merge_voice_into_profile = dependencies.merge_voice_into_profile
+    _upsert_candidate_preferences = dependencies.upsert_candidate_preferences
+    _increment_matching_profile_revision = dependencies.increment_matching_profile_revision
+    _trigger_matching = dependencies.trigger_matching
+    _save_voice_intake_resume = dependencies.save_voice_intake_resume
+    _schedule_voice_intake_matching = dependencies.schedule_voice_intake_matching
+    _sync_voice_ledger = dependencies.sync_voice_ledger
+    _sync_profile_updates_to_ledger = dependencies.sync_profile_updates_to_ledger
+    _build_voice_intake_resume_from_notes = dependencies.build_voice_intake_resume_from_notes
+    _llm_analyze_intake = dependencies.llm_analyze_intake
+    _extract_voice_info = dependencies.extract_voice_info
+    _persist_voice_intake_profile_state = dependencies.persist_voice_intake_profile_state
+    _voice_intake_timing = dependencies.voice_intake_timing
+    _normalize_voice_notes = dependencies.normalize_voice_notes
+    _voice_intake_gate = dependencies.voice_intake_gate
+    _voice_intake_turn_pairs = dependencies.voice_intake_turn_pairs
+    _voice_intake_turns_to_transcript = dependencies.voice_intake_turns_to_transcript
+    _append_demonstrated_skill_evidence = dependencies.append_demonstrated_skill_evidence
+    _clean_str = dependencies.clean_str
+    _sanitize_profile_field_mapping = dependencies.sanitize_profile_field_mapping
+    _normalize_candidate_opportunity_type = dependencies.normalize_candidate_opportunity_type
+    _normalize_certifications = dependencies.normalize_certifications
+    _normalize_employment_types = dependencies.normalize_employment_types
+    _normalize_experience_text = dependencies.normalize_experience_text
+    _normalize_preference_list = dependencies.normalize_preference_list
+    _normalize_preferred_roles = dependencies.normalize_preferred_roles
+    _is_open_ended_experience_value = dependencies.is_open_ended_experience_value
+    _parse_experience_date = dependencies.parse_experience_date
+    _detect_employment_gap = dependencies.detect_employment_gap
+
+
+def build_career_gap_vapi_vars(profile: dict) -> dict:
+    """Format the Profile-owned gap result for the Vapi assistant contract."""
+    gap = _deps().detect_employment_gap(profile)
+    if not gap:
+        return {
+            "career_gap_detected": False,
+            "career_gap_start": "",
+            "career_gap_end": "",
+            "career_gap_context": "",
+        }
+    return {
+        "career_gap_detected": True,
+        "career_gap_start": gap["previous_end_label"],
+        "career_gap_end": gap["current_start_label"],
+        "career_gap_context": (
+            f"Gap between {gap['previous_label']} "
+            f"(ended {gap['previous_end_label']}) and "
+            f"{gap['current_label']} "
+            f"(started {gap['current_start_label']})"
+        ),
+    }
 
 
 class VoiceNote(BaseModel):

@@ -49,7 +49,7 @@ SUMMARY_COLUMNS = (
 
 
 def _get_session_local():
-    from server import SessionLocal  # noqa: PLC0415
+    from app.db.infrastructure import SessionLocal
 
     return SessionLocal
 

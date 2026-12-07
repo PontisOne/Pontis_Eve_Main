@@ -1684,7 +1684,10 @@ def _merge_voice_into_profile(existing: dict, voice: dict) -> dict:
         merged["location"] = voice["location"]
 
     # experience_years: fill if missing
-    if voice.get("experience_years") and not merged.get("experience_years"):
+    if (
+        voice.get("experience_years") is not None
+        and not merged.get("experience_years")
+    ):
         try:
             merged["experience_years"] = float(voice["experience_years"])
         except (TypeError, ValueError):

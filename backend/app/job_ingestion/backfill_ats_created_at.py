@@ -37,7 +37,7 @@ NO_ORIGINAL_TIMESTAMP_PROVIDER = "greenhouse"
 
 
 def _get_session_local():
-    from server import SessionLocal  # noqa: PLC0415
+    from app.db.infrastructure import SessionLocal
 
     return SessionLocal
 

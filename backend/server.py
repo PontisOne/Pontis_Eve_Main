@@ -68,6 +68,12 @@ from app.billing.router import (
     router as billing_router,
 )
 from app.jobs import service as _jobs_service
+from app.jobs.recruiter_interest import (
+    RecruiterInterestDependencies,
+    RecruiterInterestIn,
+    configure_dependencies as configure_recruiter_interest_dependencies,
+    internal_recruiter_interest as _jobs_internal_recruiter_interest,
+)
 from app.jobs import router as _jobs_router_module
 from app.jobs.router import (
     configure_dependencies as configure_jobs_route_dependencies,
@@ -131,8 +137,13 @@ for _auth_early_name in (
 ):
     globals()[_auth_early_name] = _auth_early_delegate(_auth_early_name)
 from app.chat import service as _chat_service
+from app.chat.service import ChatDependencies
 from app.chat.router import router as chat_router
 from app.voice import service as _voice_service
+from app.voice.service import (
+    VoiceDependencies,
+    build_career_gap_vapi_vars as _voice_build_career_gap_vapi_vars,
+)
 from app.voice.router import router as voice_router
 from app.resumes.router import (
     ResumeRouteDependencies,
@@ -177,9 +188,13 @@ from app.storage.router import (
     StorageRouteDependencies,
     configure_dependencies as configure_storage_route_dependencies,
     delete_profile_photo as _storage_delete_profile_photo,
+    delete_certificate as _storage_delete_certificate,
     get_candidate_documents as _storage_get_candidate_documents,
+    replace_certificate as _storage_replace_certificate,
     router as storage_router,
+    upload_certificate as _storage_upload_certificate,
     upload_profile_photo as _storage_upload_profile_photo,
+    view_certificate as _storage_view_certificate,
     view_application_resume as _storage_view_application_resume,
     view_profile_photo as _storage_view_profile_photo,
     view_resume as _storage_view_resume,
@@ -210,7 +225,32 @@ from app.profile.persistence import (
 )
 from app.profile.projection import (
     ProfileProjectionDependencies,
+    candidate_photo_url as _profile_candidate_photo_url,
+    detect_employment_gap as _profile_detect_employment_gap,
+    employment_gap_answered as _profile_employment_gap_answered,
+    _describe_experience_item as _profile_describe_experience_item,
+    _employment_gap_key as _profile_employment_gap_key,
+    parse_raw_data as _profile_parse_raw_data,
+    _is_open_ended_experience_value as _profile_is_open_ended_experience_value,
+    _normalize_experience_text as _profile_normalize_experience_text,
+    is_actual_location as _profile_is_actual_location,
+    _parse_experience_date as _profile_parse_experience_date,
+    _sort_experience_for_display as _profile_sort_experience_for_display,
+    _truncate_date_to_month as _profile_truncate_date_to_month,
     normalize_for_frontend as _profile_normalize_for_frontend,
+)
+from app.profile.strength import (
+    apply_profile_strength_test_override as _profile_apply_profile_strength_test_override,
+    build_profile_strength_source as _profile_build_profile_strength_source,
+    calculate_profile_strength as _profile_calculate_profile_strength,
+    effective_profile_strength_percent as _profile_effective_profile_strength_percent,
+    has_photo as _profile_has_photo,
+    has_preferences as _profile_has_preferences,
+    has_projects as _profile_has_projects,
+    has_target_role as _profile_has_target_role,
+    has_work_experience as _profile_has_work_experience,
+    is_fresher_profile as _profile_is_fresher_profile,
+    profile_strength_weights as _profile_strength_weights_impl,
 )
 from app.profile.router import (
     ManualProfileUpdateRequest,
@@ -257,7 +297,6 @@ from location_matching import country_code, country_eligible
 from profile_extraction_schemas import ExtractionResult
 from profile_extraction_service import extract_profile_field
 from skill_normalization import canonical_skill_key
-from vapi_config import vapi_configuration_status
 
 try:
     import resend
@@ -340,6 +379,7 @@ def _configure_storage_route_dependencies() -> None:
             get_bearer_token=_get_bearer_token,
             parse_raw_data=_parse_raw_data,
             resolve_application_resume_path=_resolve_application_resume_path,
+            verify_document_view_session=_verify_document_view_session,
         )
     )
 
@@ -487,354 +527,23 @@ def _log_sarvam_chat_exception(exc: Exception, request_id: str) -> None:
 # ---------- Helpers ----------
 
 
-_EXPERIENCE_OPEN_ENDED_MARKERS = {"present", "current", "ongoing", "now"}
+_normalize_experience_text = _profile_normalize_experience_text
+_is_open_ended_experience_value = _profile_is_open_ended_experience_value
+_parse_experience_date = _profile_parse_experience_date
+_sort_experience_for_display = _profile_sort_experience_for_display
+_truncate_date_to_month = _profile_truncate_date_to_month
 
 
-def _normalize_experience_text(value: Any) -> str:
-    if value is None:
-        return ""
-    return re.sub(r"\s+", " ", str(value)).strip()
-
-
-def _is_open_ended_experience_value(value: Any) -> bool:
-    normalized = _normalize_experience_text(value).lower()
-    if not normalized:
-        return False
-    if normalized in _EXPERIENCE_OPEN_ENDED_MARKERS:
-        return True
-    return bool(re.search(r"\b(?:present|current|ongoing|now)\b", normalized, re.I))
-
-
-def _parse_experience_date(value: Any, role: str = "end") -> int | None:
-    text = _normalize_experience_text(value)
-    if not text or _is_open_ended_experience_value(text):
-        return None
-
-    if m := re.match(r"^(\d{4})$", text):
-        year = int(m.group(1))
-        month = 12 if role == "end" else 1
-        day = 31 if role == "end" else 1
-        return int(datetime(year, month, day, tzinfo=UTC).timestamp())
-
-    for fmt in (
-        "%Y-%m-%d",
-        "%Y/%m/%d",
-        "%d-%m-%Y",
-        "%d/%m/%Y",
-        "%m-%d-%Y",
-        "%m/%d/%Y",
-        "%Y-%m",
-        "%Y/%m",
-    ):
-        try:
-            parsed = datetime.strptime(text, fmt).replace(tzinfo=UTC)
-            if role == "end" and fmt in ("%Y-%m", "%Y/%m"):
-                import calendar as _cal
-
-                parsed = parsed.replace(
-                    day=_cal.monthrange(parsed.year, parsed.month)[1]
-                )
-            return int(parsed.timestamp())
-        except ValueError:
-            continue
-
-    # Handle "Month YYYY" / "Mon YYYY" (e.g. "January 2025", "Jan 2025")
-    for fmt in ("%B %Y", "%b %Y"):
-        try:
-            parsed = datetime.strptime(text, fmt).replace(tzinfo=UTC)
-            if role == "end":
-                import calendar as _cal
-
-                last_day = _cal.monthrange(parsed.year, parsed.month)[1]
-                parsed = parsed.replace(day=last_day)
-            return int(parsed.timestamp())
-        except ValueError:
-            continue
-
-    if m := re.match(r"^(\d{4})[./](\d{1,2})[./](\d{1,2})$", text):
-        year, month, day = map(int, m.groups())
-        return int(datetime(year, month, day, tzinfo=UTC).timestamp())
-
-    return None
-
-
-def _experience_sort_values(item: Any) -> tuple[bool, int | None, int | None]:
-    if not isinstance(item, dict):
-        return False, None, None
-
-    raw_start = item.get("start_date") or item.get("startDate")
-    raw_end = item.get("end_date") or item.get("endDate")
-    has_explicit_end_field = "end_date" in item or "endDate" in item
-    start = _parse_experience_date(raw_start, "start")
-    end = _parse_experience_date(raw_end, "end")
-
-    dates_text = _normalize_experience_text(
-        item.get("dates") or item.get("duration") or ""
-    )
-    open_ended = _is_open_ended_experience_value(raw_end)
-    if (
-        not open_ended
-        and has_explicit_end_field
-        and not _normalize_experience_text(raw_end)
-    ):
-        open_ended = True
-
-    if dates_text:
-        separator = re.search(r"\s+[\u2013\u2014-]\s+", dates_text)
-        if separator:
-            left, right = [
-                part.strip()
-                for part in re.split(r"\s+[\u2013\u2014-]\s+", dates_text, maxsplit=1)
-            ]
-            if start is None:
-                start = _parse_experience_date(left, "start")
-            if right:
-                if _is_open_ended_experience_value(right):
-                    open_ended = True
-                    end = None
-                elif end is None:
-                    end = _parse_experience_date(right, "end")
-        else:
-            if start is None:
-                start = _parse_experience_date(dates_text, "start")
-            if end is None and not open_ended:
-                end = _parse_experience_date(dates_text, "end")
-            if _is_open_ended_experience_value(dates_text):
-                open_ended = True
-
-    return open_ended, start, end
-
-
-def _sort_experience_for_display(experience: Any) -> list[dict]:
-    if not isinstance(experience, list):
-        return []
-
-    indexed: list[tuple[bool, int | None, int | None, int, dict]] = []
-    for index, item in enumerate(experience):
-        if not isinstance(item, dict):
-            continue
-        open_ended, start, end = _experience_sort_values(item)
-        indexed.append((open_ended, start, end, index, item))
-
-    def sort_key(
-        entry: tuple[bool, int | None, int | None, int, dict],
-    ) -> tuple[int, int, int, int]:
-        open_ended, start, end, index, _item = entry
-        # Display chronology is based on when the employment began. The end
-        # date is only a fallback for legacy records without a start date.
-        primary = start if start is not None else end
-        secondary = end if end is not None else start
-        return (
-            0 if open_ended else 1,
-            -(primary or 0),
-            -(secondary or 0),
-            index,
-        )
-
-    indexed.sort(key=sort_key)
-    return [item for *_rest, item in indexed]
-
-
-def _format_month_year_from_ts(value: int | None) -> str:
-    if value is None:
-        return ""
-    return datetime.fromtimestamp(value, tz=UTC).strftime("%B %Y")
-
-
-def _employment_gap_key(
-    previous: dict, current: dict, previous_end: int | None, current_start: int | None
-) -> str:
-    parts = [
-        _normalize_profile_key(
-            previous.get("company") or previous.get("company_name") or ""
-        ),
-        _normalize_profile_key(previous.get("title") or previous.get("role") or ""),
-        str(previous_end or ""),
-        _normalize_profile_key(
-            current.get("company") or current.get("company_name") or ""
-        ),
-        _normalize_profile_key(current.get("title") or current.get("role") or ""),
-        str(current_start or ""),
-    ]
-    return "|".join(parts)
-
-
-def _describe_experience_item(exp: dict) -> str:
-    title = _normalize_profile_text(exp.get("title") or exp.get("role") or "")
-    company = _normalize_profile_text(
-        exp.get("company") or exp.get("company_name") or ""
-    )
-    if title and company:
-        return f"{title} at {company}"
-    return title or company or "your previous role"
-
-
-def _detect_employment_gap(profile: dict) -> dict | None:
-    experience = profile.get("experience") or profile.get("work_experience") or []
-    if not isinstance(experience, list) or len(experience) < 2:
-        return None
-
-    unique: list[dict] = []
-    seen: set[str] = set()
-    for item in _sort_experience_for_display(experience):
-        if not isinstance(item, dict):
-            continue
-        key = _normalize_profile_key(
-            f"{item.get('title') or item.get('role') or ''}|"
-            f"{item.get('company') or item.get('company_name') or ''}"
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(item)
-
-    periods: list[dict] = []
-    for index, item in enumerate(unique):
-        open_ended, start, end = _experience_sort_values(item)
-        if start is None:
-            continue
-        periods.append(
-            {
-                "item": item,
-                "index": index,
-                "open_ended": open_ended,
-                "start": start,
-                "end": end,
-            }
-        )
-
-    if len(periods) < 2:
-        return None
-
-    periods.sort(key=lambda p: (p["start"] or 0, p["end"] or p["start"] or 0))
-
-    raw_data = profile.get("raw_data") or {}
-    if isinstance(raw_data, str):
-        try:
-            raw_data = json.loads(raw_data)
-        except Exception:
-            raw_data = {}
-    voice_intake = _parse_raw_data(raw_data.get("voice_intake"))
-    explained = {
-        _normalize_profile_key(entry.get("gap_key"))
-        for entry in (voice_intake.get("employment_gaps") or [])
-        if isinstance(entry, dict) and _clean_str(entry.get("answer"))
-    }
-
-    candidates: list[dict] = []
-    for prev, curr in itertools.pairwise(periods):
-        prev_end = prev["end"]
-        curr_start = curr["start"]
-        if prev["open_ended"] or prev_end is None or curr_start is None:
-            continue
-        if curr_start <= prev_end:
-            continue
-
-        gap_days = max(0, int((curr_start - prev_end) / 86400) - 1)
-        if gap_days < 30:
-            continue
-
-        previous_item = prev["item"]
-        current_item = curr["item"]
-        gap_key = _employment_gap_key(previous_item, current_item, prev_end, curr_start)
-        if _normalize_profile_key(gap_key) in explained:
-            continue
-
-        candidates.append(
-            {
-                "gap_key": gap_key,
-                "gap_days": gap_days,
-                "previous": previous_item,
-                "current": current_item,
-                "previous_end": prev_end,
-                "current_start": curr_start,
-            }
-        )
-
-    if not candidates:
-        return None
-
-    gap = candidates[-1]
-    previous_item = gap["previous"]
-    current_item = gap["current"]
-    previous_end_label = _format_month_year_from_ts(gap["previous_end"])
-    current_start_label = _format_month_year_from_ts(gap["current_start"])
-    return {
-        "gap_key": gap["gap_key"],
-        "gap_days": gap["gap_days"],
-        "previous_label": _describe_experience_item(previous_item),
-        "current_label": _describe_experience_item(current_item),
-        "previous_end_label": previous_end_label,
-        "current_start_label": current_start_label,
-        "question": (
-            f"I noticed a gap between {_describe_experience_item(previous_item)}"
-            f" ending in {previous_end_label} and "
-            f"{_describe_experience_item(current_item)}"
-            f" starting in {current_start_label}. What should I note for that period?"
-        ),
-    }
-
-
-def _employment_gap_answered(profile: dict) -> dict | None:
-    gap = _detect_employment_gap(profile)
-    if gap:
-        return None
-    raw_data = profile.get("raw_data") or {}
-    if isinstance(raw_data, str):
-        try:
-            raw_data = json.loads(raw_data)
-        except Exception:
-            raw_data = {}
-    voice_intake = _parse_raw_data(raw_data.get("voice_intake"))
-    records = voice_intake.get("employment_gaps") or []
-    for entry in reversed(records):
-        if not isinstance(entry, dict):
-            continue
-        answer = _clean_str(entry.get("answer"))
-        if not answer:
-            continue
-        return {
-            "gap_key": _clean_str(entry.get("gap_key")),
-            "question": _clean_str(entry.get("question")),
-            "answer": answer,
-        }
-    return None
+_employment_gap_key = _profile_employment_gap_key
+_describe_experience_item = _profile_describe_experience_item
+_detect_employment_gap = _profile_detect_employment_gap
+_employment_gap_answered = _profile_employment_gap_answered
 
 
 
 
 def _build_career_gap_vapi_vars(profile: dict) -> dict:
-    """
-    Derive career-gap VAPI variables from the candidate profile.
-    Returns the four variables expected by the VAPI assistant:
-      career_gap_detected, career_gap_start, career_gap_end, career_gap_context
-    """
-    gap = _detect_employment_gap(profile)
-    if not gap:
-        return {
-            "career_gap_detected": False,
-            "career_gap_start": "",
-            "career_gap_end": "",
-            "career_gap_context": "",
-        }
-    return {
-        "career_gap_detected": True,
-        "career_gap_start": gap["previous_end_label"],
-        "career_gap_end": gap["current_start_label"],
-        "career_gap_context": (
-            f"Gap between {gap['previous_label']} "
-            f"(ended {gap['previous_end_label']}) and "
-            f"{gap['current_label']} "
-            f"(started {gap['current_start_label']})"
-        ),
-    }
-
-
-def _truncate_date_to_month(value) -> str:
-    """Return YYYY-MM from a YYYY-MM-DD string; pass other values through."""
-    text = str(value).strip() if value is not None else ""
-    m = re.match(r"^(\d{4}-\d{2})-\d{2}$", text)
-    return m.group(1) if m else text
+    return _voice_build_career_gap_vapi_vars(profile)
 
 
 def _normalize_for_frontend(c: dict) -> dict:
@@ -845,10 +554,10 @@ def _profile_projection_dependencies() -> ProfileProjectionDependencies:
     from profile_strength_service import calculate_profile_strength_v2
 
     return ProfileProjectionDependencies(
-        sort_experience=_sort_experience_for_display,
-        truncate_date_to_month=_truncate_date_to_month,
-        is_open_ended_experience_value=_is_open_ended_experience_value,
-        normalize_experience_text=_normalize_experience_text,
+        sort_experience=_profile_sort_experience_for_display,
+        truncate_date_to_month=_profile_truncate_date_to_month,
+        is_open_ended_experience_value=_profile_is_open_ended_experience_value,
+        normalize_experience_text=_profile_normalize_experience_text,
         build_voice_intake_resume=_build_voice_intake_resume,
         calculate_profile_strength=calculate_profile_strength_v2,
         apply_strength_override=_apply_profile_strength_test_override,
@@ -860,6 +569,7 @@ def _profile_projection_dependencies() -> ProfileProjectionDependencies:
         public_opportunity_type=_public_opportunity_type,
         candidate_photo_url=_candidate_photo_url,
         build_career_gap_vapi_vars=_build_career_gap_vapi_vars,
+        is_actual_location=_profile_is_actual_location,
     )
 
 
@@ -920,16 +630,7 @@ def _profile_route_dependencies() -> ProfileRouteDependencies:
     )
 
 
-def _parse_raw_data(raw_data: Any) -> dict:
-    if isinstance(raw_data, dict):
-        return dict(raw_data)
-    if isinstance(raw_data, str):
-        try:
-            parsed = json.loads(raw_data)
-            return parsed if isinstance(parsed, dict) else {}
-        except Exception:
-            return {}
-    return {}
+_parse_raw_data = _profile_parse_raw_data
 
 
 def _candidate_storage_dir(candidate_id: str) -> Path:
@@ -989,350 +690,62 @@ def _validate_candidate_photo_upload(content_type: str, file_bytes: bytes) -> st
 
 
 def _candidate_photo_url(candidate: dict, raw_data: dict) -> str | None:
-    candidate_id = str(candidate.get("id") or candidate.get("candidate_id") or "")
-    if not candidate_id:
-        stored_url = candidate.get("photo_url")
-        return _clean_str(stored_url) or None
-
-    stored_url = raw_data.get("photo_url")
-    if _clean_str(stored_url):
-        return stored_url
-
-    profile_url = candidate.get("photo_url")
-    if _clean_str(profile_url):
-        return profile_url
-
-    stored_path = raw_data.get("photo_file_path")
-    if _resolve_candidate_photo_path(candidate_id, stored_path):
-        return _photo_view_url(candidate_id, raw_data.get("photo_version"))
-
-    return None
+    return _profile_candidate_photo_url(
+        candidate,
+        raw_data,
+        resolve_photo_path=_resolve_candidate_photo_path,
+        build_photo_url=_photo_view_url,
+    )
 
 
 def _restore_candidate_photo(candidate_id: str, raw_data: dict) -> Path | None:
     return restore_candidate_photo(DOCS_DIR, candidate_id, raw_data)
 
 
-def _has_text(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip())
+_build_profile_strength_source = _profile_build_profile_strength_source
 
 
-def _has_list_items(value: Any) -> bool:
-    if not isinstance(value, list):
-        return False
-    for item in value:
-        if isinstance(item, str) and item.strip():
-            return True
-        if isinstance(item, dict) and any(
-            _has_text(item.get(key))
-            for key in (
-                "name",
-                "title",
-                "degree",
-                "institution",
-                "company",
-                "description",
-                "value",
-            )
-        ):
-            return True
-    return False
-
-
-def _has_candidate_certificates(value: Any) -> bool:
-    if not isinstance(value, list):
-        return False
-    for item in value:
-        if isinstance(item, dict):
-            if any(
-                _has_text(item.get(key)) for key in ("id", "file_name", "file_path")
-            ):
-                return True
-            if item:
-                return True
-        elif _has_text(item):
-            return True
-    return False
-
-
-def _prefer_canonical_value(primary: Any, fallback: Any) -> Any:
-    """Keep canonical profile data when present; only fall back to older resume JSON."""
-    if _has_text(primary) or _has_list_items(primary):
-        return primary
-    if isinstance(primary, (int, float)) and primary is not None:
-        return primary
-    if primary is not None and primary != "":
-        return primary
-    return fallback
-
-
-def _build_profile_strength_source(profile: dict, raw_data: dict | None = None) -> dict:
-    """
-    Build the profile view used for strength scoring.
-
-    Canonical DB columns win over parsed_resume_json so stale resume snapshots
-    cannot override richer profile data already stored in the candidate row.
-    """
-    raw = (
-        raw_data
-        if isinstance(raw_data, dict)
-        else _parse_raw_data(profile.get("raw_data"))
-    )
-    parsed_resume = _parse_raw_data(profile.get("parsed_resume_json"))
-
-    strength_profile = dict(profile)
-    strength_profile["raw_data"] = raw
-
-    fallback_map = {
-        "name": parsed_resume.get("name"),
-        "email": parsed_resume.get("email"),
-        "phone": parsed_resume.get("phone"),
-        "location": parsed_resume.get("location"),
-        "headline": parsed_resume.get("headline"),
-        "current_role": parsed_resume.get("current_role")
-        or parsed_resume.get("headline"),
-        "current_company": parsed_resume.get("current_company"),
-        "summary": parsed_resume.get("summary") or parsed_resume.get("bio"),
-        "experience_years": parsed_resume.get("experience_years"),
-        "skills": parsed_resume.get("skills"),
-        "work_experience": parsed_resume.get("work_experience"),
-        "education": parsed_resume.get("education"),
-        "certifications": parsed_resume.get("certifications"),
-        "photo_url": parsed_resume.get("photo_url"),
-    }
-
-    for field, fallback in fallback_map.items():
-        strength_profile[field] = _prefer_canonical_value(
-            strength_profile.get(field), fallback
-        )
-
-    strength_profile["candidate_certificates"] = (
-        profile.get("candidate_certificates") or []
-    )
-
-    return strength_profile
-
-
-def _apply_profile_strength_test_override(candidate: dict, result: dict) -> dict:
-    """Apply the temporary, candidate-specific effective Profile Strength override."""
-    if os.environ.get(
-        "EVE_ENABLE_PROFILE_STRENGTH_TEST_OVERRIDE", ""
-    ).strip().lower() not in {"1", "true", "yes"}:
-        return result
-    if (
-        str(candidate.get("id") or candidate.get("candidate_id") or "")
-        != "53a744f8-3292-4339-8533-f9a2f2f93e96"
-    ):
-        return result
-
-    # TODO: Remove this temporary test override after validating 90% job access.
-    overridden = dict(result)
-    overridden["percent"] = 90
-    overridden["label"] = "Strong"
-    overridden["profile_strength"] = {
-        **(result.get("profile_strength") or {}),
-        "percent": 90,
-        "label": "Strong",
-    }
-    return overridden
+_apply_profile_strength_test_override = _profile_apply_profile_strength_test_override
 
 
 async def _effective_profile_strength_percent(
     candidate_id: str, candidate: dict
 ) -> int:
-    """Calculate the effective strength used to authorize job visibility."""
-    from profile_strength_service import (
-        calculate_profile_strength_v2,
+    return await _profile_effective_profile_strength_percent(
+        candidate_id, candidate, _profile_strength_dependencies()
     )
 
-    scoring_candidate = dict(candidate)
-    scoring_candidate["candidate_certificates"] = await _load_candidate_certificates(
-        candidate_id
-    )
-    raw_data = _parse_raw_data(scoring_candidate.get("raw_data"))
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT * FROM candidate_preferences WHERE candidate_id = :cid LIMIT 1"
-            ),
-            {"cid": candidate_id},
-        )
-        prefs_row_result = row.mappings().fetchone()
-    prefs_row = dict(prefs_row_result) if prefs_row_result else None
 
-    result = calculate_profile_strength_v2(scoring_candidate, raw_data, prefs_row)
-    effective_result = _apply_profile_strength_test_override(scoring_candidate, result)
-    return effective_result["percent"]
-
-
-def _has_work_experience(value: Any) -> bool:
-    if not isinstance(value, list):
-        return False
-    for item in value:
-        if not isinstance(item, dict):
-            continue
-        if any(
-            _has_text(item.get(key))
-            for key in ("title", "company", "description", "summary")
-        ):
-            return True
-    return False
+_has_work_experience = _profile_has_work_experience
 
 
 def _has_photo(profile: dict, raw_data: dict) -> bool:
-    return bool(_candidate_photo_url(profile, raw_data))
+    return _profile_has_photo(profile, raw_data, _candidate_photo_url)
 
 
 def _has_target_role(profile: dict, raw_data: dict) -> bool:
-    return any(
-        _has_text(value)
-        for value in (
-            profile.get("headline"),
-            profile.get("current_role"),
-        )
-    ) or _has_list_items(raw_data.get("preferred_roles"))
-
-
-_PROJECT_HINT_PATTERNS = (
-    r"\bproject(?:s)?\b",
-    r"\bportfolio\b",
-    r"\bcase study\b",
-    r"\binitiative(?:s)?\b",
-    r"\bwork sample(?:s)?\b",
-)
+    return _profile_has_target_role(profile, raw_data)
 
 
 def _has_projects(profile: dict, raw_data: dict) -> bool:
-    if _has_list_items(raw_data.get("projects")) or _has_list_items(
-        profile.get("projects")
-    ):
-        return True
-
-    project_summary = raw_data.get("project_summary") or raw_data.get(
-        "projects_summary"
-    )
-    if _has_text(project_summary):
-        return True
-
-    voice_intake = raw_data.get("voice_intake")
-    completed_turns = (voice_intake or {}).get("completed_turns") or []
-    for turn in completed_turns:
-        question = _clean_str((turn or {}).get("question"))
-        answer = _clean_str((turn or {}).get("answer"))
-        if not answer:
-            continue
-        if any(
-            re.search(pattern, question, re.IGNORECASE)
-            for pattern in _PROJECT_HINT_PATTERNS
-        ):
-            return True
-        if any(
-            re.search(pattern, answer, re.IGNORECASE)
-            for pattern in _PROJECT_HINT_PATTERNS
-        ):
-            return True
-    return False
+    return _profile_has_projects(profile, raw_data)
 
 
 def _has_preferences(profile: dict, raw_data: dict) -> bool:
-    values = [
-        profile.get("location"),
-        raw_data.get("availability"),
-        raw_data.get("location_preferences"),
-        raw_data.get("work_type_preference"),
-        raw_data.get("notice_period"),
-        raw_data.get("salary_expectation"),
-        raw_data.get("career_goals"),
-        raw_data.get("target_industries"),
-    ]
-    return any(_has_text(v) or _has_list_items(v) for v in values)
+    return _profile_has_preferences(profile, raw_data)
 
 
-PROFILE_STRENGTH_WEIGHTS = (
-    ("name", 5),
-    ("email", 5),
-    ("photo", 5),
-    ("work_experience", 15),
-    ("skills", 15),
-    ("target_role", 15),
-    ("projects", 15),
-    ("education", 10),
-    ("certifications", 5),
-    ("preferences", 10),
-)
-
-
-_FRESHER_ROLE_HINTS = (
-    "student",
-    "intern",
-    "fresher",
-    "graduate",
-    "new grad",
-    "entry level",
-    "junior",
-    "trainee",
-)
-
-
-def _is_fresher_profile(profile: dict, raw_data: dict) -> bool:
-    """Best-effort fresher detection so missing work history is not penalized."""
-    if _has_work_experience(
-        profile.get("work_experience") or profile.get("experience")
-    ):
-        return False
-
-    years = profile.get("experience_years")
-    try:
-        if years is not None and float(years) >= 2:
-            return False
-    except (TypeError, ValueError):
-        pass
-
-    role_text = " ".join(
-        str(value).lower()
-        for value in (
-            profile.get("headline"),
-            profile.get("current_role"),
-            raw_data.get("current_role"),
-        )
-        if _has_text(value)
-    )
-    if any(hint in role_text for hint in _FRESHER_ROLE_HINTS):
-        return True
-
-    # If there is no work history and no strong seniority signal, treat the
-    # profile as fresher so skills/education/projects can carry the score.
-    return not role_text or not any(
-        token in role_text
-        for token in ("senior", "lead", "principal", "manager", "director")
-    )
+_is_fresher_profile = _profile_is_fresher_profile
 
 
 def _profile_strength_weights(profile: dict, raw_data: dict) -> dict[str, int]:
-    weights = {name: weight for name, weight in PROFILE_STRENGTH_WEIGHTS}
-    if not _is_fresher_profile(profile, raw_data):
-        return weights
-
-    weights["work_experience"] = 0
-    weights["skills"] += 4
-    weights["projects"] += 4
-    weights["education"] += 2
-    weights["certifications"] += 2
-    weights["target_role"] += 2
-    weights["preferences"] += 1
-    return weights
+    return _profile_strength_weights_impl(profile, raw_data)
 
 
 def _calculate_profile_strength(
     profile: dict, raw_data: dict | None = None, prefs_row: dict | None = None
 ) -> tuple[int, str]:
-    """Delegate to the new layered scoring engine. Returns (percent, label)."""
-    from profile_strength_service import calculate_profile_strength_compat
-
-    strength_profile = _build_profile_strength_source(profile, raw_data)
-    return calculate_profile_strength_compat(
-        strength_profile, strength_profile.get("raw_data"), prefs_row
-    )
+    return _profile_calculate_profile_strength(profile, raw_data, prefs_row)
 
 
 def _clean_str(value: Any) -> str:
@@ -4059,45 +3472,15 @@ async def view_application_resume(
     )
 
 
-@api_router.post("/candidate/{candidate_id}/certificates/upload")
 async def upload_certificate(
     candidate_id: str,
     file: UploadFile = File(...),  # noqa: B008
     authorization: str | None = Header(default=None),
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    if not any(
-        (file.filename or "").lower().endswith(ext)
-        for ext in CERTIFICATE_EXTENSIONS
-    ):
-        raise HTTPException(status_code=400, detail="Unsupported file type.")
-
-    file_bytes = await file.read()
-    dest_path = store_certificate_file(
-        DOCS_DIR, candidate_id, file.filename or "cert", file_bytes
-    )
-
-    cert_id = str(uuid.uuid4())
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "INSERT INTO candidate_certificates (id, candidate_id, file_name, "
-                "file_path, created_at) VALUES (:id, :cid, :fn, :fp, now())"
-            ),
-            {
-                "id": cert_id,
-                "cid": candidate_id,
-                "fn": file.filename,
-                "fp": dest_path.name,
-            },
-        )
-        await db.commit()
-    return {"id": cert_id, "filename": file.filename}
+    _configure_storage_route_dependencies()
+    return await _storage_upload_certificate(candidate_id, file, authorization)
 
 
-@api_router.get("/candidate/{candidate_id}/certificates/{cert_id}/view")
-@api_router.post("/candidate/{candidate_id}/certificates/{cert_id}/view")
 async def view_certificate(
     candidate_id: str,
     cert_id: str,
@@ -4105,121 +3488,29 @@ async def view_certificate(
     authorization: str | None = Header(default=None),
     candidate_token: str | None = Form(default=None),
 ):
-    _verify_document_view_session(candidate_id, authorization, candidate_token)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT file_name, file_path FROM candidate_certificates WHERE id = "
-                ":cid AND candidate_id = :owner LIMIT 1"
-            ),
-            {"cid": cert_id, "owner": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="Certificate not found.")
-    filename, file_path = result[0], result[1]
-    path = _resolve_candidate_document_path(candidate_id, "certificates", file_path)
-    if not path or not path.exists():
-        raise HTTPException(status_code=404, detail="Certificate file not available.")
-    disposition = "attachment" if download else "inline"
-    return FileResponse(
-        str(path),
-        media_type=_document_media_type(path),
-        filename=filename,
-        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    _configure_storage_route_dependencies()
+    return await _storage_view_certificate(
+        candidate_id, cert_id, download, authorization, candidate_token
     )
 
 
-@api_router.delete("/candidate/{candidate_id}/certificates/{cert_id}")
 async def delete_certificate(
     candidate_id: str, cert_id: str, authorization: str | None = Header(default=None)
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT file_path FROM candidate_certificates WHERE id = :cid AND "
-                "candidate_id = :owner LIMIT 1"
-            ),
-            {"cid": cert_id, "owner": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="Certificate not found.")
-    file_path = result[0]
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "DELETE FROM candidate_certificates WHERE id = :cid AND candidate_id "
-                "= :owner"
-            ),
-            {"cid": cert_id, "owner": candidate_id},
-        )
-        await db.commit()
-    stored_file_path = _resolve_candidate_document_path(
-        candidate_id, "certificates", file_path
-    )
-    if stored_file_path:
-        try:
-            stored_file_path.unlink(missing_ok=True)
-        except Exception as e:
-            logger.warning("Could not delete certificate file %s: %s", file_path, e)
-    return {"status": "deleted"}
+    _configure_storage_route_dependencies()
+    return await _storage_delete_certificate(candidate_id, cert_id, authorization)
 
 
-@api_router.post("/candidate/{candidate_id}/certificates/{cert_id}/replace")
 async def replace_certificate(
     candidate_id: str,
     cert_id: str,
     file: UploadFile = File(...),  # noqa: B008
     authorization: str | None = Header(default=None),
 ):
-    _verify_candidate_session_token(_get_bearer_token(authorization), candidate_id)
-    await _get_candidate_row(candidate_id)
-    if not any(
-        (file.filename or "").lower().endswith(ext)
-        for ext in CERTIFICATE_EXTENSIONS
-    ):
-        raise HTTPException(status_code=400, detail="Unsupported file type.")
-
-    async with SessionLocal() as db:
-        row = await db.execute(
-            text(
-                "SELECT file_path FROM candidate_certificates WHERE id = :cid AND "
-                "candidate_id = :owner LIMIT 1"
-            ),
-            {"cid": cert_id, "owner": candidate_id},
-        )
-        result = row.fetchone()
-    if not result:
-        raise HTTPException(status_code=404, detail="Certificate not found.")
-
-    old_path = _resolve_candidate_document_path(candidate_id, "certificates", result[0])
-    if old_path and old_path.exists():
-        old_path.unlink(missing_ok=True)
-
-    file_bytes = await file.read()
-    dest_path = store_certificate_file(
-        DOCS_DIR, candidate_id, file.filename or "cert", file_bytes
+    _configure_storage_route_dependencies()
+    return await _storage_replace_certificate(
+        candidate_id, cert_id, file, authorization
     )
-
-    async with SessionLocal() as db:
-        await db.execute(
-            text(
-                "UPDATE candidate_certificates SET file_name=:fn, file_path=:fp WHERE "
-                "id=:cid AND candidate_id=:owner"
-            ),
-            {
-                "fn": file.filename,
-                "fp": dest_path.name,
-                "cid": cert_id,
-                "owner": candidate_id,
-            },
-        )
-        await db.commit()
-    return {"id": cert_id, "filename": file.filename}
 
 
 
@@ -4836,25 +4127,6 @@ async def _save_resume_editor_updates(candidate_id: str, updates: dict) -> dict:
 
 
 
-# ---------- Vapi browser config endpoint ----------
-
-
-@api_router.get("/config/vapi")
-async def get_vapi_config():
-    """Return browser-safe Vapi configuration. Never exposes private keys."""
-    public_key = os.environ.get("VAPI_PUBLIC_KEY", "")
-    assistant_id = os.environ.get("EVE_VAPI_ASSISTANT_ID", "")
-    status = vapi_configuration_status()
-    if not status["VAPI_PUBLIC_KEY"] or not status["EVE_VAPI_ASSISTANT_ID"]:
-        missing = [name for name, configured in status.items() if not configured]
-        logging.getLogger(__name__).error(
-            "Vapi browser configuration incomplete; missing=%s",
-            ",".join(missing),
-        )
-        raise HTTPException(status_code=503, detail="Voice intake is not configured.")
-    return {"publicKey": public_key, "assistantId": assistant_id}
-
-
 # ---------- LinkedIn OAuth ----------
 
 
@@ -4965,99 +4237,13 @@ def _verify_eve_token(authorization: str = "") -> None:
 # ---------- Adam → Eve: recruiter interest ----------
 
 
-class RecruiterInterestIn(BaseModel):
-    adam_event_id: str  # UUID — idempotency key from Adam
-    candidate_id: str  # candidates.id UUID
-    job_id: str  # job_descriptions.id UUID
-    agency_id: str  # agencies.id UUID
-    recruiter_user_id: str | None = None
-    recruiter_message: str | None = None
-
-
 @api_router.post("/internal/recruiter-interest", status_code=201)
 async def internal_recruiter_interest(
     body: RecruiterInterestIn,
     authorization: str | None = Header(default=None),
 ):
-    """
-    Adam → Eve: notify Eve that a recruiter is interested in a candidate.
-    Validates candidate/job/agency existence and their relationship.
-    Idempotent on adam_event_id.
-    """
-    _verify_eve_token(authorization or "")
-
-    async with SessionLocal() as db:
-        # Idempotency check first (cheap)
-        existing = await db.execute(
-            text(
-                "SELECT id FROM recruiter_interest_requests WHERE adam_event_id = "
-                ":eid LIMIT 1"
-            ),
-            {"eid": body.adam_event_id},
-        )
-        row = existing.fetchone()
-        if row:
-            return {"status": "duplicate", "rir_id": str(row[0])}
-
-        # Validate candidate exists
-        cand = await db.execute(
-            text("SELECT id FROM candidates WHERE id = :cid LIMIT 1"),
-            {"cid": body.candidate_id},
-        )
-        if not cand.fetchone():
-            raise HTTPException(status_code=404, detail="candidate not found")
-
-        # Validate job exists
-        job = await db.execute(
-            text("SELECT id, agency_id FROM job_descriptions WHERE id = :jid LIMIT 1"),
-            {"jid": body.job_id},
-        )
-        job_row = job.mappings().fetchone()
-        if not job_row:
-            raise HTTPException(status_code=404, detail="job not found")
-
-        # Validate agency exists
-        agency = await db.execute(
-            text("SELECT id FROM agencies WHERE id = :aid LIMIT 1"),
-            {"aid": body.agency_id},
-        )
-        if not agency.fetchone():
-            raise HTTPException(status_code=404, detail="agency not found")
-
-        # Validate job belongs to agency
-        if str(job_row["agency_id"]) != str(body.agency_id):
-            raise HTTPException(status_code=422, detail="job does not belong to agency")
-
-        rir_id = str(uuid.uuid4())
-        await db.execute(
-            text("""
-                INSERT INTO recruiter_interest_requests
-                    (id, candidate_id, job_id, agency_id, recruiter_user_id,
-                     recruiter_message, request_status, adam_event_id,
-                     recruiter_requested_at, created_at, updated_at)
-                VALUES
-                    (:id, :cid, :jid, :aid, :ruid,
-                     :msg, 'pending', :eid,
-                     now(), now(), now())
-            """),
-            {
-                "id": rir_id,
-                "cid": body.candidate_id,
-                "jid": body.job_id,
-                "aid": body.agency_id,
-                "ruid": body.recruiter_user_id,
-                "msg": body.recruiter_message,
-                "eid": body.adam_event_id,
-            },
-        )
-        await db.commit()
-
-    logger.info(
-        "[internal] recruiter-interest created rir_id=%s adam_event_id=%s",
-        rir_id,
-        body.adam_event_id,
-    )
-    return {"status": "created", "rir_id": rir_id}
+    _configure_jobs_dependencies()
+    return await _jobs_internal_recruiter_interest(body, authorization)
 
 
 # ---------- Eve → Adam: candidate response ----------
@@ -5419,7 +4605,51 @@ for _auth_helper_name in _AUTH_HELPER_NAMES:
 
 
 def _configure_voice_dependencies() -> None:
-    _voice_service.configure_dependencies(globals())
+    _voice_service.configure_dependencies(
+        VoiceDependencies(
+            logger=logger,
+            session_local=SessionLocal,
+            profile_cache=profile_cache,
+            openai_client=openai_client,
+            sarvam_model=SARVAM_MODEL,
+            authorize_candidate=_authorize_candidate,
+            get_bearer_token=_get_bearer_token,
+            get_candidate_row=_get_candidate_row,
+            issue_candidate_session_token=_issue_candidate_session_token,
+            load_candidate_certificates=_load_candidate_certificates,
+            parse_raw_data=_parse_raw_data,
+            normalize_for_frontend=_normalize_for_frontend,
+            merge_voice_into_profile=_merge_voice_into_profile,
+            upsert_candidate_preferences=_upsert_candidate_preferences,
+            increment_matching_profile_revision=_increment_matching_profile_revision,
+            trigger_matching=_trigger_matching,
+            save_voice_intake_resume=_save_voice_intake_resume,
+            schedule_voice_intake_matching=_schedule_voice_intake_matching,
+            sync_voice_ledger=_sync_voice_ledger,
+            sync_profile_updates_to_ledger=_sync_profile_updates_to_ledger,
+            build_voice_intake_resume_from_notes=_build_voice_intake_resume_from_notes,
+            llm_analyze_intake=_llm_analyze_intake,
+            extract_voice_info=_extract_voice_info,
+            persist_voice_intake_profile_state=_persist_voice_intake_profile_state,
+            voice_intake_timing=_voice_intake_timing,
+            normalize_voice_notes=_normalize_voice_notes,
+            voice_intake_gate=_voice_intake_gate,
+            voice_intake_turn_pairs=_voice_intake_turn_pairs,
+            voice_intake_turns_to_transcript=_voice_intake_turns_to_transcript,
+            append_demonstrated_skill_evidence=_append_demonstrated_skill_evidence,
+            clean_str=_clean_str,
+            sanitize_profile_field_mapping=_sanitize_profile_field_mapping,
+            normalize_candidate_opportunity_type=_normalize_candidate_opportunity_type,
+            normalize_certifications=_normalize_certifications,
+            normalize_employment_types=_normalize_employment_types,
+            normalize_experience_text=_normalize_experience_text,
+            normalize_preference_list=_normalize_preference_list,
+            normalize_preferred_roles=_normalize_preferred_roles,
+            is_open_ended_experience_value=_is_open_ended_experience_value,
+            parse_experience_date=_parse_experience_date,
+            detect_employment_gap=_detect_employment_gap,
+        )
+    )
 
 
 def _voice_compatibility_delegate(name: str):
@@ -5448,7 +4678,6 @@ for _voice_export_name in (
 ):
     globals()[_voice_export_name] = getattr(_voice_service, _voice_export_name)
 
-_configure_voice_dependencies()
 _configure_profile_workflow_dependencies(globals())
 _normalize_projects = _profile_normalize_projects
 _projects_explicitly_named_in_work_experience = (
@@ -5837,6 +5066,12 @@ def _stop_scheduler() -> None:
     stop_scheduler()
 
 
+def _shutdown_durable_indexing() -> None:
+    from app.job_ingestion.durable_indexing import shutdown_qdrant_executor
+
+    shutdown_qdrant_executor()
+
+
 def _configure_lifecycle_dependencies() -> None:
     _configure_retry_worker_dependencies()
     _lifecycle_middleware.configure_dependencies(
@@ -5858,6 +5093,7 @@ def _configure_lifecycle_dependencies() -> None:
             "_retry_worker": _retry_worker,
             "_start_scheduler": _start_scheduler,
             "_stop_scheduler": _stop_scheduler,
+            "_shutdown_durable_indexing": _shutdown_durable_indexing,
         }
     )
 
@@ -5957,6 +5193,13 @@ def _configure_jobs_dependencies() -> None:
         )
     _jobs_service.configure_dependencies(dependencies)
     configure_jobs_route_dependencies(dependencies)
+    configure_recruiter_interest_dependencies(
+        RecruiterInterestDependencies(
+            session_local=SessionLocal,
+            verify_eve_token=_verify_eve_token,
+            logger=logger,
+        )
+    )
 
 
 def _jobs_compatibility_delegate(name: str):
@@ -6006,7 +5249,80 @@ for _jobs_export_name, _jobs_export_value in vars(_jobs_service).items():
 
 
 def _configure_chat_dependencies() -> None:
-    _chat_service.configure_dependencies(globals())
+    _chat_service.configure_dependencies(
+        ChatDependencies(
+            logger=logger,
+            session_local=SessionLocal,
+            profile_cache=profile_cache,
+            openai_client=openai_client,
+            sarvam_model=SARVAM_MODEL,
+            validation_error=ValidationError,
+            country_code=country_code,
+            candidate_visible_where=candidate_visible_where,
+            extract_profile_field=extract_profile_field,
+            authenticated_candidate_id=_authenticated_candidate_id,
+            authorize_candidate=_authorize_candidate,
+            get_candidate_row=_get_candidate_row,
+            get_candidate_profile_payload=_get_candidate_profile_payload,
+            apply_profile_updates=_apply_profile_updates,
+            effective_profile_strength_percent=_effective_profile_strength_percent,
+            parse_raw_data=_parse_raw_data,
+            normalize_for_frontend=_normalize_for_frontend,
+            normalize_profile_text=_normalize_profile_text,
+            normalize_profile_key=_normalize_profile_key,
+            normalize_skills=_normalize_skills,
+            normalize_certifications=_normalize_certifications,
+            normalize_experience_text=_normalize_experience_text,
+            normalize_preference_list=_normalize_preference_list,
+            normalize_preferred_roles=_normalize_preferred_roles,
+            normalize_projects=_normalize_projects,
+            merge_skills=_merge_skills,
+            merge_certifications=_merge_certifications,
+            merge_projects=_merge_projects,
+            candidate_certification_sources=_candidate_certification_sources,
+            existing_profile_list=_existing_profile_list,
+            duplicate_profile_record=_duplicate_profile_record,
+            duplicate_profile_update=_duplicate_profile_update,
+            education_level=_education_level,
+            same_education_level=_same_education_level,
+            experience_text_matches=_experience_text_matches,
+            parse_experience_window=_parse_experience_window,
+            timeline_collision=_timeline_collision,
+            is_open_ended_experience_value=_is_open_ended_experience_value,
+            detect_employment_gap=_detect_employment_gap,
+            employment_gap_answered=_employment_gap_answered,
+            clean_str=_clean_str,
+            authoritative_chat_topic=_authoritative_chat_topic,
+            route_authoritative_chat_answer=_route_authoritative_chat_answer,
+            build_authoritative_missing_questions=_build_authoritative_missing_questions,
+            build_voice_intake_resume=_build_voice_intake_resume,
+            load_intake_ledger=_load_intake_ledger,
+            sync_profile_updates_to_ledger=_sync_profile_updates_to_ledger,
+            advance_voice_intake_from_chat=_advance_voice_intake_from_chat,
+            voice_intake_completed_for_matching=_voice_intake_completed_for_matching,
+            trigger_matching=_trigger_matching,
+            certification_extraction_updates=_certification_extraction_updates,
+            certification_question=_certification_question,
+            education_duplicate=_education_duplicate,
+            education_extraction_updates=_education_extraction_updates,
+            education_question=_education_question,
+            skills_extraction_updates=_skills_extraction_updates,
+            skills_question=_skills_question,
+            obvious_certification_duplicate=_obvious_certification_duplicate,
+            obvious_education_duplicate=_obvious_education_duplicate,
+            obvious_skill_duplicate=_obvious_skill_duplicate,
+            stable_intake_topic=_stable_intake_topic,
+            log_sarvam_chat_diagnostic=_log_sarvam_chat_diagnostic,
+            log_sarvam_chat_exception=_log_sarvam_chat_exception,
+            load_chat_window=_load_chat_window,
+            save_chat_window=_save_chat_window,
+            build_profile_context=_build_profile_context,
+            missing_canonical_preference_fields=_missing_canonical_preference_fields,
+            chat_profile_preflight=_chat_profile_preflight,
+            persist_chat_profile_update_background=_persist_chat_profile_update_background,
+            record_demonstrated_skill_usage=_record_demonstrated_skill_usage,
+        )
+    )
 
 
 def _chat_compatibility_delegate(name: str):
