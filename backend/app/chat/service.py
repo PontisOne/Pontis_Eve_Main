@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import hashlib
 import json
 import logging
@@ -19,12 +20,16 @@ from types import FunctionType
 from typing import Any, Callable, Literal
 
 from fastapi import Header, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request as StarletteRequest
 
 logger = logging.getLogger(__name__)
+
+_active_chat_request: ContextVar["ChatRequest | None"] = ContextVar(
+    "active_chat_request", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +50,8 @@ class ChatDependencies:
     get_candidate_row: Callable[..., Any]
     get_candidate_profile_payload: Callable[..., Any]
     apply_profile_updates: Callable[..., Any]
+    apply_profile_updates_in_transaction: Callable[..., Any]
+    profile_update_transaction: Callable[..., Any]
     effective_profile_strength_percent: Callable[..., Any]
     parse_raw_data: Callable[..., dict]
     normalize_for_frontend: Callable[..., dict]
@@ -73,7 +80,6 @@ class ChatDependencies:
     employment_gap_answered: Callable[..., Any]
     clean_str: Callable[..., str]
     authoritative_chat_topic: Callable[..., Any]
-    route_authoritative_chat_answer: Callable[..., Any]
     build_authoritative_missing_questions: Callable[..., Any]
     build_voice_intake_resume: Callable[..., Any]
     load_intake_ledger: Callable[..., Any]
@@ -100,7 +106,6 @@ class ChatDependencies:
     save_chat_window: Callable[..., Any]
     build_profile_context: Callable[..., Any]
     missing_canonical_preference_fields: Callable[..., Any]
-    chat_profile_preflight: Callable[..., Any]
     persist_chat_profile_update_background: Callable[..., Any]
     record_demonstrated_skill_usage: Callable[..., Any]
 
@@ -128,6 +133,7 @@ def configure_dependencies(dependencies: ChatDependencies) -> None:
     global ValidationError, country_code, candidate_visible_where
     global extract_profile_field, _authenticated_candidate_id, _authorize_candidate
     global _get_candidate_row, _get_candidate_profile_payload, _apply_profile_updates
+    global _apply_profile_updates_in_transaction, _profile_update_transaction
     global _effective_profile_strength_percent, _parse_raw_data, _normalize_for_frontend
     global _normalize_profile_text, _normalize_profile_key, _normalize_skills
     global _normalize_certifications, _normalize_experience_text
@@ -138,7 +144,7 @@ def configure_dependencies(dependencies: ChatDependencies) -> None:
     global _same_education_level, _experience_text_matches, _parse_experience_window
     global _timeline_collision, _is_open_ended_experience_value, _detect_employment_gap
     global _employment_gap_answered, _clean_str, _authoritative_chat_topic
-    global _route_authoritative_chat_answer, _build_authoritative_missing_questions
+    global _build_authoritative_missing_questions
     global _build_voice_intake_resume, _load_intake_ledger
     global _sync_profile_updates_to_ledger, _advance_voice_intake_from_chat
     global _voice_intake_completed_for_matching, _trigger_matching
@@ -149,7 +155,7 @@ def configure_dependencies(dependencies: ChatDependencies) -> None:
     global _obvious_skill_duplicate, _stable_intake_topic
     global _log_sarvam_chat_diagnostic, _log_sarvam_chat_exception
     global _load_chat_window, _save_chat_window, _build_profile_context
-    global _missing_canonical_preference_fields, _chat_profile_preflight
+    global _missing_canonical_preference_fields
     global _persist_chat_profile_update_background, _record_demonstrated_skill_usage
 
     logger = dependencies.logger
@@ -166,6 +172,8 @@ def configure_dependencies(dependencies: ChatDependencies) -> None:
     _get_candidate_row = dependencies.get_candidate_row
     _get_candidate_profile_payload = dependencies.get_candidate_profile_payload
     _apply_profile_updates = dependencies.apply_profile_updates
+    _apply_profile_updates_in_transaction = dependencies.apply_profile_updates_in_transaction
+    _profile_update_transaction = dependencies.profile_update_transaction
     _effective_profile_strength_percent = dependencies.effective_profile_strength_percent
     _parse_raw_data = dependencies.parse_raw_data
     _normalize_for_frontend = dependencies.normalize_for_frontend
@@ -194,7 +202,6 @@ def configure_dependencies(dependencies: ChatDependencies) -> None:
     _employment_gap_answered = dependencies.employment_gap_answered
     _clean_str = dependencies.clean_str
     _authoritative_chat_topic = dependencies.authoritative_chat_topic
-    _route_authoritative_chat_answer = dependencies.route_authoritative_chat_answer
     _build_authoritative_missing_questions = dependencies.build_authoritative_missing_questions
     _build_voice_intake_resume = dependencies.build_voice_intake_resume
     _load_intake_ledger = dependencies.load_intake_ledger
@@ -219,7 +226,6 @@ def configure_dependencies(dependencies: ChatDependencies) -> None:
     _save_chat_window = dependencies.save_chat_window
     _build_profile_context = dependencies.build_profile_context
     _missing_canonical_preference_fields = dependencies.missing_canonical_preference_fields
-    _chat_profile_preflight = dependencies.chat_profile_preflight
     _persist_chat_profile_update_background = dependencies.persist_chat_profile_update_background
     _record_demonstrated_skill_usage = dependencies.record_demonstrated_skill_usage
 
@@ -229,27 +235,118 @@ class ChatMessageIn(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    messages: list[ChatMessageIn]
-    session_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    messages: list[ChatMessageIn] = Field(min_length=1, max_length=20)
+    session_id: str = Field(default_factory=lambda: str(uuid.uuid4()), min_length=8, max_length=160)
+    request_id: str = Field(default_factory=lambda: str(uuid.uuid4()), min_length=8, max_length=160)
     candidate_id: str | None = None
 
 
 class ChatResponse(BaseModel):
     reply: str
     session_id: str
+    request_id: str | None = None
     profile_updates: dict[str, Any] | None = None
+    confirmation_id: str | None = None
+    confirmation_status: Literal["pending", "confirmed", "rejected", "expired"] | None = None
+    confirmation: dict[str, Any] | None = None
+
+
+ProfileField = Literal[
+    "name",
+    "location",
+    "headline",
+    "current_role",
+    "bio",
+    "experience_years",
+    "skills",
+    "work_experience",
+    "education",
+    "preferred_roles",
+    "preferred_locations",
+    "preferred_industries",
+    "employment_types",
+    "availability",
+    "notice_period",
+    "salary_expectation",
+    "expected_salary",
+    "certifications",
+    "projects",
+    "hobbies",
+    "remote_preference",
+    "willing_to_relocate",
+    "open_to_opportunities",
+    "additional_information",
+]
+ProfileOperationType = Literal[
+    "no_profile_change", "add", "update", "remove", "clarify", "request_confirmation"
+]
+
+
+class ProfileOperation(BaseModel):
+    """A bounded, evidence-backed profile action proposed by Sarvam."""
+
+    model_config = {"extra": "forbid"}
+
+    operation_id: str = Field(default_factory=lambda: str(uuid.uuid4()), min_length=8, max_length=160)
+    operation: ProfileOperationType
+    field: ProfileField | None = None
+    existing_value: str | bool | float | int | list[str] | list[dict[str, Any]] | dict[str, Any] | None = None
+    proposed_value: str | bool | float | int | list[str] | list[dict[str, Any]] | dict[str, Any] | None = None
+    evidence: str = Field(default="", min_length=3, max_length=2000)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    requires_confirmation: bool = False
+
+    @model_validator(mode="after")
+    def validate_field_value(self):
+        if self.operation == "no_profile_change":
+            if self.field is not None or self.proposed_value is not None:
+                raise ValueError("no_profile_change cannot target a profile field")
+            return self
+        if self.field is None:
+            raise ValueError("profile operations require a canonical field")
+        if self.operation in {"add", "update", "remove", "request_confirmation"} and self.proposed_value in (None, "", [], {}):
+            raise ValueError("mutating operations require a non-empty proposed value")
+        scalar_strings = {
+            "name", "location", "headline", "current_role", "bio", "availability",
+            "notice_period", "salary_expectation", "expected_salary", "remote_preference",
+            "additional_information",
+        }
+        boolean_fields = {"willing_to_relocate", "open_to_opportunities"}
+        numeric_fields = {"experience_years"}
+        list_fields = {
+            "skills", "preferred_roles", "preferred_locations", "preferred_industries",
+            "employment_types", "certifications", "hobbies",
+        }
+        structured_fields = {"work_experience", "education", "projects"}
+        value = self.proposed_value
+        if self.field in scalar_strings and not isinstance(value, str):
+            raise ValueError("field requires a string value")
+        if self.field in boolean_fields and not isinstance(value, bool):
+            raise ValueError("field requires a boolean value")
+        if self.field in numeric_fields and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            raise ValueError("field requires a numeric value")
+        if self.field in list_fields and (not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value)):
+            raise ValueError("field requires a non-empty string list")
+        if self.field in structured_fields and (not isinstance(value, list) or not all(isinstance(item, dict) and item for item in value)):
+            raise ValueError("field requires structured records")
+        return self
 
 
 class EveChatDecision(BaseModel):
     """Validated internal decision returned by the conversational model."""
 
-    reply: str
-    intent: str
-    profile_updates: dict[str, Any]
-    extracted_fields: dict[str, Any]
+    model_config = {"extra": "forbid"}
+
+    reply: str = Field(max_length=4000)
+    intent: Literal[
+        "conversation", "profile_update", "job_search", "confirm", "confirm_update",
+        "confirm_change", "reject_confirmation", "decline_confirmation", "cancel",
+        "clarify", "no_profile_change"
+    ]
+    operations: list[ProfileOperation] = Field(default_factory=list, max_length=20)
     confidence: float = Field(ge=0.0, le=1.0)
     needs_clarification: bool
-    next_question: str | None
+    next_question: str | None = Field(default=None, max_length=1000)
 
 
 CHAT_TOOL_MAX_ROUNDS = 3
@@ -476,6 +573,58 @@ CREATE TABLE IF NOT EXISTS candidate_chat_sessions (
 CREATE_CHAT_SESSIONS_IDX = """
 CREATE INDEX IF NOT EXISTS idx_ccs_candidate ON candidate_chat_sessions(candidate_id)
 """
+CREATE_PROFILE_CONFIRMATIONS_TABLE = """
+CREATE TABLE IF NOT EXISTS candidate_profile_confirmations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    candidate_id UUID NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    existing_value JSONB,
+    proposed_value JSONB NOT NULL,
+    operation TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT (now() + interval '30 minutes')
+)
+"""
+CREATE_PROFILE_CONFIRMATIONS_IDX = """
+CREATE INDEX IF NOT EXISTS idx_cpc_candidate_pending
+ON candidate_profile_confirmations(candidate_id, status, created_at DESC)
+"""
+CREATE_PROFILE_CONFIRMATIONS_UNIQUE_IDX = """
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cpc_pending_operation
+ON candidate_profile_confirmations(candidate_id, session_id, field, proposed_value)
+WHERE status = 'pending'
+"""
+CREATE_CHAT_REQUESTS_TABLE = """
+CREATE TABLE IF NOT EXISTS candidate_chat_requests (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    candidate_id UUID NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    user_message_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('processing', 'completed', 'failed')),
+    response_payload JSONB,
+    profile_updates_payload JSONB,
+    processing_stage TEXT NOT NULL DEFAULT 'claimed'
+        CHECK (processing_stage IN ('claimed', 'profile_committed', 'side_effects_pending', 'side_effects_completed', 'completed', 'failed')),
+    error_message TEXT,
+    processing_started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (candidate_id, session_id, request_id)
+)
+"""
+ALTER_CHAT_REQUESTS_STAGE = """
+ALTER TABLE candidate_chat_requests
+    ADD COLUMN IF NOT EXISTS profile_updates_payload JSONB,
+    ADD COLUMN IF NOT EXISTS processing_stage TEXT NOT NULL DEFAULT 'claimed'
+        CHECK (processing_stage IN ('claimed', 'profile_committed', 'side_effects_pending', 'side_effects_completed', 'completed', 'failed'))
+"""
+CREATE_CHAT_REQUESTS_IDX = """
+CREATE INDEX IF NOT EXISTS idx_ccr_processing
+ON candidate_chat_requests(status, processing_started_at)
+"""
 
 CHAT_WINDOW_SIZE = 20  # messages kept in DB per candidate
 CHAT_PRUNE_KEEP = 10  # messages retained after pruning
@@ -488,6 +637,398 @@ async def _ensure_chat_sessions_table():
         await db.execute(text(CREATE_CHAT_SESSIONS_TABLE))
         await db.execute(text(CREATE_CHAT_SESSIONS_IDX))
         await db.commit()
+
+
+def _chat_request_hash(request: ChatRequest) -> str:
+    payload = [message.model_dump(mode="json") for message in request.messages]
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+async def _claim_chat_request(request: ChatRequest) -> ChatResponse | None:
+    """Claim one durable candidate/session/request identity.
+
+    Ambiguous provider timeouts are not retried automatically: Sarvam may have
+    completed after the application lost its connection. A failed row can be
+    reclaimed only after the application has recorded a definite failure.
+    """
+    if not request.candidate_id:
+        return None
+    message_hash = _chat_request_hash(request)
+    async with SessionLocal() as db:
+        async with db.begin():
+            inserted = await db.execute(
+                text(
+                    "INSERT INTO candidate_chat_requests "
+                    "(candidate_id, session_id, request_id, user_message_hash, status) "
+                    "VALUES (:cid, :sid, :rid, :hash, 'processing') "
+                    "ON CONFLICT (candidate_id, session_id, request_id) DO NOTHING "
+                    "RETURNING status"
+                ),
+                {"cid": request.candidate_id, "sid": request.session_id,
+                 "rid": request.request_id, "hash": message_hash},
+            )
+            if inserted.fetchone():
+                return None
+            result = await db.execute(
+                text(
+                    "SELECT status, processing_stage, user_message_hash, response_payload "
+                    "FROM candidate_chat_requests WHERE candidate_id = :cid "
+                    "AND session_id = :sid AND request_id = :rid FOR UPDATE"
+                ),
+                {"cid": request.candidate_id, "sid": request.session_id,
+                 "rid": request.request_id},
+            )
+            row = result.mappings().fetchone()
+            if not row:
+                raise HTTPException(status_code=503, detail="Chat request state is unavailable.")
+            if row["user_message_hash"] != message_hash:
+                raise HTTPException(status_code=409, detail="Request ID was reused for different content.")
+            if row["status"] == "completed" and row["response_payload"]:
+                return ChatResponse.model_validate(row["response_payload"])
+            if row["status"] == "processing":
+                raise HTTPException(
+                    status_code=409,
+                    detail="This chat request is already being processed. Please retry shortly.",
+                )
+            await db.execute(
+                text(
+                    "UPDATE candidate_chat_requests SET status = 'processing', "
+                    "processing_stage = CASE WHEN processing_stage IN "
+                    "('profile_committed', 'side_effects_pending', 'side_effects_completed') "
+                    "THEN processing_stage ELSE 'claimed' END, "
+                    "processing_started_at = now(), updated_at = now(), "
+                    "error_message = NULL WHERE candidate_id = :cid "
+                    "AND session_id = :sid AND request_id = :rid"
+                ),
+                {"cid": request.candidate_id, "sid": request.session_id,
+                 "rid": request.request_id},
+            )
+    return None
+
+
+async def _load_chat_request_progress(request: ChatRequest) -> dict[str, Any] | None:
+    if not request.candidate_id:
+        return None
+    async with SessionLocal() as db:
+        result = await db.execute(
+            text(
+                "SELECT processing_stage, profile_updates_payload "
+                "FROM candidate_chat_requests WHERE candidate_id = :cid "
+                "AND session_id = :sid AND request_id = :rid"
+            ),
+            {"cid": request.candidate_id, "sid": request.session_id, "rid": request.request_id},
+        )
+        row = result.mappings().fetchone()
+    return dict(row) if row else None
+
+
+async def _mark_chat_profile_committed(
+    db: Any, request: ChatRequest, updates: dict[str, Any]
+) -> None:
+    result = await db.execute(
+        text(
+            "UPDATE candidate_chat_requests SET processing_stage = 'profile_committed', "
+            "profile_updates_payload = CAST(:updates AS jsonb), updated_at = now() "
+            "WHERE candidate_id = :cid AND session_id = :sid AND request_id = :rid "
+            "AND status = 'processing'"
+        ),
+        {
+            "cid": request.candidate_id,
+            "sid": request.session_id,
+            "rid": request.request_id,
+            "updates": json.dumps(updates),
+        },
+    )
+    if result.rowcount != 1:
+        raise RuntimeError("chat profile-commit stage was lost")
+
+
+async def _complete_chat_profile_side_effects(
+    request: ChatRequest, updates: dict[str, Any]
+) -> None:
+    """Finish durable post-profile work, recoverable by the request retry."""
+    if not request.candidate_id:
+        return
+    async with SessionLocal() as db:
+        async with db.begin():
+            await db.execute(
+                text(
+                    "UPDATE candidate_chat_requests SET processing_stage = 'side_effects_pending', "
+                    "updated_at = now() WHERE candidate_id = :cid AND session_id = :sid "
+                    "AND request_id = :rid AND status = 'processing'"
+                ),
+                {"cid": request.candidate_id, "sid": request.session_id, "rid": request.request_id},
+            )
+    await _sync_profile_updates_to_ledger(request.candidate_id, updates, "chat")
+    await profile_cache.invalidate(request.candidate_id)
+    # Await the trigger so a retry can recover a failed invocation. The
+    # matching service itself persists retry/lease state for provider failures.
+    await _trigger_matching(request.candidate_id)
+    async with SessionLocal() as db:
+        async with db.begin():
+            result = await db.execute(
+                text(
+                    "UPDATE candidate_chat_requests SET processing_stage = 'side_effects_completed', "
+                    "updated_at = now() WHERE candidate_id = :cid AND session_id = :sid "
+                    "AND request_id = :rid AND status = 'processing'"
+                ),
+                {"cid": request.candidate_id, "sid": request.session_id, "rid": request.request_id},
+            )
+            if result.rowcount != 1:
+                raise RuntimeError("chat side-effect stage was lost")
+
+
+async def _complete_chat_request(request: ChatRequest, response: ChatResponse) -> None:
+    if not request.candidate_id:
+        return
+    async with SessionLocal() as db:
+        async with db.begin():
+            result = await db.execute(
+                text(
+                    "UPDATE candidate_chat_requests SET status = 'completed', "
+                    "processing_stage = 'completed', "
+                    "response_payload = CAST(:payload AS jsonb), completed_at = now(), "
+                    "updated_at = now(), error_message = NULL "
+                    "WHERE candidate_id = :cid AND session_id = :sid "
+                    "AND request_id = :rid AND status = 'processing'"
+                ),
+                {"cid": request.candidate_id, "sid": request.session_id,
+                 "rid": request.request_id,
+                 "payload": json.dumps(response.model_dump(mode="json"))},
+            )
+            if result.rowcount != 1:
+                raise RuntimeError("chat request completion claim was lost")
+
+
+async def _fail_chat_request(request: ChatRequest, error: str) -> None:
+    if not request.candidate_id:
+        return
+    async with SessionLocal() as db:
+        async with db.begin():
+            await db.execute(
+                text(
+                    "UPDATE candidate_chat_requests SET status = 'failed', "
+                    "processing_stage = CASE WHEN processing_stage IN "
+                    "('profile_committed', 'side_effects_pending', 'side_effects_completed') "
+                    "THEN processing_stage ELSE 'failed' END, "
+                    "error_message = :error, updated_at = now() "
+                    "WHERE candidate_id = :cid AND session_id = :sid "
+                    "AND request_id = :rid AND status = 'processing'"
+                ),
+                {"cid": request.candidate_id, "sid": request.session_id,
+                 "rid": request.request_id, "error": error[:1000]},
+            )
+
+
+async def _load_pending_confirmation(
+    candidate_id: str, session_id: str
+) -> dict[str, Any] | None:
+    """Load the active confirmation bound to this candidate and session."""
+    async with SessionLocal() as db:
+        result = await db.execute(
+            text(
+                "SELECT id, field, existing_value, proposed_value, operation, expires_at "
+                "FROM candidate_profile_confirmations "
+                "WHERE candidate_id = :cid AND session_id = :sid AND status = 'pending' "
+                "AND expires_at > now() ORDER BY created_at DESC LIMIT 1"
+            ),
+            {"cid": candidate_id, "sid": session_id},
+        )
+        row = result.mappings().fetchone()
+    return dict(row) if row else None
+
+
+async def _save_pending_confirmation(
+    candidate_id: str,
+    session_id: str,
+    field: str,
+    existing_value: Any,
+    proposed_value: Any,
+    operation: str,
+    operation_id: str,
+) -> str:
+    """Replace a candidate's pending confirmation atomically."""
+    async with SessionLocal() as db:
+        async with db.begin():
+            await db.execute(
+                text(
+                    "UPDATE candidate_profile_confirmations SET status = 'cancelled' "
+                    "WHERE candidate_id = :cid AND session_id = :sid AND status = 'pending'"
+                ),
+                {"cid": candidate_id, "sid": session_id},
+            )
+            await db.execute(
+                text(
+                    "INSERT INTO candidate_profile_confirmations "
+                    "(id, candidate_id, session_id, field, existing_value, "
+                    "proposed_value, operation) VALUES "
+                    "(:id, :cid, :sid, :field, "
+                    "CAST(:existing AS jsonb), CAST(:proposed AS jsonb), :operation) "
+                    "ON CONFLICT DO NOTHING RETURNING id"
+                ),
+                {
+                    "cid": candidate_id,
+                    "id": operation_id,
+                    "sid": session_id,
+                    "field": field,
+                    "existing": json.dumps(existing_value),
+                    "proposed": json.dumps(proposed_value),
+                    "operation": operation,
+                },
+            )
+            existing = await db.execute(
+                text(
+                    "SELECT id FROM candidate_profile_confirmations "
+                    "WHERE candidate_id = :cid AND session_id = :sid "
+                    "AND field = :field AND status = 'pending' "
+                    "AND proposed_value = CAST(:proposed AS jsonb) LIMIT 1"
+                ),
+                {"cid": candidate_id, "sid": session_id, "field": field,
+                 "proposed": json.dumps(proposed_value)},
+            )
+            row = existing.fetchone()
+            if row:
+                return str(row[0])
+    return operation_id
+
+
+async def _resolve_pending_confirmation(
+    candidate_id: str,
+    session_id: str,
+    confirmation_id: str,
+    status: Literal["confirmed", "rejected", "expired"],
+    proposed_value: Any = None,
+) -> bool:
+    async with SessionLocal() as db:
+        async with db.begin():
+            result = await db.execute(
+                text(
+                    "SELECT proposed_value FROM candidate_profile_confirmations "
+                    "WHERE id = :id AND candidate_id = :cid AND session_id = :sid "
+                    "AND status = 'pending' AND expires_at > now() FOR UPDATE"
+                ),
+                {"id": confirmation_id, "cid": candidate_id, "sid": session_id},
+            )
+            row = result.fetchone()
+            if not row:
+                return False
+            stored = row[0]
+            if proposed_value is not None and stored != proposed_value:
+                return False
+            await db.execute(
+                text(
+                    "UPDATE candidate_profile_confirmations SET status = :status "
+                    "WHERE id = :id AND status = 'pending'"
+                ),
+                {"id": confirmation_id, "status": status},
+            )
+            return True
+
+
+async def get_pending_confirmation(
+    candidate_id: str, session_id: str, authorization: str | None = None
+) -> dict[str, Any] | None:
+    _authorize_candidate(candidate_id, authorization)
+    return await _load_pending_confirmation(candidate_id, session_id)
+
+
+async def _confirm_pending_confirmation_transaction(
+    candidate_id: str,
+    session_id: str,
+    confirmation_id: str,
+    authorization: str | None = None,
+) -> dict[str, Any]:
+    """Apply and resolve one confirmation in the same DB transaction."""
+    _authorize_candidate(candidate_id, authorization)
+    result_payload: dict[str, Any]
+    async with SessionLocal() as db:
+        async with _profile_update_transaction(db):
+            result = await db.execute(
+                text(
+                    "SELECT field, proposed_value, operation, expires_at "
+                    "FROM candidate_profile_confirmations WHERE id = :id "
+                    "AND candidate_id = :cid AND session_id = :sid "
+                    "AND status = 'pending' FOR UPDATE"
+                ),
+                {"id": confirmation_id, "cid": candidate_id, "sid": session_id},
+            )
+            row = result.mappings().fetchone()
+            if not row:
+                return {"status": "already_resolved", "confirmation_id": confirmation_id}
+            if row["expires_at"] <= datetime.now(UTC):
+                await db.execute(
+                    text(
+                        "UPDATE candidate_profile_confirmations SET status = 'expired' "
+                        "WHERE id = :id AND status = 'pending'"
+                    ),
+                    {"id": confirmation_id},
+                )
+                return {"status": "expired", "confirmation_id": confirmation_id}
+
+            proposed = row["proposed_value"]
+            operation = ProfileOperation(
+                operation=row["operation"],
+                field=row["field"],
+                proposed_value=proposed,
+                evidence="Candidate explicitly confirmed the stored proposal.",
+                confidence=1.0,
+            )
+            updates = (
+                {"profile_deletions": {operation.field: proposed}}
+                if operation.operation == "remove"
+                else {operation.field: proposed}
+            )
+            mutation = await _apply_profile_updates_in_transaction(
+                candidate_id, updates, db
+            )
+            if not mutation.get("updated") and not mutation.get("deleted"):
+                raise RuntimeError("confirmed profile operation produced no database change")
+            changed = await db.execute(
+                text(
+                    "UPDATE candidate_profile_confirmations SET status = 'confirmed' "
+                    "WHERE id = :id AND status = 'pending'"
+                ),
+                {"id": confirmation_id},
+            )
+            if changed.rowcount != 1:
+                raise RuntimeError("confirmation status update was lost")
+            result_payload = {
+                "status": "confirmed",
+                "confirmation_id": confirmation_id,
+                "profile_updates": updates,
+            }
+    await profile_cache.invalidate(candidate_id)
+    return result_payload
+
+
+async def confirm_pending_confirmation(
+    candidate_id: str, session_id: str, confirmation_id: str,
+    authorization: str | None = None,
+) -> dict[str, Any]:
+    return await _confirm_pending_confirmation_transaction(
+        candidate_id, session_id, confirmation_id, authorization
+    )
+
+
+async def reject_pending_confirmation(
+    candidate_id: str, session_id: str, confirmation_id: str,
+    authorization: str | None = None,
+) -> dict[str, Any]:
+    _authorize_candidate(candidate_id, authorization)
+    async with SessionLocal() as db:
+        async with db.begin():
+            changed = await db.execute(
+                text(
+                    "UPDATE candidate_profile_confirmations SET status = 'rejected' "
+                    "WHERE id = :id AND candidate_id = :cid AND session_id = :sid "
+                    "AND status = 'pending' AND expires_at > now()"
+                ),
+                {"id": confirmation_id, "cid": candidate_id, "sid": session_id},
+            )
+            status = "rejected" if changed.rowcount == 1 else "already_resolved"
+    return {"status": status, "confirmation_id": confirmation_id}
 
 
 async def _load_chat_window(
@@ -527,35 +1068,52 @@ async def _save_chat_window(
         await _extract_and_merge_chat_facts(candidate_id, overflow, session_id)
 
     async with SessionLocal() as db:
-        existing = await db.execute(
-            text(
-                "SELECT id FROM candidate_chat_sessions WHERE candidate_id = :cid "
-                "AND session_id = :sid LIMIT 1"
-            ),
-            {"cid": candidate_id, "sid": session_id},
-        )
-        row = existing.fetchone()
-        if row:
+        async with db.begin():
+            # Serialize the complete candidate/session stream, including the
+            # first insert where no row exists yet. This avoids a last-writer-
+            # wins overwrite when two distinct request IDs arrive together.
             await db.execute(
-                text(
-                    "UPDATE candidate_chat_sessions SET messages = CAST(:ms"
-                    "gs AS jsonb), "
-                    "session_id = :sid, updated_at = now() "
-                    "WHERE candidate_id = :cid AND session_id = :sid"
-                ),
-                {"msgs": json.dumps(messages), "sid": session_id, "cid": candidate_id},
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+                {"lock_key": f"eve-chat:{candidate_id}:{session_id}"},
             )
-        else:
-            await db.execute(
+            existing = await db.execute(
                 text(
-                    "INSERT INTO candidate_chat_sessions (id, candidate_id,"
-                    " session_id, "
-                    "messages) VALUES (gen_random_uuid(), :cid, :sid, CAST(:msgs AS "
-                    "jsonb))"
+                    "SELECT id, messages FROM candidate_chat_sessions "
+                    "WHERE candidate_id = :cid AND session_id = :sid FOR UPDATE"
                 ),
-                {"cid": candidate_id, "sid": session_id, "msgs": json.dumps(messages)},
+                {"cid": candidate_id, "sid": session_id},
             )
-        await db.commit()
+            row = existing.fetchone()
+            if row:
+                stored = row[1] if isinstance(row[1], list) else []
+                remaining = Counter(
+                    (item.get("role"), item.get("content"))
+                    for item in stored
+                    if isinstance(item, dict)
+                )
+                merged = list(stored)
+                for item in messages:
+                    key = (item.get("role"), item.get("content"))
+                    if remaining[key]:
+                        remaining[key] -= 1
+                    else:
+                        merged.append(item)
+                messages = merged
+                await db.execute(
+                    text(
+                        "UPDATE candidate_chat_sessions SET messages = CAST(:msgs AS jsonb), "
+                        "updated_at = now() WHERE id = :id"
+                    ),
+                    {"msgs": json.dumps(messages), "id": row[0]},
+                )
+            else:
+                await db.execute(
+                    text(
+                        "INSERT INTO candidate_chat_sessions (id, candidate_id, session_id, messages) "
+                        "VALUES (gen_random_uuid(), :cid, :sid, CAST(:msgs AS jsonb))"
+                    ),
+                    {"cid": candidate_id, "sid": session_id, "msgs": json.dumps(messages)},
+                )
 
 
 CHAT_FACTS_EXTRACT_SYSTEM = (
@@ -1854,111 +2412,20 @@ def _apply_deletion_to_profile_updates(updates: dict, deletion: dict) -> dict:
 def _extract_profile_updates(
     reply_text: str, candidate_message: str = ""
 ) -> tuple[str, dict | None]:
-    """Split LLM reply into (clean_reply, profile_updates_dict).
-    Also detects natural-language deletion requests in the candidate message.
+    """Deprecated compatibility parser; never call from active chat."""
+    """Keep malformed/legacy model output conversational and side-effect free.
+
+    Profile changes are accepted only from the validated ``operations`` array
+    in :class:`EveChatDecision`. In particular, this function must never infer
+    a profile field from the candidate's words when Sarvam did not return a
+    valid decision.
     """
-    marker_start = "<<<PROFILE_UPDATES>>>"
-    marker_end = "<<<END_UPDATES>>>"
-
-    # Detect deletion intent from the candidate's own message first
-    deletion = _detect_deletion_intent(candidate_message) if candidate_message else None
-
-    # Some providers/models ignore the marker contract and return the update
-    # envelope as the entire assistant message (occasionally inside a JSON
-    # code fence). Never expose that machine-readable payload to the chat UI.
-    standalone_json = reply_text.strip()
-    if standalone_json.startswith("```") and standalone_json.endswith("```"):
-        standalone_json = re.sub(
-            r"^```(?:json)?\s*|\s*```$", "", standalone_json, flags=re.IGNORECASE
-        ).strip()
-    if standalone_json.startswith("{") and standalone_json.endswith("}"):
-        try:
-            standalone_data = json.loads(standalone_json)
-        except (TypeError, ValueError):
-            standalone_data = None
-        if isinstance(standalone_data, dict) and isinstance(
-            standalone_data.get("profile_updates"), dict
-        ):
-            sanitized = _sanitize_profile_updates(standalone_data["profile_updates"])
-            if deletion:
-                sanitized = _apply_deletion_to_profile_updates(sanitized, deletion)
-            return (
-                "I've updated your profile." if sanitized else "",
-                _correct_profile_categories(sanitized, candidate_message) or None,
-            )
-
-    # The provider may wrap the update envelope in a fenced block while also adding
-    # conversational prose. Remove only fences that parse as a JSON object
-    # with a top-level profile_updates dict; unrelated JSON remains visible.
-    embedded_updates = None
-    embedded_match = None
-    for match in re.finditer(
-        r"```(?:json)?\s*([\s\S]*?)\s*```", reply_text, flags=re.IGNORECASE
-    ):
-        try:
-            fenced_data = json.loads(match.group(1).strip())
-        except (TypeError, ValueError):
-            continue
-        if isinstance(fenced_data, dict) and isinstance(
-            fenced_data.get("profile_updates"), dict
-        ):
-            embedded_updates = fenced_data["profile_updates"]
-            embedded_match = match
-            break
-    if embedded_match is not None:
+    clean = (reply_text or "").strip()
+    if clean.startswith("{") or clean.startswith("```"):
         clean = (
-            reply_text[: embedded_match.start()] + reply_text[embedded_match.end() :]
-        ).strip()
-        clean = re.sub(r"\n{3,}", "\n\n", clean)
-        sanitized = _sanitize_profile_updates(embedded_updates or {})
-        if deletion:
-            sanitized = _apply_deletion_to_profile_updates(sanitized, deletion)
-        return clean, _correct_profile_categories(sanitized, candidate_message) or None
-
-    if candidate_message and _is_acknowledgement_only(candidate_message):
-        clean = (
-            reply_text.split(marker_start, 1)[0].strip()
-            if marker_start in reply_text
-            else reply_text.strip()
+            "I’m not fully sure I understood that safely. Could you rephrase it?"
         )
-        return clean, None
-
-    if marker_start not in reply_text:
-        fallback_updates = _infer_profile_updates_from_message(
-            candidate_message or reply_text
-        )
-        sanitized = (
-            _sanitize_profile_updates(fallback_updates) if fallback_updates else {}
-        )
-        if deletion:
-            sanitized = _apply_deletion_to_profile_updates(sanitized, deletion)
-        return reply_text.strip(), _correct_profile_categories(
-            sanitized, candidate_message
-        ) or None
-
-    parts = reply_text.split(marker_start, 1)
-    clean = parts[0].strip()
-    rest = parts[1].split(marker_end, 1)[0].strip()
-    try:
-        data = json.loads(rest)
-        updates = data.get("profile_updates") or {}
-        if isinstance(updates, dict):
-            sanitized = _sanitize_profile_updates(updates)
-        else:
-            sanitized = {}
-        if deletion:
-            sanitized = _apply_deletion_to_profile_updates(sanitized, deletion)
-        return clean, _correct_profile_categories(sanitized, candidate_message) or None
-    except Exception:
-        fallback_updates = _infer_profile_updates_from_message(
-            candidate_message or reply_text
-        )
-        sanitized = (
-            _sanitize_profile_updates(fallback_updates) if fallback_updates else {}
-        )
-        if deletion:
-            sanitized = _apply_deletion_to_profile_updates(sanitized, deletion)
-        return clean, _correct_profile_categories(sanitized, candidate_message) or None
+    return clean, None
 
 
 def _parse_eve_chat_decision(raw_reply: str) -> EveChatDecision | None:
@@ -1993,15 +2460,16 @@ def _apply_chat_decision_confidence(
         or decision.needs_clarification
     ):
         return decision.model_copy(
-            update={"profile_updates": {}, "extracted_fields": {}}
+            update={"operations": []}
         )
     return decision
 
 
 def _effective_chat_profile_updates(
     decision: EveChatDecision | None,
+    candidate_evidence: str = "",
 ) -> dict[str, Any] | None:
-    """Return only structured updates allowed by the decision policy."""
+    """Convert only validated Sarvam operations to the persistence shape."""
     if decision is None:
         return None
     if (
@@ -2009,7 +2477,53 @@ def _effective_chat_profile_updates(
         or decision.needs_clarification
     ):
         return None
-    return decision.profile_updates or decision.extracted_fields or None
+    updates: dict[str, Any] = {}
+    deletions: dict[str, list[Any]] = {}
+    seen_operations: dict[str, tuple[str, str]] = {}
+    normalized_source = " ".join(candidate_evidence.casefold().split())
+    for operation in decision.operations:
+        if operation.operation in {
+            "no_profile_change",
+            "clarify",
+            "request_confirmation",
+        }:
+            continue
+        if not operation.field or not _operation_evidence_is_grounded(
+            operation, candidate_evidence
+        ):
+            continue
+        if operation.confidence < CHAT_PROFILE_UPDATE_CONFIDENCE_THRESHOLD:
+            continue
+        if operation.requires_confirmation:
+            continue
+        operation_key = (
+            operation.operation,
+            json.dumps(operation.proposed_value, sort_keys=True, default=str),
+        )
+        previous = seen_operations.get(operation.field)
+        if previous is not None and previous != operation_key:
+            # Conflicting LLM actions for one field are rejected as a unit;
+            # never choose an arbitrary action based on array ordering.
+            return None
+        seen_operations[operation.field] = operation_key
+        if operation.operation == "remove":
+            value = operation.proposed_value
+            values = value if isinstance(value, list) else [value]
+            deletions[operation.field] = [item for item in values if item is not None]
+            continue
+        if operation.proposed_value is not None:
+            updates[operation.field] = operation.proposed_value
+    if deletions:
+        updates["profile_deletions"] = deletions
+    return updates or None
+
+
+def _operation_evidence_is_grounded(
+    operation: ProfileOperation, candidate_evidence: str
+) -> bool:
+    evidence = " ".join(operation.evidence.casefold().split())
+    source = " ".join(candidate_evidence.casefold().split())
+    return bool(evidence and source and evidence in source)
 
 
 def _normalize_chat_reply(
@@ -2460,6 +2974,7 @@ def _infer_opportunity_type_from_text(message: str) -> str | None:
 
 
 def _infer_profile_updates_from_message(message: str) -> dict:
+    """Deprecated keyword parser retained only for historical callers/tests."""
     """
     Deterministically infer explicit profile updates from the candidate's message.
 
@@ -3855,6 +4370,7 @@ def _profile_guidance_answer(message: str, history: list[dict]) -> dict | None:
 def _chat_profile_preflight(
     message: str, candidate: dict, history: list[dict]
 ) -> dict | None:
+    """Deprecated preflight retained for compatibility; not production chat."""
     """Resolve deterministic profile-edit safety cases before asking the LLM.
 
     A response from this function is deliberately a no-write clarification or
@@ -4822,6 +5338,7 @@ async def _extract_multi_field_updates_from_answer(
     candidate_id: str | None = None,
     session_id: str | None = None,
 ) -> dict:
+    """Deprecated local extractor retained for historical tests only."""
     """
     Scan the candidate's answer against ALL currently missing profile fields and
     return a sanitized profile_updates dict for every field that was answered.
@@ -5216,16 +5733,29 @@ async def _persist_chat_profile_update_background(
     updates: dict,
 ) -> None:
     """Persist a validated chat update after the chat response is returned."""
+    request = _active_chat_request.get()
     try:
-        result = await _apply_profile_updates(candidate_id, updates)
+        if request is not None and request.candidate_id == candidate_id:
+            async with SessionLocal() as db:
+                async with _profile_update_transaction(db):
+                    result = await _apply_profile_updates_in_transaction(
+                        candidate_id, updates, db
+                    )
+                    if result.get("updated") or result.get("deleted"):
+                        await _mark_chat_profile_committed(db, request, updates)
+        else:
+            result = await _apply_profile_updates(candidate_id, updates)
         if not result.get("updated") and not result.get("deleted"):
             logger.info(
                 "[chat-update] no database change for candidate=%s", candidate_id
             )
             return
-        await _sync_profile_updates_to_ledger(candidate_id, updates, "chat")
-        await profile_cache.invalidate(candidate_id)
-        asyncio.ensure_future(_trigger_matching(candidate_id))
+        if request is not None and request.candidate_id == candidate_id:
+            await _complete_chat_profile_side_effects(request, updates)
+        else:
+            await _sync_profile_updates_to_ledger(candidate_id, updates, "chat")
+            await profile_cache.invalidate(candidate_id)
+            asyncio.ensure_future(_trigger_matching(candidate_id))
         logger.info(
             "[chat-update] background persistence completed for candidate=%s",
             candidate_id,
@@ -5237,22 +5767,29 @@ async def _persist_chat_profile_update_background(
         raise
 
 
-async def chat(request: ChatRequest, authorization: str | None = Header(default=None)):
+def _authenticate_chat_request(
+    request: ChatRequest, authorization: str | None
+) -> ChatRequest:
+    """Resolve and validate candidate identity before any durable chat access."""
+    if isinstance(authorization, str) and authorization.startswith("Bearer "):
+        authenticated_candidate_id = _authenticated_candidate_id(authorization)
+        if request.candidate_id and request.candidate_id != authenticated_candidate_id:
+            raise HTTPException(status_code=403, detail="Forbidden.")
+        return request.model_copy(update={"candidate_id": authenticated_candidate_id})
+    if request.candidate_id:
+        _authorize_candidate(request.candidate_id, authorization)
+    return request
+
+
+async def _chat_impl(
+    request: ChatRequest,
+    authorization: str | None = Header(default=None),
+    profile_mutation_committed: bool = False,
+    committed_profile_updates: dict[str, Any] | None = None,
+):
     if not request.messages:
         raise HTTPException(status_code=400, detail="messages is empty")
-    authenticated_candidate_id = None
-    if request.candidate_id or authorization:
-        if isinstance(authorization, str) and authorization.startswith("Bearer "):
-            authenticated_candidate_id = _authenticated_candidate_id(authorization)
-            if request.candidate_id and request.candidate_id != authenticated_candidate_id:
-                raise HTTPException(status_code=403, detail="Forbidden.")
-        elif request.candidate_id:
-            # Direct callers and legacy adapters still pass through the
-            # established ownership check; browser requests use the branch
-            # above and derive identity from the validated token subject.
-            _authorize_candidate(request.candidate_id, authorization)
-            authenticated_candidate_id = request.candidate_id
-        request.candidate_id = authenticated_candidate_id
+    request = _authenticate_chat_request(request, authorization)
 
     last_user = next((m for m in reversed(request.messages) if m.role == "user"), None)
     if not last_user:
@@ -5268,6 +5805,10 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
     candidate_row_for_edit: dict | None = None
     missing_preference_fields: list[str] = []
     current_eligible_questions: list[dict] = []
+    pending_confirmation: dict[str, Any] | None = None
+    confirmation_id: str | None = None
+    confirmation_status: Literal["pending", "confirmed", "rejected", "expired"] | None = None
+    confirmation_mutation_committed = False
     if request.candidate_id:
         try:
             row = await _get_candidate_row(request.candidate_id)
@@ -5348,6 +5889,15 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
             persisted_window = await _load_chat_window(
                 request.candidate_id, request.session_id
             )
+            pending_confirmation = await _load_pending_confirmation(
+                request.candidate_id, request.session_id
+            )
+            if pending_confirmation:
+                profile_context += (
+                    "\n\nPENDING PROFILE CONFIRMATION (authoritative):\n"
+                    + json.dumps(pending_confirmation, default=str)
+                    + "\nResolve this only from the candidate's next explicit answer."
+                )
             if _extract_chat_search_context(persisted_window):
                 search_only_turn = search_only_turn or not any(
                     phrase in last_user.content.lower()
@@ -5372,11 +5922,31 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
         ] + incoming
     else:
         combined = incoming
-    authoritative_topic = _authoritative_chat_topic(combined, voice_resume)
-    authoritative_updates = _route_authoritative_chat_answer(
-        authoritative_topic,
-        last_user.content,
-    )
+
+    # Durably record the candidate turn before provider execution. A timeout,
+    # malformed response, or process restart must not erase the user's input;
+    # the assistant turn is appended after a successful decision below.
+    if request.candidate_id:
+        try:
+            await _save_chat_window(
+                request.candidate_id,
+                request.session_id,
+                _without_chat_search_context(combined),
+            )
+        except Exception as history_error:
+            logger.warning(
+                "Incoming chat message persistence failed for candidate %s: %s",
+                request.candidate_id,
+                history_error,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Your message could not be saved. Please try again.",
+            ) from history_error
+    # Destination and intent are Sarvam decisions. Do not bind an answer to a
+    # previous question with local substring/regex routing.
+    authoritative_topic = None
+    authoritative_updates = None
     certification_extraction_updates: dict | None = None
     certification_duplicate_existing: str | None = None
     skills_extraction_updates: dict | None = None
@@ -5483,16 +6053,16 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
             ),
             request.candidate_id,
         )
-        preflight = _chat_profile_preflight(
-            last_user.content, candidate_row_for_edit, combined
-        )
-        cache_decision = _chat_cache_decision(
-            preflight, candidate_row_for_edit, authoritative_topic
-        )
-        # Profile preflight remains useful for validation and diagnostics, but
-        # it must not short-circuit conversational understanding. Every normal
-        # turn now proceeds through the structured Sarvam decision below.
-        cache_decision["status"] = "SEND_TO_LLM"
+        # Every candidate message is interpreted by Sarvam with the current
+        # profile and conversation context. Legacy keyword preflight is not a
+        # decision source and cannot create a persistence shortcut.
+        cache_decision = {
+            "status": "SEND_TO_LLM",
+            "updates": None,
+            "confidence": 0.0,
+            "topic": None,
+            "confidence_reasons": ["sarvam_required"],
+        }
         if cache_decision[
             "status"
         ] == "HANDLED_DETERMINISTICALLY" and authoritative_topic not in {
@@ -5789,28 +6359,25 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
         else "No profile loaded.",
     )
     system_prompt += (
-        "\n\nSTRUCTURED DECISION CONTRACT:\n"
-        "For this turn, return ONLY a valid JSON object with exactly these "
-        "fields: reply (string), intent (string), profile_updates (object), "
-        "extracted_fields (object), confidence (number from 0 to 1), "
-        "needs_clarification (boolean), and next_question (string or null). "
-        "For profile follow-ups, reply must contain only the concise answer or "
-        "acknowledgement, and next_question must contain at most one focused "
-        "unanswered question. Never put multiple independent profile questions "
-        "in reply or next_question. If the candidate answered several fields, "
-        "include all supported updates but ask only the next unanswered question. "
-        "Use empty objects when there is no supported profile information. "
-        "Do not update a field when the candidate is ambiguous, noisy, or "
-        "has already provided the same information. If clarification is "
-        "needed, make reply one concise clarification question."
-    )
-    system_prompt += (
         "\n\nJOB SEARCH TOOLS: When the candidate asks to find, compare, or inspect jobs, "
         "use the available job-search tools. Search filters are temporary conversation "
         "overrides and must never be described as saved or written to the profile. "
         "Use get_candidate_preferences only when saved preference values are needed. "
         "Use get_job_details for a specific returned job. After tool results, return "
         "the required JSON decision contract and do not invent job facts."
+    )
+    system_prompt += (
+        "\n\nDECISION CONTRACT (MANDATORY): Return ONLY one JSON object with keys "
+        "reply, intent, operations, confidence, needs_clarification, and next_question. "
+        "Each operation must contain only these keys: operation, field, existing_value, "
+        "proposed_value, evidence, confidence, requires_confirmation. operation must be "
+        "one of no_profile_change, add, update, remove, clarify, request_confirmation. "
+        "field must be one canonical profile field from the field definitions above or null. "
+        "evidence must quote or faithfully identify the candidate's actual message, never "
+        "Eve's response. Use no_profile_change for ordinary conversation and questions. "
+        "Use clarify/request_confirmation instead of guessing or overwriting existing data. "
+        "Never return arbitrary field names, SQL, database instructions, or raw chat text as "
+        "a profile value. Do not return the legacy profile_updates or extracted_fields keys."
     )
 
     # Build message list: use the incoming request messages as the source of truth for the
@@ -5897,7 +6464,14 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
         # The model owns conversational interpretation. Python remains the
         # authority for sanitization, duplicate protection, and persistence.
         clean_reply = eve_decision.reply.strip()
-        profile_updates = _effective_chat_profile_updates(eve_decision)
+        candidate_evidence = "\n".join(
+            str(message.get("content") or "")
+            for message in combined
+            if message.get("role") == "user"
+        )
+        profile_updates = _effective_chat_profile_updates(
+            eve_decision, candidate_evidence
+        )
         if eve_decision.needs_clarification and eve_decision.next_question:
             clean_reply = eve_decision.next_question.strip()
         elif not eve_decision.needs_clarification:
@@ -5909,7 +6483,10 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                 "Could you share a little more detail so I can update the right "
                 "part of your profile?"
             )
-    else:
+    elif False:
+        # Retained only as unreachable compatibility code. The active chat
+        # route must never invoke local extraction when Sarvam output is not
+        # parseable.
         # Compatibility fallback for older/mocked providers that do not honor
         # response_format. Do not expose malformed JSON to the candidate.
         if raw_reply.lstrip().startswith(("{", "```")):
@@ -5922,6 +6499,79 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
             clean_reply, profile_updates = _extract_profile_updates(
                 raw_reply, last_user.content
             )
+
+    else:
+        clean_reply = (
+            "Iâ€™m not fully sure I understood that safely. Could you rephrase it "
+            "briefly?"
+        )
+        profile_updates = None
+
+    if pending_confirmation and eve_decision is not None:
+        intent = eve_decision.intent.casefold().replace("-", "_")
+        if intent in {"reject_confirmation", "decline_confirmation", "cancel"}:
+            rejected = await reject_pending_confirmation(
+                request.candidate_id,
+                request.session_id,
+                str(pending_confirmation["id"]),
+                authorization,
+            )
+            confirmation_id = str(pending_confirmation["id"])
+            confirmation_status = rejected.get("status")
+            profile_updates = None
+        elif intent not in {"confirm_update", "confirm_change", "confirm"}:
+            # A normal/unrelated message is never confirmation.
+            profile_updates = None
+        else:
+            # The pending row is the authoritative operation. Sarvam only
+            # supplies the explicit confirmation intent; it must not be
+            # required to regenerate the stored profile operation.
+            confirmed = await _confirm_pending_confirmation_transaction(
+                request.candidate_id,
+                request.session_id,
+                str(pending_confirmation["id"]),
+                authorization,
+            )
+            confirmation_id = str(pending_confirmation["id"])
+            confirmation_status = confirmed.get("status")
+            if confirmed.get("status") == "confirmed":
+                profile_updates = confirmed.get("profile_updates")
+                confirmation_mutation_committed = True
+            else:
+                profile_updates = None
+
+    if eve_decision is not None and request.candidate_id and confirmation_status != "confirmed":
+        for operation in eve_decision.operations:
+            if (
+                operation.operation in {"request_confirmation", "remove", "update"}
+                and operation.field
+                and operation.proposed_value is not None
+                and _operation_evidence_is_grounded(operation, candidate_evidence)
+                and (
+                    operation.operation != "update"
+                    or operation.requires_confirmation
+                    or operation.existing_value is not None
+                )
+            ):
+                confirmation_id = await _save_pending_confirmation(
+                    request.candidate_id,
+                    request.session_id,
+                    operation.field,
+                    operation.existing_value,
+                    operation.proposed_value,
+                    operation.operation,
+                    operation.operation_id,
+                )
+                pending_confirmation = {
+                    "id": confirmation_id,
+                    "field": operation.field,
+                    "existing_value": operation.existing_value,
+                    "proposed_value": operation.proposed_value,
+                    "operation": operation.operation,
+                    "status": "pending",
+                }
+                profile_updates = None
+                break
 
     # Certification answers are normalized by the field-specific extractor.
     # Never allow raw authoritative or generic fallback values to persist.
@@ -5997,13 +6647,15 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
     # An acknowledgement is conversational state, not new profile evidence.
     # Apply this backend guard before the optional multi-field extractor so an
     # accidental LLM update cannot reach persistence or ledger synchronization.
-    acknowledgement_only = _is_acknowledgement_only(last_user.content)
+    # Acknowledgement classification is Sarvam-owned in the active flow.
+    # Do not inspect candidate text with the retired keyword extractor here.
+    acknowledgement_only = False
     if acknowledgement_only:
         profile_updates = None
 
     # Scan the candidate's answer against ALL missing fields, not just the one asked.
     # This ensures a single answer that covers multiple questions saves all of them.
-    if (
+    if False and (
         (not acknowledgement_only)
         and not structured_updates_blocked
         and not authoritative_updates
@@ -6070,6 +6722,26 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
         )
     if duplicate_update:
         section, existing_value = duplicate_update
+        if request.candidate_id and profile_updates:
+            proposed_value = profile_updates.get(section)
+            if proposed_value is not None:
+                confirmation_id = await _save_pending_confirmation(
+                    request.candidate_id,
+                    request.session_id,
+                    section,
+                    existing_value,
+                    proposed_value,
+                    "update",
+                    str(uuid.uuid4()),
+                )
+                pending_confirmation = {
+                    "id": confirmation_id,
+                    "field": section,
+                    "existing_value": existing_value,
+                    "proposed_value": proposed_value,
+                    "operation": "update",
+                    "status": "pending",
+                }
         clean_reply = (
             f"Thanks for sharing that. I already have {existing_value} in your {section}. "
             "Would you like me to update/replace the existing information, "
@@ -6092,8 +6764,18 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
             + "."
         )
 
-    # Apply profile updates to PostgreSQL
-    if profile_updates and request.candidate_id:
+    # Apply profile updates to PostgreSQL. A persistence exception must make
+    # the returned text truthful; a draft response cannot claim a write
+    # succeeded when the transaction did not commit.
+    persistence_failed = False
+    if profile_mutation_committed and committed_profile_updates:
+        profile_updates = committed_profile_updates
+    if (
+        profile_updates
+        and request.candidate_id
+        and not confirmation_mutation_committed
+        and not profile_mutation_committed
+    ):
         try:
             await _persist_chat_profile_update_background(
                 request.candidate_id, profile_updates
@@ -6105,11 +6787,24 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
             ):
                 clean_reply += " I’ve saved that to your profile."
         except Exception:
+            persistence_failed = True
             logger.exception(
                 "[chat-update] synchronous persistence failed for candidate=%s",
                 request.candidate_id,
             )
             clean_reply += " I couldn’t save that update yet, so your profile is unchanged. Please try again."
+
+    if persistence_failed:
+        clean_reply = (
+            "I could not save that update yet, so your profile is unchanged. "
+            "Please try again."
+        )
+
+    if confirmation_id and not profile_updates:
+        clean_reply = (
+            "I have a profile change ready for your confirmation. "
+            "Please confirm or reject it before I update your profile."
+        )
 
     # Do not show an empty model-generated profile heading after a successful
     # update; confirm the exact fields that survived persistence instead.
@@ -6203,12 +6898,83 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                 request.candidate_id,
                 e,
             )
+            raise HTTPException(
+                status_code=503,
+                detail="Eve's response could not be saved. Please try again.",
+            ) from e
 
     return ChatResponse(
         reply=clean_reply,
         session_id=request.session_id,
+        request_id=request.request_id,
         profile_updates=profile_updates,
+        confirmation_id=confirmation_id,
+        confirmation_status=confirmation_status or ("pending" if confirmation_id and not profile_updates else None),
+        confirmation=pending_confirmation,
     )
+
+
+async def chat(request: ChatRequest, authorization: str | None = Header(default=None)):
+    """Execute chat once per durable candidate/session/request identity."""
+    request = _authenticate_chat_request(request, authorization)
+    if not request.candidate_id:
+        return await _chat_impl(request, authorization=authorization)
+    # Repository-only in-process fakes may not expose SQLAlchemy's transaction
+    # API. They are kept compatible for unit tests; production AsyncSession
+    # factories always expose begin() and therefore always use the ledger.
+    probe = SessionLocal()
+    ledger_supported = hasattr(probe, "begin")
+    close_probe = getattr(probe, "close", None)
+    if close_probe is not None:
+        result = close_probe()
+        if hasattr(result, "__await__"):
+            await result
+    if not ledger_supported:
+        return await _chat_impl(request, authorization=authorization)
+    replay = await _claim_chat_request(request)
+    if replay is not None:
+        return replay
+    progress = await _load_chat_request_progress(request)
+    token = _active_chat_request.set(request)
+    try:
+        if (
+            progress
+            and progress.get("processing_stage") in {"profile_committed", "side_effects_pending"}
+            and progress.get("profile_updates_payload")
+        ):
+            await _complete_chat_profile_side_effects(
+                request, progress["profile_updates_payload"]
+            )
+        response = await _chat_impl(
+            request,
+            authorization=authorization,
+            profile_mutation_committed=bool(
+                progress and progress.get("processing_stage") in {
+                    "profile_committed", "side_effects_pending", "side_effects_completed"
+                }
+            ),
+            committed_profile_updates=(progress or {}).get("profile_updates_payload"),
+        )
+        if response.request_id is None:
+            response = response.model_copy(update={"request_id": request.request_id})
+        await _complete_chat_request(request, response)
+        return response
+    except HTTPException as exc:
+        # 409 means another worker owns the request, not a provider failure.
+        if exc.status_code != 409:
+            try:
+                await _fail_chat_request(request, str(exc.detail))
+            except Exception:
+                logger.exception("Unable to record failed chat request")
+        raise
+    except Exception as exc:
+        try:
+            await _fail_chat_request(request, str(exc))
+        except Exception:
+            logger.exception("Unable to record failed chat request")
+        raise
+    finally:
+        _active_chat_request.reset(token)
 CHAT_IMPLEMENTATIONS = {
     name: value
     for name, value in list(globals().items())

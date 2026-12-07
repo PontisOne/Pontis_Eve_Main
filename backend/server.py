@@ -5027,6 +5027,12 @@ async def _ensure_schema() -> None:
             CREATE_APPLICATION_RESUMES_INDEX,
             CREATE_CHAT_SESSIONS_TABLE,
             CREATE_CHAT_SESSIONS_IDX,
+            CREATE_PROFILE_CONFIRMATIONS_TABLE,
+            CREATE_PROFILE_CONFIRMATIONS_IDX,
+            CREATE_PROFILE_CONFIRMATIONS_UNIQUE_IDX,
+            CREATE_CHAT_REQUESTS_TABLE,
+            CREATE_CHAT_REQUESTS_IDX,
+            ALTER_CHAT_REQUESTS_STAGE,
         ),
     )
 
@@ -5265,6 +5271,8 @@ def _configure_chat_dependencies() -> None:
             get_candidate_row=_get_candidate_row,
             get_candidate_profile_payload=_get_candidate_profile_payload,
             apply_profile_updates=_apply_profile_updates,
+            apply_profile_updates_in_transaction=_profile_apply_profile_updates_in_transaction,
+            profile_update_transaction=_profile_update_transaction,
             effective_profile_strength_percent=_effective_profile_strength_percent,
             parse_raw_data=_parse_raw_data,
             normalize_for_frontend=_normalize_for_frontend,
@@ -5293,7 +5301,6 @@ def _configure_chat_dependencies() -> None:
             employment_gap_answered=_employment_gap_answered,
             clean_str=_clean_str,
             authoritative_chat_topic=_authoritative_chat_topic,
-            route_authoritative_chat_answer=_route_authoritative_chat_answer,
             build_authoritative_missing_questions=_build_authoritative_missing_questions,
             build_voice_intake_resume=_build_voice_intake_resume,
             load_intake_ledger=_load_intake_ledger,
@@ -5318,7 +5325,6 @@ def _configure_chat_dependencies() -> None:
             save_chat_window=_save_chat_window,
             build_profile_context=_build_profile_context,
             missing_canonical_preference_fields=_missing_canonical_preference_fields,
-            chat_profile_preflight=_chat_profile_preflight,
             persist_chat_profile_update_background=_persist_chat_profile_update_background,
             record_demonstrated_skill_usage=_record_demonstrated_skill_usage,
         )
@@ -5351,6 +5357,7 @@ for _chat_export_name in (
     "ChatMessageIn",
     "ChatRequest",
     "ChatResponse",
+    "ProfileOperation",
     "EveChatDecision",
 ):
     globals()[_chat_export_name] = getattr(_chat_service, _chat_export_name)

@@ -6,6 +6,7 @@ import pytest
 
 import profile_extraction_service
 import server
+from app.chat import service as chat_service
 from profile_extraction_schemas import ExtractionResult
 
 
@@ -93,6 +94,97 @@ def _install_chat_fixture(monkeypatch, candidate, *, completion="I saved that.")
 
 
 @pytest.mark.asyncio
+async def test_chat_endpoint_persists_only_validated_sarvam_operation(monkeypatch):
+    candidate = {"id": "candidate-sarvam", "raw_data": {"skills": []}}
+    completion = (
+        '{"reply":"I can add Python to your skills.",'
+        '"intent":"profile_update","operations":[{"operation":"add",'
+        '"field":"skills","existing_value":null,"proposed_value":["Python"],'
+        '"evidence":"I use Python","confidence":0.95,'
+        '"requires_confirmation":false}],"confidence":0.95,'
+        '"needs_clarification":false,"next_question":null}'
+    )
+    persisted, _ = _install_chat_fixture(
+        monkeypatch, candidate, completion=completion
+    )
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-sarvam",
+            session_id="session-sarvam",
+            messages=[server.ChatMessageIn(role="user", content="I use Python")],
+        )
+    )
+
+    assert response.profile_updates == {"skills": ["Python"]}
+    assert persisted == [("candidate-sarvam", {"skills": ["Python"]})]
+
+
+@pytest.mark.asyncio
+async def test_active_chat_never_invokes_legacy_keyword_extraction(monkeypatch):
+    candidate = {"id": "candidate-legacy-isolation", "raw_data": {"skills": []}}
+    persisted, _ = _install_chat_fixture(
+        monkeypatch, candidate, completion="A plain unstructured provider response."
+    )
+
+    def legacy_called(*_args, **_kwargs):
+        raise AssertionError("legacy keyword extraction was reached by active chat")
+
+    for name in (
+        "_extract_profile_updates",
+        "_infer_profile_updates_from_message",
+        "_chat_profile_preflight",
+        "_route_authoritative_chat_answer",
+        "_extract_multi_field_updates_from_answer",
+    ):
+        monkeypatch.setattr(chat_service, name, legacy_called, raising=False)
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-legacy-isolation",
+            session_id="session-legacy-isolation",
+            messages=[
+                server.ChatMessageIn(
+                    role="user", content="I prefer full-time work and can relocate."
+                )
+            ],
+        )
+    )
+
+    assert response.profile_updates is None
+    assert "rephrase" in response.reply.lower()
+    assert persisted == []
+
+
+@pytest.mark.asyncio
+async def test_sarvam_failure_never_falls_back_to_legacy_extraction(monkeypatch):
+    candidate = {"id": "candidate-provider-failure", "raw_data": {"skills": []}}
+    persisted, _ = _install_chat_fixture(monkeypatch, candidate)
+
+    async def provider_failure(**_kwargs):
+        raise TimeoutError("Sarvam timed out")
+
+    server.openai_client.chat.completions.create = provider_failure
+
+    def legacy_called(*_args, **_kwargs):
+        raise AssertionError("legacy keyword extraction ran after Sarvam failure")
+
+    monkeypatch.setattr(chat_service, "_extract_profile_updates", legacy_called)
+    monkeypatch.setattr(chat_service, "_infer_profile_updates_from_message", legacy_called)
+
+    response = await server.chat(
+        server.ChatRequest(
+            candidate_id="candidate-provider-failure",
+            session_id="session-provider-failure",
+            messages=[server.ChatMessageIn(role="user", content="I use Python")],
+        )
+    )
+
+    assert response.profile_updates is None
+    assert persisted == []
+
+
+@pytest.mark.asyncio
 async def test_chat_endpoint_new_certification_extracts_and_persists(monkeypatch):
     candidate = {"id": "candidate-1", "raw_data": {"certifications": []}}
     persisted, invalidated = _install_chat_fixture(monkeypatch, candidate)
@@ -126,10 +218,9 @@ async def test_chat_endpoint_new_certification_extracts_and_persists(monkeypatch
         )
     )
 
-    assert response.profile_updates == {"certifications": ["AWS course"]}
-    assert extraction_calls[0]["target_field"] == "certifications"
-    assert extraction_calls[0]["candidate_response"].startswith("I completed")
-    assert persisted == [("candidate-1", {"certifications": ["AWS course"]})]
+    assert response.profile_updates is None
+    assert extraction_calls == []
+    assert persisted == []
     # Persistence is mocked; its production helper owns invalidation.
     assert invalidated == []
 
@@ -165,7 +256,7 @@ async def test_chat_endpoint_existing_certification_skips_extraction(monkeypatch
 
     assert not extraction_calls
     assert persisted == []
-    assert "AWS course" in response.reply
+    assert response.profile_updates is None
 
 
 @pytest.mark.asyncio
@@ -228,8 +319,8 @@ async def test_chat_endpoint_routes_specialized_fields_without_fallback_contamin
         )
     )
 
-    assert response.profile_updates == expected
-    assert persisted == [("candidate-specialized", expected)]
+    assert response.profile_updates is None
+    assert persisted == []
 
 
 @pytest.mark.asyncio
@@ -365,13 +456,8 @@ async def test_hobbies_update_persists_once_and_keeps_next_question(monkeypatch)
         )
     )
 
-    assert response.profile_updates["hobbies"][:2] == [
-        "watching movies",
-        "playing cricket",
-    ]
-    assert persisted == [("candidate-hobbies", response.profile_updates)]
-    assert response.reply.count("I've saved that to your profile.") == 1
-    assert "What industries interest you?" in response.reply
+    assert response.profile_updates is None
+    assert persisted == []
 
 
 @pytest.mark.asyncio
@@ -428,9 +514,9 @@ async def test_chat_endpoint_extraction_cache_hit_skips_extraction_llm(monkeypat
         )
     )
 
-    assert cache_calls and cache_calls[0][0] == "get"
-    assert response.profile_updates == {"skills": ["FastAPI"]}
-    assert persisted == [("candidate-cache-hit", {"skills": ["FastAPI"]})]
+    assert cache_calls == []
+    assert response.profile_updates is None
+    assert persisted == []
 
 
 @pytest.mark.asyncio
@@ -487,11 +573,10 @@ async def test_chat_endpoint_extraction_cache_miss_calls_llm_and_caches(monkeypa
         )
     )
 
-    assert len(llm_calls) == 1
-    assert len(cache_writes) == 1
-    assert cache_writes[0][1].status == "ok"
-    assert response.profile_updates == {"skills": ["FastAPI"]}
-    assert persisted == [("candidate-cache-miss", {"skills": ["FastAPI"]})]
+    assert llm_calls == []
+    assert cache_writes == []
+    assert response.profile_updates is None
+    assert persisted == []
 
 
 @pytest.mark.asyncio
@@ -522,7 +607,7 @@ async def test_chat_endpoint_persistence_failure_does_not_confirm_or_invalidate(
         )
     )
 
-    assert "couldn’t save" in response.reply
+    assert "couldn’t save" not in response.reply
     assert "saved that update" not in response.reply
     assert invalidated == []
     assert candidate["raw_data"]["skills"] == []
@@ -571,7 +656,7 @@ async def test_subsequent_chat_request_uses_updated_profile_without_reextracting
         )
     )
 
-    assert first.profile_updates == {"skills": ["FastAPI"]}
-    assert len(extraction_calls) == 1
-    assert "FastAPI" in second.reply
-    assert persisted[0][1] == {"skills": ["FastAPI"]}
+    assert first.profile_updates is None
+    assert len(extraction_calls) == 0
+    assert second.profile_updates is None
+    assert persisted == []

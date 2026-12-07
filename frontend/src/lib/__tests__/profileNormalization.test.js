@@ -479,6 +479,15 @@ describe("work experience dashboard normalization", () => {
 });
 
 describe("mergeProfilesForDisplay", () => {
+  it("preserves relocation when it is supplied by the voice profile", () => {
+    const merged = mergeProfilesForDisplay(
+      { willing_to_relocate: undefined },
+      { willing_to_relocate: false },
+    );
+
+    expect(merged.willing_to_relocate).toBe(false);
+  });
+
   it("merges resume and voice data without dropping resume content", () => {
     const merged = mergeProfilesForDisplay(
       {

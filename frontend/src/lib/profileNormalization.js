@@ -1229,6 +1229,9 @@ export function mergeProfilesForDisplay(resumeProfile = {}, voiceProfile = {}) {
     normalizeText(resume.salary_expectation) || normalizeText(resumeRaw.salary_expectation),
     normalizeText(voice.salary_expectation) || normalizeText(voiceRaw.salary_expectation),
   );
+  merged.willing_to_relocate =
+    resume.willing_to_relocate ?? voice.willing_to_relocate ??
+    mergedRaw.willing_to_relocate;
   merged.additional_information = pickFirstNonEmptyValue(
     resume.additional_information,
     voice.additional_information,

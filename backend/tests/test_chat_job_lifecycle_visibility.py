@@ -42,7 +42,7 @@ async def test_chat_search_does_not_refresh_recommendations_or_qdrant(monkeypatc
                 SimpleNamespace(
                     message=SimpleNamespace(
                         content='{"reply":"No jobs found","intent":"job_search",'
-                        '"profile_updates":{},"extracted_fields":{},"confidence":1,'
+                        '"operations":[],"confidence":1,'
                         '"needs_clarification":false,"next_question":null}',
                         tool_calls=None,
                     )

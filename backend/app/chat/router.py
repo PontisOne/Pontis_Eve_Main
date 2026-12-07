@@ -20,6 +20,41 @@ async def get_candidate_chat(
     )
 
 
+@router.get("/candidate/{candidate_id}/chat/confirmation")
+async def get_pending_confirmation(
+    candidate_id: str,
+    session_id: str,
+    authorization: str | None = Header(default=None),
+):
+    return await service.get_pending_confirmation(
+        candidate_id, session_id, authorization
+    )
+
+
+@router.post("/candidate/{candidate_id}/chat/confirmation/{confirmation_id}/confirm")
+async def confirm_chat_profile_change(
+    candidate_id: str,
+    confirmation_id: str,
+    session_id: str = Query(..., max_length=160),
+    authorization: str | None = Header(default=None),
+):
+    return await service.confirm_pending_confirmation(
+        candidate_id, session_id, confirmation_id, authorization
+    )
+
+
+@router.post("/candidate/{candidate_id}/chat/confirmation/{confirmation_id}/reject")
+async def reject_chat_profile_change(
+    candidate_id: str,
+    confirmation_id: str,
+    session_id: str = Query(..., max_length=160),
+    authorization: str | None = Header(default=None),
+):
+    return await service.reject_pending_confirmation(
+        candidate_id, session_id, confirmation_id, authorization
+    )
+
+
 @router.post("/chat", response_model=service.ChatResponse)
 async def chat(request: service.ChatRequest, authorization: str | None = Header(default=None)):
     return await service.chat(request, authorization=authorization)

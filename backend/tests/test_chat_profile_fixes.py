@@ -285,6 +285,81 @@ def test_chat_profile_category_correction_preserves_explicit_additional_informat
     assert corrected["additional_information"] == "Career changer"
 
 
+def test_profile_projection_recovers_preferences_from_raw_data_for_partial_legacy_row():
+    profile = server._normalize_for_frontend(
+        {
+            "id": "candidate-preferences",
+            "raw_data": {
+                "employment_types": ["Full-time"],
+                "willing_to_relocate": True,
+            },
+            "_prefs_row": {
+                "preferred_roles": [],
+                "employment_types": [],
+                "willing_to_relocate": None,
+            },
+            "work_experience": [],
+            "education": [],
+            "skills": [],
+        }
+    )
+
+    assert profile["employment_types"] == ["Full-time"]
+    assert profile["willing_to_relocate"] is True
+
+
+def test_sarvam_decision_requires_bounded_evidence_backed_operations():
+    decision = server._parse_eve_chat_decision(
+        '{"reply":"Saved","intent":"profile_update",'
+        '"operations":[{"operation":"add","field":"skills",'
+        '"proposed_value":["Python"],"evidence":"I use Python",'
+        '"confidence":0.95,"requires_confirmation":false}],'
+        '"confidence":0.95,"needs_clarification":false,"next_question":null}'
+    )
+
+    assert decision is not None
+    assert server._effective_chat_profile_updates(decision, "I use Python") == {
+        "skills": ["Python"]
+    }
+
+
+def test_sarvam_evidence_not_present_in_candidate_message_cannot_mutate_profile():
+    decision = server._parse_eve_chat_decision(
+        '{"reply":"Saved","intent":"profile_update",'
+        '"operations":[{"operation":"add","field":"skills",'
+        '"proposed_value":["Python"],"evidence":"I use Rust",'
+        '"confidence":0.99,"requires_confirmation":false}],'
+        '"confidence":0.99,"needs_clarification":false,"next_question":null}'
+    )
+
+    assert server._effective_chat_profile_updates(decision, "I use Python") is None
+
+
+def test_conflicting_sarvam_operations_for_one_field_are_rejected():
+    decision = server._parse_eve_chat_decision(
+        '{"reply":"I need clarification","intent":"profile_update",'
+        '"operations":[{"operation":"add","field":"skills",'
+        '"proposed_value":["Python"],"evidence":"I use Python",'
+        '"confidence":0.99,"requires_confirmation":false},'
+        '{"operation":"remove","field":"skills",'
+        '"proposed_value":["Python"],"evidence":"I use Python",'
+        '"confidence":0.99,"requires_confirmation":false}],'
+        '"confidence":0.99,"needs_clarification":false,"next_question":null}'
+    )
+
+    assert server._effective_chat_profile_updates(decision, "I use Python") is None
+
+
+def test_invalid_or_legacy_model_text_never_triggers_keyword_profile_saving():
+    clean, updates = server._extract_profile_updates(
+        "I added Python to your profile.",
+        "I use Python at work.",
+    )
+
+    assert clean == "I added Python to your profile."
+    assert updates is None
+
+
 def test_chat_project_addition_preserves_existing_project_in_raw_data():
     state = _make_candidate(raw_data={"projects": [{"title": "Existing Platform"}]})
     message = "Add Inventory Platform to my projects"
@@ -310,17 +385,8 @@ def test_structured_chat_project_update_also_preserves_existing_projects():
         "<<<END_UPDATES>>>",
         "I added a project called Inventory Platform",
     )
-    _run_apply(state, updates)
-
-    projects = state["raw_data"]["projects"]
-    assert projects == [
-        {"title": "Existing Platform"},
-        {
-            "title": "Inventory Platform",
-            "description": "Built APIs",
-            "technologies": ["Python"],
-        },
-    ]
+    assert updates is None
+    assert state["raw_data"]["projects"] == [{"title": "Existing Platform"}]
 
 
 def test_conversational_profile_categories_creation_and_correction():
