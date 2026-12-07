@@ -7,6 +7,7 @@ never imports the FastAPI composition module.
 from __future__ import annotations
 
 import asyncio
+from difflib import SequenceMatcher
 import hashlib
 import hmac
 import itertools
@@ -394,10 +395,37 @@ def _normalize_profile_key(value: Any) -> str:
 
 def _certification_relaxed_key(value: Any) -> str:
     text = re.sub(r"[^\w\s]+", " ", _normalize_profile_key(value))
-    tokens = [
-        token for token in text.split() if token not in _CERTIFICATION_BOILERPLATE_WORDS
-    ]
+    tokens = []
+    for token in text.split():
+        if token in _CERTIFICATION_BOILERPLATE_WORDS:
+            continue
+        # Credential names are frequently returned with small grammatical
+        # differences ("solution"/"solutions", "architect"/"architects").
+        # Canonicalize only these unambiguous forms instead of applying a
+        # broad stemmer that could collapse unrelated vendor names.
+        token = {
+            "solutions": "solution",
+            "architects": "architect",
+        }.get(token, token)
+        tokens.append(token)
     return " ".join(tokens) or text
+
+
+_PLACEHOLDER_EXPERIENCE_TITLES = {
+    "",
+    "n/a",
+    "na",
+    "none",
+    "not provided",
+    "not specified",
+    "unknown",
+    "role not provided",
+    "title not provided",
+}
+
+
+def _is_placeholder_experience_title(value: Any) -> bool:
+    return _normalize_profile_key(value) in _PLACEHOLDER_EXPERIENCE_TITLES
 
 
 def _looks_like_certification(value: Any) -> bool:
@@ -712,6 +740,20 @@ def _experience_text_matches(existing: Any, new: Any) -> bool:
     )
 
 
+def _experience_company_matches(existing: Any, new: Any) -> bool:
+    """Match employer spelling/punctuation variants without broad fuzzy joins."""
+    if _experience_text_matches(existing, new):
+        return True
+    existing_compact = re.sub(r"[^a-z0-9]", "", _normalize_profile_key(existing))
+    new_compact = re.sub(r"[^a-z0-9]", "", _normalize_profile_key(new))
+    if not existing_compact or not new_compact:
+        return False
+    return (
+        min(len(existing_compact), len(new_compact)) >= 6
+        and SequenceMatcher(None, existing_compact, new_compact).ratio() >= 0.86
+    )
+
+
 def _parse_experience_window(item: dict) -> tuple[int | None, int | None, bool]:
     start = _parse_experience_date(
         item.get("start_date") or item.get("startDate"), "start"
@@ -831,12 +873,18 @@ def _experience_entries_compatible(existing: dict, new_item: dict) -> bool:
     if existing_company and new_company:
         ec_key = _normalize_profile_key(existing_company)
         nc_key = _normalize_profile_key(new_company)
-        if ec_key != nc_key:
+        if ec_key != nc_key and not _experience_company_matches(
+            existing_company, new_company
+        ):
             return False
     if (
         existing_title
         and new_title
         and not _experience_text_matches(existing_title, new_title)
+        and not (
+            _is_placeholder_experience_title(existing_title)
+            or _is_placeholder_experience_title(new_title)
+        )
     ):
         return False
 
@@ -898,13 +946,15 @@ def _experience_match_score(existing: dict, new_item: dict) -> int:
     )
 
     if existing_company and new_company:
-        if _experience_text_matches(existing_company, new_company):
+        if _experience_company_matches(existing_company, new_company):
             score += 5
         elif existing_company == new_company:
             score += 6
 
     if existing_title and new_title:
-        if _experience_text_matches(existing_title, new_title):
+        if _is_placeholder_experience_title(existing_title) or _is_placeholder_experience_title(new_title):
+            pass
+        elif _experience_text_matches(existing_title, new_title):
             score += 5
         elif existing_title == new_title:
             score += 6
@@ -1012,6 +1062,17 @@ def _merge_experience_field(target: dict, source: dict, field: str) -> None:
     if not existing_value:
         target[field] = new_value
         return
+
+    if field == "title":
+        existing_placeholder = _is_placeholder_experience_title(existing_value)
+        new_placeholder = _is_placeholder_experience_title(new_value)
+        if existing_placeholder and not new_placeholder:
+            target[field] = new_value
+            return
+        if new_placeholder:
+            # Never replace a useful role with parser filler such as
+            # "Role not provided".
+            return
 
     if field in {"title", "company"} and _experience_text_matches(
         existing_value, new_value
@@ -1135,12 +1196,24 @@ def _duplicate_profile_update(
             continue
         existing = _existing_profile_list(candidate, field)
         existing_by_key = {
-            _normalize_profile_key(item): str(item)
+            (
+                _certification_relaxed_key(item)
+                if field == "certifications"
+                else _normalize_profile_key(item)
+            ): str(item)
             for item in existing
-            if _normalize_profile_key(item)
+            if (
+                _certification_relaxed_key(item)
+                if field == "certifications"
+                else _normalize_profile_key(item)
+            )
         }
         for item in incoming:
-            key = _normalize_profile_key(item)
+            key = (
+                _certification_relaxed_key(item)
+                if field == "certifications"
+                else _normalize_profile_key(item)
+            )
             if key and key in existing_by_key:
                 return label, existing_by_key[key]
     for field, label in (
