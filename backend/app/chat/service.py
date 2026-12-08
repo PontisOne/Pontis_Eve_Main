@@ -466,7 +466,54 @@ def _chat_template_reply(result: dict[str, Any], next_topic: dict[str, Any] | No
     )
 
 
-def _contextual_chat_fallback(message: str) -> str:
+def _profile_improvement_fallback(
+    profile: dict[str, Any] | None,
+    questions: list[dict[str, Any]] | None,
+) -> str:
+    profile = profile or {}
+    detail = profile.get("profile_strength_detail")
+    if not isinstance(detail, dict):
+        try:
+            from profile_strength_service import calculate_profile_strength_v2
+
+            detail = calculate_profile_strength_v2(
+                profile,
+                profile.get("raw_data") or {},
+                profile.get("_prefs_row"),
+            )
+        except Exception:
+            detail = {}
+    percent = detail.get("percent")
+    try:
+        percent_text = f"{int(round(float(percent)))}%"
+    except (TypeError, ValueError):
+        percent_text = "your current level"
+    next_topic = _next_chat_topic(questions)
+    if next_topic:
+        return (
+            f"Your profile is at {percent_text}. I checked the saved details, and the next "
+            f"missing piece is: {next_topic['question']}"
+        )
+    items = (detail.get("ninety_percent_guidance") or {}).get("items") or []
+    first_item = next((item for item in items if isinstance(item, dict)), None)
+    if first_item:
+        action = str(first_item.get("action") or "").strip().rstrip(".")
+        title = str(first_item.get("title") or "profile evidence").strip()
+        if action:
+            return f"Your profile is at {percent_text}. To move closer to 100%, the best next step is to {action[0].lower() + action[1:]}."
+        return f"Your profile is at {percent_text}. The biggest remaining opportunity is strengthening your {title.lower()}."
+    return (
+        f"Your profile is at {percent_text}. The required details are filled in; to move "
+        "closer to 100%, we can strengthen your project impact, achievements, or career goals."
+    )
+
+
+def _contextual_chat_fallback(
+    message: str,
+    *,
+    profile: dict[str, Any] | None = None,
+    questions: list[dict[str, Any]] | None = None,
+) -> str:
     """Keep provider-success fallback replies specific to the latest message."""
     normalized = " ".join((message or "").split()).casefold()
     if re.search(r"\b(?:hi|hello|hey|helo|good morning|good afternoon|good evening)\b", normalized):
@@ -479,6 +526,12 @@ def _contextual_chat_fallback(message: str) -> str:
             "Yes, I can remove a profile detail. Tell me the exact education, experience, "
             "certification, skill, or other entry you want removed."
         )
+    if re.search(
+        r"\b(?:improve|complete|finish|strengthen)\b.*\bprofile\b|"
+        r"\bprofile\b.*\b(?:100\s*%|one hundred percent)\b",
+        normalized,
+    ):
+        return _profile_improvement_fallback(profile, questions)
     if re.search(r"\b(?:love you|love ya|thank you|thanks)\b", normalized):
         return (
             "That’s kind of you. I’m here to help with your profile, career questions, "
@@ -536,7 +589,8 @@ def _reply_profile_context(
 def _reply_guard_reason(reply: str, mutation: MutationResult) -> str | None:
     lower = reply.casefold()
     if re.search(
-        r"what would you like to work on next|tell me what you would like to update or explore next",
+        r"what would you like to work on next|what would you like to do next|"
+        r"tell me what you would like to update or explore next",
         lower,
     ):
         return "reply used a generic profile handoff"
@@ -7381,6 +7435,7 @@ async def _llm_driven_chat_turn(
                 {
                     "latest_message": last_user.content,
                     "recent_messages": combined[-4:],
+                    "authoritative_profile_snapshot": profile or {},
                     "current_list_values": list_values,
                     "candidate_context": candidate_context.model_dump(mode="json"),
                 },
@@ -7841,6 +7896,10 @@ async def _llm_driven_chat_turn(
         "bring the conversation back to those topics. Never say that the message could not "
         "be processed; keep the redirect human and specific to Eve's capabilities."
         + "\nLABELED CANDIDATE CONTEXT:\n"
+        + "AUTHORITATIVE PROFILE SNAPSHOT (complete persisted state; use this "
+        "before deciding what is missing):\n"
+        + json.dumps(after, default=str)
+        + "\n"
         + _format_reply_context(candidate_context, mutation, conversation_plan, last_user.content)
     )
     reply_raw = ""
@@ -7913,7 +7972,11 @@ async def _llm_driven_chat_turn(
                 "Eve is temporarily unavailable right now. Please come back in a little "
                 "while and we'll continue from here."
                 if provider_failed
-                else _contextual_chat_fallback(last_user.content)
+                else _contextual_chat_fallback(
+                    last_user.content,
+                    profile=after,
+                    questions=reply_questions,
+                )
             )
         logger.warning(
             "[chat-reply] %s candidate=%s error=%s",

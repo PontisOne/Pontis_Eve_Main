@@ -969,6 +969,23 @@ def test_contextual_fallback_varies_by_latest_message():
     assert "kind of you" in chat_service._contextual_chat_fallback("love you").lower()
 
 
+def test_profile_improvement_fallback_uses_strength_and_missing_topic():
+    reply = chat_service._contextual_chat_fallback(
+        "I want to improve my profile from 91% to 100%.",
+        profile={"profile_strength_detail": {"percent": 91}},
+        questions=[
+            {
+                "topic_id": "projects",
+                "question": "What project best demonstrates your skills?",
+            }
+        ],
+    )
+    assert reply == (
+        "Your profile is at 91%. I checked the saved details, and the next "
+        "missing piece is: What project best demonstrates your skills?"
+    )
+
+
 def test_candidate_conversation_context_is_bounded_and_source_labelled():
     context = chat_service._build_candidate_conversation_context(
         {
