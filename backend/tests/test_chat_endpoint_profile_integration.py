@@ -969,6 +969,41 @@ def test_contextual_fallback_varies_by_latest_message():
     assert "kind of you" in chat_service._contextual_chat_fallback("love you").lower()
 
 
+def test_rejected_reply_fallback_uses_latest_request_and_authoritative_missing_topic():
+    reply = chat_service._authoritative_chat_fallback(
+        "ask me questions that are not in my profile",
+        profile={"profile_strength_detail": {"percent": 93}},
+        questions=[
+            {
+                "topic_id": "projects",
+                "question": "What project best demonstrates your skills?",
+                "status": "NOT_ASKED",
+            }
+        ],
+    )
+    assert "project" in reply.lower()
+    assert "what would you like to do next" not in reply.lower()
+
+
+def test_completed_preference_is_not_reasked_from_authoritative_snapshot():
+    profile = {"_prefs_row": {"remote_preference": "Flexible"}}
+    questions = [
+        {
+            "topic_id": "remote_preference",
+            "question": "Do you prefer remote, hybrid, or on-site work?",
+        },
+        {
+            "topic_id": "projects",
+            "question": "What project best demonstrates your skills?",
+        },
+    ]
+    filtered = chat_service._filter_authoritative_missing_questions(profile, questions)
+    assert [item["topic_id"] for item in filtered] == ["projects"]
+    assert chat_service._reply_reasks_completed_field(
+        "Do you prefer remote, hybrid, or on-site work?", profile, filtered
+    ) == "reply re-asked completed field remote_preference"
+
+
 def test_profile_improvement_fallback_uses_strength_and_missing_topic():
     reply = chat_service._contextual_chat_fallback(
         "I want to improve my profile from 91% to 100%.",
@@ -983,6 +1018,17 @@ def test_profile_improvement_fallback_uses_strength_and_missing_topic():
     assert reply == (
         "Your profile is at 91%. I checked the saved details, and the next "
         "missing piece is: What project best demonstrates your skills?"
+    )
+
+
+def test_affirmative_after_job_offer_enters_job_search_flow():
+    assert chat_service._is_job_search_confirmation(
+        "yes please",
+        [{"role": "assistant", "content": "Would you like me to show matching Python developer opportunities?"}],
+    )
+    assert not chat_service._is_job_search_confirmation(
+        "yes please",
+        [{"role": "assistant", "content": "Would you like to update your profile?"}],
     )
 
 

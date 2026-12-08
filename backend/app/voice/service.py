@@ -2286,7 +2286,7 @@ async def _candidate_voice_intake_progress(
         llm_analysis = {**llm_analysis, "_correction_updates": correction_updates}
     try:
         await _persist_voice_narrative_facts(
-            candidate_id,
+            request.candidate_id,
             llm_analysis,
             completed_turns,
             session_id=None,

@@ -117,9 +117,14 @@ def _chat_field_values(profile: dict[str, Any] | None, field: str) -> Any:
         if field == "preferred_industries":
             return prefs.get(field) or raw.get(field) or raw.get("target_industries") or []
         return profile.get(field) or prefs.get(field) or raw.get(field) or []
-    if field in {"expected_salary", "notice_period"}:
-        return prefs.get(field) or raw.get(field) or raw.get(
-            "salary_expectation" if field == "expected_salary" else "availability"
+    if field in {"expected_salary", "notice_period", "remote_preference", "willing_to_relocate"}:
+        return prefs.get(field) or profile.get(field) or raw.get(field) or raw.get(
+            {
+                "expected_salary": "salary_expectation",
+                "notice_period": "availability",
+                "remote_preference": "work_mode_preference",
+                "willing_to_relocate": "open_to_relocate",
+            }.get(field, field)
         )
     return profile.get(field) or raw.get(field)
 
@@ -543,6 +548,43 @@ def _contextual_chat_fallback(
     )
 
 
+def _authoritative_chat_fallback(
+    message: str,
+    *,
+    profile: dict[str, Any] | None = None,
+    questions: list[dict[str, Any]] | None = None,
+) -> str:
+    """Answer a rejected LLM draft from the latest authoritative state."""
+    normalized = " ".join((message or "").split()).casefold()
+    next_question = _next_chat_topic(questions)
+    if re.search(
+        r"\b(?:what|which)\b.*\b(?:missing|remaining|unanswered|weak)\b|"
+        r"\b(?:ask|tell|show)\s+me\b.*\b(?:missing|remaining)\b",
+        normalized,
+    ):
+        if next_question:
+            return (
+                "I checked your saved profile. The next detail still missing is: "
+                + next_question["question"]
+            )
+        return (
+            "I checked your saved profile, and I do not see any required profile "
+            "details missing right now. We can refine a section or search for matching roles."
+        )
+    if re.search(r"\b(?:improve|complete|finish|strengthen)\b.*\bprofile\b", normalized):
+        return _profile_improvement_fallback(profile, questions)
+    if next_question:
+        return (
+            "I checked your saved profile. We can work on "
+            + next_question["question"].rstrip("?")
+            + " next, if you’d like."
+        )
+    return (
+        "I checked your saved profile. Tell me which section you’d like to refine, "
+        "or ask me to look for matching roles."
+    )
+
+
 _CHAT_CONTEXT_LABELS = {
     "preferred_roles": "preferred roles",
     "preferred_locations": "location",
@@ -611,6 +653,56 @@ def _reply_guard_reason(reply: str, mutation: MutationResult) -> str | None:
     if re.search(r"\bremoved\b", reply, re.I) and not mutation.get("removed"):
         return "reply claimed a removal absent from MutationResult"
     return None
+
+
+def _reply_reasks_completed_field(
+    reply: str, profile: dict[str, Any] | None, questions: list[dict[str, Any]] | None
+) -> str | None:
+    """Reject a question about a field that is already authoritative."""
+    if "?" not in reply:
+        return None
+    markers = {
+        "expected_salary": ("salary", "compensation"),
+        "preferred_locations": ("location", "city", "cities"),
+        "preferred_roles": ("role", "position", "job"),
+        "employment_types": ("employment type", "full-time", "part-time", "contract", "freelance"),
+        "remote_preference": ("remote", "hybrid", "on-site", "work arrangement", "work mode"),
+        "willing_to_relocate": ("relocat",),
+        "notice_period": ("notice period", "start", "availability"),
+        "preferred_industries": ("industr", "sector"),
+        "skills": ("skill", "technology", "technical stack"),
+        "education": ("education", "degree"),
+        "certifications": ("certification", "certificate"),
+        "projects": ("project", "achievement"),
+        "work_experience": ("experience", "previous role", "work history"),
+    }
+    lower = reply.casefold()
+    for field, field_markers in markers.items():
+        value = _chat_field_values(profile, field)
+        if value in (None, "", []):
+            continue
+        if any(marker in lower for marker in field_markers) and re.search(
+            r"\b(?:what|which|where|when|how much|do you have|are you|do you|could you|would you|tell me about|share)\b",
+            lower,
+        ):
+            return f"reply re-asked completed field {field}"
+    return None
+
+
+def _filter_authoritative_missing_questions(
+    profile: dict[str, Any] | None, questions: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """Keep only topics still missing from the freshly loaded profile."""
+    filtered = []
+    for item in questions or []:
+        field = str(item.get("topic_id") or item.get("field") or "")
+        status = str(item.get("status") or "NOT_ASKED").upper()
+        if status in {"ANSWERED", "SKIPPED", "INVALIDATED"}:
+            continue
+        if field and _chat_field_values(profile, field) not in (None, "", []):
+            continue
+        filtered.append(item)
+    return filtered
 
 
 @dataclass(frozen=True)
@@ -7108,6 +7200,30 @@ def _is_job_search_request(text: str) -> bool:
     return any(phrase in t for phrase in _JOB_SEARCH_PHRASES)
 
 
+def _is_job_search_confirmation(
+    text: str, messages: list[dict[str, Any]] | None = None
+) -> bool:
+    """Treat a short affirmative as a job request when Eve just offered jobs."""
+    normalized = " ".join((text or "").split()).casefold().strip(" .!?")
+    if normalized not in {"yes", "yes please", "sure", "okay", "ok", "go ahead", "please do"}:
+        return False
+    previous = next(
+        (
+            str(message.get("content") or "")
+            for message in reversed(messages or [])
+            if message.get("role") == "assistant"
+        ),
+        "",
+    ).casefold()
+    return bool(
+        "?" in previous
+        and re.search(
+            r"\b(?:job|jobs|role|roles|match|matches|opportunit(?:y|ies))\b",
+            previous,
+        )
+    )
+
+
 def _is_search_only_chat_turn(text: str) -> bool:
     """Detect search turns that must not become profile mutations."""
     normalized = text.lower()
@@ -7802,6 +7918,7 @@ async def _llm_driven_chat_turn(
             fresh_questions = await _build_authoritative_missing_questions(
                 after_row, after.get("_prefs_row")
             )
+            fresh_questions = _filter_authoritative_missing_questions(after, fresh_questions)
             reply_questions = fresh_questions
             next_topic = _next_chat_topic(fresh_questions, excluded=excluded)
         except Exception as question_error:
@@ -7876,7 +7993,9 @@ async def _llm_driven_chat_turn(
         "'already have' for NEWLY ADDED values. Never ask "
         "'keep or update?' unless PENDING CONFIRMATION exists. Answer a direct candidate "
         "question before asking the planned follow-up. Ask the plan's one question only "
-        "when should_ask is true; otherwise close or acknowledge without adding a question.\nSAVED THIS TURN: " + json.dumps(mutation["added"], default=str) +
+        "when should_ask is true; otherwise close or acknowledge without adding a question. "
+        "Never ask about a field with a value in the authoritative profile snapshot, even "
+        "if an older question or draft mentions it.\nSAVED THIS TURN: " + json.dumps(mutation["added"], default=str) +
         "\nUPDATED THIS TURN: " + json.dumps(mutation["updated"], default=str) +
         "\nALREADY IN PROFILE: " + json.dumps(mutation["already_present"], default=str) +
         "\nPENDING CONFIRMATION: " + json.dumps(mutation["pending_confirmation"], default=str) +
@@ -7934,6 +8053,11 @@ async def _llm_driven_chat_turn(
             )
             if reply_validation_reason:
                 raise ValueError(reply_validation_reason)
+            completed_field_reason = _reply_reasks_completed_field(
+                reply_raw, after, reply_questions
+            )
+            if completed_field_reason:
+                raise ValueError(completed_field_reason)
             guard_reason = _reply_guard_reason(reply_raw, mutation)
             if guard_reason:
                 raise ValueError(guard_reason)
@@ -7946,15 +8070,24 @@ async def _llm_driven_chat_turn(
             break
         except Exception as reply_exception:
             reply_error = reply_exception
+            if str(reply_exception).startswith("reply "):
+                logger.warning(
+                    "[chat-reply] reply_guard_triggered reason=%s",
+                    reply_exception,
+                )
             logger.warning(
                 "[chat-reply] llm_attempt_failed attempt=%s error=%s",
                 attempt + 1, reply_exception,
             )
             if attempt == 0:
                 reply_system += (
-                    "\n\nCORRECTION: Your previous draft was invalid: "
+                    "\n\nCORRECTION: Your previous draft was invalid because: "
                     + str(reply_exception)
-                    + ". Return one concise, human, context-aware reply to the candidate. "
+                    + ". Previous draft: "
+                    + json.dumps(reply_raw[:2000])
+                    + ". Return the COMPLETE corrected reply, not a partial reply. "
+                    "Answer the latest candidate message directly using the authoritative "
+                    "profile and turn status above. "
                     "Do not use a generic handoff, do not ask for a profile field unless "
                     "the conversation plan explicitly requires it, and do not claim any "
                     "save not listed in the turn status."
@@ -7967,12 +8100,12 @@ async def _llm_driven_chat_turn(
             reply_source = "mutation_template"
             reply = _chat_template_reply(mutation, reply_next_topic)
         else:
-            reply_source = "availability_notice" if provider_failed else "context_template"
+            reply_source = "availability_notice" if provider_failed else "authoritative_template"
             reply = (
                 "Eve is temporarily unavailable right now. Please come back in a little "
                 "while and we'll continue from here."
                 if provider_failed
-                else _contextual_chat_fallback(
+                else _authoritative_chat_fallback(
                     last_user.content,
                     profile=after,
                     questions=reply_questions,
@@ -8204,6 +8337,12 @@ async def _chat_impl(
         ] + incoming
     else:
         combined = incoming
+
+    job_search_turn = _is_job_search_request(last_user.content) or _is_job_search_confirmation(
+        last_user.content, combined[:-1]
+    )
+    if job_search_turn:
+        search_only_turn = True
 
     # Durably record the candidate turn before provider execution. A timeout,
     # malformed response, or process restart must not erase the user's input;
@@ -8466,7 +8605,7 @@ async def _chat_impl(
             )
             return ChatResponse(reply=reply, session_id=request.session_id)
 
-    if not _is_job_search_request(last_user.content):
+    if not job_search_turn:
         return await _llm_driven_chat_turn(
             request=request,
             combined=combined,
@@ -8711,7 +8850,7 @@ async def _chat_impl(
             messages=messages,
             candidate_id=request.candidate_id,
             session_id=request.session_id,
-            enable_tools=_is_job_search_request(last_user.content),
+            enable_tools=job_search_turn,
         )
         raw_reply = resp.choices[0].message.content or ""
     except Exception as e:
@@ -8775,7 +8914,7 @@ async def _chat_impl(
                 messages=retry_messages,
                 candidate_id=request.candidate_id,
                 session_id=request.session_id,
-                enable_tools=_is_job_search_request(last_user.content),
+                enable_tools=job_search_turn,
             )
             retry_raw_reply = retry_response.choices[0].message.content or ""
             eve_decision, retry_error = _parse_eve_chat_decision(

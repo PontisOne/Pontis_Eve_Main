@@ -377,7 +377,18 @@ async def get_candidate_jobs(
         )
         or "jobs"
     )
-    if not _voice_intake_completed_for_matching(candidate):
+    profile_strength = await _effective_profile_strength_percent(
+        candidate_id, candidate
+    )
+    voice_ready = _voice_intake_completed_for_matching(candidate)
+    if not voice_ready:
+        logger.warning(
+            "[jobs-zero-diagnostics] candidate=%s blocked=voice_intake_not_ready "
+            "profile_strength=%s opportunity_type=%s",
+            candidate_id,
+            profile_strength,
+            opportunity_type,
+        )
         raise HTTPException(
             status_code=409,
             detail={
@@ -386,7 +397,14 @@ async def get_candidate_jobs(
                 "endations are available.",
             },
         )
-    if await _effective_profile_strength_percent(candidate_id, candidate) < 90:
+    if profile_strength < 90:
+        logger.warning(
+            "[jobs-zero-diagnostics] candidate=%s blocked=profile_strength_below_90 "
+            "profile_strength=%s opportunity_type=%s",
+            candidate_id,
+            profile_strength,
+            opportunity_type,
+        )
         raise HTTPException(
             status_code=403,
             detail={
@@ -407,6 +425,16 @@ async def get_candidate_jobs(
     current_revision = int(candidate.get("matching_profile_revision") or 0)
     refreshed_revision = candidate.get("last_full_recommendation_revision")
     if current_revision and int(refreshed_revision or -1) != current_revision:
+        logger.info(
+            "[jobs-zero-diagnostics] candidate=%s result=empty reason=refresh_pending "
+            "profile_strength=%s opportunity_type=%s current_revision=%s "
+            "refreshed_revision=%s",
+            candidate_id,
+            profile_strength,
+            opportunity_type,
+            current_revision,
+            refreshed_revision,
+        )
         if response is not None:
             response.headers["X-Recommendations-Pending"] = "true"
         return []
@@ -509,6 +537,8 @@ async def get_candidate_jobs(
     # Generate the initial recommendation set when none exists. For an
     # existing set, preserve the established refresh behavior: only refresh a
     # free candidate when all eligible recommendations have been accessed.
+    refresh_status = None
+    refresh_diagnostics = None
     if (
         not _has_active_subscription(candidate)
         and (
@@ -518,14 +548,29 @@ async def get_candidate_jobs(
     ):
         try:
             refreshed = await _trigger_matching(candidate_id)
+            refresh_status = getattr(refreshed, "status", None)
+            refresh_diagnostics = getattr(refreshed, "diagnostics", None)
+            logger.info(
+                "[jobs-zero-diagnostics] candidate=%s on_demand_refresh_status=%s "
+                "refresh_diagnostics=%s",
+                candidate_id,
+                refresh_status,
+                refresh_diagnostics,
+            )
             if refreshed:
                 async with SessionLocal() as db:
                     eligible_ids = await eligible_recommendation_ids(db)
                 eligible_params = {"eligible_ids": eligible_ids}
         except Exception as e:
             logger.warning(
-                "[matching] On-demand matching failed for %s: %s", candidate_id, e
+                "[jobs-zero-diagnostics] candidate=%s on_demand_refresh_failed "
+                "error_type=%s error=%s",
+                candidate_id,
+                type(e).__name__,
+                e,
             )
+            refresh_status = "exception"
+            refresh_diagnostics = {"exception_type": type(e).__name__}
 
     # The free-plan allowance controls which recommendations may be opened,
     # not how many matches the candidate can see are available.
@@ -606,6 +651,30 @@ async def get_candidate_jobs(
             },
         )
         results = rows.mappings().fetchall()
+    if total_matching_jobs == 0:
+        logger.warning(
+            "[jobs-zero-diagnostics] candidate=%s result=zero_jobs "
+            "profile_strength=%s voice_ready=%s opportunity_type=%s "
+            "request_more=%s active_subscription=%s current_revision=%s "
+            "refreshed_revision=%s stored_recommendations=%s "
+            "eligible_recommendations=%s "
+            "unaccessed_visible=%s refresh_status=%s refresh_diagnostics=%s "
+            "returned_rows=%s",
+            candidate_id,
+            profile_strength,
+            voice_ready,
+            opportunity_type,
+            request_more,
+            _has_active_subscription(candidate),
+            current_revision,
+            refreshed_revision,
+            stored_recommendation_count,
+            len(eligible_ids),
+            unaccessed_visible_count,
+            refresh_status,
+            refresh_diagnostics,
+            len(results),
+        )
     if response is not None:
         response.headers["X-Total-Matching-Jobs"] = str(total_matching_jobs)
     accessible_ids = set()
