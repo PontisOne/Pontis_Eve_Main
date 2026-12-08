@@ -5,12 +5,13 @@ import base64
 import hashlib
 import httpx
 import json
+import os
 import secrets
 import urllib.parse
 from typing import Any
 
 from fastapi import APIRouter, Cookie, Form, HTTPException
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from . import service as _service
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,14 @@ for _name in dir(_service):
 
 @router.post("/auth/session/exchange")
 async def exchange_oauth_session(exchange_code: str = Form(...)):
-    return await _consume_oauth_exchange(exchange_code)
+    session = await _consume_oauth_exchange(exchange_code)
+    response = JSONResponse(
+        {key: value for key, value in session.items() if key != "candidate_token"}
+    )
+    candidate_token = session.get("candidate_token")
+    if candidate_token:
+        _set_candidate_session_cookie(response, candidate_token)
+    return response
 
 @router.post("/auth/local-development")
 async def local_development_login(email: str = Form(...)):
@@ -49,14 +57,15 @@ async def local_development_login(email: str = Form(...)):
         normalized_email
     )
     profile = await _get_candidate_profile_payload(candidate_id)
-    profile["candidate_token"] = _issue_candidate_session_token(candidate_id)
-    return {
+    candidate_token = _issue_candidate_session_token(candidate_id)
+    response = JSONResponse({
         "candidate_id": candidate_id,
-        "candidate_token": profile.pop("candidate_token"),
         "profile": profile,
         "needs_onboarding": needs_onboarding,
         "is_first_time": is_first_time,
-    }
+    })
+    _set_candidate_session_cookie(response, candidate_token)
+    return response
 
 @router.get("/auth/linkedin/login")
 async def linkedin_init():

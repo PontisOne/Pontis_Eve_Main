@@ -17,7 +17,6 @@ import httpx
 import jwt as pyjwt
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse, RedirectResponse
-from jose import JWTError, jwt
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -165,7 +164,7 @@ def _issue_candidate_session_token(candidate_id: str) -> str:
         "exp": now + CANDIDATE_SESSION_TTL_SECONDS,
         "scope": "candidate",
     }
-    return jwt.encode(payload, signing_secret, algorithm="HS256")
+    return pyjwt.encode(payload, signing_secret, algorithm="HS256")
 
 def _issue_google_registration_token(subject: str, email: str) -> str:
     """Bind an unmapped Google identity to one short-lived onboarding attempt."""
@@ -275,8 +274,8 @@ def _verify_candidate_session_token(token: str, candidate_id: str) -> None:
         raise HTTPException(status_code=401, detail="Missing candidate session.")
     signing_secret = _validated_candidate_session_secret()
     try:
-        payload = jwt.decode(token, signing_secret, algorithms=["HS256"])
-    except JWTError:
+        payload = pyjwt.decode(token, signing_secret, algorithms=["HS256"])
+    except pyjwt.PyJWTError:
         raise HTTPException(
             status_code=401, detail="Invalid candidate session."
         ) from None
@@ -290,8 +289,8 @@ def _authenticated_candidate_id(authorization: str | None) -> str:
         raise HTTPException(status_code=401, detail="Missing candidate session.")
     signing_secret = _validated_candidate_session_secret()
     try:
-        payload = jwt.decode(token, signing_secret, algorithms=["HS256"])
-    except JWTError:
+        payload = pyjwt.decode(token, signing_secret, algorithms=["HS256"])
+    except pyjwt.PyJWTError:
         raise HTTPException(
             status_code=401, detail="Invalid candidate session."
         ) from None
@@ -594,6 +593,17 @@ def _schedule_oauth_cleanup() -> None:
 
 def _oauth_state_cookie_name(provider: str) -> str:
     return f"{provider}_oauth_state"
+
+def _set_candidate_session_cookie(response: Any, token: str) -> None:
+    response.set_cookie(
+        key="eve_candidate_session",
+        value=token,
+        max_age=CANDIDATE_SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=_oauth_cookie_secure(),
+        samesite="lax",
+        path="/",
+    )
 
 def _oauth_cookie_secure() -> bool:
     return (

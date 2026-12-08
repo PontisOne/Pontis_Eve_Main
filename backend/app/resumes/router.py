@@ -78,7 +78,11 @@ async def parse_resume(
         active_candidates=deps.active_candidates,
         parse_resume=deps.parse_resume_with_llm,
     )
-    return {"success": True, "candidate_id": existing_id, "candidate_token": processing.issue_candidate_session_token(existing_id), "parsing_status": "pending"}
+    return {
+        "success": True,
+        "candidate_id": existing_id,
+        "parsing_status": "pending",
+    }
 
 
 @router.post("/candidate/{candidate_id}/resume-processing/retry")

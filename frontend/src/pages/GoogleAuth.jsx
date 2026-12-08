@@ -25,6 +25,7 @@ export default function GoogleAuth() {
       return;
     }
     if (exchangeCode) {
+      window.history.replaceState({}, "", "/");
       fetch(`${API}/auth/session/exchange`, {
         method: "POST", credentials: "include",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -38,7 +39,7 @@ export default function GoogleAuth() {
           throw new Error("google_registration_blocked");
         }
         const state = { ...loadOnboardingState(), authenticated: true,
-          candidateId: session.candidate_id || null, candidateToken: session.candidate_token || null,
+          candidateId: session.candidate_id || null, candidateToken: null,
           googleRegistrationToken: session.google_registration_token || null,
           isFirstTime: session.is_first_time === true,
           profile: session.profile || session.linkedin_profile || null };
@@ -77,7 +78,7 @@ export default function GoogleAuth() {
         ...loadOnboardingState(),
         authenticated: true,
         candidateId: session.candidate_id || null,
-        candidateToken: session.candidate_token || null,
+        candidateToken: null,
         isFirstTime: session.is_first_time === true,
         profile: session.profile || null,
       };
@@ -91,7 +92,7 @@ export default function GoogleAuth() {
     }
   };
 
-  if (resolvingSession) {
+  if (resolvingSession || loading) {
     return (
       <main className="min-h-screen bg-[#FBFBF9] text-[#242424] flex items-center justify-center">
         <p aria-live="polite" className="text-[13px] text-[#5F5F5F]">Signing you in…</p>

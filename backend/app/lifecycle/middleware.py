@@ -75,11 +75,27 @@ async def enforce_candidate_route_ownership(request: StarletteRequest, call_next
     view_route = request.url.path.endswith("/view")
     if match and not view_route:
         try:
-            _verify_candidate_session_token(
-                _get_bearer_token(request.headers.get("authorization")), match.group(1)
-            )
+            token = _get_bearer_token(request.headers.get("authorization"))
+            if not token:
+                token = request.cookies.get("eve_candidate_session", "")
+            _verify_candidate_session_token(token, match.group(1))
         except HTTPException as exc:
             return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    return await call_next(request)
+
+
+async def attach_candidate_session_header(request: StarletteRequest, call_next):
+    """Make the HttpOnly session cookie available to existing auth dependencies."""
+    has_authorization = any(
+        key.lower() == b"authorization"
+        for key, _value in request.scope.get("headers", [])
+    )
+    if not has_authorization:
+        token = request.cookies.get("eve_candidate_session")
+        if token:
+            request.scope["headers"] = list(request.scope.get("headers", [])) + [
+                (b"authorization", f"Bearer {token}".encode("ascii"))
+            ]
     return await call_next(request)
 
 

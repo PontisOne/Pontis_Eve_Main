@@ -2,6 +2,10 @@ import axios from "axios";
 import { clearOnboardingState, loadOnboardingState } from "./onboardingStorage";
 import { notifyApiError } from "./apiError";
 
+// Candidate sessions are issued as HttpOnly cookies. Keep credentials on all
+// API calls so the browser carries the session without exposing it to JS.
+axios.defaults.withCredentials = true;
+
 function isCandidateApiRequest(config) {
   const url = String(config?.url || "");
   return url.includes("/api/candidate/") || url.includes("/api/chat") || url.includes("/api/voice/");

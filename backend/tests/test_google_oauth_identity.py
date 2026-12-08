@@ -48,6 +48,9 @@ class _Session:
     async def rollback(self):
         self.rollback_count += 1
 
+    async def commit(self):
+        return None
+
 
 def test_google_profile_requires_stable_subject():
     with pytest.raises(HTTPException) as exc:
@@ -104,28 +107,35 @@ async def test_returning_google_subject_resolves_mapped_candidate(monkeypatch):
     )
     monkeypatch.setattr(server, "SessionLocal", lambda: session)
 
-    candidate_id, needs_onboarding = await server._resolve_google_identity(
+    candidate_id, needs_onboarding, is_first_time = await server._resolve_google_identity(
         {"google_id": "google-subject", "email": "person@example.test"}
     )
 
     assert candidate_id == "candidate-id"
     assert needs_onboarding is False
+    assert is_first_time is False
     assert len(session.statements) == 1
     assert "provider_subject" in session.statements[0][0]
 
 
 @pytest.mark.asyncio
 async def test_unknown_subject_with_existing_email_uses_new_registration(monkeypatch):
-    session = _Session([_Result(mapping=None)])
+    session = _Session([
+        _Result(mapping=None),
+        _Result(),
+        _Result(),
+        _Result(row=("new-candidate",)),
+    ])
     monkeypatch.setattr(server, "SessionLocal", lambda: session)
 
-    candidate_id, account_linking_required = await server._resolve_google_identity(
+    candidate_id, needs_onboarding, is_first_time = await server._resolve_google_identity(
         {"google_id": "new-google-subject", "email": "person@example.test"}
     )
 
-    assert candidate_id is None
-    assert account_linking_required is False
-    assert len(session.statements) == 1
+    assert candidate_id
+    assert needs_onboarding is True
+    assert is_first_time is True
+    assert len(session.statements) == 4
 
 
 @pytest.mark.asyncio
@@ -208,7 +218,7 @@ async def test_missing_mapping_issues_new_registration_not_email_matched_session
         return "transaction-id", "pkce-verifier"
 
     async def resolve_identity(profile):
-        return None, False
+        return None, True, True
 
     captured = {}
 
@@ -261,7 +271,7 @@ async def test_unverified_unknown_google_user_is_not_sent_to_registration(monkey
 
     async def resolve_identity(profile):
         assert profile["email"] is None
-        return None, False
+        return None, False, False
 
     captured = {}
 
