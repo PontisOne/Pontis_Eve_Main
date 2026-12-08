@@ -574,9 +574,30 @@ def _profile_projection_dependencies() -> ProfileProjectionDependencies:
 
 
 async def _get_candidate_profile_payload(candidate_id: str) -> dict:
-    return await _profile_get_candidate_profile_payload(
+    payload = await _profile_get_candidate_profile_payload(
         candidate_id, _profile_persistence_dependencies()
     )
+    try:
+        from app.profile.intelligence import build_candidate_intelligence
+
+        candidate = await _get_candidate_row(candidate_id)
+        intelligence_preferences = payload.get("_prefs_row") or {
+            field: payload.get(field)
+            for field in (
+                "preferred_roles", "preferred_locations", "preferred_industries",
+                "employment_types", "remote_preference", "willing_to_relocate",
+                "expected_salary", "notice_period",
+            )
+        }
+        payload["candidate_intelligence"] = build_candidate_intelligence(
+            {**payload, "raw_data": candidate.get("raw_data")},
+            intelligence_preferences,
+            await _load_intake_ledger(candidate_id),
+        ).model_dump(mode="json")
+    except Exception as exc:
+        logger.warning("[profile-intelligence] build failed for candidate=%s: %s", candidate_id, exc)
+        payload["candidate_intelligence"] = None
+    return payload
 
 
 async def _load_candidate_certificates(candidate_id: str) -> list[dict]:
@@ -1634,6 +1655,8 @@ VOICE_INTAKE_ANALYZE_SYSTEM = (
     ' and completed to true\n\nReturn ONLY valid JSON:\n{\n  "known_top'
     'ics": ["topic1", "topic2"],\n  "missing_topics": ["topic3"],\n  '
     '"newly_provided": {"topic": "summary of what candidate said"},'
+    '"narrative_facts": [{"category": "career_motivation", "value": "...", '
+    '"evidence": "exact candidate wording", "confidence": 0.95}],'
     '\n  "current_question_answered": true,\n  "next_question": "What'
     ' kind of backend role are you targeting next?",\n  "completed":'
     " false\n}"
@@ -1654,6 +1677,22 @@ async def _llm_analyze_intake(
 ) -> dict:
     """Ask the LLM to determine what's known, what's missing, and what to ask next."""
     raw_data = _parse_raw_data(candidate_profile.get("raw_data"))
+    try:
+        from app.profile.intelligence import build_unified_candidate_memory
+
+        unified_memory = build_unified_candidate_memory(
+            candidate_profile,
+            candidate_profile.get("_prefs_row"),
+            completed_turns,
+        )
+    except Exception:
+        unified_memory = {
+            "candidate_intelligence": {},
+            "narrative_facts": [],
+            "conversation_memory": {},
+            "recent_turns": [],
+        }
+    candidate_intelligence = unified_memory["candidate_intelligence"]
     profile_summary = {
         "name": candidate_profile.get("name") or candidate_profile.get("name"),
         "current_role": candidate_profile.get("current_role")
@@ -1692,6 +1731,10 @@ async def _llm_analyze_intake(
         "salary_expectation": candidate_profile.get("salary_expectation")
         or raw_data.get("salary_expectation")
         or "",
+        "narrative_facts": unified_memory["narrative_facts"][-20:],
+        "conversation_memory": unified_memory["conversation_memory"],
+        "recent_durable_context": unified_memory["recent_turns"],
+        "candidate_intelligence": candidate_intelligence,
     }
 
     context = {
@@ -2404,16 +2447,25 @@ INTAKE_TOPIC_PRIORITY = (
     "projects",
 )
 _PROFILE_FIELD_TOPICS = {
+    "name": "name",
+    "location": "location",
+    "bio": "bio",
+    "headline": "current_role",
     "current_role": "current_role",
     "current_company": "current_company",
     "experience_years": "experience_years",
     "skills": "skills",
     "preferred_roles": "preferred_roles",
     "preferred_locations": "preferred_locations",
+    "preferred_industries": "preferred_industries",
+    "employment_types": "employment_types",
     "remote_preference": "remote_preference",
     "notice_period": "notice_period",
     "availability": "notice_period",
     "expected_salary": "expected_salary",
+    "willing_to_relocate": "willing_to_relocate",
+    "open_to_opportunities": "open_to_opportunities",
+    "additional_information": "bio",
     "education": "education",
     "certifications": "certifications",
     "projects": "projects",
@@ -2530,7 +2582,9 @@ def _route_authoritative_chat_answer(topic: str | None, answer: str) -> dict | N
         return {"certifications": _split_update_list(value) or [value]}
     if topic == "willing_to_relocate":
         if re.search(
-            r"\b(?:yes|yeah|yep|sure|absolutely|of course|i am|open to)\b", value, re.I
+            r"\b(?:yes|yeah|yep|sure|absolutely|of course|i am|open to|ready|willing|flexible)\b.*\b(?:relocat|move)\b",
+            value,
+            re.I,
         ):
             return {"willing_to_relocate": True}
         if re.search(
@@ -2810,6 +2864,25 @@ async def _sync_profile_updates_to_ledger(
         )
 
 
+async def _record_intake_question_state(
+    candidate_id: str,
+    topic_id: str,
+    question_text: str,
+    channel: str = "chat",
+    status: str = "ASKED",
+    session_id: str | None = None,
+) -> None:
+    """Record a presented shared question without implying an answer."""
+    await _upsert_intake_ledger(
+        candidate_id,
+        topic_id,
+        channel,
+        question_text=question_text,
+        status=status,
+        source_event_id=(f"{channel}:{session_id}:{topic_id}" if session_id else None),
+    )
+
+
 async def _load_intake_ledger(candidate_id: str) -> list[dict]:
     async with SessionLocal() as db:
         result = await db.execute(
@@ -3030,7 +3103,7 @@ async def _build_authoritative_missing_questions(
         # An ANSWERED topic is complete.  ASKED means the question was shown
         # but the candidate has not supplied a usable answer yet, so it must
         # remain available as the next missing detail.
-        if status == "ANSWERED":
+        if status in {"ANSWERED", "SKIPPED", "INVALIDATED"}:
             continue
         if (
             saved not in (None, "", [])
@@ -3044,6 +3117,7 @@ async def _build_authoritative_missing_questions(
         questions.append(
             {
                 "topic_id": topic,
+                "question_id": ledger_item.get("question_id") or f"{topic}:canonical",
                 "question": question,
                 "status": status or "NOT_ASKED",
             }
@@ -3197,7 +3271,12 @@ async def _get_candidate_row_for_update(db: Any, candidate_id: str) -> dict:
 # ---------- Semantic matching helper ----------
 
 
-async def _trigger_matching(candidate_id: str) -> bool | None:
+async def _trigger_matching(
+    candidate_id: str,
+    chat_session_id: str | None = None,
+    chat_request_id: str | None = None,
+    chat_owner_token: str | None = None,
+) -> bool | None:
     """Fire-and-forget: refresh semantic job matches for a candidate."""
     try:
         from candidate_job_matching_service import refresh_candidate_job_matches
@@ -3217,9 +3296,21 @@ async def _trigger_matching(candidate_id: str) -> bool | None:
             )
             prefs_row = prefs_result.mappings().fetchone()
         candidate["_prefs_row"] = dict(prefs_row) if prefs_row else None
-        refreshed = await refresh_candidate_job_matches(
-            candidate_id, candidate, SessionLocal
-        )
+        if chat_session_id and chat_request_id and chat_owner_token:
+            refreshed = await refresh_candidate_job_matches(
+                candidate_id,
+                candidate,
+                SessionLocal,
+                chat_request={
+                    "session_id": chat_session_id,
+                    "request_id": chat_request_id,
+                    "owner_token": chat_owner_token,
+                },
+            )
+        else:
+            refreshed = await refresh_candidate_job_matches(
+                candidate_id, candidate, SessionLocal
+            )
         if refreshed:
             await _complete_recommendation_refresh_retry(
                 candidate_id,
@@ -4630,6 +4721,8 @@ def _configure_voice_dependencies() -> None:
             schedule_voice_intake_matching=_schedule_voice_intake_matching,
             sync_voice_ledger=_sync_voice_ledger,
             sync_profile_updates_to_ledger=_sync_profile_updates_to_ledger,
+            extract_narrative_facts=_chat_service._parse_narrative_fact_proposals,
+            persist_narrative_facts=_chat_service._persist_narrative_facts,
             build_voice_intake_resume_from_notes=_build_voice_intake_resume_from_notes,
             llm_analyze_intake=_llm_analyze_intake,
             extract_voice_info=_extract_voice_info,
@@ -4651,6 +4744,7 @@ def _configure_voice_dependencies() -> None:
             is_open_ended_experience_value=_is_open_ended_experience_value,
             parse_experience_date=_parse_experience_date,
             detect_employment_gap=_detect_employment_gap,
+            detect_correction_updates=_chat_service._detect_explicit_correction_updates,
         )
     )
 
@@ -5308,6 +5402,7 @@ def _configure_chat_dependencies() -> None:
             build_voice_intake_resume=_build_voice_intake_resume,
             load_intake_ledger=_load_intake_ledger,
             sync_profile_updates_to_ledger=_sync_profile_updates_to_ledger,
+            record_intake_question_state=_record_intake_question_state,
             advance_voice_intake_from_chat=_advance_voice_intake_from_chat,
             voice_intake_completed_for_matching=_voice_intake_completed_for_matching,
             trigger_matching=_trigger_matching,

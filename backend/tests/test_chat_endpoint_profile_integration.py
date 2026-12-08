@@ -920,6 +920,90 @@ def test_chat_extraction_accepts_list_items_and_empty_updates():
     )[1]["updates"] == {}
 
 
+def test_candidate_conversation_context_is_bounded_and_source_labelled():
+    context = chat_service._build_candidate_conversation_context(
+        {
+            "candidate_id": "candidate-context",
+            "raw_data": {"career_goals": "Build products"},
+            "skills": ["Python"],
+            "_prefs_row": {"preferred_roles": ["Product Manager"]},
+        },
+        [{"role": "user", "content": str(index)} for index in range(8)],
+        pending_questions=[{"topic_id": "skills", "question": "Which skills?"}],
+    )
+
+    assert context.candidate_id == "candidate-context"
+    assert len(context.recent_turns) == 4
+    assert context.pending_questions[0]["topic_id"] == "skills"
+    assert any(
+        fact.category == "skills"
+        and fact.source == "candidate_profile"
+        and fact.verification_status == "candidate_confirmed"
+        for fact in context.candidate_facts
+    )
+
+
+def test_conversation_plan_wraps_required_topic_without_reasking_saved_field():
+    plan = chat_service._build_conversation_plan(
+        latest_message="Pune",
+        next_topic={"field": "employment_types", "question": "Which type?"},
+        mutation={"added": {"preferred_locations": ["Pune"]}},
+    )
+
+    assert plan.action == "ask_required_question"
+    assert plan.topic == "employment_types"
+    assert plan.should_ask is True
+
+
+def test_exploration_proposal_validation_requires_context_evidence_and_skips_duplicates():
+    from app.chat.planner import validate_exploration_proposals
+
+    context = chat_service._build_candidate_conversation_context(
+        {"raw_data": {}, "intake_ledger": []},
+        [{"role": "user", "content": "I founded an AI hiring marketplace."}],
+    )
+    proposals, dropped = validate_exploration_proposals(
+        [
+            {
+                "topic_id": "founder_impact",
+                "category": "achievement",
+                "reason": "Explore the founder's impact.",
+                "evidence": "founded an AI hiring marketplace",
+                "question_intent": "Ask about measurable impact.",
+                "priority": "high",
+            },
+            {
+                "topic_id": "unsupported_fact",
+                "category": "leadership",
+                "reason": "Assume team leadership.",
+                "evidence": "managed a large team",
+                "question_intent": "Ask about team size.",
+                "priority": "medium",
+            },
+        ],
+        context,
+        latest_message="I founded an AI hiring marketplace.",
+    )
+
+    assert [proposal.topic_id for proposal in proposals] == ["founder_impact"]
+    assert any(item["topic_id"] == "unsupported_fact" for item in dropped)
+
+
+def test_reply_validation_enforces_one_question_and_known_field_rules():
+    from app.chat.planner import validate_candidate_reply
+
+    context = chat_service._build_candidate_conversation_context(
+        {"skills": ["Python"]}, [], pending_questions=[]
+    )
+    plan = chat_service.ConversationPlan(
+        action="ask_follow_up", topic="project_ownership", should_ask=True
+    )
+
+    assert validate_candidate_reply("Tell me more? And what else?", plan, context)
+    assert validate_candidate_reply("What programming languages do you know?", plan, context)
+    assert validate_candidate_reply("What did you own in that project?", plan, context) is None
+
+
 @pytest.mark.asyncio
 async def test_newly_added_value_cannot_be_described_as_already_present(monkeypatch):
     candidate = {"id": "candidate-new-reply", "raw_data": {}}
@@ -1023,9 +1107,9 @@ async def test_relocation_phrase_is_saved_as_boolean_and_followup_is_not_reextra
             {"topic_id": "willing_to_relocate", "question": "Are you open to relocating?"}
         ],
         completion=[
-            '{"updates":{"willing_to_relocate":"flexible to relocate"}}',
+            '{"updates":{"willing_to_relocate":"ready to relocate to anywhere"}}',
             "Relocation preference saved.",
-            '{"updates":{"willing_to_relocate":"flexible to relocate"}}',
+            '{"updates":{"willing_to_relocate":"ready to relocate to anywhere"}}',
             "Why do you want to relocate?",
         ],
     )
@@ -1034,7 +1118,7 @@ async def test_relocation_phrase_is_saved_as_boolean_and_followup_is_not_reextra
         server.ChatRequest(
             candidate_id="candidate-relocation",
             session_id="session-relocation",
-            messages=[server.ChatMessageIn(role="user", content="i am flexible to relocate")],
+                messages=[server.ChatMessageIn(role="user", content="And i am ready to relocate to anywhere")],
         )
     )
     second = await server.chat(

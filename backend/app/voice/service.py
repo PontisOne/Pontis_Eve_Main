@@ -33,6 +33,17 @@ from starlette.requests import Request as StarletteRequest
 logger = logging.getLogger(__name__)
 
 
+def _is_explicit_correction_message(message: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:actually|but|not)\b|\bno longer\b|\bcorrect(?:ion|ed)?\b|"
+            r"\bi said\b|\bI meant\b",
+            message or "",
+            re.IGNORECASE,
+        )
+    )
+
+
 @dataclass(frozen=True)
 class VoiceDependencies:
     """Explicit composition contract for the Voice intake service."""
@@ -57,6 +68,8 @@ class VoiceDependencies:
     schedule_voice_intake_matching: Callable[..., Any]
     sync_voice_ledger: Callable[..., Any]
     sync_profile_updates_to_ledger: Callable[..., Any]
+    extract_narrative_facts: Callable[..., Any]
+    persist_narrative_facts: Callable[..., Any]
     build_voice_intake_resume_from_notes: Callable[..., Any]
     llm_analyze_intake: Callable[..., Any]
     extract_voice_info: Callable[..., Any]
@@ -78,6 +91,7 @@ class VoiceDependencies:
     is_open_ended_experience_value: Callable[..., bool]
     parse_experience_date: Callable[..., Any]
     detect_employment_gap: Callable[..., Any]
+    detect_correction_updates: Callable[..., dict]
 
 
 _dependencies: VoiceDependencies | None = None
@@ -103,6 +117,7 @@ def configure_dependencies(dependencies: VoiceDependencies) -> None:
     global _upsert_candidate_preferences, _increment_matching_profile_revision
     global _trigger_matching, _save_voice_intake_resume, _schedule_voice_intake_matching
     global _sync_voice_ledger, _sync_profile_updates_to_ledger
+    global _extract_narrative_facts, _persist_narrative_facts
     global _build_voice_intake_resume_from_notes, _llm_analyze_intake
     global _extract_voice_info, _persist_voice_intake_profile_state
     global _voice_intake_timing
@@ -114,6 +129,7 @@ def configure_dependencies(dependencies: VoiceDependencies) -> None:
     global _normalize_preference_list, _normalize_preferred_roles
     global _is_open_ended_experience_value, _parse_experience_date
     global _detect_employment_gap
+    global _detect_correction_updates
 
     logger = dependencies.logger
     SessionLocal = dependencies.session_local
@@ -135,6 +151,8 @@ def configure_dependencies(dependencies: VoiceDependencies) -> None:
     _schedule_voice_intake_matching = dependencies.schedule_voice_intake_matching
     _sync_voice_ledger = dependencies.sync_voice_ledger
     _sync_profile_updates_to_ledger = dependencies.sync_profile_updates_to_ledger
+    _extract_narrative_facts = dependencies.extract_narrative_facts
+    _persist_narrative_facts = dependencies.persist_narrative_facts
     _build_voice_intake_resume_from_notes = dependencies.build_voice_intake_resume_from_notes
     _llm_analyze_intake = dependencies.llm_analyze_intake
     _extract_voice_info = dependencies.extract_voice_info
@@ -156,6 +174,32 @@ def configure_dependencies(dependencies: VoiceDependencies) -> None:
     _is_open_ended_experience_value = dependencies.is_open_ended_experience_value
     _parse_experience_date = dependencies.parse_experience_date
     _detect_employment_gap = dependencies.detect_employment_gap
+    _detect_correction_updates = dependencies.detect_correction_updates
+
+
+async def _persist_voice_narrative_facts(
+    candidate_id: str,
+    analysis: dict[str, Any],
+    completed_turns: list[dict[str, Any]],
+    session_id: str | None = None,
+    source_message_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Reuse chat's typed fact validation and persistence for Adam evidence."""
+    candidate_text = "\n".join(
+        str(turn.get("answer") or "")
+        for turn in completed_turns
+        if isinstance(turn, dict) and turn.get("answer")
+    )
+    facts = _extract_narrative_facts(json.dumps(analysis or {}), candidate_text)
+    if not facts:
+        return []
+    return await _persist_narrative_facts(
+        candidate_id,
+        facts,
+        session_id=session_id,
+        source_message_id=source_message_id,
+        source_channel="vapi",
+    )
 
 
 def build_career_gap_vapi_vars(profile: dict) -> dict:
@@ -1606,7 +1650,10 @@ async def _persist_voice_intake_profile_state(
     # Keep the save path valid and let the voice data establish the profile.
     candidate = candidate if isinstance(candidate, dict) else {}
     voice_data = _sanitize_profile_field_mapping(voice_data)
+    correction_updates = voice_data.pop("_correction_updates", {})
     merged = _merge_voice_into_profile(candidate, voice_data)
+    for field, value in correction_updates.items():
+        merged[field] = value
     existing_raw_for_revision = _parse_raw_data(candidate.get("raw_data"))
     matching_changed = any(
         merged.get(field) != candidate.get(field)
@@ -1924,6 +1971,18 @@ async def _candidate_voice_intake(
         endpoint=endpoint,
         request_id=request_id,
     )
+    try:
+        await _persist_voice_narrative_facts(
+            request.candidate_id,
+            llm_analysis,
+            completed_turns,
+            session_id=timing_vapi_call_id,
+            source_message_id=request_id,
+        )
+    except Exception as fact_error:
+        logger.warning("[voice-facts] persistence failed: %s", fact_error)
+        if _is_explicit_correction_message(transcript):
+            raise RuntimeError("correction fact persistence failed") from fact_error
     _voice_intake_timing(
         "analysis_finished",
         request_id=request_id,
@@ -1998,6 +2057,12 @@ async def _candidate_voice_intake(
     voice_data = _validate_voice_current_employment(
         voice_data, voice_data_source or transcript
     )
+    correction = _detect_correction_updates(transcript, existing_candidate)
+    correction_updates = dict(correction.get("updates") or {})
+    if correction.get("remove", {}).get("current_company"):
+        correction_updates["current_company"] = ""
+    if correction_updates:
+        voice_data = {**voice_data, "_correction_updates": correction_updates}
 
     # 5. Merge into existing profile, preferences, and resume state.
     stage_started = time.monotonic()
@@ -2205,6 +2270,24 @@ async def _candidate_voice_intake_progress(
         endpoint=endpoint,
         request_id=request_id,
     )
+    correction = _detect_correction_updates(transcript, candidate)
+    correction_updates = dict(correction.get("updates") or {})
+    if correction.get("remove", {}).get("current_company"):
+        correction_updates["current_company"] = ""
+    if correction_updates:
+        llm_analysis = {**llm_analysis, "_correction_updates": correction_updates}
+    try:
+        await _persist_voice_narrative_facts(
+            candidate_id,
+            llm_analysis,
+            completed_turns,
+            session_id=None,
+            source_message_id=request_id,
+        )
+    except Exception as fact_error:
+        logger.warning("[voice-facts] persistence failed: %s", fact_error)
+        if _is_explicit_correction_message(transcript):
+            raise RuntimeError("correction fact persistence failed") from fact_error
     _voice_intake_timing(
         "analysis_finished",
         request_id=request_id,

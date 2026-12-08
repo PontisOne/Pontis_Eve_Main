@@ -1015,6 +1015,10 @@ async def _apply_profile_updates_in_transaction(
                     set_clauses.append("location = :location")
                     params["location"] = ""
                     applied_deletions.setdefault("location", []).append(item)
+                elif del_field == "current_company":
+                    set_clauses.append("current_company = :current_company")
+                    params["current_company"] = ""
+                    applied_deletions.setdefault("current_company", []).append(item)
                 elif del_field == "salary_expectation":
                     existing_raw["salary_expectation"] = ""
                     raw_data_changed = True

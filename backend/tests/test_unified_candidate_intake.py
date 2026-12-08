@@ -8,6 +8,9 @@ import pytest
 from fastapi import HTTPException
 
 import server
+from app.chat import service as chat_service
+from app.voice import service as voice_service
+from app.profile.intelligence import build_candidate_intelligence
 
 
 def test_cross_candidate_session_is_rejected():
@@ -46,6 +49,127 @@ def test_vague_experience_answer_is_partial():
         server._intake_answer_status("experience_years", "I have 4 years of experience")
         == "ANSWERED"
     )
+
+
+def test_shared_question_selection_skips_asked_and_skipped_topics():
+    questions = [
+        {"topic_id": "skills", "question": "Skills?", "status": "ASKED"},
+        {"topic_id": "location", "question": "Location?", "status": "SKIPPED"},
+        {"topic_id": "experience_years", "question": "Years?", "status": "PARTIALLY_ANSWERED"},
+    ]
+    assert chat_service._next_chat_topic(questions)["field"] == "experience_years"
+
+
+def test_shared_context_exposes_ledger_lifecycle():
+    context = chat_service._build_candidate_conversation_context(
+        {"id": "candidate-1", "intake_ledger": [
+            {"topic_id": "skills", "status": "ANSWERED"},
+            {"topic_id": "location", "status": "ASKED"},
+            {"topic_id": "education", "status": "SKIPPED"},
+            {"topic_id": "projects", "status": "PARTIALLY_ANSWERED"},
+        ]},
+        [],
+    )
+    assert context.answered_questions == ["skills"]
+    assert [item["topic_id"] for item in context.asked_questions] == ["location"]
+    assert [item["topic_id"] for item in context.skipped_questions] == ["education"]
+    assert [item["topic_id"] for item in context.clarification_questions] == ["projects"]
+
+
+def test_narrative_fact_parser_requires_candidate_evidence():
+    raw = (
+        '{"narrative_facts": ['
+        '{"category":"career_transition","value":"Moved from finance to technology",'
+        '"evidence":"moved from finance to technology","confidence":0.95},'
+        '{"category":"career_motivation","value":"Wanted better pay",'
+        '"evidence":"not stated","confidence":0.99}]}'
+    )
+    facts = chat_service._parse_narrative_fact_proposals(
+        raw,
+        "I moved from finance to technology because I enjoyed automating processes.",
+    )
+    assert len(facts) == 1
+    assert facts[0]["category"] == "career_transition"
+
+
+def test_candidate_intelligence_and_search_brief_use_supported_values_only():
+    intelligence = build_candidate_intelligence(
+        {
+            "bio": "Backend engineer",
+            "experience_years": 3,
+            "keySkills": ["Python", "FastAPI"],
+            "raw_data": {
+                "narrative_facts": [
+                    {
+                        "category": "career_motivation",
+                        "value": "I enjoy automating repetitive work",
+                        "source_channel": "chat",
+                        "evidence": "I enjoy automating repetitive work",
+                        "verification_status": "candidate_stated",
+                    }
+                ]
+            },
+        },
+        {"preferred_roles": ["Backend Engineer"]},
+    )
+    assert intelligence.professional_summary["experience_years"] == 3
+    assert intelligence.search_brief.target_job_titles[0].value == ["Backend Engineer"]
+    assert not any(item.value == "PostgreSQL" for item in intelligence.search_brief.relevant_skills)
+
+
+@pytest.mark.asyncio
+async def test_adam_reuses_eve_fact_validation_and_preserves_vapi_provenance(monkeypatch):
+    fact = {"fact_id": "fact-1", "category": "leadership", "value": "led a team", "evidence": "led a team"}
+    captured = {}
+    monkeypatch.setattr(voice_service, "_extract_narrative_facts", lambda *_args: [fact])
+
+    async def persist(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return [fact]
+
+    monkeypatch.setattr(voice_service, "_persist_narrative_facts", persist)
+    result = await voice_service._persist_voice_narrative_facts(
+        "candidate-1",
+        {"narrative_facts": [fact]},
+        [{"answer": "I led a team"}],
+        source_message_id="vapi-1",
+    )
+    assert result == [fact]
+    assert captured["kwargs"]["source_channel"] == "vapi"
+    assert captured["kwargs"]["source_message_id"] == "vapi-1"
+
+
+@pytest.mark.asyncio
+async def test_adam_fact_persistence_failure_is_not_reported_as_success(monkeypatch):
+    monkeypatch.setattr(voice_service, "_extract_narrative_facts", lambda *_args: [{"fact_id": "f"}])
+
+    async def fail(*_args, **_kwargs):
+        raise RuntimeError("ledger unavailable")
+
+    monkeypatch.setattr(voice_service, "_persist_narrative_facts", fail)
+    with pytest.raises(RuntimeError, match="ledger unavailable"):
+        await voice_service._persist_voice_narrative_facts(
+            "candidate-1", {}, [{"answer": "I led a team"}]
+        )
+
+
+def test_eve_context_reads_vapi_fact_and_chat_response_is_additive():
+    context = chat_service._build_candidate_conversation_context(
+        {
+            "id": "candidate-1",
+            "raw_data": {"narrative_facts": [{
+                "fact_id": "fact-1",
+                "category": "leadership",
+                "value": "led a team",
+                "evidence": "I led a team",
+                "source_channel": "vapi",
+            }]},
+        },
+        [],
+    )
+    assert context.narrative_facts[0].source_channel == "vapi"
+    assert chat_service.ChatResponse(reply="ok", session_id="session-1").candidate_intelligence is None
 
 
 def test_profile_strength_override_is_disabled_by_default(monkeypatch):

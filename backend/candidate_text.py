@@ -219,6 +219,16 @@ def build_candidate_text(candidate: dict[str, Any]) -> str:
     if additional:
         parts.append(f"Additional Information:\n{additional}")
 
+    narrative = [
+        str(item.get("value") or "").strip()
+        for item in (raw_data.get("narrative_facts") or [])
+        if isinstance(item, dict)
+        and item.get("verification_status") != "superseded"
+        and str(item.get("value") or "").strip()
+    ][-20:]
+    if narrative:
+        parts.append("Validated Professional Narrative:\n" + "\n".join(narrative))
+
     # Use parsed_resume_text if available, else resume_text
     resume_text = (
         candidate.get("parsed_resume_text") or candidate.get("resume_text") or ""
