@@ -243,6 +243,37 @@ def test_authoritative_missing_questions_exclude_saved_answered_but_keep_unanswe
     assert "preferred_locations" in topics
 
 
+def test_authoritative_missing_questions_accept_canonical_expected_salary_alias(
+    monkeypatch,
+):
+    async def fake_ledger(_candidate_id):
+        return []
+
+    monkeypatch.setattr(server, "_load_intake_ledger", fake_ledger)
+    candidate = {
+        "id": "candidate-salary-alias",
+        "raw_data": {
+            "expected_salary": "7 LPA",
+            "preferred_locations": ["Hyderabad"],
+            "remote_preference": "Flexible",
+            "employment_type": "Full-time",
+            "education": [{"degree": "B.Tech", "institution": "CMR"}],
+            "projects": [{"title": "Automation platform"}],
+            "skills": ["Python"],
+        },
+    }
+
+    questions = asyncio.run(
+        server._build_authoritative_missing_questions(candidate, {})
+    )
+
+    assert "expected_salary" not in {item["topic_id"] for item in questions}
+    topics = {item["topic_id"] for item in questions}
+    assert not topics.intersection(
+        {"preferred_locations", "remote_preference", "employment_types", "education", "projects", "skills"}
+    )
+
+
 def test_certification_normalization_keeps_name_not_candidate_sentence():
     import server
 

@@ -2336,12 +2336,15 @@ def _build_profile_context(profile: dict) -> tuple[str, list[str]]:
     add(
         "Salary Expectation",
         prefs_row.get("expected_salary")
+        or raw_data.get("expected_salary")
         or raw_data.get("salary_expectation"),
         required=False,
     )
     add(
         "Work Type Preference",
         prefs_row.get("remote_preference")
+        or raw_data.get("remote_preference")
+        or raw_data.get("work_mode_preference")
         or raw_data.get("work_type_preference"),
         required=False,
     )
@@ -2349,6 +2352,7 @@ def _build_profile_context(profile: dict) -> tuple[str, list[str]]:
     add(
         "Location Preferences",
         prefs_row.get("preferred_locations")
+        or raw_data.get("preferred_locations")
         or raw_data.get("location_preferences"),
         required=False,
     )

@@ -3034,7 +3034,9 @@ async def _build_authoritative_missing_questions(
         "location": first_value(
             candidate.get("location"),
             raw.get("location"),
+            raw.get("current_location"),
             parsed_resume.get("location"),
+            parsed_resume.get("current_location"),
         ),
         "bio": first_value(
             candidate.get("summary"),
@@ -3042,55 +3044,101 @@ async def _build_authoritative_missing_questions(
             raw.get("bio"),
             parsed_resume.get("summary"),
             parsed_resume.get("bio"),
+            parsed_resume.get("professional_summary"),
+            raw.get("professional_summary"),
         ),
         "current_role": first_value(
             candidate.get("current_role"),
             candidate.get("headline"),
+            raw.get("current_role"),
+            raw.get("job_title"),
             parsed_resume.get("current_role"),
             parsed_resume.get("headline"),
+            parsed_resume.get("job_title"),
         ),
         "experience_years": first_value(
             candidate.get("experience_years"),
             candidate.get("total_experience_years"),
             parsed_resume.get("experience_years"),
             parsed_resume.get("total_experience_years"),
+            raw.get("experience_years"),
+            raw.get("total_experience_years"),
+            raw.get("voice_experience_years"),
         ),
-        "skills": first_value(candidate.get("skills"), parsed_resume.get("skills")),
+        "skills": first_value(
+            candidate.get("skills"), raw.get("skills"), parsed_resume.get("skills")
+        ),
         "work_experience": first_value(
-            candidate.get("work_experience"), parsed_resume.get("work_experience")
+            candidate.get("work_experience"),
+            raw.get("work_experience"),
+            raw.get("experience"),
+            parsed_resume.get("work_experience"),
+            parsed_resume.get("experience"),
         ),
         "preferred_roles": preferences.get("preferred_roles")
-        or raw.get("preferred_roles"),
+        or raw.get("preferred_roles")
+        or raw.get("target_roles")
+        or parsed_resume.get("preferred_roles")
+        or parsed_resume.get("target_roles"),
         "preferred_locations": preferences.get("preferred_locations")
-        or raw.get("location_preferences"),
+        or raw.get("preferred_locations")
+        or raw.get("location_preferences")
+        or parsed_resume.get("preferred_locations")
+        or parsed_resume.get("location_preferences"),
         "remote_preference": preferences.get("remote_preference")
-        or raw.get("work_type_preference"),
+        or raw.get("remote_preference")
+        or raw.get("work_mode_preference")
+        or raw.get("work_type_preference")
+        or parsed_resume.get("remote_preference")
+        or parsed_resume.get("work_mode_preference"),
         "preferred_industries": preferences.get("preferred_industries")
         or raw.get("preferred_industries")
         or raw.get("target_industries"),
         "employment_types": preferences.get("employment_types")
-        or raw.get("employment_types"),
+        or raw.get("employment_types")
+        or raw.get("employment_type")
+        or parsed_resume.get("employment_types")
+        or parsed_resume.get("employment_type"),
         "willing_to_relocate": preferences.get("willing_to_relocate")
         if preferences.get("willing_to_relocate") is not None
-        else raw.get("willing_to_relocate"),
+        else first_value(
+            raw.get("willing_to_relocate"),
+            raw.get("open_to_relocate"),
+            parsed_resume.get("willing_to_relocate"),
+        ),
         "open_to_opportunities": preferences.get("open_to_opportunities")
         if preferences.get("open_to_opportunities") is not None
-        else raw.get("open_to_opportunities"),
+        else first_value(
+            raw.get("open_to_opportunities"),
+            parsed_resume.get("open_to_opportunities"),
+        ),
         "notice_period": preferences.get("notice_period")
         or raw.get("notice_period")
-        or raw.get("availability"),
+        or raw.get("availability")
+        or parsed_resume.get("notice_period")
+        or parsed_resume.get("availability"),
         "expected_salary": preferences.get("expected_salary")
-        or raw.get("salary_expectation"),
+        or raw.get("expected_salary")
+        or raw.get("salary_expectation")
+        or parsed_resume.get("expected_salary")
+        or parsed_resume.get("salary_expectation"),
         "education": first_value(
-            candidate.get("education"), parsed_resume.get("education")
+            candidate.get("education"),
+            raw.get("education"),
+            parsed_resume.get("education"),
         ),
         "certifications": first_value(
             raw.get("certifications"),
             candidate.get("candidate_certificates"),
             candidate.get("certifications"),
+            raw.get("certificates"),
             parsed_resume.get("certifications"),
         ),
-        "projects": first_value(raw.get("projects"), parsed_resume.get("projects")),
+        "projects": first_value(
+            raw.get("projects"),
+            raw.get("project_history"),
+            parsed_resume.get("projects"),
+        ),
     }
 
     questions: list[dict] = []
