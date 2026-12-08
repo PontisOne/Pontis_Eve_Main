@@ -58,6 +58,12 @@ _CHAT_SCALAR_FIELDS = {
     "additional_information",
 }
 _CHAT_EXTRACTION_FIELDS = _LIST_PROFILE_FIELDS | _CHAT_SCALAR_FIELDS
+_MATCHING_RELEVANT_CHAT_FIELDS = {
+    "skills", "preferred_roles", "preferred_locations", "preferred_industries",
+    "employment_types", "remote_preference", "willing_to_relocate", "current_role",
+    "current_company", "experience_years", "education", "certifications",
+    "projects", "expected_salary", "salary_expectation", "notice_period",
+}
 MutationResult = dict[str, Any]
 
 
@@ -515,6 +521,7 @@ class ChatDependencies:
     advance_voice_intake_from_chat: Callable[..., Any]
     voice_intake_completed_for_matching: Callable[..., Any]
     trigger_matching: Callable[..., Any]
+    schedule_matching_refresh: Callable[..., Any]
     certification_extraction_updates: Callable[..., Any]
     certification_question: Callable[..., Any]
     education_duplicate: Callable[..., Any]
@@ -576,7 +583,7 @@ def configure_dependencies(dependencies: ChatDependencies) -> None:
     global _build_voice_intake_resume, _load_intake_ledger
     global _sync_profile_updates_to_ledger, _record_intake_question_state
     global _advance_voice_intake_from_chat
-    global _voice_intake_completed_for_matching, _trigger_matching
+    global _voice_intake_completed_for_matching, _trigger_matching, _schedule_matching_refresh
     global _certification_extraction_updates, _certification_question
     global _education_duplicate, _education_extraction_updates, _education_question
     global _skills_extraction_updates, _skills_question
@@ -639,6 +646,7 @@ def configure_dependencies(dependencies: ChatDependencies) -> None:
     _advance_voice_intake_from_chat = dependencies.advance_voice_intake_from_chat
     _voice_intake_completed_for_matching = dependencies.voice_intake_completed_for_matching
     _trigger_matching = dependencies.trigger_matching
+    _schedule_matching_refresh = dependencies.schedule_matching_refresh
     _certification_extraction_updates = dependencies.certification_extraction_updates
     _certification_question = dependencies.certification_question
     _education_duplicate = dependencies.education_duplicate
@@ -1420,6 +1428,7 @@ async def _complete_chat_profile_side_effects(
     updates: dict[str, Any],
     *,
     matching_completed: bool = False,
+    before_profile: dict[str, Any] | None = None,
 ) -> None:
     """Finish durable post-profile work, recoverable by the request retry."""
     if not request.candidate_id:
@@ -1444,20 +1453,13 @@ async def _complete_chat_profile_side_effects(
         async with db.begin():
             await _assert_chat_request_owner(db)
     await profile_cache.invalidate(request.candidate_id)
-    # Await the trigger so a retry can recover a failed invocation. The
-    # matching service itself persists retry/lease state for provider failures.
     if not matching_completed:
         async with SessionLocal() as db:
             async with db.begin():
                 await _assert_chat_request_owner(db)
-        matching_result = await _trigger_matching(
-            request.candidate_id,
-            request.session_id,
-            request.request_id,
-            _chat_owner_token(),
+        await _schedule_chat_matching_if_eligible(
+            request.candidate_id, updates, before_profile
         )
-        if matching_result is not True:
-            raise RuntimeError("chat matching side effect did not complete")
     async with SessionLocal() as db:
         async with db.begin():
             result = await db.execute(
@@ -7117,7 +7119,15 @@ async def _persist_chat_profile_update_background(
 ) -> dict[str, Any]:
     """Persist a validated chat update after the chat response is returned."""
     request = _active_chat_request.get()
+    before_profile = None
     try:
+        try:
+            before_profile = await _get_candidate_row(candidate_id)
+        except Exception as snapshot_error:
+            logger.warning(
+                "[matching] could not load pre-write profile candidate=%s error=%s",
+                candidate_id, snapshot_error,
+            )
         if request is not None and request.candidate_id == candidate_id:
             async with SessionLocal() as db:
                 async with _profile_update_transaction(db):
@@ -7135,11 +7145,13 @@ async def _persist_chat_profile_update_background(
             )
             return result
         if request is not None and request.candidate_id == candidate_id:
-            await _complete_chat_profile_side_effects(request, updates)
+            await _complete_chat_profile_side_effects(
+                request, updates, before_profile=before_profile
+            )
         else:
             await _sync_profile_updates_to_ledger(candidate_id, updates, "chat")
             await profile_cache.invalidate(candidate_id)
-            asyncio.ensure_future(_trigger_matching(candidate_id))
+            await _schedule_chat_matching_if_eligible(candidate_id, updates, before_profile)
         logger.info(
             "[chat-update] background persistence completed for candidate=%s",
             candidate_id,
@@ -7150,6 +7162,50 @@ async def _persist_chat_profile_update_background(
             "[chat-update] background persistence failed for candidate=%s", candidate_id
         )
         raise
+
+
+async def _schedule_chat_matching_if_eligible(
+    candidate_id: str,
+    updates: dict[str, Any],
+    before_profile: dict[str, Any] | None = None,
+) -> bool:
+    """Enqueue matching after a committed, relevant profile change only."""
+    try:
+        candidate = await _get_candidate_row(candidate_id)
+        after_percent = await _effective_profile_strength_percent(candidate_id, candidate)
+        if after_percent < 90:
+            logger.info(
+                "[matching] chat candidate=%s below_completion=%s; not scheduled",
+                candidate_id, after_percent,
+            )
+            return False
+        before_percent = 0
+        if before_profile is not None:
+            before_percent = await _effective_profile_strength_percent(
+                candidate_id, before_profile
+            )
+        relevant = set(updates) & _MATCHING_RELEVANT_CHAT_FIELDS
+        if before_percent >= 90 and not relevant:
+            return False
+        target_revision = int(candidate.get("matching_profile_revision") or 0)
+        await _schedule_matching_refresh(
+            candidate_id,
+            target_revision,
+            "chat_profile_reached_90" if before_percent < 90 else "chat_relevant_profile_change",
+            immediate=True,
+        )
+        logger.info(
+            "[matching] chat candidate=%s scheduled target_revision=%s reason=%s",
+            candidate_id, target_revision,
+            "reached_90" if before_percent < 90 else "relevant_change",
+        )
+        return True
+    except Exception as error:
+        logger.warning(
+            "[matching] chat scheduling failed candidate=%s error=%s",
+            candidate_id, error,
+        )
+        return False
 
 
 async def _llm_driven_chat_turn(
@@ -7188,7 +7244,9 @@ async def _llm_driven_chat_turn(
                 "professional follow-up suggestions; proposals never mutate the profile. "
                 "Use only these fields: " + ", ".join(sorted(_CHAT_EXTRACTION_FIELDS)) + ". "
                 "Updates and remove may contain strings or arrays; never invent values. "
-                "Return {} when there is no explicit profile detail."
+                "Return {} when there is no explicit profile detail. A short acknowledgement, "
+                "refusal, direct question, or topic change is not a profile update. List fields "
+                "must be real JSON arrays, never stringified lists."
             ),
         },
         {
@@ -7558,6 +7616,10 @@ async def _llm_driven_chat_turn(
         + "\nCONVERSATION PLAN: " + json.dumps(conversation_plan.model_dump(mode="json"), default=str)
         + "\nVALIDATED EXPLORATION OPPORTUNITIES: "
         + json.dumps([proposal.model_dump(mode="json") for proposal in exploration_proposals], default=str)
+        + "\nNATURAL FOLLOW-UP RULE: Prefer one evidence-backed follow-up about a useful detail "
+        "the candidate just volunteered over a generic profile-field question. If the latest "
+        "message is a direct question, acknowledgement, refusal, or topic change, answer or "
+        "acknowledge it without inserting a profile question. Never invent candidate details."
         + "\nLABELED CANDIDATE CONTEXT:\n"
         + _format_reply_context(candidate_context, mutation, conversation_plan, last_user.content)
     )
@@ -7629,14 +7691,26 @@ async def _llm_driven_chat_turn(
     pre_write = {
         field: _chat_field_values(before, field) for field in sorted(touched_fields)
     }
+    persisted_this_turn = bool(
+        actual_result.get("updated")
+        or actual_result.get("deleted")
+        or profile_mutation_committed
+        or confirmation_status == "confirmed"
+    )
     logger.info(
-        "[chat-turn] extracted=%s narrative_facts_added=%s pre_write=%s mutation=%s next_topic=%s reply_source=%s",
+        "[chat-turn] extracted=%s operations_received=%s applied=%s dropped=%s skipped_noop=%s "
+        "narrative_facts_added=%s pre_write=%s mutation=%s next_topic=%s reply_source=%s persisted=%s",
         extracted["updates"],
+        {"updates": extracted["updates"], "remove": extracted["remove"]},
+        {"added": mutation.get("added"), "updated": mutation.get("updated"), "removed": mutation.get("removed")},
+        mutation.get("failed"),
+        mutation.get("already_present"),
         [fact.get("fact_id") for fact in narrative_facts_added],
         pre_write,
         mutation,
         next_topic,
         reply_source,
+        persisted_this_turn,
     )
     if exploration_dropped:
         logger.info("[chat-planner] dropped_proposals=%s", exploration_dropped)
