@@ -187,3 +187,20 @@ def test_voice_education_merge_collapses_degree_variants_and_missing_institution
     )
     assert len(merged["education"]) == 1
     assert merged["education"][0]["institution"] == "CMR Engineering College"
+
+
+def test_voice_experience_merge_matches_same_employer_with_llm_typo():
+    merged = server._merge_voice_into_profile(
+        {
+            "work_experience": [
+                {"title": "AI Automation Engineer / Python Developer", "company": "Viral Bug / Pontis One"}
+            ],
+            "raw_data": {},
+        },
+        {
+            "work_experience": [
+                {"title": "AI automation engineer in Python developer", "company": "Viral Bug Pontus I"}
+            ]
+        },
+    )
+    assert len(merged["work_experience"]) == 1

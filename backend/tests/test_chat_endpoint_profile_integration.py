@@ -920,6 +920,55 @@ def test_chat_extraction_accepts_list_items_and_empty_updates():
     )[1]["updates"] == {}
 
 
+def test_chat_extraction_accepts_structured_record_removal():
+    payload = {
+        "remove": {
+            "education": "BTech in Electronics and Communication Engineering"
+        }
+    }
+    _, extracted = chat_service._parse_chat_extraction(__import__("json").dumps(payload))
+    assert extracted["remove"] == {
+        "education": ["BTech in Electronics and Communication Engineering"]
+    }
+
+
+def test_natural_education_removal_phrase_resolves_to_record_field():
+    assert chat_service._detect_deletion_intent(
+        "BTech in Electronics and Communication Engineering remove this from my education"
+    ) == {
+        "field": "education",
+        "item": "BTech in Electronics and Communication Engineering",
+    }
+
+
+def test_structured_record_removal_is_validated_without_string_list_error():
+    operation = chat_service.ProfileOperation(
+        operation="remove",
+        field="education",
+        proposed_value=["BTech in Electronics and Communication Engineering"],
+        evidence="candidate requested removal",
+        confidence=1.0,
+    )
+    assert operation.proposed_value == [
+        "BTech in Electronics and Communication Engineering"
+    ]
+
+
+def test_generic_profile_handoff_reply_is_rejected():
+    assert chat_service._reply_guard_reason(
+        "Tell me what you would like to update or explore next.",
+        {"added": {}, "updated": {}, "pending_confirmation": None},
+    ) == "reply used a generic profile handoff"
+
+
+def test_contextual_fallback_varies_by_latest_message():
+    assert "exact education" in chat_service._contextual_chat_fallback(
+        "can you delete something from my profile"
+    ).lower()
+    assert "profile context" in chat_service._contextual_chat_fallback("helo").lower()
+    assert "kind of you" in chat_service._contextual_chat_fallback("love you").lower()
+
+
 def test_candidate_conversation_context_is_bounded_and_source_labelled():
     context = chat_service._build_candidate_conversation_context(
         {

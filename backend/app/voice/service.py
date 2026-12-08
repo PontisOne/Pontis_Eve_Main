@@ -788,6 +788,14 @@ def _experience_company_matches(existing: Any, new: Any) -> bool:
     """Match employer spelling/punctuation variants without broad fuzzy joins."""
     if _experience_text_matches(existing, new):
         return True
+    existing_tokens = _experience_text_tokens(existing)
+    new_tokens = _experience_text_tokens(new)
+    shared_tokens = existing_tokens & new_tokens
+    if len(shared_tokens) >= 2 and shared_tokens:
+        # Preserve the company guard while tolerating an LLM typo in one token
+        # or a suffix such as "I" versus "One".
+        if len(shared_tokens) / min(len(existing_tokens), len(new_tokens)) >= 0.5:
+            return True
     existing_compact = re.sub(r"[^a-z0-9]", "", _normalize_profile_key(existing))
     new_compact = re.sub(r"[^a-z0-9]", "", _normalize_profile_key(new))
     if not existing_compact or not new_compact:
@@ -1158,10 +1166,10 @@ def _education_level(value: Any) -> str:
 
 
 def _same_education_level(existing: dict, incoming: dict) -> bool:
+    existing_level = _education_level(existing.get("degree"))
+    incoming_level = _education_level(incoming.get("degree"))
     return bool(
-        _education_level(existing.get("degree"))
-        and _education_level(existing.get("degree"))
-        == _education_level(incoming.get("degree"))
+        existing_level and incoming_level and existing_level == incoming_level
     )
 
 

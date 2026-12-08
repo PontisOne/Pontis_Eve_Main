@@ -8,6 +8,9 @@ export default function GoogleAuth() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const [loading, setLoading] = React.useState(false);
+  const [resolvingSession, setResolvingSession] = React.useState(() => (
+    Boolean(searchParams.get("exchange_code")) || loadOnboardingState().authenticated === true
+  ));
   const [error, setError] = React.useState(null);
   const [localEmail, setLocalEmail] = React.useState("");
   const localAuthEnabled = import.meta.env.VITE_ENABLE_LOCAL_AUTH === "true";
@@ -18,6 +21,7 @@ export default function GoogleAuth() {
     if (authError) {
       setError(authError === "linkedin_cancelled" ? "LinkedIn sign-in was cancelled." : "Sign-in could not be completed. Please try again.");
       window.history.replaceState({}, "", "/");
+      setResolvingSession(false);
       return;
     }
     if (exchangeCode) {
@@ -46,12 +50,13 @@ export default function GoogleAuth() {
         requestError?.message === "google_registration_blocked"
             ? "Google did not provide a verified email. Use a verified Google account or contact support."
             : "Sign-in could not be completed. Please try again."
-      ));
+      )).finally(() => setResolvingSession(false));
       return;
     }
     const stored = loadOnboardingState();
     if (stored.authenticated && stored.candidateId) navigate("/dashboard", { replace: true });
     else if (stored.authenticated) navigate("/onboarding", { replace: true });
+    else setResolvingSession(false);
   }, [navigate, searchParams]);
 
   const handleGoogle = () => { setLoading(true); setError(null); window.location.assign(`${API}/auth/google/init?redirect=true`); };
@@ -85,6 +90,14 @@ export default function GoogleAuth() {
       setLoading(false);
     }
   };
+
+  if (resolvingSession) {
+    return (
+      <main className="min-h-screen bg-[#FBFBF9] text-[#242424] flex items-center justify-center">
+        <p aria-live="polite" className="text-[13px] text-[#5F5F5F]">Signing you in…</p>
+      </main>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#FBFBF9] text-[#242424] flex flex-col items-center justify-center px-6">

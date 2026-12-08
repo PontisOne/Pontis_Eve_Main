@@ -57,7 +57,8 @@ _CHAT_SCALAR_FIELDS = {
     "remote_preference", "willing_to_relocate", "open_to_opportunities",
     "additional_information",
 }
-_CHAT_EXTRACTION_FIELDS = _LIST_PROFILE_FIELDS | _CHAT_SCALAR_FIELDS
+_CHAT_STRUCTURED_FIELDS = {"work_experience", "education", "projects"}
+_CHAT_EXTRACTION_FIELDS = _LIST_PROFILE_FIELDS | _CHAT_SCALAR_FIELDS | _CHAT_STRUCTURED_FIELDS
 _MATCHING_RELEVANT_CHAT_FIELDS = {
     "skills", "preferred_roles", "preferred_locations", "preferred_industries",
     "employment_types", "remote_preference", "willing_to_relocate", "current_role",
@@ -312,6 +313,9 @@ def _parse_chat_extraction(raw_output: Any) -> tuple[dict[str, Any], dict[str, A
             value = _coerce_list_field_value(value)
             if isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value):
                 updates[field] = value
+        elif field in _CHAT_STRUCTURED_FIELDS:
+            if isinstance(value, list) and all(isinstance(item, dict) and item for item in value):
+                updates[field] = value
         elif field in _CHAT_SCALAR_FIELDS:
             # Sarvam occasionally wraps a scalar in a one-item JSON array even
             # though the extraction contract calls for a scalar. Preserve the
@@ -328,8 +332,32 @@ def _parse_chat_extraction(raw_output: Any) -> tuple[dict[str, Any], dict[str, A
     for field, value in field_items(payload.get("remove")):
         if field not in _CHAT_EXTRACTION_FIELDS:
             continue
-        value = _coerce_list_field_value(value) if field in _LIST_PROFILE_FIELDS else value
-        if field in _LIST_PROFILE_FIELDS and isinstance(value, list) and value:
+        if field in _LIST_PROFILE_FIELDS:
+            value = _coerce_list_field_value(value)
+        elif field in _CHAT_STRUCTURED_FIELDS:
+            if isinstance(value, dict):
+                value = [value]
+            elif isinstance(value, str) and value.strip():
+                value = [value.strip()]
+            elif isinstance(value, list):
+                value = [item for item in value if (
+                    isinstance(item, str) and item.strip()
+                ) or (isinstance(item, dict) and item)]
+            else:
+                value = []
+            value = [
+                next(
+                    (
+                        str(item.get(key)).strip()
+                        for key in ("degree", "title", "name", "company", "institution")
+                        if item.get(key)
+                    ),
+                    "",
+                ) if isinstance(item, dict) else item
+                for item in value
+            ]
+            value = [item for item in value if item]
+        if field in (_LIST_PROFILE_FIELDS | _CHAT_STRUCTURED_FIELDS) and isinstance(value, list) and value:
             removals[field] = value
         elif field in _CHAT_SCALAR_FIELDS and value not in (None, ""):
             removals[field] = value
@@ -409,14 +437,57 @@ def _chat_template_reply(result: dict[str, Any], next_topic: dict[str, Any] | No
             if field == "willing_to_relocate"
             else f"Please provide a usable {str(field).replace('_', ' ')} value."
         )
-        parts.append(
-            f"I couldn't save {str(field).replace('_', ' ')}: {reason}. {question}"
-        )
+        if reason == "no unique matching profile record":
+            parts.append(
+                f"I couldn't find one unique {str(field).replace('_', ' ')} record to remove. "
+                "Please provide the exact entry."
+            )
+        else:
+            parts.append(
+                f"I couldn't save {str(field).replace('_', ' ')}: {reason}. {question}"
+            )
     if result.get("pending_confirmation"):
-        parts.append("I have a profile change ready for your confirmation.")
+        pending = result["pending_confirmation"]
+        field = str(pending.get("field") or "profile detail").replace("_", " ")
+        proposed = pending.get("proposed_value")
+        if pending.get("operation") == "remove":
+            target = proposed[0] if isinstance(proposed, list) and proposed else proposed
+            parts.append(
+                f"I found {target or 'that entry'} in your {field}. "
+                "Would you like me to remove it? Please confirm."
+            )
+        else:
+            parts.append("I have a profile change ready for your confirmation. Please confirm if you want me to apply it.")
     if next_topic and not result.get("pending_confirmation"):
         parts.append(f"Next: {next_topic['question']}")
-    return " ".join(parts) or "Which profile field would you like to edit or work on next?"
+    return " ".join(parts) or (
+        "Yes, I can remove a profile detail. Tell me the exact education, "
+        "experience, certification, skill, or other entry you want removed."
+    )
+
+
+def _contextual_chat_fallback(message: str) -> str:
+    """Keep provider-success fallback replies specific to the latest message."""
+    normalized = " ".join((message or "").split()).casefold()
+    if re.search(r"\b(?:hi|hello|hey|helo|good morning|good afternoon|good evening)\b", normalized):
+        return (
+            "Hi! I’m here with your profile context and can help update it, answer a career "
+            "question, or find matching jobs. What would you like to do?"
+        )
+    if re.search(r"\b(?:delete|remove|drop|get rid of)\b", normalized):
+        return (
+            "Yes, I can remove a profile detail. Tell me the exact education, experience, "
+            "certification, skill, or other entry you want removed."
+        )
+    if re.search(r"\b(?:love you|love ya|thank you|thanks)\b", normalized):
+        return (
+            "That’s kind of you. I’m here to help with your profile, career questions, "
+            "and job search. What would you like to work on?"
+        )
+    return (
+        "I’m following your profile conversation. You can ask me a career question, update "
+        "a profile detail, or ask about matching jobs—what would you like to do next?"
+    )
 
 
 _CHAT_CONTEXT_LABELS = {
@@ -464,6 +535,11 @@ def _reply_profile_context(
 
 def _reply_guard_reason(reply: str, mutation: MutationResult) -> str | None:
     lower = reply.casefold()
+    if re.search(
+        r"what would you like to work on next|tell me what you would like to update or explore next",
+        lower,
+    ):
+        return "reply used a generic profile handoff"
     if (mutation.get("added") or mutation.get("updated")) and any(
         marker in lower for marker in ("already have", "already had", "already in", "existing", "keep it")
     ):
@@ -860,7 +936,7 @@ class ProfileOperation(BaseModel):
         boolean_fields = {"willing_to_relocate", "open_to_opportunities"}
         numeric_fields = {"experience_years"}
         list_fields = _LIST_PROFILE_FIELDS
-        structured_fields = {"work_experience", "education", "projects"}
+        structured_fields = _CHAT_STRUCTURED_FIELDS
         value = self.proposed_value
         if self.field in scalar_strings and not isinstance(value, str):
             raise ValueError("field requires a string value")
@@ -870,8 +946,16 @@ class ProfileOperation(BaseModel):
             raise ValueError("field requires a numeric value")
         if self.field in list_fields and (not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value)):
             raise ValueError("field requires a non-empty string list")
-        if self.field in structured_fields and (not isinstance(value, list) or not all(isinstance(item, dict) and item for item in value)):
-            raise ValueError("field requires structured records")
+        if self.field in structured_fields:
+            valid_records = isinstance(value, list) and all(
+                isinstance(item, dict) and item for item in value
+            )
+            valid_removal_targets = self.operation in {"remove", "request_confirmation"} and isinstance(value, list) and all(
+                (isinstance(item, str) and item.strip()) or (isinstance(item, dict) and item)
+                for item in value
+            )
+            if not (valid_records or valid_removal_targets):
+                raise ValueError("field requires structured records")
         return self
 
 
@@ -3550,7 +3634,7 @@ def _detect_deletion_intent(message: str) -> dict | None:
     if m:
         item = m.group("item").strip().strip("\"'")
         field = _resolve_section_field(m.group("section"))
-        if field and item:
+        if field and item and item.casefold() not in {"this", "it"}:
             deletion = {"field": field, "item": item}
             # Additional Information is free-form text, so a single request can
             # name several phrases. Split them before persistence while keeping
@@ -3558,6 +3642,19 @@ def _detect_deletion_intent(message: str) -> dict | None:
             if field == "additional_information":
                 deletion["items"] = _split_update_list(item)
             return deletion
+
+    # Also accept the natural phrasing "<item>, remove this from my education".
+    m = re.search(
+        r"(?P<item>.+?)\s+(?:remove|delete)\s+(?:this|it)\s+from\s+"
+        r"(?:my\s+)?(?P<section>[\w\s]+?)(?:[.!?;]|$)",
+        message,
+        re.IGNORECASE,
+    )
+    if m:
+        item = m.group("item").strip().strip('"\'')
+        field = _resolve_section_field(m.group("section"))
+        if field and item:
+            return {"field": field, "item": item}
 
     # Pattern 2: "I no longer want <item> as my (preferred) <section>"
     m_no_longer_as = re.search(
@@ -7262,6 +7359,9 @@ async def _llm_driven_chat_turn(
                 "professional follow-up suggestions; proposals never mutate the profile. "
                 "Use only these fields: " + ", ".join(sorted(_CHAT_EXTRACTION_FIELDS)) + ". "
                 "Updates and remove may contain strings or arrays; never invent values. "
+                "For education, work_experience, and projects, updates must be arrays of "
+                "structured records. For remove, return the exact existing record label "
+                "as a string in an array. "
                 "Return {} when there is no explicit profile detail. A short acknowledgement, "
                 "refusal, direct question, or topic change is not a profile update. List fields "
                 "must be real JSON arrays, never stringified lists. You must decide the single "
@@ -7379,6 +7479,16 @@ async def _llm_driven_chat_turn(
                 extraction_raw[:1000],
             )
 
+    # The full candidate message was sent to Sarvam above. This narrow repair
+    # keeps an explicit record-removal request actionable when Sarvam returns
+    # an empty extraction, without inventing profile updates for other text.
+    if not extracted["remove"] and not latest_is_direct_question:
+        deletion = _detect_deletion_intent(last_user.content)
+        if deletion and deletion.get("field") and deletion.get("item"):
+            extracted["remove"] = {
+                deletion["field"]: [deletion["item"]]
+            }
+
     if latest_is_direct_question:
         narrative_fact_proposals = []
     if request.candidate_id and narrative_fact_proposals:
@@ -7483,6 +7593,24 @@ async def _llm_driven_chat_turn(
                 evidence="candidate detail",
                 confidence=1.0,
             )
+            if field in _CHAT_STRUCTURED_FIELDS:
+                section = {
+                    "education": "Education",
+                    "work_experience": "Work Experience",
+                    "projects": "Projects",
+                }[field]
+                matches = [
+                    match
+                    for item in value
+                    for match in _profile_edit_matches(before, item).get(section, [])
+                ]
+                if len(matches) != 1:
+                    failed.append({
+                        "field": field,
+                        "value": value,
+                        "reason": "no unique matching profile record",
+                    })
+                    continue
             valid_removals[field] = value
         except (ValidationError, TypeError, ValueError):
             failed.append({"field": field, "value": value, "reason": "invalid removal value"})
@@ -7781,8 +7909,7 @@ async def _llm_driven_chat_turn(
                 "Eve is temporarily unavailable right now. Please come back in a little "
                 "while and we'll continue from here."
                 if provider_failed
-                else "I can help with your candidate profile, career preferences, and job "
-                "matching. Tell me what you would like to update or explore next."
+                else _contextual_chat_fallback(last_user.content)
             )
         logger.warning(
             "[chat-reply] %s candidate=%s error=%s",
