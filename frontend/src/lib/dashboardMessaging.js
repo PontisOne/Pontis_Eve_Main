@@ -4,11 +4,16 @@ export function buildDashboardEveGreeting({
   hasResume,
   voiceIntakeInProgress,
   voiceIntakeResumeQuestion,
+  nextMissingQuestion,
 }) {
   if (!firstName) return "";
 
   if (voiceIntakeInProgress && voiceIntakeResumeQuestion) {
     return `Hi ${firstName} - we were in the middle of your intake. ${voiceIntakeResumeQuestion}`;
+  }
+
+  if (nextMissingQuestion) {
+    return `Hi ${firstName} - great to connect. Your profile looks good. ${nextMissingQuestion}`;
   }
 
   return profileComplete
@@ -43,5 +48,6 @@ export function buildDashboardEveGreetingFromProfile({
     hasResume,
     voiceIntakeInProgress,
     voiceIntakeResumeQuestion: currentQuestion,
+    nextMissingQuestion: voiceIntakeInProgress ? "" : authoritativeQuestion,
   });
 }

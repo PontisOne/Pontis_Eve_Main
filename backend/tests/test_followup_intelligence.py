@@ -110,6 +110,17 @@ def test_profile_missing_questions_are_direct_conversation_intent():
         assert plan.should_ask is False
 
 
+def test_completion_statement_is_answered_from_profile_context():
+    plan = service._build_conversation_plan(
+        latest_message="I guess I have covered everything.",
+        next_topic={"field": "remote_preference", "question": "Remote or hybrid?"},
+        mutation={},
+        exploration_proposals=[],
+    )
+    assert plan.action == "answer_candidate_query"
+    assert plan.should_ask is False
+
+
 def test_empty_template_asks_for_a_profile_field_not_a_generic_handoff():
     assert service._chat_template_reply({}, None) == (
         "Which profile field would you like to edit or work on next?"

@@ -7704,7 +7704,10 @@ async def _llm_driven_chat_turn(
         "acknowledge it without inserting a profile question. For questions about missing "
         "profile information, answer from the supplied profile, ledger, and conversation "
         "history; never use a generic handoff such as 'What would you like to work on next?'. "
-        "Never invent candidate details."
+        "Never invent candidate details. If the latest message is outside Eve's candidate "
+        "profile, career, or job-matching context, answer briefly if useful and politely "
+        "bring the conversation back to those topics. Never say that the message could not "
+        "be processed; keep the redirect human and specific to Eve's capabilities."
         + "\nLABELED CANDIDATE CONTEXT:\n"
         + _format_reply_context(candidate_context, mutation, conversation_plan, last_user.content)
     )
@@ -7773,13 +7776,13 @@ async def _llm_driven_chat_turn(
             reply_source = "mutation_template"
             reply = _chat_template_reply(mutation, reply_next_topic)
         else:
-            reply_source = "availability_notice" if provider_failed else "retry_notice"
+            reply_source = "availability_notice" if provider_failed else "context_template"
             reply = (
                 "Eve is temporarily unavailable right now. Please come back in a little "
                 "while and we'll continue from here."
                 if provider_failed
-                else "I couldn't safely process that reply just now. Please send it again "
-                "and we'll continue with your profile."
+                else "I can help with your candidate profile, career preferences, and job "
+                "matching. Tell me what you would like to update or explore next."
             )
         logger.warning(
             "[chat-reply] %s candidate=%s error=%s",

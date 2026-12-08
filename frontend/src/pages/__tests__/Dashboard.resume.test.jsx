@@ -46,6 +46,21 @@ describe("Dashboard voice intake resume", () => {
     expect(greeting).not.toContain("Your profile looks good");
   });
 
+  it("starts with the authoritative missing profile question", () => {
+    const greeting = buildDashboardEveGreetingFromProfile({
+      firstName: "Vaibhav",
+      profileComplete: true,
+      hasResume: true,
+      voiceIntakeResume: { status: "completed" },
+      missingQuestions: [
+        { topic_id: "expected_salary", question: "What salary range are you targeting?" },
+      ],
+    });
+
+    expect(greeting).toContain("What salary range are you targeting?");
+    expect(greeting).not.toContain("What would you like to work on?");
+  });
+
   describe("getVoiceIntakeCenterView - mic click routing", () => {
     it("returns 'chat' (not null) for in_progress so mic click resumes, not restarts", () => {
       const voiceIntakeResume = {
