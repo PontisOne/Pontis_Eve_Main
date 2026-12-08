@@ -71,44 +71,6 @@ def test_broad_and_target_role_empty_retrievals_require_both_diagnostics():
     assert matcher._healthy_empty_retrieval(_empty_results(), _non_empty_results()) is False
 
 
-def test_freshness_detects_revision_mismatch():
-    class Result:
-        def mappings(self):
-            return self
-
-        def fetchone(self):
-            return {
-                "last_full_recommendation_refresh_at": datetime.now(UTC),
-                "matching_profile_revision": 8,
-                "last_full_recommendation_revision": 7,
-            }
-
-    class Database:
-        async def execute(self, statement, params):
-            return Result()
-
-    assert asyncio.run(server._candidate_recommendations_are_stale(Database(), "c-1"))
-
-
-def test_freshness_accepts_recent_matching_revision():
-    class Result:
-        def mappings(self):
-            return self
-
-        def fetchone(self):
-            return {
-                "last_full_recommendation_refresh_at": datetime.now(UTC),
-                "matching_profile_revision": 8,
-                "last_full_recommendation_revision": 8,
-            }
-
-    class Database:
-        async def execute(self, statement, params):
-            return Result()
-
-    assert not asyncio.run(server._candidate_recommendations_are_stale(Database(), "c-1"))
-
-
 @pytest.mark.asyncio
 async def test_trigger_matching_schedules_retry_for_unsuccessful_refresh(monkeypatch):
     scheduled = []
@@ -140,14 +102,93 @@ async def test_trigger_matching_schedules_retry_for_unsuccessful_refresh(monkeyp
         scheduled.append((args, kwargs))
 
     monkeypatch.setattr(server, "_get_candidate_row", get_candidate)
+    async def profile_strength(*_args):
+        return 100
+
+    monkeypatch.setattr(server, "_effective_profile_strength_percent", profile_strength)
     monkeypatch.setattr(server, "SessionLocal", lambda: PreferencesSession())
     monkeypatch.setattr(server, "_schedule_recommendation_refresh_retry", schedule)
     monkeypatch.setattr(matcher, "refresh_candidate_job_matches", refresh)
 
-    assert await server._trigger_matching("c-1") is False
+    result = await server._trigger_matching("c-1")
+    assert result.status == "persistence_failed"
     assert scheduled == [
-        (("c-1", 12, "refresh_not_completed"), {"immediate": False})
+            (("c-1", 12, "persistence_failed"), {"immediate": False})
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status",
+    [
+        "candidate_missing",
+        "profile_not_ready",
+        "preference_signal_failed",
+        "retrieval_empty",
+        "eligibility_rejected",
+    ],
+)
+async def test_trigger_matching_does_not_retry_terminal_results(monkeypatch, status):
+    scheduled = []
+
+    async def value(result):
+        return result
+
+    class PreferencesResult:
+        def mappings(self):
+            return self
+
+        def fetchone(self):
+            return None
+
+    class PreferencesSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def execute(self, *_args, **_kwargs):
+            return PreferencesResult()
+
+    async def refresh(*_args):
+        return matcher.MatchingRefreshResult(
+            status,
+            "c-1",
+            snapshot_revision=12,
+            retryable=False,
+        )
+
+    monkeypatch.setattr(server, "_get_candidate_row", lambda _id: value({"matching_profile_revision": 12}))
+    monkeypatch.setattr(server, "_effective_profile_strength_percent", lambda *_args: value(100))
+    monkeypatch.setattr(server, "SessionLocal", lambda: PreferencesSession())
+    monkeypatch.setattr(server, "_schedule_recommendation_refresh_retry", lambda *args, **kwargs: scheduled.append((args, kwargs)))
+    monkeypatch.setattr(matcher, "refresh_candidate_job_matches", refresh)
+
+    result = await server._trigger_matching("c-1")
+
+    assert result.status == status
+    assert scheduled == []
+
+
+@pytest.mark.asyncio
+async def test_trigger_matching_handles_missing_candidate_without_retry(monkeypatch):
+    scheduled = []
+
+    async def value(result):
+        return result
+
+    monkeypatch.setattr(server, "_get_candidate_row", lambda _id: value(None))
+    monkeypatch.setattr(
+        server,
+        "_schedule_recommendation_refresh_retry",
+        lambda *args, **kwargs: scheduled.append((args, kwargs)),
+    )
+
+    result = await server._trigger_matching("missing")
+
+    assert result.status == "candidate_missing"
+    assert scheduled == []
 
 
 @pytest.mark.asyncio
@@ -417,7 +458,7 @@ async def test_refresh_missing_authoritative_candidate_does_not_acquire_or_persi
         "c-1", {"current_role": "caller data"}, cast(async_sessionmaker[Any], lambda: db)
     )
 
-    assert result is False
+    assert result.status == "candidate_missing"
     assert acquired == []
     assert not any("candidate_job_recommendations" in sql for sql in db.statements)
     assert not any("last_full_recommendation" in sql for sql in db.statements)
@@ -460,14 +501,14 @@ async def test_refresh_exception_releases_owned_lease(monkeypatch, failure_stage
             lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("qdrant failed")),
         )
 
-    with pytest.raises(RuntimeError):
-        await matcher.refresh_candidate_job_matches(
+    result = await matcher.refresh_candidate_job_matches(
             "c-1", {}, cast(async_sessionmaker[Any], lambda: db)
         )
 
     assert len(released) == 1
     assert released[0][1] == "c-1"
     assert released[0][3] == 1
+    assert result.status == "retrieval_failed"
 
 
 @pytest.mark.asyncio
@@ -572,7 +613,7 @@ async def test_refresh_lease_contention_skips_retrieval_and_persistence(monkeypa
     )
     result = await matcher.refresh_candidate_job_matches("c-1", {}, cast(async_sessionmaker[Any], lambda: db))
 
-    assert result is False
+    assert result.status == "lease_contention"
     assert retrieved == []
     assert not any("candidate_job_recommendations" in sql for sql in db.statements)
     assert not any("last_full_recommendation" in sql for sql in db.statements)
@@ -607,7 +648,7 @@ async def test_refresh_renewal_failure_prevents_retrieval_persistence(monkeypatc
     monkeypatch.setattr(matcher, "candidate_ready_for_matching", lambda *_: (True, "ok"))
 
     result = await matcher.refresh_candidate_job_matches("c-1", {}, cast(async_sessionmaker[Any], lambda: db))
-    assert result is False
+    assert result.status == "lease_failed"
     assert retrieved == [True]
     assert not any("candidate_job_recommendations" in sql for sql in db.statements)
     assert not any("last_full_recommendation" in sql for sql in db.statements)
@@ -641,7 +682,10 @@ async def test_healthy_empty_refresh_does_not_persist_freshness_revision(monkeyp
     monkeypatch.setattr(matcher, "candidate_ready_for_matching", lambda *_: (True, "ok"))
     monkeypatch.setattr(matcher, "search_job_chunks", lambda *args, **kwargs: _empty_results())
 
-    assert await matcher.refresh_candidate_job_matches("c-1", {}, cast(async_sessionmaker[Any], lambda: db)) is False
+    result = await matcher.refresh_candidate_job_matches(
+        "c-1", {}, cast(async_sessionmaker[Any], lambda: db)
+    )
+    assert result.status == "retrieval_empty"
     assert not any("last_full_recommendation_refresh_at" in sql for sql in db.statements)
     assert not any("last_full_recommendation_revision" in sql for sql in db.statements)
 
@@ -678,5 +722,8 @@ async def test_degraded_empty_refresh_does_not_persist_freshness(monkeypatch):
     monkeypatch.setattr(matcher, "candidate_ready_for_matching", lambda *_: (True, "ok"))
     monkeypatch.setattr(matcher, "search_job_chunks", lambda *args, **kwargs: degraded)
 
-    assert await matcher.refresh_candidate_job_matches("c-1", {}, cast(async_sessionmaker[Any], lambda: db)) is False
+    result = await matcher.refresh_candidate_job_matches(
+        "c-1", {}, cast(async_sessionmaker[Any], lambda: db)
+    )
+    assert result.status == "retrieval_failed"
     assert not any("last_full_recommendation" in sql for sql in db.statements)

@@ -3276,19 +3276,34 @@ async def _trigger_matching(
     chat_session_id: str | None = None,
     chat_request_id: str | None = None,
     chat_owner_token: str | None = None,
-) -> bool | None:
+) -> Any:
     """Fire-and-forget: refresh semantic job matches for a candidate."""
     try:
         from candidate_job_matching_service import refresh_candidate_job_matches
+        from candidate_job_matching_service import MatchingRefreshResult
 
         candidate = await _get_candidate_row(candidate_id)
+        if candidate is None:
+            result = MatchingRefreshResult(
+                "candidate_missing",
+                candidate_id,
+                failure_stage="candidate_lookup",
+                retryable=False,
+            )
+            logger.warning("[matching] candidate=%s is missing; refresh will not retry", candidate_id)
+            return result
         completion = await _effective_profile_strength_percent(candidate_id, candidate)
         if completion < 90:
             logger.info(
                 "[matching] skipped candidate=%s profile_completion=%s (<90)",
                 candidate_id, completion,
             )
-            return True
+            return MatchingRefreshResult(
+                "profile_not_ready", candidate_id,
+                snapshot_revision=int(candidate.get("matching_profile_revision") or 0),
+                failure_stage="profile_completion_below_threshold",
+                retryable=False,
+            )
         # candidate_preferences is the authoritative persisted source for
         # career intent. Attach it to the matching profile without changing
         # the retrieval or recommendation persistence flow.
@@ -3318,22 +3333,63 @@ async def _trigger_matching(
             refreshed = await refresh_candidate_job_matches(
                 candidate_id, candidate, SessionLocal
             )
-        if refreshed:
-            await _complete_recommendation_refresh_retry(
+        if isinstance(refreshed, bool):
+            refreshed = MatchingRefreshResult(
+                "completed" if refreshed else "persistence_failed",
                 candidate_id,
-                int(candidate.get("matching_profile_revision") or 0),
-                "00000000-0000-0000-0000-000000000000",
+                failure_stage=None if refreshed else "legacy_boolean_failure",
+                retryable=not refreshed,
             )
-        elif candidate.get("_refresh_lease_contention"):
-            return None
+        logger.info(
+            "[matching] refresh_result candidate=%s status=%s stage=%s "
+            "revision=%s lease_generation=%s persisted=%s diagnostics=%s",
+            candidate_id,
+            refreshed.status,
+            refreshed.failure_stage,
+            refreshed.snapshot_revision,
+            refreshed.lease_generation,
+            refreshed.recommendations_persisted,
+            refreshed.diagnostics,
+        )
+        if refreshed.status == "completed":
+            if refreshed.snapshot_revision is None:
+                logger.error(
+                    "[matching] completed result missing verified snapshot revision for candidate=%s",
+                    candidate_id,
+                )
+                await _schedule_recommendation_refresh_retry(
+                    candidate_id,
+                    int(candidate.get("matching_profile_revision") or 0),
+                    "missing_snapshot_revision",
+                    immediate=False,
+                )
+                return MatchingRefreshResult(
+                    "persistence_failed",
+                    candidate_id,
+                    failure_stage="missing_snapshot_revision",
+                    retryable=True,
+                )
+            # Direct triggers persist recommendations, but do not own retry
+            # rows. The retry worker completes only its claimed row.
+        elif refreshed.status == "lease_contention":
+            return refreshed
+        elif refreshed.status == "completed_empty":
+            return refreshed
+        elif not refreshed.retryable:
+            logger.warning(
+                "[matching] terminal refresh outcome candidate=%s status=%s stage=%s",
+                candidate_id,
+                refreshed.status,
+                refreshed.failure_stage,
+            )
         else:
             await _schedule_recommendation_refresh_retry(
                 candidate_id,
                 int(candidate.get("matching_profile_revision") or 0),
-                "refresh_not_completed",
+                refreshed.status,
                 immediate=False,
             )
-        return bool(refreshed)
+        return refreshed
     except Exception as e:
         logger.warning("[matching] Failed for candidate %s: %s", candidate_id, e)
         try:
@@ -3346,7 +3402,13 @@ async def _trigger_matching(
             )
         except Exception:
             logger.exception("[matching-retry] Could not persist failed refresh state")
-        return False
+        from candidate_job_matching_service import MatchingRefreshResult
+
+        return MatchingRefreshResult(
+            "retrieval_failed", candidate_id,
+            failure_stage=type(e).__name__, retryable=True,
+            diagnostics={"exception_type": type(e).__name__},
+        )
 
 
 def _voice_intake_completed_for_matching(candidate: dict) -> bool:
@@ -5153,6 +5215,7 @@ def _configure_retry_worker_dependencies() -> None:
             "_complete_recommendation_refresh_retry": _complete_recommendation_refresh_retry,
             "_reschedule_contention_retry": _reschedule_contention_retry,
             "_fail_recommendation_refresh_retry": _fail_recommendation_refresh_retry,
+            "_terminate_recommendation_refresh_retry": _terminate_recommendation_refresh_retry,
             "_trigger_matching": _trigger_matching,
             "logger": logger,
         }
@@ -5249,6 +5312,7 @@ _JOBS_HELPER_NAMES = (
     "_complete_recommendation_refresh_retry",
     "_reschedule_contention_retry",
     "_fail_recommendation_refresh_retry",
+    "_terminate_recommendation_refresh_retry",
 )
 _JOBS_ROUTE_NAMES = (
     "update_job_search_status",

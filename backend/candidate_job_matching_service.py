@@ -5,8 +5,9 @@ import re
 import uuid
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from dataclasses import dataclass, field
 from functools import wraps
-from typing import Any
+from typing import Any, Literal
 
 from app.job_ingestion.embedding_service import build_job_text
 from app.job_ingestion.lifecycle import candidate_visible_where
@@ -43,6 +44,36 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 logger = logging.getLogger(__name__)
+
+MatchingStatus = Literal[
+    "completed",
+    "completed_empty",
+    "lease_contention",
+    "candidate_missing",
+    "profile_not_ready",
+    "preference_signal_failed",
+    "retrieval_failed",
+    "retrieval_empty",
+    "retrieved_jobs_unusable",
+    "eligibility_rejected",
+    "lease_failed",
+    "persistence_failed",
+]
+
+
+@dataclass(frozen=True)
+class MatchingRefreshResult:
+    status: MatchingStatus
+    candidate_id: str
+    snapshot_revision: int | None = None
+    lease_generation: int | None = None
+    recommendations_persisted: int = 0
+    failure_stage: str | None = None
+    retryable: bool = True
+    diagnostics: dict[str, Any] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return self.status == "completed"
 
 # Backward-compatible test seam retained for callers that patch the legacy name.
 timezone = UTC
@@ -2701,7 +2732,9 @@ async def refresh_candidate_job_matches(
         authoritative = result.mappings().fetchone()
         if not authoritative:
             await db.rollback()
-            return False
+            return MatchingRefreshResult(
+                "candidate_missing", candidate_id, failure_stage="candidate_lookup", retryable=False
+            )
         candidate = dict(authoritative)
         prefs_result = await db.execute(
             text(
@@ -2722,12 +2755,17 @@ async def refresh_candidate_job_matches(
         await db.commit()
     if not lease.acquired:
         logger.info("[matching] Refresh contention for candidate %s", candidate_id)
-        candidate["_refresh_lease_contention"] = True
-        return False
+        return MatchingRefreshResult(
+            "lease_contention", candidate_id, snapshot_revision=snapshot_revision,
+            failure_stage="lease_acquisition", retryable=True,
+        )
     lease_generation = lease.generation
     if lease_generation is None:
         logger.error("[matching] Acquired refresh lease without a generation")
-        return False
+        return MatchingRefreshResult(
+            "lease_failed", candidate_id, snapshot_revision=snapshot_revision,
+            failure_stage="lease_generation", retryable=True,
+        )
     ready, readiness_reason = candidate_ready_for_matching(candidate)
     logger.info(
         "[matching] candidate=%s readiness=%s reason=%s",
@@ -2739,7 +2777,11 @@ async def refresh_candidate_job_matches(
         await _release_refresh_lease_safely(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
-        return False
+        return MatchingRefreshResult(
+            "profile_not_ready", candidate_id, snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation, failure_stage=readiness_reason,
+            retryable=False, diagnostics={"readiness_reason": readiness_reason},
+        )
 
     # Read target intent before retrieval; it is also reused by the existing
     # eligibility and hybrid ranking logic below.
@@ -2756,7 +2798,11 @@ async def refresh_candidate_job_matches(
         await _release_refresh_lease_safely(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
-        return False
+        return MatchingRefreshResult(
+            "preference_signal_failed", candidate_id, snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation, failure_stage="preference_signal_guard",
+            retryable=False, diagnostics={"fields": propagation_failures},
+        )
     opportunity_type = signals.get("opportunity_type", "jobs")
     candidate_text = build_candidate_text(candidate)
     if not candidate_text.strip():
@@ -2766,11 +2812,22 @@ async def refresh_candidate_job_matches(
         await _release_refresh_lease_safely(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
-        return False
+        return MatchingRefreshResult(
+            "profile_not_ready", candidate_id, snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation, failure_stage="empty_candidate_profile",
+            retryable=False,
+        )
 
     # Preserve the existing broad candidate-semantic retrieval.
-    query_vector = generate_embedding(candidate_text)
-    job_scores = search_job_chunks(query_vector, limit=QDRANT_TOP_K)
+    try:
+        query_vector = generate_embedding(candidate_text)
+        job_scores = search_job_chunks(query_vector, limit=QDRANT_TOP_K)
+    except Exception as exc:
+        return MatchingRefreshResult(
+            "retrieval_failed", candidate_id, snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation, failure_stage=type(exc).__name__,
+            retryable=True, diagnostics={"exception_type": type(exc).__name__},
+        )
     broad_retrieval = job_scores
     broad_retrieval_ids = {job_id for job_id, _ in job_scores}
     broad_job_scores = list(job_scores)
@@ -2894,11 +2951,19 @@ async def refresh_candidate_job_matches(
             await _release_refresh_lease_safely(
                 SessionLocal, candidate_id, owner_token, lease_generation
             )
-            return False
+            return MatchingRefreshResult(
+                "retrieval_failed", candidate_id, snapshot_revision=snapshot_revision,
+                lease_generation=lease_generation, failure_stage="retrieval_health",
+                retryable=True,
+            )
         await _release_refresh_lease_safely(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
-        return False
+        return MatchingRefreshResult(
+            "retrieval_empty", candidate_id, snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation, failure_stage="empty_retrieval",
+            retryable=False, diagnostics={"retrieval_health": "healthy", "retrieved_job_ids": 0},
+        )
 
     # Keep broad candidate-to-job semantic similarity separate from the
     # independent target-role semantic signal to avoid double-counting it.
@@ -2932,7 +2997,11 @@ async def refresh_candidate_job_matches(
             await _release_refresh_lease_safely(
                 SessionLocal, candidate_id, owner_token, lease_generation
             )
-            return False
+            return MatchingRefreshResult(
+                "lease_failed", candidate_id, snapshot_revision=snapshot_revision,
+                lease_generation=lease_generation, failure_stage="lease_renewal_before_job_lookup",
+                retryable=True,
+            )
         await db.commit()
         placeholders = ", ".join(f":jid_{i}" for i in range(len(candidate_job_ids)))
         params = {f"jid_{i}": jid for i, jid in enumerate(candidate_job_ids)}
@@ -3015,7 +3084,11 @@ async def refresh_candidate_job_matches(
         await _release_refresh_lease_safely(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
-        return False
+        return MatchingRefreshResult(
+            "retrieved_jobs_unusable", candidate_id, snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation, failure_stage="database_job_lookup",
+            retryable=True, diagnostics={"retrieved_job_ids": len(candidate_job_ids), "usable_jobs": 0},
+        )
     logger.info(
         "[matching] candidate=%s active DB overlap=%d discarded_missing_or_inactive=%d",
         candidate_id,
@@ -3047,7 +3120,11 @@ async def refresh_candidate_job_matches(
                     lease_db, candidate_id, owner_token, lease_generation
                 ):
                     await lease_db.rollback()
-                    return False
+                    return MatchingRefreshResult(
+                        "lease_failed", candidate_id, snapshot_revision=snapshot_revision,
+                        lease_generation=lease_generation, failure_stage="lease_renewal_during_scoring",
+                        retryable=True, diagnostics={"jobs_processed": index - 1},
+                    )
                 await lease_db.commit()
         job_text = _job_text(
             job_data["title"],
@@ -3179,31 +3256,54 @@ async def refresh_candidate_job_matches(
         await _release_refresh_lease_safely(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
-        return False
-
-    async with SessionLocal() as db:
-        persisted = await _persist_candidate_recommendations(
-            db,
-            candidate_id=candidate_id,
-            owner_token=owner_token,
-            lease_generation=lease_generation,
-            snapshot_revision=int(snapshot_revision or 0),
-            ranked_jobs=ranked_jobs,
-            experience_ineligible_job_ids=experience_ineligible_job_ids,
-            chat_request=chat_request,
+        return MatchingRefreshResult(
+            "eligibility_rejected", candidate_id, snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation, failure_stage="eligibility",
+            retryable=False,
+            diagnostics={
+                "total_jobs_evaluated": len(job_details),
+                "rejected_experience": rejected_experience,
+                "rejected_preferences": rejected_preferences,
+                "rejected_skills_or_role": rejected_skills_role,
+                "final_ranked_jobs": 0,
+            },
         )
-        if not persisted:
-            await db.rollback()
-            await _release_refresh_lease_safely(
-                SessionLocal, candidate_id, owner_token, lease_generation
+
+    try:
+        async with SessionLocal() as db:
+            persisted = await _persist_candidate_recommendations(
+                db,
+                candidate_id=candidate_id,
+                owner_token=owner_token,
+                lease_generation=lease_generation,
+                snapshot_revision=int(snapshot_revision or 0),
+                ranked_jobs=ranked_jobs,
+                experience_ineligible_job_ids=experience_ineligible_job_ids,
+                chat_request=chat_request,
             )
-            return False
-        await db.commit()
+            if not persisted:
+                await db.rollback()
+                return MatchingRefreshResult(
+                    "persistence_failed", candidate_id, snapshot_revision=snapshot_revision,
+                    lease_generation=lease_generation, failure_stage="persistence_fence",
+                    retryable=True,
+                )
+            await db.commit()
+    except Exception as exc:
+        return MatchingRefreshResult(
+            "persistence_failed", candidate_id, snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation, failure_stage=type(exc).__name__,
+            retryable=True, diagnostics={"exception_type": type(exc).__name__},
+        )
 
     await _release_refresh_lease_safely(
         SessionLocal, candidate_id, owner_token, lease_generation
     )
-    return True
+    return MatchingRefreshResult(
+        "completed", candidate_id, snapshot_revision=snapshot_revision,
+        lease_generation=lease_generation, recommendations_persisted=len(ranked_jobs),
+        retryable=False,
+    )
 
 
 async def _renew_refresh_lease_if_needed(

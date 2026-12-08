@@ -564,22 +564,23 @@ async def _claim_due_recommendation_refreshes(limit: int = 20) -> list[dict[str,
         return rows
 
 async def _complete_recommendation_refresh_retry(
-    candidate_id: str, target_revision: int, claim_token: str
+    candidate_id: str,
+    target_revision: int,
+    claim_token: str,
+    last_error: str | None = None,
 ) -> None:
     async with SessionLocal() as db:
         await db.execute(
             text("""
                 UPDATE candidate_recommendation_refresh_retries
                 SET status = 'succeeded', completed_at = now(),
-                    last_error = NULL, updated_at = now()
+                    last_error = :last_error, updated_at = now()
                 WHERE candidate_id = :cid AND target_revision = :revision
-                  AND (
-                      status = 'pending'
-                      OR (status = 'running'
-                          AND claim_token = CAST(:token AS uuid))
-                  )
+                  AND status = 'running'
+                  AND claim_token = CAST(:token AS uuid)
             """),
-            {"cid": candidate_id, "revision": target_revision, "token": claim_token},
+            {"cid": candidate_id, "revision": target_revision, "token": claim_token,
+             "last_error": last_error},
         )
         await db.commit()
 
@@ -630,3 +631,25 @@ async def _fail_recommendation_refresh_retry(
             "[matching-retry] permanently failed candidate=%s revision=%s attempts=%s error=%s",
             candidate_id, target_revision, attempt_count, error,
         )
+
+
+async def _terminate_recommendation_refresh_retry(
+    candidate_id: str,
+    target_revision: int,
+    claim_token: str,
+    error: str,
+) -> None:
+    """Persist a terminal refresh outcome without scheduling another attempt."""
+    async with SessionLocal() as db:
+        await db.execute(
+            text("""
+                UPDATE candidate_recommendation_refresh_retries
+                SET status = 'failed', completed_at = now(),
+                    last_error = :error, updated_at = now()
+                WHERE candidate_id = :cid AND target_revision = :revision
+                  AND status = 'running' AND claim_token = CAST(:token AS uuid)
+            """),
+            {"cid": candidate_id, "revision": target_revision,
+             "token": claim_token, "error": error},
+        )
+        await db.commit()

@@ -16,6 +16,7 @@ _schedule_recommendation_refresh_retry = None
 _complete_recommendation_refresh_retry = None
 _reschedule_contention_retry = None
 _fail_recommendation_refresh_retry = None
+_terminate_recommendation_refresh_retry = None
 _trigger_matching = None
 
 
@@ -60,6 +61,14 @@ async def retry_worker() -> None:
                 claim_token = str(retry["claim_token"])
                 try:
                     candidate = await _get_candidate_row(candidate_id)
+                    if candidate is None:
+                        await _terminate_recommendation_refresh_retry(
+                            candidate_id,
+                            target_revision,
+                            claim_token,
+                            "candidate_missing",
+                        )
+                        continue
                     current_revision = int(candidate.get("matching_profile_revision") or 0)
                     if current_revision != target_revision:
                         await _schedule_recommendation_refresh_retry(
@@ -71,13 +80,46 @@ async def retry_worker() -> None:
                         await _complete_recommendation_refresh_retry(candidate_id, target_revision, claim_token)
                         continue
                     refreshed = await _trigger_matching(candidate_id)
-                    if refreshed:
-                        await _complete_recommendation_refresh_retry(candidate_id, target_revision, claim_token)
-                    elif refreshed is None:
+                    status = getattr(refreshed, "status", None)
+                    if isinstance(refreshed, bool):
+                        status = "completed" if refreshed else "persistence_failed"
+                    if status == "completed":
+                        snapshot_revision = getattr(refreshed, "snapshot_revision", target_revision)
+                        if snapshot_revision != target_revision:
+                            await _schedule_recommendation_refresh_retry(
+                                candidate_id,
+                                int(snapshot_revision),
+                                "superseded_by_newer_revision",
+                                immediate=True,
+                            )
+                            await _complete_recommendation_refresh_retry(
+                                candidate_id,
+                                target_revision,
+                                claim_token,
+                                last_error="superseded_by_newer_revision",
+                            )
+                        else:
+                            await _complete_recommendation_refresh_retry(
+                                candidate_id, snapshot_revision, claim_token
+                            )
+                    elif status == "completed_empty":
+                        await _complete_recommendation_refresh_retry(
+                            candidate_id, target_revision, claim_token,
+                            last_error="completed_empty",
+                        )
+                    elif status == "lease_contention":
                         await _reschedule_contention_retry(candidate_id, target_revision)
+                    elif not getattr(refreshed, "retryable", True):
+                        await _terminate_recommendation_refresh_retry(
+                            candidate_id,
+                            target_revision,
+                            claim_token,
+                            status or "refresh_not_retryable",
+                        )
                     else:
                         await _fail_recommendation_refresh_retry(
-                            candidate_id, target_revision, attempt_count, claim_token, "refresh_not_completed"
+                            candidate_id, target_revision, attempt_count, claim_token,
+                            status or "refresh_not_completed",
                         )
                 except Exception as exc:
                     await _fail_recommendation_refresh_retry(

@@ -1025,7 +1025,7 @@ def test_empty_qdrant_retrieval_does_not_commit_candidate_freshness_marker(monke
         )
     )
 
-    assert completed is False
+    assert completed.status == "retrieval_empty"
     assert "last_full_recommendation_refresh_at" not in state
 
 
@@ -1059,6 +1059,11 @@ async def test_successful_trigger_persists_recommendations_and_completes_retry(m
     )
     monkeypatch.setattr(
         server,
+        "_effective_profile_strength_percent",
+        lambda *_args, **_kwargs: _async_value(100),
+    )
+    monkeypatch.setattr(
+        server,
         "_complete_recommendation_refresh_retry",
         lambda *args: _record_async(completed, args),
     )
@@ -1081,10 +1086,10 @@ async def test_successful_trigger_persists_recommendations_and_completes_retry(m
     monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda _: {})
 
     result = await server._trigger_matching("candidate")
-    assert result is True
+    assert result.status == "completed"
     assert state["inserted"] == ["job-1"]
     assert state["last_full_recommendation_revision"] == 7
-    assert completed == [("candidate", 7, "00000000-0000-0000-0000-000000000000")]
+    assert completed == []
     assert scheduled == []
     assert state["lease_released"] is True
 
@@ -1123,11 +1128,12 @@ async def test_persistence_exception_rolls_back_and_releases_lease(monkeypatch):
     monkeypatch.setattr(matcher, "search_job_chunks", lambda *_args, **_kwargs: [("job-1", 0.95)])
     monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda _: {})
 
-    with pytest.raises(RuntimeError, match="persistence failed"):
-        await matcher.refresh_candidate_job_matches(
-            "candidate", state["candidate"], _typed_session_factory(state)
-        )
+    result = await matcher.refresh_candidate_job_matches(
+        "candidate", state["candidate"], _typed_session_factory(state)
+    )
 
+    assert result.status == "persistence_failed"
+    assert result.failure_stage == "RuntimeError"
     assert len(released) == 1
     assert released[0][1] == "candidate"
     assert released[0][3] == 1
@@ -1154,7 +1160,7 @@ async def test_recommendation_commit_exception_preserves_error_and_fences_state(
             }
         },
         "existing": [{"job_id": "old-job", "id": "old-rec"}],
-        "fail_commit_at": 2,
+        "fail_commit_at": 4,
     }
     released = []
 
@@ -1167,11 +1173,12 @@ async def test_recommendation_commit_exception_preserves_error_and_fences_state(
     monkeypatch.setattr(matcher, "search_job_chunks", lambda *_args, **_kwargs: [("job-1", 0.95)])
     monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda _: {})
 
-    with pytest.raises(RuntimeError, match="recommendation commit failed"):
-        await matcher.refresh_candidate_job_matches(
-            "candidate", state["candidate"], _typed_session_factory(state)
-        )
+    result = await matcher.refresh_candidate_job_matches(
+        "candidate", state["candidate"], _typed_session_factory(state)
+    )
 
+    assert result.status == "persistence_failed"
+    assert result.failure_stage in {"RuntimeError", "persistence_fence"}
     assert len(released) == 1
     assert released[0][1] == "candidate"
     assert released[0][3] == 1
@@ -1228,7 +1235,7 @@ def test_all_retrieved_jobs_rejected_preserves_existing_recommendations(
             )
         )
 
-    assert completed is False
+    assert completed.status == "eligibility_rejected"
     assert "last_full_recommendation_refresh_at" not in state
     assert "hidden_updates" not in state
     assert "final_recommendations=0" in caplog.text
@@ -1310,7 +1317,7 @@ def test_qdrant_ids_without_usable_database_jobs_do_not_mark_fresh(monkeypatch, 
             )
         )
 
-    assert completed is False
+    assert completed.status == "retrieved_jobs_unusable"
     assert "last_full_recommendation_refresh_at" not in state
     assert "no usable database jobs" in caplog.text
 
@@ -1346,8 +1353,8 @@ def test_incomplete_refresh_remains_retryable_for_subsequent_access(monkeypatch)
         )
     )
 
-    assert first is False
-    assert second is False
+    assert first.status == "retrieved_jobs_unusable"
+    assert second.status == "retrieved_jobs_unusable"
     assert len(refresh_attempts) == 2
     assert "last_full_recommendation_refresh_at" not in state
 
