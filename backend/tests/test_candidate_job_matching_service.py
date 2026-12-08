@@ -434,7 +434,7 @@ async def test_stale_job_update_hides_recommendation_that_becomes_ineligible():
         cast(async_sessionmaker[Any], lambda: Session()),
     )
 
-    assert writes == [{"rid": "rec-1", "cid": "candidate-1"}]
+    assert writes == [{"rid": "rec-1", "cid": "candidate-1", "reason": "target_role_mismatch"}]
 
 
 @pytest.mark.asyncio
@@ -761,7 +761,7 @@ def test_single_job_refresh_hides_stored_recommendation_missing_required_skill(
 
     assert len(writes) == 1
     assert "SET hidden_at = COALESCE(hidden_at, NOW())" in writes[0][0]
-    assert writes[0][1] == {"rid": "rec-1", "cid": "candidate-1"}
+    assert writes[0][1] == {"rid": "rec-1", "cid": "candidate-1", "reason": "target_role_mismatch"}
 
 
 class FixedDateTime(datetime):
@@ -1795,7 +1795,7 @@ def test_refresh_never_marks_previously_generated_recommendations_hidden(monkeyp
     )
 
     assert state["inserted"] == ["new-job"]
-    assert "hidden_updates" not in state
+    assert state["hidden_updates"] == [[]]
 
 
 def test_refresh_can_recommend_more_than_two_distinct_active_eligible_jobs(monkeypatch):
