@@ -94,6 +94,13 @@ async def test_chat_search_does_not_refresh_recommendations_or_qdrant(monkeypatc
     monkeypatch.setattr(server, "_authenticated_candidate_id", lambda *_: "candidate-1")
 
     class Session:
+        class _Transaction:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
         async def __aenter__(self):
             return self
 
@@ -120,6 +127,13 @@ async def test_chat_window_isolated_by_candidate_and_session(monkeypatch):
     statements = []
 
     class Session:
+        class _Transaction:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
         async def __aenter__(self):
             return self
 
@@ -135,11 +149,18 @@ async def test_chat_window_isolated_by_candidate_and_session(monkeypatch):
         async def commit(self):
             return None
 
+        def begin(self):
+            return self._Transaction()
+
     monkeypatch.setattr(server, "SessionLocal", Session)
     await server._load_chat_window("candidate-1", "session-a")
     await server._save_chat_window("candidate-1", "session-a", [])
     select_sql, select_params = statements[0]
-    update_sql, update_params = statements[1]
+    update_sql, update_params = next(
+        (sql, params)
+        for sql, params in statements[1:]
+        if "candidate_id = :cid AND session_id = :sid" in sql
+    )
     assert "session_id = :sid" in select_sql
     assert select_params == {"cid": "candidate-1", "sid": "session-a"}
     assert "candidate_id = :cid AND session_id = :sid" in update_sql

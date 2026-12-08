@@ -2507,6 +2507,9 @@ async def _persist_candidate_recommendations(
     experience_ineligible_job_ids: set[str],
 ) -> bool:
     """Persist one fenced refresh using the caller-owned transaction."""
+    if not ranked_jobs:
+        return False
+
     candidate_result = await db.execute(
         text("SELECT id FROM candidates WHERE id = :cid FOR UPDATE"),
         {"cid": candidate_id},
@@ -2645,6 +2648,7 @@ async def _persist_candidate_recommendations(
     return True
 
 
+@_lease_safe_refresh
 async def refresh_candidate_job_matches(
     candidate_id: str,
     candidate: dict[str, Any],
@@ -2683,6 +2687,10 @@ async def refresh_candidate_job_matches(
         lease = await acquire_refresh_lease(
             db, candidate_id, owner_token, REFRESH_LEASE_SECONDS
         )
+        if lease.acquired and lease.generation is not None:
+            _refresh_lease_context.set(
+                (SessionLocal, candidate_id, owner_token, lease.generation)
+            )
         await db.commit()
     if not lease.acquired:
         logger.info("[matching] Refresh contention for candidate %s", candidate_id)
@@ -2692,10 +2700,6 @@ async def refresh_candidate_job_matches(
     if lease_generation is None:
         logger.error("[matching] Acquired refresh lease without a generation")
         return False
-    _refresh_lease_context.set(
-        (SessionLocal, candidate_id, owner_token, lease_generation)
-    )
-
     ready, readiness_reason = candidate_ready_for_matching(candidate)
     logger.info(
         "[matching] candidate=%s readiness=%s reason=%s",
@@ -2834,6 +2838,21 @@ async def refresh_candidate_job_matches(
         merged_retrieval_diagnostics.final_merged_unique_job_ids,
     )
     if not job_scores:
+        logger.info(
+            "[matching] candidate=%s refresh_diagnostics "
+            "qdrant_broad_hits=%d qdrant_target_role_hits=%d "
+            "active_db_overlap=%d rejected_experience=%d "
+            "rejected_preferences=%d rejected_skills_or_role=%d "
+            "final_recommendations=%d",
+            candidate_id,
+            len(broad_retrieval),
+            len(target_role_retrieval),
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
         logger.info("[matching] No Qdrant results for candidate %s", candidate_id)
         empty_results = [broad_retrieval]
         if signals["has_explicit_target_roles"]:
@@ -2844,32 +2863,14 @@ async def refresh_candidate_job_matches(
                 "diagnostics are missing or degraded",
                 candidate_id,
             )
-            return False
-        async with SessionLocal() as db:
-            valid = await _refresh_persistence_is_current(
-                db, candidate_id, owner_token, lease_generation, snapshot_revision
+            await _release_refresh_lease_safely(
+                SessionLocal, candidate_id, owner_token, lease_generation
             )
-            if not valid:
-                await db.rollback()
-                await _release_refresh_lease_safely(
-                    SessionLocal, candidate_id, owner_token, lease_generation
-                )
-
-                return False
-        await db.execute(
-            text("""
-                    UPDATE candidates
-                    SET last_full_recommendation_refresh_at = NOW(),
-                        last_full_recommendation_revision = :revision
-                    WHERE id = :cid
-            """),
-            {"cid": candidate_id, "revision": snapshot_revision},
-        )
-        await db.commit()
+            return False
         await _release_refresh_lease_safely(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
-        return True
+        return False
 
     # Keep broad candidate-to-job semantic similarity separate from the
     # independent target-role semantic signal to avoid double-counting it.
@@ -2956,6 +2957,21 @@ async def refresh_candidate_job_matches(
         }
 
     if not job_details:
+        logger.info(
+            "[matching] candidate=%s refresh_diagnostics "
+            "qdrant_broad_hits=%d qdrant_target_role_hits=%d "
+            "active_db_overlap=%d rejected_experience=%d "
+            "rejected_preferences=%d rejected_skills_or_role=%d "
+            "final_recommendations=%d",
+            candidate_id,
+            len(broad_retrieval),
+            len(target_role_retrieval),
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
         logger.info(
             "[matching] candidate=%s active DB overlap=0 "
             "discarded_missing_or_inactive=%d",
@@ -3110,6 +3126,33 @@ async def refresh_candidate_job_matches(
         len(ranked_jobs),
     )
 
+    logger.info(
+        "[matching] candidate=%s refresh_diagnostics "
+        "qdrant_broad_hits=%d qdrant_target_role_hits=%d "
+        "active_db_overlap=%d rejected_experience=%d "
+        "rejected_preferences=%d rejected_skills_or_role=%d "
+        "final_recommendations=%d",
+        candidate_id,
+        len(broad_retrieval),
+        len(target_role_retrieval),
+        len(job_details),
+        rejected_experience,
+        rejected_preferences,
+        rejected_skills_role,
+        len(ranked_jobs),
+    )
+
+    if not ranked_jobs:
+        logger.warning(
+            "[matching] Incomplete refresh for candidate %s: no eligible "
+            "recommendations were produced; preserving existing recommendations",
+            candidate_id,
+        )
+        await _release_refresh_lease_safely(
+            SessionLocal, candidate_id, owner_token, lease_generation
+        )
+        return False
+
     async with SessionLocal() as db:
         persisted = await _persist_candidate_recommendations(
             db,
@@ -3182,6 +3225,13 @@ async def _release_refresh_lease_safely(
         async with SessionLocal() as db:
             await release_refresh_lease(db, candidate_id, owner_token, lease_generation)
             await db.commit()
+            state = _refresh_lease_context.get()
+            if state is not None and state[1:] == (
+                candidate_id,
+                owner_token,
+                lease_generation,
+            ):
+                _refresh_lease_context.set(None)
     except Exception:
         logger.exception(
             "[matching] Failed to release refresh lease for %s", candidate_id

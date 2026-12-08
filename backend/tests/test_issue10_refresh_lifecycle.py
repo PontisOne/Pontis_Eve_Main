@@ -110,6 +110,47 @@ def test_freshness_accepts_recent_matching_revision():
 
 
 @pytest.mark.asyncio
+async def test_trigger_matching_schedules_retry_for_unsuccessful_refresh(monkeypatch):
+    scheduled = []
+
+    class PreferencesResult:
+        def mappings(self):
+            return self
+
+        def fetchone(self):
+            return None
+
+    class PreferencesSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def execute(self, *_args, **_kwargs):
+            return PreferencesResult()
+
+    async def get_candidate(_candidate_id):
+        return {"matching_profile_revision": 12}
+
+    async def refresh(*_args):
+        return False
+
+    async def schedule(*args, **kwargs):
+        scheduled.append((args, kwargs))
+
+    monkeypatch.setattr(server, "_get_candidate_row", get_candidate)
+    monkeypatch.setattr(server, "SessionLocal", lambda: PreferencesSession())
+    monkeypatch.setattr(server, "_schedule_recommendation_refresh_retry", schedule)
+    monkeypatch.setattr(matcher, "refresh_candidate_job_matches", refresh)
+
+    assert await server._trigger_matching("c-1") is False
+    assert scheduled == [
+        (("c-1", 12, "refresh_not_completed"), {"immediate": False})
+    ]
+
+
+@pytest.mark.asyncio
 async def test_refresh_wrapper_releases_after_success(monkeypatch):
     released = []
 
@@ -261,7 +302,7 @@ async def test_persistence_helper_accepts_db_positional_and_keyword_identity():
         snapshot_revision=7,
         ranked_jobs=[],
         experience_ineligible_job_ids=set(),
-    ) is True
+    ) is False
 
 
 class _MappingResult:
@@ -275,23 +316,30 @@ class _MappingResult:
     def fetchone(self):
         return self.row
 
+    def fetchall(self):
+        return self.row or []
+
     def scalar(self):
         return self.scalar_value
 
 
 class _RefreshDb:
-    def __init__(self, *, candidate=True, lease_row=None, revision=4):
+    def __init__(self, *, candidate=True, lease_row=None, revision=4, fail_commit=False):
         self.candidate = candidate
         self.lease_row = lease_row
         self.revision = revision
         self.statements = []
         self.commits = 0
         self.rollbacks = 0
+        self.jobs = {}
+        self.fail_commit = fail_commit
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *_):
+    async def __aexit__(self, exc_type, *_):
+        if exc_type is not None:
+            self.rollbacks += 1
         return False
 
     async def execute(self, statement, params=None):
@@ -314,12 +362,42 @@ class _RefreshDb:
             return _MappingResult(None)
         if "FROM candidate_recommendation_refresh_leases" in sql:
             return _MappingResult(self.lease_row)
+        if "FROM job_descriptions" in sql:
+            job_id = params.get("jid_0")
+            job = self.jobs.get(job_id)
+            if not job:
+                return _MappingResult([])
+            return _MappingResult([
+                (
+                    job_id,
+                    job.get("title", ""),
+                    job.get("description", ""),
+                    job.get("requirements", ""),
+                    job.get("skills", []),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    None,
+                    "",
+                    job.get("skills_required", []),
+                    {},
+                    "",
+                )
+            ])
         if "matching_profile_revision FROM candidates" in sql:
             return _MappingResult(scalar=self.revision)
         return _MappingResult()
 
     async def commit(self):
         self.commits += 1
+        if self.fail_commit:
+            raise RuntimeError("commit failed")
 
     async def rollback(self):
         self.rollbacks += 1
@@ -343,6 +421,137 @@ async def test_refresh_missing_authoritative_candidate_does_not_acquire_or_persi
     assert acquired == []
     assert not any("candidate_job_recommendations" in sql for sql in db.statements)
     assert not any("last_full_recommendation" in sql for sql in db.statements)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_stage", ["embedding", "retrieval"])
+async def test_refresh_exception_releases_owned_lease(monkeypatch, failure_stage):
+    db = _RefreshDb(
+        lease_row={
+            "owner_token": "owner",
+            "generation": 1,
+            "lease_expires_at": datetime.now(UTC) + timedelta(minutes=1),
+        }
+    )
+    released = []
+
+    async def acquire(*args):
+        db.lease_row["owner_token"] = args[2]
+        return type("Lease", (), {"acquired": True, "generation": 1})()
+
+    async def release(*args):
+        released.append(args)
+
+    monkeypatch.setattr(matcher, "acquire_refresh_lease", acquire)
+    monkeypatch.setattr(matcher, "_release_refresh_lease_safely", release)
+    monkeypatch.setattr(matcher, "build_candidate_text", lambda *_: "Engineer Python")
+    monkeypatch.setattr(matcher, "candidate_ready_for_matching", lambda *_: (True, "ok"))
+    if failure_stage == "embedding":
+        monkeypatch.setattr(
+            matcher,
+            "generate_embedding",
+            lambda *_: (_ for _ in ()).throw(RuntimeError("embedding failed")),
+        )
+    else:
+        monkeypatch.setattr(matcher, "generate_embedding", lambda *_: [0.1])
+        monkeypatch.setattr(
+            matcher,
+            "search_job_chunks",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("qdrant failed")),
+        )
+
+    with pytest.raises(RuntimeError):
+        await matcher.refresh_candidate_job_matches(
+            "c-1", {}, cast(async_sessionmaker[Any], lambda: db)
+        )
+
+    assert len(released) == 1
+    assert released[0][1] == "c-1"
+    assert released[0][3] == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_scoring_exception_releases_owned_lease(monkeypatch):
+    db = _RefreshDb(
+        lease_row={
+            "owner_token": "owner",
+            "generation": 1,
+            "lease_expires_at": datetime.now(UTC) + timedelta(minutes=1),
+        }
+    )
+    db.candidate = True
+    released = []
+
+    async def acquire(*args):
+        db.lease_row["owner_token"] = args[2]
+        return type("Lease", (), {"acquired": True, "generation": 1})()
+
+    async def release(*args):
+        released.append(args)
+
+    async def renew(*args):
+        return True
+
+    monkeypatch.setattr(matcher, "acquire_refresh_lease", acquire)
+    monkeypatch.setattr(matcher, "_release_refresh_lease_safely", release)
+    monkeypatch.setattr(matcher, "renew_refresh_lease", renew)
+    monkeypatch.setattr(matcher, "build_candidate_text", lambda *_: "Engineer Python")
+    monkeypatch.setattr(matcher, "candidate_ready_for_matching", lambda *_: (True, "ok"))
+    monkeypatch.setattr(matcher, "generate_embedding", lambda *_: [0.1])
+    monkeypatch.setattr(matcher, "search_job_chunks", lambda *_args, **_kwargs: [("job-1", 0.9)])
+    db.jobs = {
+        "job-1": {
+            "title": "Python Engineer",
+            "description": "Build Python services.",
+            "skills": ["Python"],
+        }
+    }
+    monkeypatch.setattr(
+        matcher,
+        "_preference_eligibility",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("scoring failed")),
+    )
+
+    with pytest.raises(RuntimeError):
+        await matcher.refresh_candidate_job_matches(
+            "c-1", {}, cast(async_sessionmaker[Any], lambda: db)
+        )
+
+    assert len(released) == 1
+    assert released[0][3] == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_commit_exception_releases_lease_and_rolls_back(monkeypatch):
+    db = _RefreshDb(
+        lease_row={
+            "owner_token": "owner",
+            "generation": 1,
+            "lease_expires_at": datetime.now(UTC) + timedelta(minutes=1),
+        },
+        fail_commit=True,
+    )
+    released = []
+
+    async def acquire(*args):
+        db.lease_row["owner_token"] = args[2]
+        return type("Lease", (), {"acquired": True, "generation": 1})()
+
+    async def release(*args):
+        released.append(args)
+
+    monkeypatch.setattr(matcher, "acquire_refresh_lease", acquire)
+    monkeypatch.setattr(matcher, "_release_refresh_lease_safely", release)
+
+    with pytest.raises(RuntimeError, match="commit failed"):
+        await matcher.refresh_candidate_job_matches(
+            "c-1", {}, cast(async_sessionmaker[Any], lambda: db)
+        )
+
+    assert len(released) == 1
+    assert released[0][1] == "c-1"
+    assert released[0][3] == 1
+    assert db.rollbacks == 1
 
 
 @pytest.mark.asyncio
@@ -405,7 +614,7 @@ async def test_refresh_renewal_failure_prevents_retrieval_persistence(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_healthy_empty_refresh_persists_freshness_revision(monkeypatch):
+async def test_healthy_empty_refresh_does_not_persist_freshness_revision(monkeypatch):
     db = _RefreshDb(
         lease_row={
             "owner_token": "owner",
@@ -432,10 +641,9 @@ async def test_healthy_empty_refresh_persists_freshness_revision(monkeypatch):
     monkeypatch.setattr(matcher, "candidate_ready_for_matching", lambda *_: (True, "ok"))
     monkeypatch.setattr(matcher, "search_job_chunks", lambda *args, **kwargs: _empty_results())
 
-    assert await matcher.refresh_candidate_job_matches("c-1", {}, cast(async_sessionmaker[Any], lambda: db)) is True
-    assert any("last_full_recommendation_refresh_at" in sql for sql in db.statements)
-    assert any("last_full_recommendation_revision" in sql for sql in db.statements)
-    assert db.commits >= 1
+    assert await matcher.refresh_candidate_job_matches("c-1", {}, cast(async_sessionmaker[Any], lambda: db)) is False
+    assert not any("last_full_recommendation_refresh_at" in sql for sql in db.statements)
+    assert not any("last_full_recommendation_revision" in sql for sql in db.statements)
 
 
 @pytest.mark.asyncio

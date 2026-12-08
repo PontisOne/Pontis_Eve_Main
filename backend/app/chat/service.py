@@ -7179,13 +7179,7 @@ async def _chat_impl(
                     await _update_preferred_roles(request.candidate_id, new_roles)
                     # Reload candidate row with updated preferences before matching
                     candidate_row = await _get_candidate_row(request.candidate_id)
-                    from candidate_job_matching_service import (
-                        refresh_candidate_job_matches,
-                    )
-
-                    await refresh_candidate_job_matches(
-                        request.candidate_id, candidate_row, SessionLocal
-                    )
+                    await _trigger_matching(request.candidate_id)
                     logger.info(
                         "[chat] Re-ran matching after preference update for c"
                         "andidate %s",
@@ -7219,11 +7213,7 @@ async def _chat_impl(
                 )
                 rec_count = count_row.scalar() or 0
             if rec_count == 0:
-                from candidate_job_matching_service import refresh_candidate_job_matches
-
-                await refresh_candidate_job_matches(
-                    request.candidate_id, candidate_row, SessionLocal
-                )
+                await _trigger_matching(request.candidate_id)
             # Fetch top recommendations joined with job details
             from candidate_job_matching_service import (
                 stored_recommendation_experience_eligibility,

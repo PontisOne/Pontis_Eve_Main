@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import candidate_job_matching_service as matcher  # noqa: E402
+import server  # noqa: E402
 from qdrant_service import RetrievalDiagnostics, SearchResults  # noqa: E402
 
 VOICE_INTAKE_COMPLETED = matcher.voice_intake_completed
@@ -803,6 +804,8 @@ class FakeSession:
         return self
 
     async def __aexit__(self, exc_type, exc, tb):
+        if exc_type is not None:
+            self.state["rollbacks"] = self.state.get("rollbacks", 0) + 1
         return False
 
     async def execute(self, statement, params=None):
@@ -855,6 +858,8 @@ class FakeSession:
             )
 
         if "candidate_recommendation_refresh_leases" in query:
+            if "SET owner_token = NULL" in query:
+                self.state["lease_released"] = True
             return FakeResult([])
 
         if "FROM job_descriptions" in query:
@@ -885,6 +890,8 @@ class FakeSession:
                             job.get("skills_required", []),
                             job.get("structured_data", {}),
                             job.get("remote_policy", ""),
+                            job.get("opportunity_type", "jobs"),
+                            job.get("responsibilities", ""),
                         )
                     )
             return FakeResult(rows)
@@ -894,9 +901,10 @@ class FakeSession:
             return FakeResult(rows)
 
         if "SET hidden_at" in query:
-            self.state.setdefault("hidden_updates", []).append(
-                list(params.get("job_ids") or [])
-            )
+            if "job_ids" in params:
+                self.state.setdefault("hidden_updates", []).append(
+                    list(params.get("job_ids") or [])
+                )
             return FakeResult([])
 
         if (
@@ -905,6 +913,13 @@ class FakeSession:
         ):
             self.state.setdefault("updated", []).append(params["rid"])
             self.state.setdefault("upserted", []).append(params["rid"])
+            return FakeResult([])
+
+        if (
+            "UPDATE candidates" in query
+            and "last_full_recommendation_revision" in query
+        ):
+            self.state["last_full_recommendation_revision"] = params["revision"]
             return FakeResult([])
 
         if "INSERT INTO candidate_job_recommendations" in query:
@@ -925,7 +940,10 @@ class FakeSession:
         raise AssertionError(f"Unexpected query: {query}")
 
     async def commit(self):
-        self.state["commits"] = self.state.get("commits", 0) + 1
+        commits = self.state.get("commits", 0) + 1
+        self.state["commits"] = commits
+        if self.state.get("fail_commit_at") == commits:
+            raise RuntimeError("recommendation commit failed")
 
     async def rollback(self):
         self.state["rollbacks"] = self.state.get("rollbacks", 0) + 1
@@ -943,7 +961,7 @@ def _typed_session_factory(state: dict[str, Any]) -> async_sessionmaker[Any]:
     return cast(async_sessionmaker[Any], FakeSessionFactory(state))
 
 
-def test_empty_qdrant_retrieval_commits_candidate_freshness_marker(monkeypatch):
+def test_empty_qdrant_retrieval_does_not_commit_candidate_freshness_marker(monkeypatch):
     state: dict[str, Any] = {"jobs": {}}
     state["candidate"] = {
         "skills": ["Java"],
@@ -967,8 +985,214 @@ def test_empty_qdrant_retrieval_commits_candidate_freshness_marker(monkeypatch):
         )
     )
 
-    assert completed is True
-    assert state["last_full_recommendation_refresh_at"] == "updated"
+    assert completed is False
+    assert "last_full_recommendation_refresh_at" not in state
+
+
+@pytest.mark.asyncio
+async def test_successful_trigger_persists_recommendations_and_completes_retry(monkeypatch):
+    state: dict[str, Any] = {
+        "matching_profile_revision": 7,
+        "candidate": {
+            "matching_profile_revision": 7,
+            "current_role": "Python Developer",
+            "skills": ["Python"],
+            "raw_data": {"voice_intake": {"status": "completed"}},
+        },
+        "jobs": {
+            "job-1": {
+                "title": "Python Engineer",
+                "description": "Build Python services.",
+                "skills": ["Python"],
+                "visible": True,
+            }
+        },
+    }
+    completed = []
+    scheduled = []
+
+    monkeypatch.setattr(server, "SessionLocal", _typed_session_factory(state))
+    monkeypatch.setattr(
+        server,
+        "_get_candidate_row",
+        lambda _candidate_id: _async_value(state["candidate"]),
+    )
+    monkeypatch.setattr(
+        server,
+        "_complete_recommendation_refresh_retry",
+        lambda *args: _record_async(completed, args),
+    )
+    monkeypatch.setattr(
+        server,
+        "_schedule_recommendation_refresh_retry",
+        lambda *args, **kwargs: _record_async(scheduled, (args, kwargs)),
+    )
+    monkeypatch.setattr(matcher, "build_candidate_text", lambda _: "Python engineer")
+    monkeypatch.setattr(matcher, "generate_embedding", lambda _: [0.1])
+    monkeypatch.setattr(
+        matcher,
+        "search_job_chunks",
+        lambda *_args, **_kwargs: SearchResults(
+            [("job-1", 0.95)],
+            RetrievalDiagnostics(1, 1, 0, 1, 0),
+            {"job-1": {"embedding_model": "test", "embedding_version": "test"}},
+        ),
+    )
+    monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda _: {})
+
+    result = await server._trigger_matching("candidate")
+    assert result is True
+    assert state["inserted"] == ["job-1"]
+    assert state["last_full_recommendation_revision"] == 7
+    assert completed == [("candidate", 7, "00000000-0000-0000-0000-000000000000")]
+    assert scheduled == []
+    assert state["lease_released"] is True
+
+
+@pytest.mark.asyncio
+async def test_persistence_exception_rolls_back_and_releases_lease(monkeypatch):
+    state = {
+        "matching_profile_revision": 7,
+        "candidate": {
+            "current_role": "Python Developer",
+            "skills": ["Python"],
+            "raw_data": {"voice_intake": {"status": "completed"}},
+        },
+        "jobs": {
+            "job-1": {
+                "title": "Python Engineer",
+                "description": "Build Python services.",
+                "skills": ["Python"],
+                "visible": True,
+            }
+        },
+        "existing": [{"job_id": "old-job", "id": "old-rec"}],
+    }
+    released = []
+
+    async def fail_persistence(*_args, **_kwargs):
+        raise RuntimeError("persistence failed")
+
+    async def release(*args):
+        released.append(args)
+
+    monkeypatch.setattr(matcher, "_persist_candidate_recommendations", fail_persistence)
+    monkeypatch.setattr(matcher, "_release_refresh_lease_safely", release)
+    monkeypatch.setattr(matcher, "build_candidate_text", lambda _: "Python engineer")
+    monkeypatch.setattr(matcher, "generate_embedding", lambda _: [0.1])
+    monkeypatch.setattr(matcher, "search_job_chunks", lambda *_args, **_kwargs: [("job-1", 0.95)])
+    monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda _: {})
+
+    with pytest.raises(RuntimeError, match="persistence failed"):
+        await matcher.refresh_candidate_job_matches(
+            "candidate", state["candidate"], _typed_session_factory(state)
+        )
+
+    assert len(released) == 1
+    assert released[0][1] == "candidate"
+    assert released[0][3] == 1
+    assert state.get("rollbacks", 0) >= 1
+    assert "hidden_updates" not in state
+    assert "last_full_recommendation_revision" not in state
+
+
+@pytest.mark.asyncio
+async def test_recommendation_commit_exception_preserves_error_and_fences_state(monkeypatch):
+    state = {
+        "matching_profile_revision": 7,
+        "candidate": {
+            "current_role": "Python Developer",
+            "skills": ["Python"],
+            "raw_data": {"voice_intake": {"status": "completed"}},
+        },
+        "jobs": {
+            "job-1": {
+                "title": "Python Engineer",
+                "description": "Build Python services.",
+                "skills": ["Python"],
+                "visible": True,
+            }
+        },
+        "existing": [{"job_id": "old-job", "id": "old-rec"}],
+        "fail_commit_at": 2,
+    }
+    released = []
+
+    async def release(*args):
+        released.append(args)
+
+    monkeypatch.setattr(matcher, "_release_refresh_lease_safely", release)
+    monkeypatch.setattr(matcher, "build_candidate_text", lambda _: "Python engineer")
+    monkeypatch.setattr(matcher, "generate_embedding", lambda _: [0.1])
+    monkeypatch.setattr(matcher, "search_job_chunks", lambda *_args, **_kwargs: [("job-1", 0.95)])
+    monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda _: {})
+
+    with pytest.raises(RuntimeError, match="recommendation commit failed"):
+        await matcher.refresh_candidate_job_matches(
+            "candidate", state["candidate"], _typed_session_factory(state)
+        )
+
+    assert len(released) == 1
+    assert released[0][1] == "candidate"
+    assert released[0][3] == 1
+    assert state["rollbacks"] >= 1
+    assert "hidden_updates" not in state
+    assert "last_full_recommendation_revision" not in state
+
+
+async def _async_value(value):
+    return value
+
+
+async def _record_async(target, value):
+    target.append(value)
+
+
+async def _unexpected_async_call():
+    raise AssertionError("unexpected retry scheduling")
+
+
+def test_all_retrieved_jobs_rejected_preserves_existing_recommendations(
+    monkeypatch, caplog
+):
+    state: dict[str, Any] = {
+        "jobs": {
+            "job-1": {
+                "title": "Java Backend Engineer",
+                "description": "Build Java APIs.",
+                "skills": ["Java"],
+                "experience_required": "10+ years",
+            }
+        },
+        "existing": [{"job_id": "existing-job", "id": "recommendation-1"}],
+        "candidate": {
+            "current_role": "Java Backend Engineer",
+            "skills": ["Java"],
+            "experience_years": 1,
+            "raw_data": {"voice_intake": {"status": "completed"}},
+        },
+    }
+    monkeypatch.setattr(matcher, "build_candidate_text", lambda _: "Java engineer")
+    monkeypatch.setattr(matcher, "generate_embedding", lambda _: [0.1])
+    monkeypatch.setattr(
+        matcher,
+        "search_job_chunks",
+        lambda vector, limit, country_code=None: [("job-1", 0.9)],
+    )
+    monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda _: {})
+
+    with caplog.at_level("INFO"):
+        completed = asyncio.run(
+            matcher.refresh_candidate_job_matches(
+                "candidate", state["candidate"], _typed_session_factory(state)
+            )
+        )
+
+    assert completed is False
+    assert "last_full_recommendation_refresh_at" not in state
+    assert "hidden_updates" not in state
+    assert "final_recommendations=0" in caplog.text
+    assert "rejected_experience=1" in caplog.text
 
 
 @pytest.mark.parametrize("opportunity_type", ["jobs", "intern"])
@@ -1795,7 +2019,7 @@ def test_refresh_never_marks_previously_generated_recommendations_hidden(monkeyp
     )
 
     assert state["inserted"] == ["new-job"]
-    assert state["hidden_updates"] == [[]]
+    assert "hidden_updates" not in state
 
 
 def test_refresh_can_recommend_more_than_two_distinct_active_eligible_jobs(monkeypatch):

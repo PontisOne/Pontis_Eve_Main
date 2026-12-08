@@ -284,6 +284,38 @@ async def test_recommendation_retry_is_enqueued_durably(monkeypatch):
     assert db.params[0]["revision"] == 4
     assert db.params[0]["delay"] == 0
     assert db.commits == 1
+    assert "ON CONFLICT (candidate_id) DO UPDATE" in db.statements[0]
+
+
+@pytest.mark.asyncio
+async def test_recommendation_retry_uses_configured_backoff_and_deduplicates(monkeypatch):
+    db = _RetryDB()
+    monkeypatch.setattr(jobs_service, "SessionLocal", lambda: db)
+
+    await jobs_service._schedule_recommendation_refresh_retry(
+        "candidate-1", 4, "refresh failed", immediate=False
+    )
+
+    assert db.params[0]["delay"] == jobs_service._RECOMMENDATION_RETRY_DELAYS[0]
+    assert "ON CONFLICT (candidate_id) DO UPDATE" in db.statements[0]
+
+
+@pytest.mark.asyncio
+async def test_recommendation_retry_max_attempts_is_terminal_and_fenced(monkeypatch):
+    db = _RetryDB()
+    monkeypatch.setattr(jobs_service, "SessionLocal", lambda: db)
+
+    await jobs_service._fail_recommendation_refresh_retry(
+        "candidate-1",
+        9,
+        jobs_service._RECOMMENDATION_RETRY_MAX_ATTEMPTS,
+        "claim-token",
+        "permanent failure",
+    )
+
+    assert db.params[0]["status"] == "failed"
+    assert db.params[0]["revision"] == 9
+    assert db.params[0]["token"] == "claim-token"
 
 
 @pytest.mark.asyncio

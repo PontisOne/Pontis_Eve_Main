@@ -516,11 +516,7 @@ async def get_candidate_jobs(
         )
     ):
         try:
-            from candidate_job_matching_service import refresh_candidate_job_matches
-
-            refreshed = await refresh_candidate_job_matches(
-                candidate_id, candidate, SessionLocal
-            )
+            refreshed = await _trigger_matching(candidate_id)
             if refreshed:
                 async with SessionLocal() as db:
                     eligible_ids = await eligible_recommendation_ids(db)
