@@ -2458,6 +2458,7 @@ async def _persist_candidate_recommendations(
     snapshot_revision: int,
     ranked_jobs: list[tuple[str, float, dict]],
     experience_ineligible_job_ids: set[str],
+    chat_request: dict[str, str] | None = None,
 ) -> bool:
     """Persist one fenced refresh using the caller-owned transaction."""
     candidate_result = await db.execute(
@@ -2504,7 +2505,7 @@ async def _persist_candidate_recommendations(
             "id": str(row[1]),
             "tracked_at": row[2],
             "hidden_at": row[3],
-            "hidden_reason": row[4],
+            "hidden_reason": row[4] if len(row) > 4 else None,
         }
         for row in existing_rows.fetchall()
     }
@@ -2595,13 +2596,40 @@ async def _persist_candidate_recommendations(
         """),
         {"cid": candidate_id, "revision": snapshot_revision},
     )
+    if chat_request:
+        if not await _mark_chat_matching_completed(db, candidate_id, chat_request):
+            return False
     return True
+
+
+async def _mark_chat_matching_completed(
+    db, candidate_id: str, chat_request: dict[str, str]
+) -> bool:
+    """Fence and durably mark matching in the recommendation transaction."""
+    result = await db.execute(
+        text(
+            "UPDATE candidate_chat_requests SET matching_completed_at = now(), "
+            "updated_at = now() WHERE candidate_id = :cid "
+            "AND session_id = :sid AND request_id = :rid "
+            "AND status = 'processing' AND owner_token = :owner_token "
+            "AND matching_completed_at IS NULL"
+        ),
+        {
+            "cid": candidate_id,
+            "sid": chat_request["session_id"],
+            "rid": chat_request["request_id"],
+            "owner_token": chat_request["owner_token"],
+        },
+    )
+    return result.rowcount == 1
 
 
 async def refresh_candidate_job_matches(
     candidate_id: str,
     candidate: dict[str, Any],
     SessionLocal: async_sessionmaker,
+    *,
+    chat_request: dict[str, str] | None = None,
 ) -> bool:
     """
     Build candidate embedding, search Qdrant, re-rank with hybrid scoring,
@@ -3059,6 +3087,7 @@ async def refresh_candidate_job_matches(
             snapshot_revision=int(snapshot_revision or 0),
             ranked_jobs=ranked_jobs,
             experience_ineligible_job_ids=experience_ineligible_job_ids,
+            chat_request=chat_request,
         )
         if not persisted:
             await db.rollback()

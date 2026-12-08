@@ -16,6 +16,46 @@ from qdrant_service import RetrievalDiagnostics, SearchResults  # noqa: E402
 VOICE_INTAKE_COMPLETED = matcher.voice_intake_completed
 
 
+class _MarkerResult:
+    def __init__(self, rowcount):
+        self.rowcount = rowcount
+
+
+class _MarkerDb:
+    def __init__(self, rowcount):
+        self.rowcount = rowcount
+        self.calls = []
+
+    async def execute(self, statement, params):
+        self.calls.append((str(statement), params))
+        return _MarkerResult(self.rowcount)
+
+
+@pytest.mark.asyncio
+async def test_chat_matching_completion_is_fenced_by_request_owner():
+    db = _MarkerDb(1)
+    request = {"session_id": "session-1", "request_id": "request-1", "owner_token": "owner-1"}
+
+    assert await matcher._mark_chat_matching_completed(db, "candidate-1", request)
+    sql, params = db.calls[0]
+    assert "matching_completed_at = now()" in sql
+    assert "owner_token = :owner_token" in sql
+    assert params == {
+        "cid": "candidate-1",
+        "sid": "session-1",
+        "rid": "request-1",
+        "owner_token": "owner-1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_stale_chat_matching_owner_cannot_record_completion():
+    db = _MarkerDb(0)
+    request = {"session_id": "session-1", "request_id": "request-1", "owner_token": "old-owner"}
+
+    assert not await matcher._mark_chat_matching_completed(db, "candidate-1", request)
+
+
 def _capture_value(target: dict[str, Any], key: str, value: Any, result: Any) -> Any:
     target[key] = value
     return result

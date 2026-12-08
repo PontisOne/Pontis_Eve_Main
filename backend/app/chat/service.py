@@ -6,6 +6,7 @@ import asyncio
 import ast
 from copy import deepcopy
 from contextvars import ContextVar
+from contextlib import suppress
 import hashlib
 import json
 import logging
@@ -32,6 +33,16 @@ logger = logging.getLogger(__name__)
 _active_chat_request: ContextVar["ChatRequest | None"] = ContextVar(
     "active_chat_request", default=None
 )
+_active_chat_owner_token: ContextVar[str | None] = ContextVar(
+    "active_chat_owner_token", default=None
+)
+
+
+def _unconfigured_authenticated_candidate_id(_authorization: str | None) -> str:
+    raise RuntimeError("chat dependencies are not configured")
+
+
+_authenticated_candidate_id: Callable[..., str] = _unconfigured_authenticated_candidate_id
 _chat_parse_audit: ContextVar[dict[str, Any]] = ContextVar(
     "chat_parse_audit", default={"received": 0, "dropped": [], "skipped": []}
 )
@@ -41,7 +52,7 @@ _LIST_PROFILE_FIELDS = {
     "employment_types", "certifications", "hobbies",
 }
 _CHAT_SCALAR_FIELDS = {
-    "name", "location", "headline", "current_role", "bio", "experience_years",
+    "name", "location", "headline", "current_role", "current_company", "bio", "experience_years",
     "availability", "notice_period", "salary_expectation", "expected_salary",
     "remote_preference", "willing_to_relocate", "open_to_opportunities",
     "additional_information",
@@ -112,9 +123,90 @@ def _next_chat_topic(
     excluded = excluded or set()
     for item in questions or []:
         field = str(item.get("topic_id") or item.get("field") or "")
+        status = str(item.get("status") or "NOT_ASKED").upper()
+        if status in {"ASKED", "SKIPPED", "INVALIDATED"}:
+            continue
         if field and field not in excluded and item.get("question"):
-            return {"field": field, "question": str(item["question"]).strip()}
+            return {
+                "field": field,
+                "question": str(item["question"]).strip(),
+                "question_id": item.get("question_id") or f"{field}:canonical",
+                "status": status,
+            }
     return None
+
+
+def _build_conversation_plan(
+    *,
+    latest_message: str,
+    next_topic: dict[str, Any] | None,
+    mutation: MutationResult | None = None,
+    pending_confirmation: dict[str, Any] | None = None,
+    exploration_proposals: list[Any] | None = None,
+) -> ConversationPlan:
+    """Translate authoritative state into a bounded conversation action."""
+    from app.chat.planner import _is_direct_candidate_question, _is_disengaged
+
+    if pending_confirmation:
+        return ConversationPlan(
+            action="answer_candidate_query",
+            topic=str(pending_confirmation.get("field") or "profile_update"),
+            reason="A profile change is awaiting candidate confirmation.",
+            should_ask=False,
+        )
+    if _is_direct_candidate_question(latest_message):
+        return ConversationPlan(
+            action="answer_candidate_query",
+            reason="The candidate asked a direct question that must be answered first.",
+            should_ask=False,
+        )
+    if _is_disengaged(latest_message):
+        return ConversationPlan(
+            action="acknowledge_and_continue",
+            reason="The candidate acknowledged or declined a follow-up.",
+            should_ask=False,
+        )
+    if exploration_proposals:
+        proposal = exploration_proposals[0]
+        return ConversationPlan(
+            action="ask_follow_up" if not proposal.optional else "explore_new_topic",
+            topic=proposal.topic_id,
+            reason=proposal.reason,
+            question_id=proposal.related_question_id,
+            question_category=proposal.category,
+            priority="high" if proposal.priority == "high" else "normal",
+            should_ask=True,
+            completion_state="in_progress",
+        )
+    if next_topic:
+        changed_fields = set((mutation or {}).get("added", {}))
+        changed_fields.update((mutation or {}).get("updated", {}))
+        if next_topic.get("field") not in changed_fields:
+            return ConversationPlan(
+                action="ask_required_question",
+                topic=next_topic["field"],
+                reason="The next authoritative profile topic is still unanswered.",
+                question_id=next_topic.get("question_id"),
+                question_category="profile_completion",
+                priority="high",
+                should_ask=True,
+            )
+    if mutation and (
+        mutation.get("added")
+        or mutation.get("updated")
+        or mutation.get("already_present")
+    ):
+        return ConversationPlan(
+            action="acknowledge_and_continue",
+            reason="The latest candidate detail was processed successfully.",
+            completion_state="sufficiently_complete" if not next_topic else "in_progress",
+        )
+    return ConversationPlan(
+        action="end_conversation",
+        reason="There is no remaining authoritative profile topic to ask.",
+        should_ask=False,
+        completion_state="sufficiently_complete",
+    )
 
 
 def _chat_answered_field(
@@ -289,7 +381,7 @@ def _chat_template_reply(result: dict[str, Any], next_topic: dict[str, Any] | No
         else:
             field, reason = failure, "the answer was not usable"
         question = (
-            "Are you open to relocating? Please answer yes or no."
+            "Please tell me in your own words whether you would relocate."
             if field == "willing_to_relocate"
             else f"Please provide a usable {str(field).replace('_', ' ')} value."
         )
@@ -419,6 +511,7 @@ class ChatDependencies:
     build_voice_intake_resume: Callable[..., Any]
     load_intake_ledger: Callable[..., Any]
     sync_profile_updates_to_ledger: Callable[..., Any]
+    record_intake_question_state: Callable[..., Any]
     advance_voice_intake_from_chat: Callable[..., Any]
     voice_intake_completed_for_matching: Callable[..., Any]
     trigger_matching: Callable[..., Any]
@@ -481,7 +574,8 @@ def configure_dependencies(dependencies: ChatDependencies) -> None:
     global _employment_gap_answered, _clean_str, _authoritative_chat_topic
     global _build_authoritative_missing_questions
     global _build_voice_intake_resume, _load_intake_ledger
-    global _sync_profile_updates_to_ledger, _advance_voice_intake_from_chat
+    global _sync_profile_updates_to_ledger, _record_intake_question_state
+    global _advance_voice_intake_from_chat
     global _voice_intake_completed_for_matching, _trigger_matching
     global _certification_extraction_updates, _certification_question
     global _education_duplicate, _education_extraction_updates, _education_question
@@ -541,6 +635,7 @@ def configure_dependencies(dependencies: ChatDependencies) -> None:
     _build_voice_intake_resume = dependencies.build_voice_intake_resume
     _load_intake_ledger = dependencies.load_intake_ledger
     _sync_profile_updates_to_ledger = dependencies.sync_profile_updates_to_ledger
+    _record_intake_question_state = dependencies.record_intake_question_state
     _advance_voice_intake_from_chat = dependencies.advance_voice_intake_from_chat
     _voice_intake_completed_for_matching = dependencies.voice_intake_completed_for_matching
     _trigger_matching = dependencies.trigger_matching
@@ -584,11 +679,83 @@ class ChatResponse(BaseModel):
     confirmation_id: str | None = None
     confirmation_status: Literal["pending", "confirmed", "rejected", "expired"] | None = None
     confirmation: dict[str, Any] | None = None
+    candidate_intelligence: dict[str, Any] | None = None
+
+
+class CandidateContextFact(BaseModel):
+    category: str
+    value: Any
+    source: str
+    evidence: str = ""
+    confidence: float | None = None
+    verification_status: str = "candidate_profile"
+
+
+class NarrativeFact(BaseModel):
+    fact_id: str
+    category: Literal[
+        "career_motivation", "career_transition", "project_ownership",
+        "project_contribution", "achievement", "measurable_impact", "leadership",
+        "responsibilities", "professional_interests", "career_aspirations",
+        "work_preferences", "other",
+    ]
+    value: str = Field(min_length=1, max_length=1000)
+    related_profile_field: str | None = None
+    evidence: str = Field(min_length=1, max_length=1000)
+    source_channel: Literal["chat", "vapi", "resume", "linkedin"] = "chat"
+    source_session_id: str | None = None
+    source_message_id: str | None = None
+    confidence: float = Field(default=1.0, ge=0, le=1)
+    verification_status: Literal[
+        "candidate_stated", "candidate_confirmed", "inferred", "superseded"
+    ] = "candidate_stated"
+    first_observed_at: str | None = None
+    last_updated_at: str | None = None
+    supersedes_fact_id: str | None = None
+    superseded_by: str | None = None
+    is_correction: bool = False
+    requires_confirmation: bool = False
+
+
+class CandidateConversationContext(BaseModel):
+    candidate_id: str | None = None
+    candidate_facts: list[CandidateContextFact] = Field(default_factory=list)
+    narrative_facts: list[NarrativeFact] = Field(default_factory=list)
+    preferences: dict[str, Any] = Field(default_factory=dict)
+    professional_experiences: list[Any] = Field(default_factory=list)
+    achievements: list[Any] = Field(default_factory=list)
+    projects: list[Any] = Field(default_factory=list)
+    conversation_memory: list[dict[str, Any]] = Field(default_factory=list)
+    compact_memory: dict[str, Any] = Field(default_factory=dict)
+    intelligence_profile: dict[str, Any] = Field(default_factory=dict)
+    recent_turns: list[dict[str, Any]] = Field(default_factory=list)
+    answered_questions: list[str] = Field(default_factory=list)
+    asked_questions: list[dict[str, Any]] = Field(default_factory=list)
+    skipped_questions: list[dict[str, Any]] = Field(default_factory=list)
+    clarification_questions: list[dict[str, Any]] = Field(default_factory=list)
+    pending_questions: list[dict[str, Any]] = Field(default_factory=list)
+    unresolved_conflicts: list[dict[str, Any]] = Field(default_factory=list)
+    pending_confirmations: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ConversationPlan(BaseModel):
+    action: Literal[
+        "ask_required_question", "ask_follow_up", "acknowledge_and_continue",
+        "answer_candidate_query", "end_conversation", "explore_new_topic",
+    ]
+    topic: str | None = None
+    reason: str = ""
+    question_id: str | None = None
+    question_category: str | None = None
+    priority: Literal["high", "normal", "low"] = "normal"
+    should_ask: bool = False
+    completion_state: Literal["in_progress", "sufficiently_complete"] = "in_progress"
 
 
 ProfileField = Literal[
     "name",
     "location",
+    "current_company",
     "headline",
     "current_role",
     "bio",
@@ -660,7 +827,7 @@ class ProfileOperation(BaseModel):
         ):
             raise ValueError("mutating operations require a non-empty proposed value")
         scalar_strings = {
-            "name", "location", "headline", "current_role", "bio", "availability",
+            "name", "location", "headline", "current_role", "current_company", "bio", "availability",
             "notice_period", "salary_expectation", "expected_salary", "remote_preference",
             "additional_information",
         }
@@ -1004,6 +1171,9 @@ CREATE TABLE IF NOT EXISTS candidate_chat_requests (
     profile_updates_payload JSONB,
     processing_stage TEXT NOT NULL DEFAULT 'claimed'
         CHECK (processing_stage IN ('claimed', 'profile_committed', 'side_effects_pending', 'side_effects_completed', 'completed', 'failed')),
+    owner_token UUID,
+    lease_expires_at TIMESTAMPTZ,
+    matching_completed_at TIMESTAMPTZ,
     error_message TEXT,
     processing_started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at TIMESTAMPTZ,
@@ -1015,7 +1185,10 @@ ALTER_CHAT_REQUESTS_STAGE = """
 ALTER TABLE candidate_chat_requests
     ADD COLUMN IF NOT EXISTS profile_updates_payload JSONB,
     ADD COLUMN IF NOT EXISTS processing_stage TEXT NOT NULL DEFAULT 'claimed'
-        CHECK (processing_stage IN ('claimed', 'profile_committed', 'side_effects_pending', 'side_effects_completed', 'completed', 'failed'))
+        CHECK (processing_stage IN ('claimed', 'profile_committed', 'side_effects_pending', 'side_effects_completed', 'completed', 'failed')),
+    ADD COLUMN IF NOT EXISTS owner_token UUID,
+    ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS matching_completed_at TIMESTAMPTZ
 """
 CREATE_CHAT_REQUESTS_IDX = """
 CREATE INDEX IF NOT EXISTS idx_ccr_processing
@@ -1024,6 +1197,8 @@ ON candidate_chat_requests(status, processing_started_at)
 
 CHAT_LLM_FIRST = True  # normal conversational decisions are Sarvam-owned
 CHAT_PROFILE_UPDATE_CONFIDENCE_THRESHOLD = 0.70
+CHAT_REQUEST_LEASE_SECONDS = 120
+CHAT_REQUEST_LEASE_RENEWAL_SECONDS = 30
 
 
 async def _ensure_chat_sessions_table():
@@ -1043,31 +1218,36 @@ def _chat_request_hash(request: ChatRequest) -> str:
 async def _claim_chat_request(request: ChatRequest) -> ChatResponse | None:
     """Claim one durable candidate/session/request identity.
 
-    Ambiguous provider timeouts are not retried automatically: Sarvam may have
-    completed after the application lost its connection. A failed row can be
-    reclaimed only after the application has recorded a definite failure.
+    A live lease is never reclaimed. An expired lease is atomically replaced so
+    a delayed worker cannot update the request after a newer worker takes over.
     """
     if not request.candidate_id:
         return None
     message_hash = _chat_request_hash(request)
+    owner_token = str(uuid.uuid4())
     async with SessionLocal() as db:
         async with db.begin():
             inserted = await db.execute(
                 text(
                     "INSERT INTO candidate_chat_requests "
-                    "(candidate_id, session_id, request_id, user_message_hash, status) "
-                    "VALUES (:cid, :sid, :rid, :hash, 'processing') "
+                    "(candidate_id, session_id, request_id, user_message_hash, status, "
+                    "owner_token, lease_expires_at) "
+                    "VALUES (:cid, :sid, :rid, :hash, 'processing', :owner_token, "
+                    "now() + (:lease_seconds * interval '1 second')) "
                     "ON CONFLICT (candidate_id, session_id, request_id) DO NOTHING "
                     "RETURNING status"
                 ),
                 {"cid": request.candidate_id, "sid": request.session_id,
-                 "rid": request.request_id, "hash": message_hash},
+                 "rid": request.request_id, "hash": message_hash,
+                 "owner_token": owner_token, "lease_seconds": CHAT_REQUEST_LEASE_SECONDS},
             )
             if inserted.fetchone():
+                _active_chat_owner_token.set(owner_token)
                 return None
             result = await db.execute(
                 text(
-                    "SELECT status, processing_stage, user_message_hash, response_payload "
+                    "SELECT status, processing_stage, user_message_hash, response_payload, "
+                    "owner_token, lease_expires_at "
                     "FROM candidate_chat_requests WHERE candidate_id = :cid "
                     "AND session_id = :sid AND request_id = :rid FOR UPDATE"
                 ),
@@ -1082,23 +1262,60 @@ async def _claim_chat_request(request: ChatRequest) -> ChatResponse | None:
             if row["status"] == "completed" and row["response_payload"]:
                 return ChatResponse.model_validate(row["response_payload"])
             if row["status"] == "processing":
-                raise HTTPException(
-                    status_code=409,
-                    detail="This chat request is already being processed. Please retry shortly.",
+                lease_expires_at = row.get("lease_expires_at")
+                if not lease_expires_at:
+                    logger.warning(
+                        "[chat-request] legacy processing request has no lease; "
+                        "refusing automatic reclamation candidate=%s session=%s request=%s",
+                        request.candidate_id, request.session_id, request.request_id,
+                    )
+                    raise HTTPException(
+                        status_code=409,
+                        detail="This chat request needs legacy in-flight reconciliation. Please retry shortly.",
+                    )
+                if lease_expires_at > datetime.now(UTC):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="This chat request is already being processed. Please retry shortly.",
+                    )
+                reclaimed = await db.execute(
+                    text(
+                        "UPDATE candidate_chat_requests SET owner_token = :owner_token, "
+                        "lease_expires_at = now() + (:lease_seconds * interval '1 second'), "
+                        "processing_started_at = now(), updated_at = now(), error_message = NULL "
+                        "WHERE candidate_id = :cid AND session_id = :sid AND request_id = :rid "
+                        "AND status = 'processing' AND owner_token = :previous_owner_token "
+                        "AND lease_expires_at <= now()"
+                    ),
+                    {"cid": request.candidate_id, "sid": request.session_id,
+                     "rid": request.request_id, "owner_token": owner_token,
+                     "previous_owner_token": row["owner_token"],
+                     "lease_seconds": CHAT_REQUEST_LEASE_SECONDS},
                 )
+                if reclaimed.rowcount != 1:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="This chat request was reclaimed by another worker. Please retry shortly.",
+                    )
+                _active_chat_owner_token.set(owner_token)
+                return None
             await db.execute(
                 text(
                     "UPDATE candidate_chat_requests SET status = 'processing', "
                     "processing_stage = CASE WHEN processing_stage IN "
                     "('profile_committed', 'side_effects_pending', 'side_effects_completed') "
                     "THEN processing_stage ELSE 'claimed' END, "
+                    "owner_token = :owner_token, "
+                    "lease_expires_at = now() + (:lease_seconds * interval '1 second'), "
                     "processing_started_at = now(), updated_at = now(), "
                     "error_message = NULL WHERE candidate_id = :cid "
                     "AND session_id = :sid AND request_id = :rid"
                 ),
                 {"cid": request.candidate_id, "sid": request.session_id,
-                 "rid": request.request_id},
+                 "rid": request.request_id, "owner_token": owner_token,
+                 "lease_seconds": CHAT_REQUEST_LEASE_SECONDS},
             )
+            _active_chat_owner_token.set(owner_token)
     return None
 
 
@@ -1108,7 +1325,7 @@ async def _load_chat_request_progress(request: ChatRequest) -> dict[str, Any] | 
     async with SessionLocal() as db:
         result = await db.execute(
             text(
-                "SELECT processing_stage, profile_updates_payload "
+                "SELECT processing_stage, profile_updates_payload, matching_completed_at "
                 "FROM candidate_chat_requests WHERE candidate_id = :cid "
                 "AND session_id = :sid AND request_id = :rid"
             ),
@@ -1116,6 +1333,64 @@ async def _load_chat_request_progress(request: ChatRequest) -> dict[str, Any] | 
         )
         row = result.mappings().fetchone()
     return dict(row) if row else None
+
+
+def _chat_owner_token() -> str:
+    owner_token = _active_chat_owner_token.get()
+    if not owner_token:
+        raise RuntimeError("chat request ownership is unavailable")
+    return owner_token
+
+
+async def _assert_chat_request_owner(db: Any) -> None:
+    request = _active_chat_request.get()
+    owner_token = _active_chat_owner_token.get()
+    if not request or not request.candidate_id or not owner_token:
+        return
+    result = await db.execute(
+        text(
+            "SELECT status, owner_token FROM candidate_chat_requests "
+            "WHERE candidate_id = :cid AND session_id = :sid AND request_id = :rid "
+            "FOR UPDATE"
+        ),
+        {"cid": request.candidate_id, "sid": request.session_id,
+         "rid": request.request_id},
+    )
+    row = result.mappings().fetchone()
+    if not row or row["status"] != "processing" or str(row["owner_token"]) != owner_token:
+        raise RuntimeError("chat request ownership was lost")
+
+
+async def _renew_chat_request_lease(request: ChatRequest) -> None:
+    if not request.candidate_id:
+        return
+    async with SessionLocal() as db:
+        async with db.begin():
+            result = await db.execute(
+                text(
+                    "UPDATE candidate_chat_requests SET lease_expires_at = "
+                    "now() + (:lease_seconds * interval '1 second'), updated_at = now() "
+                    "WHERE candidate_id = :cid AND session_id = :sid AND request_id = :rid "
+                    "AND status = 'processing' AND owner_token = :owner_token"
+                ),
+                {"cid": request.candidate_id, "sid": request.session_id,
+                 "rid": request.request_id, "owner_token": _chat_owner_token(),
+                 "lease_seconds": CHAT_REQUEST_LEASE_SECONDS},
+            )
+            if result.rowcount != 1:
+                raise RuntimeError("chat request lease was lost")
+
+
+async def _chat_request_heartbeat(request: ChatRequest) -> None:
+    while True:
+        await asyncio.sleep(CHAT_REQUEST_LEASE_RENEWAL_SECONDS)
+        try:
+            await _renew_chat_request_lease(request)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("chat request lease renewal failed", exc_info=True)
+            return
 
 
 async def _mark_chat_profile_committed(
@@ -1126,13 +1401,14 @@ async def _mark_chat_profile_committed(
             "UPDATE candidate_chat_requests SET processing_stage = 'profile_committed', "
             "profile_updates_payload = CAST(:updates AS jsonb), updated_at = now() "
             "WHERE candidate_id = :cid AND session_id = :sid AND request_id = :rid "
-            "AND status = 'processing'"
+            "AND status = 'processing' AND owner_token = :owner_token"
         ),
         {
             "cid": request.candidate_id,
             "sid": request.session_id,
             "rid": request.request_id,
             "updates": json.dumps(updates),
+            "owner_token": _chat_owner_token(),
         },
     )
     if result.rowcount != 1:
@@ -1140,7 +1416,10 @@ async def _mark_chat_profile_committed(
 
 
 async def _complete_chat_profile_side_effects(
-    request: ChatRequest, updates: dict[str, Any]
+    request: ChatRequest,
+    updates: dict[str, Any],
+    *,
+    matching_completed: bool = False,
 ) -> None:
     """Finish durable post-profile work, recoverable by the request retry."""
     if not request.candidate_id:
@@ -1151,24 +1430,45 @@ async def _complete_chat_profile_side_effects(
                 text(
                     "UPDATE candidate_chat_requests SET processing_stage = 'side_effects_pending', "
                     "updated_at = now() WHERE candidate_id = :cid AND session_id = :sid "
-                    "AND request_id = :rid AND status = 'processing'"
+                    "AND request_id = :rid AND status = 'processing' "
+                    "AND owner_token = :owner_token"
                 ),
-                {"cid": request.candidate_id, "sid": request.session_id, "rid": request.request_id},
+                {"cid": request.candidate_id, "sid": request.session_id, "rid": request.request_id,
+                 "owner_token": _chat_owner_token()},
             )
+    async with SessionLocal() as db:
+        async with db.begin():
+            await _assert_chat_request_owner(db)
     await _sync_profile_updates_to_ledger(request.candidate_id, updates, "chat")
+    async with SessionLocal() as db:
+        async with db.begin():
+            await _assert_chat_request_owner(db)
     await profile_cache.invalidate(request.candidate_id)
     # Await the trigger so a retry can recover a failed invocation. The
     # matching service itself persists retry/lease state for provider failures.
-    await _trigger_matching(request.candidate_id)
+    if not matching_completed:
+        async with SessionLocal() as db:
+            async with db.begin():
+                await _assert_chat_request_owner(db)
+        matching_result = await _trigger_matching(
+            request.candidate_id,
+            request.session_id,
+            request.request_id,
+            _chat_owner_token(),
+        )
+        if matching_result is not True:
+            raise RuntimeError("chat matching side effect did not complete")
     async with SessionLocal() as db:
         async with db.begin():
             result = await db.execute(
                 text(
                     "UPDATE candidate_chat_requests SET processing_stage = 'side_effects_completed', "
                     "updated_at = now() WHERE candidate_id = :cid AND session_id = :sid "
-                    "AND request_id = :rid AND status = 'processing'"
+                    "AND request_id = :rid AND status = 'processing' "
+                    "AND owner_token = :owner_token"
                 ),
-                {"cid": request.candidate_id, "sid": request.session_id, "rid": request.request_id},
+                {"cid": request.candidate_id, "sid": request.session_id, "rid": request.request_id,
+                 "owner_token": _chat_owner_token()},
             )
             if result.rowcount != 1:
                 raise RuntimeError("chat side-effect stage was lost")
@@ -1186,11 +1486,13 @@ async def _complete_chat_request(request: ChatRequest, response: ChatResponse) -
                     "response_payload = CAST(:payload AS jsonb), completed_at = now(), "
                     "updated_at = now(), error_message = NULL "
                     "WHERE candidate_id = :cid AND session_id = :sid "
-                    "AND request_id = :rid AND status = 'processing'"
+                    "AND request_id = :rid AND status = 'processing' "
+                    "AND owner_token = :owner_token"
                 ),
                 {"cid": request.candidate_id, "sid": request.session_id,
                  "rid": request.request_id,
-                 "payload": json.dumps(response.model_dump(mode="json"))},
+                 "payload": json.dumps(response.model_dump(mode="json")),
+                 "owner_token": _chat_owner_token()},
             )
             if result.rowcount != 1:
                 raise RuntimeError("chat request completion claim was lost")
@@ -1209,10 +1511,12 @@ async def _fail_chat_request(request: ChatRequest, error: str) -> None:
                     "THEN processing_stage ELSE 'failed' END, "
                     "error_message = :error, updated_at = now() "
                     "WHERE candidate_id = :cid AND session_id = :sid "
-                    "AND request_id = :rid AND status = 'processing'"
+                    "AND request_id = :rid AND status = 'processing' "
+                    "AND owner_token = :owner_token"
                 ),
                 {"cid": request.candidate_id, "sid": request.session_id,
-                 "rid": request.request_id, "error": error[:1000]},
+                 "rid": request.request_id, "error": error[:1000],
+                 "owner_token": _chat_owner_token()},
             )
 
 
@@ -1370,7 +1674,9 @@ async def _confirm_pending_confirmation_transaction(
                 confidence=1.0,
             )
             updates = (
-                {"profile_deletions": {operation.field: proposed}}
+                {"profile_deletions": {
+                    operation.field: proposed if isinstance(proposed, list) else [proposed]
+                }}
                 if operation.operation == "remove"
                 else {operation.field: proposed}
             )
@@ -1456,6 +1762,7 @@ async def _save_chat_window(
     """Persist the complete candidate/session conversation in order."""
     async with SessionLocal() as db:
         async with db.begin():
+            await _assert_chat_request_owner(db)
             # Serialize the complete candidate/session stream, including the
             # first insert where no row exists yet. This avoids a last-writer-
             # wins overwrite when two distinct request IDs arrive together.
@@ -1958,6 +2265,482 @@ def _build_profile_context(profile: dict) -> tuple[str, list[str]]:
             lines.append(f"- Employment gap explained: {explained_gap['answer']}")
 
     return "\n".join(lines) if lines else "No profile data yet.", missing
+
+
+_NARRATIVE_FACT_CATEGORIES = {
+    "career_motivation", "career_transition", "project_ownership",
+    "project_contribution", "achievement", "measurable_impact", "leadership",
+    "responsibilities", "professional_interests", "career_aspirations",
+    "work_preferences", "other",
+}
+
+
+def _parse_narrative_fact_proposals(raw_output: str, latest_message: str) -> list[dict[str, Any]]:
+    """Validate candidate-evidenced narrative facts proposed by the LLM."""
+    try:
+        payload = json.loads(raw_output or "{}")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return []
+    proposals = payload.get("narrative_facts") if isinstance(payload, dict) else []
+    if not isinstance(proposals, list):
+        return []
+    latest = latest_message.casefold()
+    valid: list[dict[str, Any]] = []
+    for proposal in proposals:
+        if not isinstance(proposal, dict):
+            continue
+        try:
+            category = str(proposal.get("category") or "").strip().casefold()
+            evidence = str(proposal.get("evidence") or "").strip()
+            value = str(proposal.get("value") or "").strip()
+            if category not in _NARRATIVE_FACT_CATEGORIES or not evidence:
+                continue
+            if evidence.casefold() not in latest:
+                continue
+            fact = NarrativeFact(
+                fact_id=hashlib.sha256(
+                    f"{category}:{value.casefold()}".encode("utf-8")
+                ).hexdigest()[:32],
+                category=category,
+                value=value,
+                related_profile_field=proposal.get("related_profile_field"),
+                evidence=evidence,
+                confidence=proposal.get("confidence", 1.0),
+                supersedes_fact_id=proposal.get("supersedes_fact_id"),
+                is_correction=(
+                    proposal.get("is_correction") is True
+                    or _is_explicit_correction_message(latest_message)
+                ),
+                requires_confirmation=proposal.get("requires_confirmation") is True,
+            )
+        except (TypeError, ValueError, ValidationError):
+            continue
+        if fact.confidence < 0.7:
+            continue
+        valid.append(fact.model_dump(mode="json"))
+    return valid
+
+
+def _is_explicit_correction_message(message: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:actually|but|not)\b|\bno longer\b|\bcorrect(?:ion|ed)?\b|"
+            r"\bi said\b|\bI meant\b",
+            message or "",
+            re.IGNORECASE,
+        )
+    )
+
+
+def _detect_explicit_correction_updates(
+    message: str, profile: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Return only unambiguous, candidate-stated correction overrides."""
+    profile = profile or {}
+    raw = profile.get("raw_data") or {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raw = {}
+    raw = raw if isinstance(raw, dict) else {}
+    updates: dict[str, Any] = {}
+    removals: dict[str, list[str]] = {}
+    correction_fields: set[str] = set()
+    text_value = " ".join(str(message or "").split())
+
+    years = re.search(
+        r"\b(?:i\s+said|i\s+told\s+you)\s+\d+(?:\.\d+)?\s+years?.*?"
+        r"\b(?:actually|but)\s+(?:i\s+)?(?:have|has)\s+"
+        r"(?P<years>\d+(?:\.\d+)?)\s+years?\b",
+        text_value,
+        re.IGNORECASE,
+    )
+    if years:
+        updates["experience_years"] = float(years.group("years"))
+        correction_fields.add("experience_years")
+
+    location = re.search(
+        r"\bmy\s+(?:current\s+)?location\s+is\s+(?P<new>[^,.;!?]+?)\s*,?\s+"
+        r"not\s+(?P<old>[^.;!?]+)",
+        text_value,
+        re.IGNORECASE,
+    )
+    if location:
+        updates["location"] = location.group("new").strip()
+        correction_fields.add("location")
+
+    company = re.search(
+        r"\bno\s+longer\s+work(?:ing)?\s+(?:at|for)\s+(?P<company>[^.!?]+)",
+        text_value,
+        re.IGNORECASE,
+    )
+    current_company = str(profile.get("current_company") or "").strip()
+    if company and current_company and (
+        company.group("company").strip().casefold() == current_company.casefold()
+        or "that company" in company.group("company").casefold()
+    ):
+        removals["current_company"] = current_company
+        correction_fields.add("current_company")
+
+    certificates = profile.get("certifications") or raw.get("certifications") or []
+    incomplete_cert = re.search(
+        r"\b(?:that|the|my)\s+(?P<cert>[^.!?]+?)\s+"
+        r"(?:certification|certificate)\s+is\s+not\s+(?:completed|complete)",
+        text_value,
+        re.IGNORECASE,
+    )
+    if incomplete_cert and isinstance(certificates, list):
+        matches = [
+            str(item) for item in certificates
+            if str(item).casefold() in incomplete_cert.group("cert").casefold()
+            or incomplete_cert.group("cert").casefold() in str(item).casefold()
+        ]
+        if len(matches) == 1:
+            removals["certifications"] = matches
+            correction_fields.add("certifications")
+
+    return {
+        "updates": updates,
+        "remove": removals,
+        "correction_fields": correction_fields,
+    }
+
+
+async def _persist_narrative_facts(
+    candidate_id: str,
+    facts: list[dict[str, Any]],
+    session_id: str | None = None,
+    source_message_id: str | None = None,
+    source_channel: str = "chat",
+) -> list[dict[str, Any]]:
+    """Persist bounded, candidate-evidenced facts in the existing raw JSONB."""
+    if not facts:
+        return []
+    now = datetime.now(UTC).isoformat()
+    added: list[dict[str, Any]] = []
+    async with SessionLocal() as db:
+        async with db.begin():
+            await _assert_chat_request_owner(db)
+            result = await db.execute(
+                text("SELECT raw_data FROM candidates WHERE id = :cid FOR UPDATE"),
+                {"cid": candidate_id},
+            )
+            row = result.fetchone()
+            if not row:
+                return []
+            raw = row[0] or {}
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    raw = {}
+            raw = dict(raw) if isinstance(raw, dict) else {}
+            existing = raw.get("narrative_facts") or []
+            existing = [item for item in existing if isinstance(item, dict)]
+            seen = {
+                (str(item.get("category") or "").casefold(), str(item.get("value") or "").casefold())
+                for item in existing
+            }
+            for item in facts:
+                key = (item["category"].casefold(), item["value"].casefold())
+                if key in seen:
+                    continue
+                item = {
+                    **item,
+                    "source_channel": source_channel,
+                    "source_session_id": session_id,
+                    "source_message_id": source_message_id,
+                    "first_observed_at": now,
+                    "last_updated_at": now,
+                }
+                if item.get("supersedes_fact_id"):
+                    matches = [
+                        previous for previous in existing
+                        if previous.get("fact_id") == item["supersedes_fact_id"]
+                        and previous.get("verification_status") != "superseded"
+                    ]
+                    if len(matches) != 1:
+                        logger.warning(
+                            "[chat-facts] correction target not found or ambiguous "
+                            "fact_id=%s",
+                            item.get("supersedes_fact_id"),
+                        )
+                        continue
+                    previous = matches[0]
+                    previous["verification_status"] = "superseded"
+                    previous["superseded_by"] = item["fact_id"]
+                    previous["last_updated_at"] = now
+                elif item.get("is_correction"):
+                    candidates = [
+                        previous
+                        for previous in existing
+                        if previous.get("category") == item.get("category")
+                        and previous.get("verification_status") != "superseded"
+                    ]
+                    previous = candidates[0] if len(candidates) == 1 else None
+                    if len(candidates) > 1:
+                        logger.warning(
+                            "[chat-facts] ambiguous correction category=%s; "
+                            "no fact superseded",
+                            item.get("category"),
+                        )
+                        continue
+                    if previous:
+                        previous["verification_status"] = "superseded"
+                        previous["superseded_by"] = item["fact_id"]
+                        previous["last_updated_at"] = now
+                        item["supersedes_fact_id"] = previous.get("fact_id")
+                existing.append(item)
+                seen.add(key)
+                added.append(item)
+            if not added:
+                return []
+            existing = sorted(
+                existing, key=lambda item: str(item.get("last_updated_at") or "")
+            )[-50:]
+            memory = raw.get("conversation_memory") or {}
+            if not isinstance(memory, dict):
+                memory = {}
+            topics = list(memory.get("topics_explored") or [])
+            for item in added:
+                if item["category"] not in topics:
+                    topics.append(item["category"])
+            memory.update({
+                "topics_explored": topics[-30:],
+                "important_corrections": [
+                    item for item in existing if item.get("supersedes_fact_id")
+                ][-10:],
+                "last_updated_at": now,
+            })
+            raw["narrative_facts"] = existing
+            raw["conversation_memory"] = memory
+            await db.execute(
+                text(
+                    "UPDATE candidates SET raw_data = CAST(:raw AS jsonb), "
+                    "updated_at = now() WHERE id = :cid"
+                ),
+                {"raw": json.dumps(raw), "cid": candidate_id},
+            )
+    await profile_cache.invalidate(candidate_id)
+    return added
+
+
+def _build_candidate_conversation_context(
+    profile: dict[str, Any] | None,
+    recent_messages: list[dict[str, Any]],
+    pending_questions: list[dict[str, Any]] | None = None,
+    pending_confirmation: dict[str, Any] | None = None,
+) -> CandidateConversationContext:
+    """Build one bounded, source-labelled context for planning and replies."""
+    profile = profile or {}
+    raw_data = profile.get("raw_data") or {}
+    if isinstance(raw_data, str):
+        try:
+            raw_data = json.loads(raw_data)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raw_data = {}
+    preferences = profile.get("_prefs_row") or {}
+    if not isinstance(preferences, dict):
+        preferences = {}
+    try:
+        from app.profile.intelligence import build_unified_candidate_memory
+
+        unified_memory = build_unified_candidate_memory(
+            profile, preferences, recent_messages
+        )
+    except Exception:
+        unified_memory = {
+            "candidate_intelligence": {},
+            "narrative_facts": [],
+            "conversation_memory": {},
+            "recent_turns": [],
+        }
+    intelligence_profile = unified_memory["candidate_intelligence"]
+
+    facts: list[CandidateContextFact] = []
+    narrative_facts: list[NarrativeFact] = []
+    for item in unified_memory["narrative_facts"]:
+        try:
+            narrative_facts.append(NarrativeFact.model_validate(item))
+        except (TypeError, ValueError, ValidationError):
+            continue
+    fact_fields = {
+        "name": "identity", "location": "location", "headline": "professional_background",
+        "current_role": "professional_background", "bio": "professional_background",
+        "experience_years": "professional_background", "skills": "skills",
+        "keySkills": "skills", "education": "education", "experience": "professional_experience",
+        "work_experience": "professional_experience", "certifications": "certifications",
+        "projects": "projects", "preferred_roles": "career_direction",
+        "preferred_locations": "career_direction", "employment_types": "career_direction",
+        "remote_preference": "career_direction", "notice_period": "career_direction",
+        "salary_expectation": "career_direction", "willing_to_relocate": "career_direction",
+    }
+    for field, category in fact_fields.items():
+        value = profile.get(field)
+        if value in (None, "", []):
+            value = preferences.get(field)
+        if value in (None, "", []):
+            value = raw_data.get(field)
+        if value in (None, "", []):
+            continue
+        facts.append(
+            CandidateContextFact(
+                category=category,
+                value=value,
+                source="candidate_profile",
+                evidence=f"Persisted candidate field: {field}",
+                verification_status="candidate_confirmed",
+            )
+        )
+    for fact in narrative_facts:
+        facts.append(
+            CandidateContextFact(
+                category=fact.category,
+                value=fact.value,
+                source=fact.source_channel,
+                evidence=fact.evidence,
+                confidence=fact.confidence,
+                verification_status=fact.verification_status,
+            )
+        )
+
+    ledger = profile.get("intake_ledger") or []
+    answered = [
+        str(item.get("topic_id"))
+        for item in ledger
+        if isinstance(item, dict) and item.get("status") == "ANSWERED"
+    ]
+    lifecycle = [item for item in ledger if isinstance(item, dict)]
+    pending = list(pending_questions or profile.get("missing_questions") or [])
+    bounded_turns = unified_memory["recent_turns"]
+    return CandidateConversationContext(
+        candidate_id=str(profile.get("candidate_id") or profile.get("id") or "") or None,
+        candidate_facts=facts,
+        narrative_facts=narrative_facts[-20:],
+        preferences={
+            field: value for field, value in preferences.items()
+            if field in _CHAT_EXTRACTION_FIELDS and value not in (None, "", [])
+        },
+        professional_experiences=profile.get("experience") or profile.get("work_experience") or [],
+        achievements=raw_data.get("achievements") or [],
+        projects=profile.get("projects") or raw_data.get("projects") or [],
+        conversation_memory=bounded_turns,
+        compact_memory=unified_memory["conversation_memory"],
+        intelligence_profile=intelligence_profile,
+        recent_turns=bounded_turns[-4:],
+        answered_questions=answered,
+        asked_questions=[
+            item for item in lifecycle if item.get("status") == "ASKED"
+        ],
+        skipped_questions=[
+            item for item in lifecycle if item.get("status") == "SKIPPED"
+        ],
+        clarification_questions=[
+            item for item in lifecycle if item.get("status") == "PARTIALLY_ANSWERED"
+        ],
+        pending_questions=pending,
+        pending_confirmations=[pending_confirmation] if pending_confirmation else [],
+    )
+
+
+def _format_reply_context(
+    context: CandidateConversationContext,
+    mutation: MutationResult,
+    plan: ConversationPlan,
+    latest_message: str,
+) -> str:
+    facts_by_category: dict[str, list[Any]] = {}
+    for fact in context.candidate_facts:
+        facts_by_category.setdefault(fact.category, []).append(fact.value)
+    return "\n".join(
+        (
+            "PROFESSIONAL BACKGROUND: " + json.dumps(facts_by_category.get("professional_background", []), default=str),
+            "CONFIRMED CANDIDATE FACTS: " + json.dumps(facts_by_category, default=str),
+            "VALIDATED NARRATIVE FACTS: " + json.dumps(context.narrative_facts, default=str),
+            "COMPACT PROFESSIONAL MEMORY: " + json.dumps(context.compact_memory, default=str),
+            "CANDIDATE INTELLIGENCE PROFILE: " + json.dumps(context.intelligence_profile, default=str),
+            "UNVERIFIED INFORMATION: None",
+            "CONFLICTS REQUIRING CLARIFICATION: " + json.dumps(context.unresolved_conflicts, default=str),
+            "PROFESSIONAL NARRATIVE: " + json.dumps({"achievements": context.achievements, "projects": context.projects}, default=str),
+            "DURABLE CONVERSATION MEMORY (authoritative across sessions): " + json.dumps(context.compact_memory, default=str),
+            "RECENT CONVERSATION (temporary context only, not durable memory): " + json.dumps(context.recent_turns, default=str),
+            "LATEST CANDIDATE MESSAGE: " + latest_message,
+            "CAPTURED THIS TURN: " + json.dumps(mutation, default=str),
+            "CONVERSATION PLAN: " + json.dumps(plan.model_dump(mode="json"), default=str),
+            "OUTSTANDING QUESTIONS: " + json.dumps(context.pending_questions, default=str),
+            "SHARED QUESTION STATE: " + json.dumps({
+                "asked": context.asked_questions,
+                "answered": context.answered_questions,
+                "skipped": context.skipped_questions,
+                "needs_clarification": context.clarification_questions,
+            }, default=str),
+        )
+    )
+
+
+def _deterministic_exploration_proposals(
+    latest_message: str,
+    context: CandidateConversationContext,
+) -> list[dict[str, Any]]:
+    """Offer one evidence-backed fallback when the exploration JSON is absent."""
+    from app.chat.planner import _is_direct_candidate_question, _is_disengaged
+
+    if _is_direct_candidate_question(latest_message) or _is_disengaged(latest_message):
+        return []
+    text_value = " ".join((latest_message or "").split())
+    lower = text_value.casefold()
+    if not text_value:
+        return []
+    project = re.search(
+        r"\b(?:worked on|built|developed)\s+(?P<detail>[^.!?]+?\b(?:project|platform|service|system))"
+        r"(?:\s+using\s+(?P<technology>[^.!?]+))?(?:[.!?]|$)",
+        text_value,
+        re.IGNORECASE,
+    )
+    if project:
+        evidence = project.group(0).rstrip(".!?")
+        return [{
+            "topic_id": "project_ownership_follow_up",
+            "category": "project_ownership",
+            "reason": "The candidate volunteered a concrete project detail.",
+            "evidence": evidence,
+            "question_intent": "Ask what part of the project the candidate personally implemented.",
+            "priority": "high",
+            "optional": True,
+        }]
+    technology = re.search(
+        r"\b(?:used|built with|worked with)\s+(?P<technology>FastAPI|Redis|Python|Django|React|PostgreSQL)\b",
+        text_value,
+        re.IGNORECASE,
+    )
+    if technology:
+        evidence = technology.group(0)
+        return [{
+            "topic_id": "technical_challenge_follow_up",
+            "category": "professional_experience",
+            "reason": "The candidate volunteered a concrete technology detail.",
+            "evidence": evidence,
+            "question_intent": "Ask about a meaningful technical challenge or integration.",
+            "priority": "medium",
+            "optional": True,
+        }]
+    years = re.search(r"\b(?P<years>\d+(?:\.\d+)?)\s+years?\s+(?:of\s+)?experience\b", lower)
+    known_experience = any(
+        fact.category == "professional_background" and "experience" in fact.evidence.casefold()
+        for fact in context.candidate_facts
+    )
+    if years and not known_experience:
+        return [{
+            "topic_id": "relevant_role_follow_up",
+            "category": "professional_experience",
+            "reason": "The candidate gave an experience duration without a role or domain.",
+            "evidence": years.group(0),
+            "question_intent": "Ask which role or domain is most relevant to the candidate's experience.",
+            "priority": "medium",
+            "optional": True,
+        }]
+    return []
 
 
 # These are deliberately candidate-facing descriptions/questions.  The storage
@@ -4291,6 +5074,7 @@ VALID_UPDATE_FIELDS = {
     "headline",
     "bio",
     "current_role",
+    "current_company",
     "experience_years",
     "skills",
     "work_experience",
@@ -6337,6 +7121,7 @@ async def _persist_chat_profile_update_background(
         if request is not None and request.candidate_id == candidate_id:
             async with SessionLocal() as db:
                 async with _profile_update_transaction(db):
+                    await _assert_chat_request_owner(db)
                     result = await _apply_profile_updates_in_transaction(
                         candidate_id, updates, db
                     )
@@ -6382,6 +7167,12 @@ async def _llm_driven_chat_turn(
     list_values = {
         field: _chat_field_values(profile, field) or [] for field in _LIST_PROFILE_FIELDS
     }
+    candidate_context = _build_candidate_conversation_context(
+        profile,
+        combined,
+        pending_questions=current_questions,
+        pending_confirmation=pending_confirmation,
+    )
     extraction_messages = [
         {
             "role": "system",
@@ -6389,6 +7180,12 @@ async def _llm_driven_chat_turn(
                 "Extract only explicit candidate profile changes from latest_message. "
                 "Never extract values from recent_messages; they are context only. "
                 "Return one small JSON object with updates, remove, and is_confirmation. "
+                "It may include narrative_facts: an array of objects with category, "
+                "value, evidence, confidence, related_profile_field, and optionally "
+                "supersedes_fact_id and is_correction. Extract only meaningful professional facts stated "
+                "by the candidate in latest_message; do not infer motivations. "
+                "It may also include exploration_proposals: an array of evidence-backed "
+                "professional follow-up suggestions; proposals never mutate the profile. "
                 "Use only these fields: " + ", ".join(sorted(_CHAT_EXTRACTION_FIELDS)) + ". "
                 "Updates and remove may contain strings or arrays; never invent values. "
                 "Return {} when there is no explicit profile detail."
@@ -6401,6 +7198,7 @@ async def _llm_driven_chat_turn(
                     "latest_message": last_user.content,
                     "recent_messages": combined[-4:],
                     "current_list_values": list_values,
+                    "candidate_context": candidate_context.model_dump(mode="json"),
                 },
                 default=str,
             ),
@@ -6408,6 +7206,10 @@ async def _llm_driven_chat_turn(
     ]
     extraction_raw = ""
     extracted: dict[str, Any] = {"updates": {}, "remove": {}, "is_confirmation": False}
+    exploration_proposals: list[Any] = []
+    exploration_dropped: list[dict[str, str]] = []
+    narrative_fact_proposals: list[dict[str, Any]] = []
+    narrative_facts_added: list[dict[str, Any]] = []
     try:
         extraction_response = await openai_client.chat.completions.create(
             model=SARVAM_MODEL,
@@ -6424,8 +7226,26 @@ async def _llm_driven_chat_turn(
         )
         extraction_raw = extraction_response.choices[0].message.content or ""
         _, extracted = _parse_chat_extraction(extraction_raw)
+        narrative_fact_proposals = _parse_narrative_fact_proposals(
+            extraction_raw, last_user.content
+        )
+        from app.chat.planner import parse_exploration_proposals, validate_exploration_proposals
+
+        exploration_proposals, exploration_dropped = validate_exploration_proposals(
+            parse_exploration_proposals(extraction_raw),
+            candidate_context,
+            latest_message=last_user.content,
+        )
+        if not exploration_proposals:
+            exploration_proposals, fallback_dropped = validate_exploration_proposals(
+                _deterministic_exploration_proposals(last_user.content, candidate_context),
+                candidate_context,
+                latest_message=last_user.content,
+            )
+            exploration_dropped.extend(fallback_dropped)
         if extraction_raw.strip() and not _empty_chat_extraction(extraction_raw) and not (
             extracted["updates"] or extracted["remove"] or extracted["is_confirmation"]
+            or narrative_fact_proposals or exploration_proposals
         ):
             logger.warning("[chat-extract] unusable output raw=%s", extraction_raw[:1000])
     except Exception as extraction_error:
@@ -6435,10 +7255,33 @@ async def _llm_driven_chat_turn(
             extraction_raw[:1000],
         )
 
+    if request.candidate_id and narrative_fact_proposals:
+        try:
+            narrative_facts_added = await _persist_narrative_facts(
+                request.candidate_id,
+                narrative_fact_proposals,
+                request.session_id,
+                request.request_id,
+            )
+        except Exception as fact_error:
+            logger.warning(
+                "[chat-facts] persistence failed error=%s raw=%s",
+                fact_error,
+                extraction_raw[:1000],
+            )
+            if _is_explicit_correction_message(last_user.content):
+                raise RuntimeError("correction fact persistence failed") from fact_error
+
     if last_user.content.strip().casefold() in {"why", "why?", "ok", "okay", "keep it"}:
         extracted = {"updates": {}, "remove": {}, "is_confirmation": False}
 
     answered_field = _chat_answered_field(combined[:-1], current_questions)
+    before = deepcopy(profile or {})
+    correction = _detect_explicit_correction_updates(last_user.content, before)
+    correction_fields = correction["correction_fields"]
+    extracted["updates"].update(correction["updates"])
+    for field, values in correction["remove"].items():
+        extracted["remove"].setdefault(field, values)
     if not extracted["updates"] and not extracted["remove"] and not extracted["is_confirmation"]:
         extracted["updates"] = _deterministic_chat_field_fallback(
             last_user.content, answered_field
@@ -6448,7 +7291,6 @@ async def _llm_driven_chat_turn(
     }:
         extracted["is_confirmation"] = True
 
-    before = deepcopy(profile or {})
     requested: dict[str, Any] = {}
     already_present: dict[str, list[str]] = {}
     pending: dict[str, Any] | None = None
@@ -6496,6 +7338,7 @@ async def _llm_driven_chat_turn(
                 existing not in (None, "", [])
                 and existing != value
                 and field != answered_field
+                and field not in correction_fields
             ):
                 pending = {
                     "field": field,
@@ -6615,6 +7458,31 @@ async def _llm_driven_chat_turn(
                     }
                 else:
                     mutation["added"][field] = values if isinstance(values, list) else [values]
+    if (
+        request.candidate_id
+        and answered_field
+        and last_user.content.strip().casefold()
+        in {"skip", "skip it", "not applicable", "doesn't apply", "does not apply"}
+    ):
+        try:
+            await _record_intake_question_state(
+                request.candidate_id,
+                answered_field,
+                next(
+                    (
+                        str(item.get("question") or "")
+                        for item in current_questions
+                        if str(item.get("topic_id") or item.get("field") or "")
+                        == answered_field
+                    ),
+                    "",
+                ),
+                "chat",
+                "SKIPPED",
+                request.session_id,
+            )
+        except Exception as state_error:
+            logger.warning("[intake-ledger] could not record skipped question: %s", state_error)
     excluded = set(requested) | set(extracted["updates"]) | ({answered_field} if answered_field else set())
     next_topic = _next_chat_topic(current_questions, excluded=excluded)
     if request.candidate_id:
@@ -6625,7 +7493,48 @@ async def _llm_driven_chat_turn(
             next_topic = _next_chat_topic(fresh_questions, excluded=excluded)
         except Exception:
             pass
+    conversation_plan = _build_conversation_plan(
+        latest_message=last_user.content,
+        next_topic=next_topic,
+        mutation=mutation,
+        pending_confirmation=mutation.get("pending_confirmation"),
+        exploration_proposals=exploration_proposals,
+    )
+    reply_next_topic = next_topic if conversation_plan.should_ask else None
+    if conversation_plan.should_ask and exploration_proposals and conversation_plan.topic == exploration_proposals[0].topic_id:
+        proposal = exploration_proposals[0]
+        reply_next_topic = {
+            "field": proposal.topic_id,
+            "question": proposal.question_intent,
+            "question_id": proposal.related_question_id or proposal.topic_id,
+        }
+    planned_question = reply_next_topic
+    if conversation_plan.should_ask and not planned_question and exploration_proposals:
+        proposal = exploration_proposals[0]
+        planned_question = {
+            "field": proposal.topic_id,
+            "question": proposal.question_intent,
+            "question_id": proposal.related_question_id or proposal.topic_id,
+        }
+    if request.candidate_id and planned_question and conversation_plan.should_ask:
+        try:
+            await _record_intake_question_state(
+                request.candidate_id,
+                planned_question["field"],
+                planned_question["question"],
+                "chat",
+                "ASKED",
+                request.session_id,
+            )
+        except Exception as state_error:
+            logger.warning("[intake-ledger] could not record asked question: %s", state_error)
 
+    candidate_context = _build_candidate_conversation_context(
+        after,
+        combined,
+        pending_questions=current_questions,
+        pending_confirmation=mutation.get("pending_confirmation"),
+    )
     reply_system = EVE_SYSTEM_TEMPLATE.format(
         profile_context=_reply_profile_context(after, mutation),
         missing_fields="None",
@@ -6635,13 +7544,22 @@ async def _llm_driven_chat_turn(
         "\n\nREPLY MODE: Return free-text only, never JSON or profile_updates markers. "
         "Only claim a detail was saved when it appears under SAVED THIS TURN. Ask at most "
         "one question. If NEXT TOPIC is none, do not ask a profile question. Keep it short "
-        "and friendly. Never say 'already have' for NEWLY ADDED values. Never ask "
-        "'keep or update?' unless PENDING CONFIRMATION exists.\nSAVED THIS TURN: " + json.dumps(mutation["added"], default=str) +
+        "and friendly. Acknowledge clear natural-language answers by meaning; do not "
+        "force a yes/no question when the answer is already clear. Never say "
+        "'already have' for NEWLY ADDED values. Never ask "
+        "'keep or update?' unless PENDING CONFIRMATION exists. Answer a direct candidate "
+        "question before asking the planned follow-up. Ask the plan's one question only "
+        "when should_ask is true; otherwise close or acknowledge without adding a question.\nSAVED THIS TURN: " + json.dumps(mutation["added"], default=str) +
         "\nUPDATED THIS TURN: " + json.dumps(mutation["updated"], default=str) +
         "\nALREADY IN PROFILE: " + json.dumps(mutation["already_present"], default=str) +
         "\nPENDING CONFIRMATION: " + json.dumps(mutation["pending_confirmation"], default=str) +
         "\nFAILED: " + json.dumps(mutation["failed"], default=str) +
-        "\nNEXT TOPIC TO ASK: " + json.dumps(next_topic, default=str)
+        "\nNEXT TOPIC TO ASK: " + json.dumps(reply_next_topic, default=str)
+        + "\nCONVERSATION PLAN: " + json.dumps(conversation_plan.model_dump(mode="json"), default=str)
+        + "\nVALIDATED EXPLORATION OPPORTUNITIES: "
+        + json.dumps([proposal.model_dump(mode="json") for proposal in exploration_proposals], default=str)
+        + "\nLABELED CANDIDATE CONTEXT:\n"
+        + _format_reply_context(candidate_context, mutation, conversation_plan, last_user.content)
     )
     reply_raw = ""
     reply_source = "reply_call"
@@ -6661,6 +7579,17 @@ async def _llm_driven_chat_turn(
         reply_raw = reply_response.choices[0].message.content or ""
         if not reply_raw.strip() or reply_raw.lstrip().startswith(("{", "```")):
             raise ValueError("reply call did not return free text")
+        from app.chat.planner import validate_candidate_reply
+
+        reply_validation_reason = validate_candidate_reply(
+            reply_raw, conversation_plan, candidate_context
+        )
+        if reply_validation_reason:
+            logger.warning(
+                "[chat-reply] reply_validation_failed reason=%s",
+                reply_validation_reason,
+            )
+            raise ValueError(reply_validation_reason)
         guard_reason = _reply_guard_reason(reply_raw, mutation)
         if guard_reason:
             logger.warning("[chat-reply] reply_guard_triggered reason=%s", guard_reason)
@@ -6673,7 +7602,10 @@ async def _llm_driven_chat_turn(
     except Exception as reply_error:
         reply_source = "template"
         logger.warning("[chat-reply] failed error=%s", reply_error)
-        reply = _chat_template_reply(mutation, next_topic)
+        reply = _chat_template_reply(
+            mutation,
+            next_topic if conversation_plan.should_ask else None,
+        )
     reply = sanitize_llm_text(_finalize_chat_reply(reply, response_path="reply composition"))
     if request.candidate_id:
         await _save_chat_window(
@@ -6698,9 +7630,16 @@ async def _llm_driven_chat_turn(
         field: _chat_field_values(before, field) for field in sorted(touched_fields)
     }
     logger.info(
-        "[chat-turn] extracted=%s pre_write=%s mutation=%s next_topic=%s reply_source=%s",
-        extracted["updates"], pre_write, mutation, next_topic, reply_source,
+        "[chat-turn] extracted=%s narrative_facts_added=%s pre_write=%s mutation=%s next_topic=%s reply_source=%s",
+        extracted["updates"],
+        [fact.get("fact_id") for fact in narrative_facts_added],
+        pre_write,
+        mutation,
+        next_topic,
+        reply_source,
     )
+    if exploration_dropped:
+        logger.info("[chat-planner] dropped_proposals=%s", exploration_dropped)
     profile_payload = dict(mutation["added"])
     for field, change in mutation.get("updated", {}).items():
         profile_payload[field] = change["to"]
@@ -6714,6 +7653,7 @@ async def _llm_driven_chat_turn(
         confirmation_id=confirmation_id,
         confirmation_status=confirmation_status or ("pending" if pending else None),
         confirmation=pending,
+        candidate_intelligence=candidate_context.intelligence_profile or None,
     )
 
 
@@ -6815,6 +7755,7 @@ async def _chat_impl(
                     + _format_voice_intake_resume_context(voice_resume)
                 )
             ledger = await _load_intake_ledger(request.candidate_id)
+            frontend_profile["intake_ledger"] = ledger
             if ledger:
                 answered = [
                     item["topic_id"] for item in ledger if item["status"] == "ANSWERED"
@@ -7833,6 +8774,8 @@ async def _chat_impl(
             clean_reply += " I couldn’t save that update yet, so your profile is unchanged. Please try again."
 
     if persistence_failed:
+        if correction_fields:
+            raise RuntimeError("correction profile persistence failed")
         clean_reply = (
             "I could not save that update yet, so your profile is unchanged. "
             "Please try again."
@@ -7988,6 +8931,7 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
         return replay
     progress = await _load_chat_request_progress(request)
     token = _active_chat_request.set(request)
+    lease_task = asyncio.create_task(_chat_request_heartbeat(request))
     try:
         if (
             progress
@@ -7995,7 +8939,9 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
             and progress.get("profile_updates_payload")
         ):
             await _complete_chat_profile_side_effects(
-                request, progress["profile_updates_payload"]
+                request,
+                progress["profile_updates_payload"],
+                matching_completed=bool(progress.get("matching_completed_at")),
             )
         response = await _chat_impl(
             request,
@@ -8026,7 +8972,11 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
             logger.exception("Unable to record failed chat request")
         raise
     finally:
+        lease_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await lease_task
         _active_chat_request.reset(token)
+        _active_chat_owner_token.set(None)
 CHAT_IMPLEMENTATIONS = {
     name: value
     for name, value in list(globals().items())

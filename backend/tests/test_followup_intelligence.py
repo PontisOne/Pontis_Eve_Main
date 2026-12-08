@@ -1,0 +1,108 @@
+from app.chat import service
+from app.chat.planner import (
+    ExplorationProposal,
+    validate_candidate_reply,
+    validate_exploration_proposals,
+)
+
+
+def _proposal(evidence="I worked on an HR automation project using Python"):
+    return {
+        "topic_id": "project_ownership_follow_up",
+        "category": "project_ownership",
+        "reason": "The candidate volunteered a concrete project detail.",
+        "evidence": evidence,
+        "question_intent": "Ask what part of the project the candidate personally implemented.",
+        "priority": "high",
+        "optional": True,
+    }
+
+
+def test_volunteered_project_detail_gets_grounded_follow_up():
+    context = service._build_candidate_conversation_context(
+        {"raw_data": {}},
+        [{"role": "user", "content": "I worked on an HR automation project using Python."}],
+    )
+    proposals, dropped = validate_exploration_proposals(
+        [_proposal()], context, latest_message="I worked on an HR automation project using Python."
+    )
+    assert not dropped
+    assert proposals[0].category == "project_ownership"
+
+
+def test_plan_prefers_one_exploration_follow_up_over_profile_question():
+    proposal = service._build_conversation_plan(
+        latest_message="I worked on an HR automation project using Python.",
+        next_topic={"field": "preferred_locations", "question": "Where?"},
+        mutation={},
+        exploration_proposals=[ExplorationProposal.model_validate(_proposal())],
+    )
+    # The production parser returns ExplorationProposal objects; this assertion
+    # uses that public validation path to keep the test independent of storage.
+    assert proposal.action == "explore_new_topic"
+    assert proposal.topic == "project_ownership_follow_up"
+    assert proposal.should_ask is True
+
+
+def test_recent_asked_and_skipped_topics_are_suppressed():
+    context = service._build_candidate_conversation_context(
+        {
+            "raw_data": {},
+            "intake_ledger": [
+                {"topic_id": "project_ownership_follow_up", "status": "SKIPPED"},
+                {"topic_id": "technical_challenge_follow_up", "status": "ASKED"},
+            ],
+        },
+        [{"role": "assistant", "content": "What part did you personally implement?"}],
+    )
+    proposals, dropped = validate_exploration_proposals(
+        [_proposal(), {**_proposal(), "topic_id": "technical_challenge_follow_up"}],
+        context,
+        latest_message="I worked on an HR automation project using Python.",
+    )
+    assert proposals == []
+    assert len(dropped) == 2
+
+
+def test_direct_question_acknowledgement_and_refusal_do_not_trigger_follow_up():
+    proposal = []
+    for message in ("Can you explain what Redis is?", "Okay.", "I don't want to discuss my previous company."):
+        plan = service._build_conversation_plan(
+            latest_message=message,
+            next_topic={"field": "skills", "question": "What skills?"},
+            mutation={},
+            exploration_proposals=proposal,
+        )
+        assert plan.should_ask is False
+    assert service._build_conversation_plan(
+        latest_message="Can you explain what Redis is?",
+        next_topic={"field": "skills", "question": "What skills?"},
+        mutation={},
+        exploration_proposals=[],
+    ).action == "answer_candidate_query"
+
+
+def test_partially_known_experience_does_not_create_redundant_follow_up():
+    context = service._build_candidate_conversation_context(
+        {"experience_years": 3, "raw_data": {}}, []
+    )
+    assert service._deterministic_exploration_proposals(
+        "I have 3 years of experience.", context
+    ) == []
+
+
+def test_invalid_exploration_payload_falls_back_to_deterministic_evidence():
+    context = service._build_candidate_conversation_context(
+        {"raw_data": {}},
+        [{"role": "user", "content": "I used FastAPI to build the backend."}],
+    )
+    assert service._deterministic_exploration_proposals(
+        "I used FastAPI to build the backend.", context
+    )[0]["evidence"] == "used FastAPI"
+
+
+def test_reply_validation_keeps_follow_up_to_one_grounded_question():
+    context = service._build_candidate_conversation_context({"raw_data": {}}, [])
+    plan = service.ConversationPlan(action="ask_follow_up", topic="project", should_ask=True)
+    assert validate_candidate_reply("What did you personally implement?", plan, context) is None
+    assert validate_candidate_reply("What did you implement? And what was hard?", plan, context)

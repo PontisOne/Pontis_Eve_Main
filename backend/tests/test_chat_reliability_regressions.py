@@ -125,8 +125,11 @@ class LedgerSession:
                 return Result()
             self.state["requests"][key] = {
                 "status": "processing",
+                "processing_stage": "claimed",
                 "user_message_hash": params["hash"],
                 "response_payload": None,
+                "owner_token": params["owner_token"],
+                "lease_expires_at": datetime.now(UTC) + timedelta(seconds=params["lease_seconds"]),
             }
             return Result({"status": "processing"})
         if sql.startswith("select status, processing_stage, user_message_hash"):
@@ -136,15 +139,89 @@ class LedgerSession:
             if row and "processing_stage" not in row:
                 row = {**row, "processing_stage": "claimed"}
             return Result(row)
+        if sql.startswith("update candidate_chat_requests set owner_token"):
+            row = self.state["requests"][key]
+            if row["status"] != "processing" or row["owner_token"] != params["previous_owner_token"]:
+                return Result(rowcount=0)
+            row.update({
+                "owner_token": params["owner_token"],
+                "lease_expires_at": datetime.now(UTC) + timedelta(seconds=params["lease_seconds"]),
+            })
+            return Result(rowcount=1)
         if sql.startswith("update candidate_chat_requests set status = 'processing'"):
-            self.state["requests"][key]["status"] = "processing"
+            row = self.state["requests"][key]
+            row.update({
+                "status": "processing",
+                "owner_token": params["owner_token"],
+                "lease_expires_at": datetime.now(UTC) + timedelta(seconds=params["lease_seconds"]),
+            })
+            return Result(rowcount=1)
+        if sql.startswith("update candidate_chat_requests set lease_expires_at"):
+            row = self.state["requests"][key]
+            if row["status"] != "processing" or row["owner_token"] != params["owner_token"]:
+                return Result(rowcount=0)
+            row["lease_expires_at"] = datetime.now(UTC) + timedelta(seconds=params["lease_seconds"])
             return Result(rowcount=1)
         if sql.startswith("update candidate_chat_requests set status = 'completed'"):
             row = self.state["requests"][key]
+            if row["owner_token"] != params["owner_token"]:
+                return Result(rowcount=0)
             row.update({"status": "completed", "processing_stage": "completed", "response_payload": params["payload"]})
             return Result(rowcount=1)
         if sql.startswith("update candidate_chat_requests set status = 'failed'"):
-            self.state["requests"][key]["status"] = "failed"
+            row = self.state["requests"][key]
+            if row["owner_token"] != params["owner_token"]:
+                return Result(rowcount=0)
+            row["status"] = "failed"
+            return Result(rowcount=1)
+        raise AssertionError(f"unexpected SQL: {statement}")
+
+
+class OwnershipSession:
+    def __init__(self, owner_token, status="processing"):
+        self.owner_token = owner_token
+        self.status = status
+        self.state = {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return False
+
+    def begin(self):
+        return Transaction(self)
+
+    async def execute(self, statement, params=None):
+        sql = str(statement).lower()
+        if sql.startswith("select status, owner_token from candidate_chat_requests"):
+            return Result({"status": self.status, "owner_token": self.owner_token})
+        raise AssertionError(f"unexpected SQL: {statement}")
+
+
+class SideEffectSession:
+    def __init__(self, owner_token="owner-1"):
+        self.owner_token = owner_token
+        self.state = {"stage": "processing"}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return False
+
+    def begin(self):
+        return Transaction(self)
+
+    async def execute(self, statement, params=None):
+        sql = str(statement).lower()
+        if sql.startswith("update candidate_chat_requests set processing_stage = 'side_effects_pending'"):
+            self.state["stage"] = "side_effects_pending"
+            return Result(rowcount=1)
+        if sql.startswith("select status, owner_token from candidate_chat_requests"):
+            return Result({"status": "processing", "owner_token": self.owner_token})
+        if sql.startswith("update candidate_chat_requests set processing_stage = 'side_effects_completed'"):
+            self.state["stage"] = "side_effects_completed"
             return Result(rowcount=1)
         raise AssertionError(f"unexpected SQL: {statement}")
 
@@ -327,6 +404,132 @@ async def test_processing_request_is_not_retried_or_reinvoked(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_expired_processing_request_is_reclaimed_with_new_owner(monkeypatch):
+    state = {"requests": {}}
+    session = LedgerSession(state)
+    monkeypatch.setattr(service, "SessionLocal", lambda: session, raising=False)
+    request = service.ChatRequest(candidate_id="candidate-1", session_id="session-1", request_id="request-1", messages=[service.ChatMessageIn(role="user", content="hello")])
+    await service._claim_chat_request(request)
+    old_owner = state["requests"][("candidate-1", "session-1", "request-1")]["owner_token"]
+    state["requests"][("candidate-1", "session-1", "request-1")].update({
+        "processing_stage": "profile_committed",
+        "profile_updates_payload": {"skills": ["Python"]},
+    })
+    state["requests"][("candidate-1", "session-1", "request-1")]["lease_expires_at"] = datetime.now(UTC) - timedelta(seconds=1)
+
+    assert await service._claim_chat_request(request) is None
+    new_owner = state["requests"][("candidate-1", "session-1", "request-1")]["owner_token"]
+    assert new_owner != old_owner
+    assert state["requests"][("candidate-1", "session-1", "request-1")]["processing_stage"] == "profile_committed"
+    assert state["requests"][("candidate-1", "session-1", "request-1")]["profile_updates_payload"] == {"skills": ["Python"]}
+    assert service._active_chat_owner_token.get() == new_owner
+
+
+@pytest.mark.asyncio
+async def test_stale_owner_cannot_complete_reclaimed_request(monkeypatch):
+    state = {"requests": {}}
+    session = LedgerSession(state)
+    monkeypatch.setattr(service, "SessionLocal", lambda: session, raising=False)
+    request = service.ChatRequest(candidate_id="candidate-1", session_id="session-1", request_id="request-1", messages=[service.ChatMessageIn(role="user", content="hello")])
+    await service._claim_chat_request(request)
+    old_owner = service._active_chat_owner_token.get()
+    state["requests"][("candidate-1", "session-1", "request-1")]["lease_expires_at"] = datetime.now(UTC) - timedelta(seconds=1)
+    await service._claim_chat_request(request)
+    new_owner = service._active_chat_owner_token.get()
+    assert new_owner != old_owner
+
+    service._active_chat_owner_token.set(old_owner)
+    with pytest.raises(RuntimeError, match="completion claim was lost"):
+        await service._complete_chat_request(
+            request,
+            service.ChatResponse(reply="stale", session_id=request.session_id, request_id=request.request_id),
+        )
+    assert state["requests"][("candidate-1", "session-1", "request-1")]["status"] == "processing"
+
+
+@pytest.mark.asyncio
+async def test_request_lease_renews_only_for_current_owner(monkeypatch):
+    state = {"requests": {}}
+    session = LedgerSession(state)
+    monkeypatch.setattr(service, "SessionLocal", lambda: session, raising=False)
+    request = service.ChatRequest(candidate_id="candidate-1", session_id="session-1", request_id="request-1", messages=[service.ChatMessageIn(role="user", content="hello")])
+    await service._claim_chat_request(request)
+    original_expiry = state["requests"][("candidate-1", "session-1", "request-1")]["lease_expires_at"]
+    await service._renew_chat_request_lease(request)
+    assert state["requests"][("candidate-1", "session-1", "request-1")]["lease_expires_at"] > original_expiry
+
+
+@pytest.mark.asyncio
+async def test_stale_owner_cannot_save_assistant_history(monkeypatch):
+    session = OwnershipSession("new-owner")
+    monkeypatch.setattr(service, "SessionLocal", lambda: session, raising=False)
+    request = service.ChatRequest(
+        candidate_id="candidate-1", session_id="session-1", request_id="request-1",
+        messages=[service.ChatMessageIn(role="user", content="hello")],
+    )
+    active_token = service._active_chat_request.set(request)
+    owner_token = service._active_chat_owner_token.set("old-owner")
+    try:
+        with pytest.raises(RuntimeError, match="ownership was lost"):
+            await service.CHAT_IMPLEMENTATIONS["_save_chat_window"](
+                "candidate-1", "session-1", []
+            )
+    finally:
+        service._active_chat_owner_token.reset(owner_token)
+        service._active_chat_request.reset(active_token)
+
+
+@pytest.mark.asyncio
+async def test_recovery_skips_matching_only_after_durable_marker(monkeypatch):
+    session = SideEffectSession()
+    calls = []
+    monkeypatch.setattr(service, "SessionLocal", lambda: session, raising=False)
+    monkeypatch.setattr(service, "_sync_profile_updates_to_ledger", lambda *_: _noop(), raising=False)
+    monkeypatch.setattr(service, "profile_cache", SimpleNamespace(invalidate=lambda *_: _noop()), raising=False)
+    monkeypatch.setattr(service, "_trigger_matching", lambda *_: calls.append(True), raising=False)
+    request = service.ChatRequest(
+        candidate_id="candidate-1", session_id="session-1", request_id="request-1",
+        messages=[service.ChatMessageIn(role="user", content="hello")],
+    )
+    active_token = service._active_chat_request.set(request)
+    owner_token = service._active_chat_owner_token.set("owner-1")
+    try:
+        await service._complete_chat_profile_side_effects(
+            request, {"skills": ["Python"]}, matching_completed=True
+        )
+    finally:
+        service._active_chat_owner_token.reset(owner_token)
+        service._active_chat_request.reset(active_token)
+    assert calls == []
+    assert session.state["stage"] == "side_effects_completed"
+
+
+@pytest.mark.asyncio
+async def test_matching_failure_keeps_side_effect_stage_recoverable(monkeypatch):
+    session = SideEffectSession()
+    monkeypatch.setattr(service, "SessionLocal", lambda: session, raising=False)
+    monkeypatch.setattr(service, "_sync_profile_updates_to_ledger", lambda *_: _noop(), raising=False)
+    monkeypatch.setattr(service, "profile_cache", SimpleNamespace(invalidate=lambda *_: _noop()), raising=False)
+    async def failed_matching(*_):
+        return False
+
+    monkeypatch.setattr(service, "_trigger_matching", failed_matching, raising=False)
+    request = service.ChatRequest(
+        candidate_id="candidate-1", session_id="session-1", request_id="request-1",
+        messages=[service.ChatMessageIn(role="user", content="hello")],
+    )
+    active_token = service._active_chat_request.set(request)
+    owner_token = service._active_chat_owner_token.set("owner-1")
+    try:
+        with pytest.raises(RuntimeError, match="matching side effect did not complete"):
+            await service._complete_chat_profile_side_effects(request, {"skills": ["Python"]})
+    finally:
+        service._active_chat_owner_token.reset(owner_token)
+        service._active_chat_request.reset(active_token)
+    assert session.state["stage"] == "side_effects_pending"
+
+
+@pytest.mark.asyncio
 async def test_failed_request_can_be_reclaimed_without_new_message_identity(monkeypatch):
     state = {"requests": {}}
     session = LedgerSession(state)
@@ -371,3 +574,27 @@ def test_chat_migrations_are_registered_in_deployment_order():
     config = json.loads((Path(__file__).parents[1] / "railway.json").read_text(encoding="utf-8"))
     commands = config["deploy"]["preDeployCommand"]
     assert commands.index('psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/20261207_chat_request_idempotency.sql') < commands.index('psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/20261208_chat_confirmation_constraints.sql')
+    assert commands.index('psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/20261208_chat_confirmation_constraints.sql') < commands.index('psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/20261209_chat_request_leases.sql')
+
+
+def test_chat_request_lease_migration_does_not_expire_legacy_processing_rows():
+    migration = (Path(__file__).parents[1] / "migrations" / "20261209_chat_request_leases.sql").read_text(encoding="utf-8")
+    assert "ADD COLUMN IF NOT EXISTS owner_token UUID" in migration
+    assert "ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ" in migration
+    assert "ADD COLUMN IF NOT EXISTS matching_completed_at TIMESTAMPTZ" in migration
+    assert "UPDATE candidate_chat_requests" not in migration
+
+
+@pytest.mark.asyncio
+async def test_legacy_processing_request_without_lease_is_not_reclaimed(monkeypatch):
+    state = {"requests": {}}
+    session = LedgerSession(state)
+    monkeypatch.setattr(service, "SessionLocal", lambda: session, raising=False)
+    request = service.ChatRequest(
+        candidate_id="candidate-1", session_id="session-1", request_id="request-1",
+        messages=[service.ChatMessageIn(role="user", content="hello")],
+    )
+    await service._claim_chat_request(request)
+    state["requests"][("candidate-1", "session-1", "request-1")]["lease_expires_at"] = None
+    with pytest.raises(Exception, match="legacy in-flight reconciliation"):
+        await service._claim_chat_request(request)

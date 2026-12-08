@@ -11,7 +11,8 @@
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261203_candidate_recommendation_refresh_retries.sql",
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261121_job_indexing_work.sql",
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261207_chat_request_idempotency.sql",
-      "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261208_chat_confirmation_constraints.sql"
+      "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261208_chat_confirmation_constraints.sql",
+      "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261209_chat_request_leases.sql"
     ]
   }
 }
