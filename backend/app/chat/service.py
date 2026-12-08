@@ -242,6 +242,11 @@ def _chat_answered_field(
             return field
         if field and any(marker in previous_assistant for marker in markers):
             return field
+    for item in questions or []:
+        field = str(item.get("topic_id") or item.get("field") or "")
+        status = str(item.get("status") or "").upper()
+        if field and status not in {"SKIPPED", "INVALIDATED", "ANSWERED"}:
+            return field
     return None
 
 
@@ -7250,7 +7255,11 @@ async def _llm_driven_chat_turn(
                 "Updates and remove may contain strings or arrays; never invent values. "
                 "Return {} when there is no explicit profile detail. A short acknowledgement, "
                 "refusal, direct question, or topic change is not a profile update. List fields "
-                "must be real JSON arrays, never stringified lists."
+                "must be real JSON arrays, never stringified lists. You must decide the single "
+                "canonical profile section for each detail and normalize the value before "
+                "returning it: for example, '8lpa' belongs in expected_salary, 'full time roles' "
+                "belongs in employment_types, and 'flexibel with any location' belongs in "
+                "preferred_locations. Do not copy a question into a profile field."
             ),
         },
         {
@@ -7320,6 +7329,47 @@ async def _llm_driven_chat_turn(
             extraction_raw[:1000],
         )
 
+    extraction_empty = not (
+        extracted["updates"] or extracted["remove"] or extracted["is_confirmation"]
+        or narrative_fact_proposals or exploration_proposals
+    )
+    if extraction_empty and not latest_is_direct_question:
+        retry_extraction_messages = extraction_messages + [{
+            "role": "system",
+            "content": (
+                "The previous extraction was empty or malformed. Try again using only the "
+                "latest_message. Return valid JSON with an updates object and normalized "
+                "canonical fields. Do not return prose, partial JSON, or a field guessed from "
+                "the previous conversation. Return {} only when the latest message contains "
+                "no profile detail."
+            ),
+        }]
+        try:
+            retry_response = await openai_client.chat.completions.create(
+                model=SARVAM_MODEL,
+                messages=retry_extraction_messages,
+                temperature=0,
+                response_format={"type": "json_object"},
+                _telemetry={
+                    "workflow": "chat_extraction_retry",
+                    "function_name": "chat",
+                    "candidate_id": request.candidate_id,
+                    "endpoint": "/api/chat",
+                    "session_id": request.session_id,
+                },
+            )
+            extraction_raw = retry_response.choices[0].message.content or ""
+            _, extracted = _parse_chat_extraction(extraction_raw)
+            narrative_fact_proposals = _parse_narrative_fact_proposals(
+                extraction_raw, last_user.content
+            )
+        except Exception as extraction_retry_error:
+            logger.warning(
+                "[chat-extract] retry failed error=%s raw=%s",
+                extraction_retry_error,
+                extraction_raw[:1000],
+            )
+
     if latest_is_direct_question:
         narrative_fact_proposals = []
     if request.candidate_id and narrative_fact_proposals:
@@ -7351,10 +7401,6 @@ async def _llm_driven_chat_turn(
     extracted["updates"].update(correction["updates"])
     for field, values in correction["remove"].items():
         extracted["remove"].setdefault(field, values)
-    if not extracted["updates"] and not extracted["remove"] and not extracted["is_confirmation"]:
-        extracted["updates"] = _deterministic_chat_field_fallback(
-            last_user.content, answered_field
-        )
     if pending_confirmation and last_user.content.strip().casefold() in {
         "yes", "yes.", "y", "confirm", "confirmed", "do it", "go ahead"
     }:
@@ -7645,22 +7691,27 @@ async def _llm_driven_chat_turn(
     reply_raw = ""
     reply_source = "reply_call"
     reply_error: Exception | None = None
+    provider_failed = False
     from app.chat.planner import validate_candidate_reply
 
     for attempt in range(2):
         try:
-            reply_response = await openai_client.chat.completions.create(
-                model=SARVAM_MODEL,
-                messages=[{"role": "system", "content": reply_system}] + _without_chat_search_context(combined),
-                temperature=0.4,
-                _telemetry={
-                    "workflow": "chat_reply",
-                    "function_name": "chat",
-                    "candidate_id": request.candidate_id,
-                    "endpoint": "/api/chat",
-                    "session_id": request.session_id,
-                },
-            )
+            try:
+                reply_response = await openai_client.chat.completions.create(
+                    model=SARVAM_MODEL,
+                    messages=[{"role": "system", "content": reply_system}] + _without_chat_search_context(combined),
+                    temperature=0.4,
+                    _telemetry={
+                        "workflow": "chat_reply",
+                        "function_name": "chat",
+                        "candidate_id": request.candidate_id,
+                        "endpoint": "/api/chat",
+                        "session_id": request.session_id,
+                    },
+                )
+            except Exception:
+                provider_failed = True
+                raise
             reply_raw = reply_response.choices[0].message.content or ""
             if not reply_raw.strip() or reply_raw.lstrip().startswith(("{", "```")):
                 raise ValueError("reply call did not return free text")
@@ -7695,13 +7746,17 @@ async def _llm_driven_chat_turn(
                     "save not listed in the turn status."
                 )
     else:
-        reply_source = "availability_notice"
+        reply_source = "availability_notice" if provider_failed else "retry_notice"
         reply = (
             "Eve is temporarily unavailable right now. Please come back in a little "
             "while and we'll continue from here."
+            if provider_failed
+            else "I couldn't safely process that reply just now. Please send it again "
+            "and we'll continue with your profile."
         )
         logger.warning(
-            "[chat-reply] availability_notice candidate=%s error=%s",
+            "[chat-reply] %s candidate=%s error=%s",
+            reply_source,
             request.candidate_id,
             reply_error,
         )
