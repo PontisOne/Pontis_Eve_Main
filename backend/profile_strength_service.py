@@ -388,22 +388,42 @@ def get_canonical_preferences(candidate: dict, prefs_row: dict | None = None) ->
                 return [v] if _has_text(v) else []
         return []
 
-    preferred_roles = (
-        _jlist(p.get("preferred_roles"))
-        or _jlist(raw.get("preferred_roles"))
-        or _jlist(raw.get("target_roles"))
-        or _jlist(parsed_resume.get("preferred_roles"))
-        or _jlist(parsed_resume.get("target_roles"))
+    def _authoritative_list(field: str, *fallbacks: Any) -> list:
+        # A present value in candidate_preferences is authoritative, including
+        # an explicit empty list. Do not resurrect stale resume/raw_data data.
+        if field in p and p.get(field) is not None:
+            return _jlist(p.get(field))
+        for value in fallbacks:
+            parsed = _jlist(value)
+            if parsed:
+                return parsed
+        return []
+
+    def _authoritative_text(field: str, *fallbacks: Any) -> str:
+        if field in p and p.get(field) is not None:
+            return _clean(p.get(field))
+        for value in fallbacks:
+            cleaned = _clean(value)
+            if cleaned:
+                return cleaned
+        return ""
+
+    preferred_roles = _authoritative_list(
+        "preferred_roles",
+        raw.get("preferred_roles"),
+        raw.get("target_roles"),
+        parsed_resume.get("preferred_roles"),
+        parsed_resume.get("target_roles"),
     )
     # Profile updates use the canonical names below, while older resume/voice
     # imports used the aliases at the right. Both are persisted candidate
     # input and must produce the same score.
-    preferred_locations = (
-        _jlist(p.get("preferred_locations"))
-        or _jlist(raw.get("preferred_locations"))
-        or _jlist(raw.get("location_preferences"))
-        or _jlist(parsed_resume.get("preferred_locations"))
-        or _jlist(parsed_resume.get("location_preferences"))
+    preferred_locations = _authoritative_list(
+        "preferred_locations",
+        raw.get("preferred_locations"),
+        raw.get("location_preferences"),
+        parsed_resume.get("preferred_locations"),
+        parsed_resume.get("location_preferences"),
     )
     preferred_industries = (
         _jlist(p.get("preferred_industries"))
@@ -412,20 +432,20 @@ def get_canonical_preferences(candidate: dict, prefs_row: dict | None = None) ->
         or _jlist(parsed_resume.get("preferred_industries"))
         or _jlist(parsed_resume.get("target_industries"))
     )
-    employment_types = (
-        _jlist(p.get("employment_types"))
-        or _jlist(raw.get("employment_types"))
-        or _jlist(raw.get("employment_type"))
-        or _jlist(parsed_resume.get("employment_types"))
-        or _jlist(parsed_resume.get("employment_type"))
+    employment_types = _authoritative_list(
+        "employment_types",
+        raw.get("employment_types"),
+        raw.get("employment_type"),
+        parsed_resume.get("employment_types"),
+        parsed_resume.get("employment_type"),
     )
-    remote_preference = (
-        _clean(p.get("remote_preference"))
-        or _clean(raw.get("remote_preference"))
-        or _clean(raw.get("work_mode_preference"))
-        or _clean(raw.get("work_type_preference"))
-        or _clean(parsed_resume.get("remote_preference"))
-        or _clean(parsed_resume.get("work_mode_preference"))
+    remote_preference = _authoritative_text(
+        "remote_preference",
+        raw.get("remote_preference"),
+        raw.get("work_mode_preference"),
+        raw.get("work_type_preference"),
+        parsed_resume.get("remote_preference"),
+        parsed_resume.get("work_mode_preference"),
     )
     notice_period = (
         _clean(p.get("notice_period"))

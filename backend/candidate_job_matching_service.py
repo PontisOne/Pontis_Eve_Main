@@ -1657,7 +1657,7 @@ def _preference_eligibility(
         reasons.append("job_country_ineligible")
     mode = _job_work_mode(job)
     if _remote_only(signals.get("remote_preference")) and mode in ("onsite", "hybrid"):
-        reasons.append("remote_only_job_not_remote")
+        reasons.append("workplace_preference_mismatch")
     locations = signals.get("preferred_locations") or []
     # Explicit locations are a restriction, except a remote job satisfies an
     # explicit remote-or-location preference.
@@ -1905,6 +1905,53 @@ def _build_candidate_signals(candidate: dict[str, Any]) -> dict[str, Any]:
         "total_experience_years": _candidate_total_experience_years(candidate),
         "_candidate": candidate,
     }
+
+
+def _preference_signal_guard(candidate: dict[str, Any], signals: dict[str, Any]) -> list[str]:
+    """Fail closed when authoritative preferences were not propagated.
+
+    An explicit value in ``candidate_preferences`` must never silently become
+    an unrestricted matching request.  This guard is intentionally separate
+    from job eligibility so retrieval cannot do expensive work or persist a
+    refresh based on incomplete signals.
+    """
+    prefs = candidate.get("_prefs_row")
+    if not isinstance(prefs, dict):
+        return []
+
+    failures: list[str] = []
+
+    def normalized(values: Any) -> set[str]:
+        return {_normalize(value) for value in _as_list(values) if _normalize(value)}
+
+    authoritative_roles = normalized(prefs.get("preferred_roles"))
+    if authoritative_roles:
+        signal_roles = normalized(signals.get("target_roles"))
+        if not signal_roles or not authoritative_roles.issubset(signal_roles):
+            failures.append("preferred_roles")
+
+    authoritative_locations = normalized(prefs.get("preferred_locations"))
+    if authoritative_locations:
+        signal_locations = normalized(signals.get("preferred_locations"))
+        if signal_locations != authoritative_locations:
+            failures.append("preferred_locations")
+
+    authoritative_types = normalized(prefs.get("employment_types"))
+    if authoritative_types:
+        signal_types = normalized(signals.get("employment_types"))
+        if signal_types != authoritative_types:
+            failures.append("employment_types")
+
+    authoritative_remote = _normalize(prefs.get("remote_preference"))
+    if authoritative_remote and _normalize(signals.get("remote_preference")) != authoritative_remote:
+        failures.append("remote_preference")
+
+    if prefs.get("willing_to_relocate") is not None and signals.get(
+        "willing_to_relocate"
+    ) != prefs.get("willing_to_relocate"):
+        failures.append("willing_to_relocate")
+
+    return failures
 
 
 def _build_target_role_retrieval_text(
@@ -2693,6 +2740,19 @@ async def refresh_candidate_job_matches(
     # Read target intent before retrieval; it is also reused by the existing
     # eligibility and hybrid ranking logic below.
     signals = _build_candidate_signals(candidate)
+    propagation_failures = _preference_signal_guard(candidate, signals)
+    if propagation_failures:
+        logger.error(
+            "[matching] candidate=%s preference signal propagation failed "
+            "fields=%s reason=%s",
+            candidate_id,
+            propagation_failures,
+            "candidate_preference_signals_missing",
+        )
+        await _release_refresh_lease_safely(
+            SessionLocal, candidate_id, owner_token, lease_generation
+        )
+        return False
     opportunity_type = signals.get("opportunity_type", "jobs")
     candidate_text = build_candidate_text(candidate)
     if not candidate_text.strip():
@@ -3265,10 +3325,16 @@ async def refresh_candidate_job_match(
             await db.execute(
                 text("""
                 UPDATE candidate_job_recommendations
-                SET hidden_at = COALESCE(hidden_at, NOW()), generated_at = NOW()
+                SET hidden_at = COALESCE(hidden_at, NOW()),
+                    hidden_reason = COALESCE(hidden_reason, :reason),
+                    generated_at = NOW()
                 WHERE id = :rid AND candidate_id = :cid
             """),
-                {"rid": recommendation_id, "cid": candidate_id},
+                {
+                    "rid": recommendation_id,
+                    "cid": candidate_id,
+                    "reason": "experience_outside_required_range",
+                },
             )
             await db.commit()
         return
@@ -3282,10 +3348,16 @@ async def refresh_candidate_job_match(
             await db.execute(
                 text("""
                 UPDATE candidate_job_recommendations
-                SET hidden_at = COALESCE(hidden_at, NOW()), generated_at = NOW()
+                SET hidden_at = COALESCE(hidden_at, NOW()),
+                    hidden_reason = COALESCE(hidden_reason, :reason),
+                    generated_at = NOW()
                 WHERE id = :rid AND candidate_id = :cid
             """),
-                {"rid": recommendation_id, "cid": candidate_id},
+                {
+                    "rid": recommendation_id,
+                    "cid": candidate_id,
+                    "reason": preference_reasons[0],
+                },
             )
             await db.commit()
         logger.info(
@@ -3328,10 +3400,16 @@ async def refresh_candidate_job_match(
             await db.execute(
                 text("""
                 UPDATE candidate_job_recommendations
-                SET hidden_at = COALESCE(hidden_at, NOW()), generated_at = NOW()
+                SET hidden_at = COALESCE(hidden_at, NOW()),
+                    hidden_reason = COALESCE(hidden_reason, :reason),
+                    generated_at = NOW()
                 WHERE id = :rid AND candidate_id = :cid
             """),
-                {"rid": recommendation_id, "cid": candidate_id},
+                {
+                    "rid": recommendation_id,
+                    "cid": candidate_id,
+                    "reason": "target_role_mismatch",
+                },
             )
             await db.commit()
         logger.info(
