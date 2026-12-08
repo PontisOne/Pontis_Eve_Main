@@ -484,12 +484,55 @@ async def _schedule_recommendation_refresh_retry(
     *,
     immediate: bool = False,
     delay_seconds: int | None = None,
-) -> None:
+    claim_voice_completion: bool = False,
+) -> bool | None:
     """Upsert one durable retry row, superseding older target revisions."""
     delay = 0 if immediate else (
         _RECOMMENDATION_RETRY_DELAYS[0] if delay_seconds is None else delay_seconds
     )
     async with SessionLocal() as db:
+        if claim_voice_completion:
+            existing_result = await db.execute(
+                text("""
+                    SELECT target_revision, status, last_error
+                    FROM candidate_recommendation_refresh_retries
+                    WHERE candidate_id = :cid
+                    FOR UPDATE
+                """),
+                {"cid": candidate_id},
+            )
+            existing = existing_result.mappings().first()
+            if existing and int(existing["target_revision"]) >= int(target_revision):
+                same_revision = int(existing["target_revision"]) == int(target_revision)
+                reactivatable = (
+                    same_revision
+                    and existing["status"] == "failed"
+                    and existing["last_error"] == "profile_not_ready"
+                )
+                if not reactivatable:
+                    await db.commit()
+                    return False
+                await db.execute(
+                    text("""
+                        UPDATE candidate_recommendation_refresh_retries
+                        SET status = 'pending', attempt_count = 0,
+                            next_retry_at = now(), last_error = :error,
+                            claim_token = NULL, claimed_at = NULL,
+                            completed_at = NULL, updated_at = now()
+                        WHERE candidate_id = :cid
+                          AND target_revision = :revision
+                          AND status = 'failed'
+                          AND last_error = 'profile_not_ready'
+                    """),
+                    {
+                        "cid": candidate_id,
+                        "revision": target_revision,
+                        "error": error,
+                    },
+                )
+                await db.commit()
+                return True
+
         await db.execute(
             text("""
                 INSERT INTO candidate_recommendation_refresh_retries
@@ -503,17 +546,26 @@ async def _schedule_recommendation_refresh_retry(
                     status = CASE
                         WHEN candidate_recommendation_refresh_retries.target_revision
                              < EXCLUDED.target_revision THEN 'pending'
+                        WHEN candidate_recommendation_refresh_retries.status = 'failed'
+                             AND candidate_recommendation_refresh_retries.last_error =
+                             'profile_not_ready' THEN 'pending'
                         ELSE candidate_recommendation_refresh_retries.status
                     END,
                     attempt_count = CASE
                         WHEN candidate_recommendation_refresh_retries.target_revision
                              < EXCLUDED.target_revision THEN 0
+                        WHEN candidate_recommendation_refresh_retries.status = 'failed'
+                             AND candidate_recommendation_refresh_retries.last_error =
+                             'profile_not_ready' THEN 0
                         ELSE candidate_recommendation_refresh_retries.attempt_count
                     END,
                     next_retry_at = CASE
                         WHEN candidate_recommendation_refresh_retries.target_revision
                              < EXCLUDED.target_revision
                         THEN EXCLUDED.next_retry_at
+                        WHEN candidate_recommendation_refresh_retries.status = 'failed'
+                             AND candidate_recommendation_refresh_retries.last_error =
+                             'profile_not_ready' THEN EXCLUDED.next_retry_at
                         ELSE candidate_recommendation_refresh_retries.next_retry_at
                     END,
                     last_error = CASE
@@ -526,12 +578,99 @@ async def _schedule_recommendation_refresh_retry(
                     completed_at = CASE
                         WHEN candidate_recommendation_refresh_retries.target_revision
                              < EXCLUDED.target_revision THEN NULL
+                        WHEN candidate_recommendation_refresh_retries.status = 'failed'
+                             AND candidate_recommendation_refresh_retries.last_error =
+                             'profile_not_ready' THEN NULL
                         ELSE candidate_recommendation_refresh_retries.completed_at
                     END
             """),
             {"cid": candidate_id, "revision": target_revision, "delay": delay, "error": error},
         )
         await db.commit()
+        return True if claim_voice_completion else None
+
+
+async def _schedule_recommendation_refresh_retry_in_transaction(
+    db,
+    candidate_id: str,
+    target_revision: int,
+    error: str = "voice_intake_completed",
+    *,
+    immediate: bool = True,
+) -> bool:
+    """Persist the completion hand-off inside the caller's DB transaction."""
+    delay = 0 if immediate else _RECOMMENDATION_RETRY_DELAYS[0]
+    inserted = await db.execute(
+        text("""
+            INSERT INTO candidate_recommendation_refresh_retries
+                (candidate_id, target_revision, status, attempt_count,
+                 next_retry_at, last_error, updated_at)
+            VALUES (:cid, :revision, 'pending', 0,
+                    now() + :delay * interval '1 second', :error, now())
+            ON CONFLICT (candidate_id) DO NOTHING
+            RETURNING candidate_id
+        """),
+        {
+            "cid": candidate_id,
+            "revision": target_revision,
+            "delay": delay,
+            "error": error,
+        },
+    )
+    if inserted.scalar_one_or_none() is not None:
+        return True
+
+    existing = await db.execute(
+        text("""
+            SELECT target_revision, status, last_error
+            FROM candidate_recommendation_refresh_retries
+            WHERE candidate_id = :cid
+            FOR UPDATE
+        """),
+        {"cid": candidate_id},
+    )
+    row = existing.mappings().first()
+    if not row:
+        raise RuntimeError("retry hand-off disappeared during completion transaction")
+    if int(row["target_revision"]) > int(target_revision):
+        return False
+    if (
+        int(row["target_revision"]) == int(target_revision)
+        and row["status"] == "failed"
+        and row["last_error"] == "profile_not_ready"
+    ):
+        await db.execute(
+            text("""
+                UPDATE candidate_recommendation_refresh_retries
+                SET status = 'pending', attempt_count = 0,
+                    next_retry_at = now(), last_error = :error,
+                    claim_token = NULL, claimed_at = NULL,
+                    completed_at = NULL, updated_at = now()
+                WHERE candidate_id = :cid
+                  AND target_revision = :revision
+                  AND status = 'failed'
+                  AND last_error = 'profile_not_ready'
+            """),
+            {"cid": candidate_id, "revision": target_revision, "error": error},
+        )
+        return True
+    if int(row["target_revision"]) == int(target_revision):
+        return False
+
+    updated = await db.execute(
+        text("""
+            UPDATE candidate_recommendation_refresh_retries
+            SET target_revision = :revision, status = 'pending',
+                attempt_count = 0, next_retry_at = now(),
+                last_error = :error, claim_token = NULL, claimed_at = NULL,
+                completed_at = NULL, updated_at = now()
+            WHERE candidate_id = :cid
+              AND target_revision < :revision
+              AND status <> 'running'
+        """),
+        {"cid": candidate_id, "revision": target_revision, "error": error},
+    )
+    return getattr(updated, "rowcount", 0) == 1
 
 async def _claim_due_recommendation_refreshes(limit: int = 20) -> list[dict[str, Any]]:
     """Claim due rows durably; stale running claims are reclaimable."""

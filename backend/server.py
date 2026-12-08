@@ -803,6 +803,10 @@ VOICE_INTAKE_FALLBACK_NEXT_QUESTIONS = {
 }
 
 VOICE_INTAKE_TOTAL_QUESTIONS = len(VOICE_INTAKE_TOPICS)
+# Education/certifications are useful enrichment, but are not required for a
+# candidate to finish the intake.  Keep this explicit so an LLM cannot turn an
+# optional omission into a completion blocker.
+VOICE_INTAKE_OPTIONAL_TOPICS = frozenset({"education_certifications"})
 
 # Setup/greeting questions that must never count as intake questions even though
 # they end with "?".
@@ -1982,7 +1986,9 @@ def _build_voice_intake_resume_from_notes(
             and not pending_question
             and not incoming_matches_existing
         ):
-            missing_topics = []
+            # Do not erase structured missing-topic evidence merely because
+            # the model also emitted its completed flag.  The deterministic
+            # completion gate below owns this decision.
             is_completed = True
     else:
         next_question = existing_next_q
@@ -1998,6 +2004,7 @@ def _build_voice_intake_resume_from_notes(
     if (
         completed_turns
         and not existing_next_q
+        and not (llm_analysis and llm_analysis.get("completed"))
         and _normalize_profile_key(completed_turns[-1].get("question"))
         == _normalize_profile_key(VOICE_INTAKE_TOPIC_QUESTIONS["background_experience"])
     ):
@@ -2049,7 +2056,6 @@ def _build_voice_intake_resume_from_notes(
     # required question has been answered.
     if completion_ready:
         is_completed = True
-        missing_topics = []
     elif (missing_topics or pending_question) and (
         existing_status != "completed" or pending_question
     ):
@@ -2211,6 +2217,8 @@ def _build_voice_intake_resume_from_notes(
         answered_text = completed_turn_answers.get(question_key)
         if answered_text and not _clean_str(gap.get("answer")):
             gap["answer"] = answered_text
+        if _clean_str(gap.get("answer")):
+            gap["status"] = "explained"
 
     def _answer_after_gap_question(question_text: str) -> str:
         question_key = _normalize_profile_key(question_text)
@@ -2219,7 +2227,13 @@ def _build_voice_intake_resume_from_notes(
                 continue
             if note.get("role") != "assistant":
                 continue
+            # A candidate answer belongs only to this assistant turn.  Once
+            # the assistant asks another question, the segment is closed;
+            # continuing to scan would attach a later unrelated answer (and
+            # is especially unsafe with cumulative/repeated transcripts).
             for follower in normalized_incoming_notes[index + 1 :]:
+                if follower.get("role") == "assistant":
+                    break
                 if follower.get("role") != "user":
                     continue
                 answer = _clean_str(follower.get("text"))
@@ -2238,6 +2252,7 @@ def _build_voice_intake_resume_from_notes(
             None,
         )
         if existing_gap and _clean_str(existing_gap.get("answer")):
+            existing_gap["status"] = "explained"
             employment_gap = None
         else:
             matched_gap_question = (
@@ -2310,7 +2325,51 @@ def _build_voice_intake_resume_from_notes(
                     current_question = gap_q
                     next_question = ""
 
-    status = "completed" if is_completed else "in_progress"
+    unresolved_missing_topics = {
+        _normalize_profile_key(topic)
+        for topic in (missing_topics or [])
+        if _normalize_profile_key(topic)
+        not in VOICE_INTAKE_OPTIONAL_TOPICS
+        and _normalize_profile_key(topic) != "employment_gap"
+    }
+    unresolved_gaps = any(
+        not _clean_str(gap.get("answer"))
+        or str(gap.get("status") or "").lower() != "explained"
+        for gap in employment_gaps
+        if isinstance(gap, dict)
+    )
+    has_answered_turn = any(
+        _clean_str(turn.get("question")) and _clean_str(turn.get("answer"))
+        for turn in completed_turns
+        if isinstance(turn, dict)
+    )
+    if unresolved_missing_topics and not pending_question and not current_question and not next_question:
+        topic_aliases = {
+            "skills_technologies": "skills",
+            "education_certifications": "education",
+            "responsibilities_projects": "projects",
+            "availability_location": "location",
+        }
+        for topic in missing_topics or []:
+            question = _INTAKE_TOPIC_QUESTIONS.get(topic_aliases.get(topic, topic))
+            if question:
+                current_question = question
+                break
+    # Completion is a backend invariant, not an LLM courtesy flag.  Evaluate
+    # it after gap normalization so an answered gap cannot remain unresolved
+    # merely because it was present in the persisted resume.
+    completion_valid = (
+        bool(is_completed)
+        and has_answered_turn
+        and not unresolved_gaps
+        and not unresolved_missing_topics
+        and not pending_question
+        and not current_question
+        and not next_question
+    )
+    if not completion_valid:
+        is_completed = False
+    status = "completed" if completion_valid else "in_progress"
     if is_completed:
         current_question = None
         next_question = None
@@ -3470,10 +3529,35 @@ def _voice_intake_completed_for_matching(candidate: dict) -> bool:
     return ready
 
 
-def _schedule_voice_intake_matching(candidate_id: str, status: str) -> None:
-    """Schedule matching only after the voice-intake workflow is complete."""
-    if status == "completed":
-        asyncio.ensure_future(_trigger_matching(candidate_id))
+def _schedule_voice_intake_matching(
+    candidate_id: str, status: str, completion_transition: bool = False
+) -> None:
+    """Schedule matching only for a real voice-intake completion transition."""
+    if status != "completed" or not completion_transition:
+        return
+
+    async def _schedule_completion_matching() -> None:
+        candidate = await _get_candidate_row(candidate_id)
+        revision = int((candidate or {}).get("matching_profile_revision") or 0)
+        # The durable retry row is the single execution hand-off.  Its
+        # candidate_id uniqueness and row-level upsert locking make repeated
+        # completion events idempotent and prevent a second direct refresh
+        # from racing the retry worker.
+        claimed = await _schedule_recommendation_refresh_retry(
+            candidate_id,
+            revision,
+            "voice_intake_completed",
+            immediate=True,
+            claim_voice_completion=True,
+        )
+        if not claimed:
+            logger.info(
+                "[matching] completion already claimed candidate=%s revision=%s",
+                candidate_id,
+                revision,
+            )
+
+    asyncio.ensure_future(_schedule_completion_matching())
 
 
 # ---------- Routes ----------
@@ -4838,6 +4922,9 @@ def _configure_voice_dependencies() -> None:
             trigger_matching=_trigger_matching,
             save_voice_intake_resume=_save_voice_intake_resume,
             schedule_voice_intake_matching=_schedule_voice_intake_matching,
+            schedule_matching_refresh_in_transaction=(
+                _schedule_recommendation_refresh_retry_in_transaction
+            ),
             sync_voice_ledger=_sync_voice_ledger,
             sync_profile_updates_to_ledger=_sync_profile_updates_to_ledger,
             extract_narrative_facts=_chat_service._parse_narrative_fact_proposals,
@@ -5358,6 +5445,7 @@ _JOBS_HELPER_NAMES = (
     "_job_missing_requirements",
     "_get_job_match_improvement_row",
     "_schedule_recommendation_refresh_retry",
+    "_schedule_recommendation_refresh_retry_in_transaction",
     "_claim_due_recommendation_refreshes",
     "_complete_recommendation_refresh_retry",
     "_reschedule_contention_retry",

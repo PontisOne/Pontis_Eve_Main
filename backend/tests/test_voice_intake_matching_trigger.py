@@ -21,15 +21,54 @@ def test_incomplete_voice_intake_does_not_schedule_matching(monkeypatch, status)
 
 
 def test_completed_voice_intake_schedules_existing_matching_refresh(monkeypatch):
-    matching = Mock(return_value="matching-task")
     schedule = Mock()
-    monkeypatch.setattr(server, "_trigger_matching", matching)
+    schedule.side_effect = lambda coroutine: coroutine.close()
     monkeypatch.setattr(server.asyncio, "ensure_future", schedule)
 
-    server._schedule_voice_intake_matching("candidate-1", "completed")
+    server._schedule_voice_intake_matching("candidate-1", "completed", True)
 
-    matching.assert_called_once_with("candidate-1")
-    schedule.assert_called_once_with("matching-task")
+    schedule.assert_called_once()
+
+
+def test_completed_voice_intake_without_transition_does_not_schedule(monkeypatch):
+    schedule = Mock()
+    monkeypatch.setattr(server.asyncio, "ensure_future", schedule)
+
+    server._schedule_voice_intake_matching("candidate-1", "completed", False)
+
+    schedule.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_completion_coordinator_upserts_retry_at_current_revision(monkeypatch):
+    scheduled = []
+    async def retry(*args, **kwargs):
+        scheduled.append((args, kwargs))
+    monkeypatch.setattr(
+        server,
+        "_get_candidate_row",
+        lambda _candidate_id: _async_value({"matching_profile_revision": 12}),
+    )
+    monkeypatch.setattr(server, "_schedule_recommendation_refresh_retry", retry)
+
+    captured = []
+    monkeypatch.setattr(server.asyncio, "ensure_future", captured.append)
+    server._schedule_voice_intake_matching("candidate-1", "completed", True)
+    await captured.pop()  # type: ignore[misc]
+
+    assert scheduled == [
+        (
+            ("candidate-1", 12, "voice_intake_completed"),
+            {"immediate": True, "claim_voice_completion": True},
+        )
+    ]
+
+
+def _async_value(value):
+    async def _result():
+        return value
+
+    return _result()
 
 
 def test_existing_matching_entrypoint_is_unchanged():

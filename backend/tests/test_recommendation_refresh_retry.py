@@ -252,6 +252,149 @@ class _StatusDB:
         self.commits += 1
 
 
+class _ClaimResult:
+    def __init__(self, row=None, scalar=None, rowcount=1):
+        self.row = row
+        self.scalar = scalar
+        self.rowcount = rowcount
+
+    def mappings(self):
+        return self
+
+    def first(self):
+        return self.row
+
+    def scalar_one_or_none(self):
+        return self.scalar
+
+
+class _ClaimDB:
+    def __init__(self, row):
+        self.row = row
+        self.statements = []
+        self.params = []
+        self.commits = 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def execute(self, statement, params):
+        sql = str(statement)
+        self.statements.append(sql)
+        self.params.append(params)
+        if sql.lstrip().startswith("SELECT target_revision"):
+            return _ClaimResult(self.row)
+        if sql.lstrip().startswith("UPDATE") and self.row:
+            self.row["status"] = "pending"
+            self.row["last_error"] = params.get("error")
+        return _ClaimResult()
+
+    async def commit(self):
+        self.commits += 1
+
+
+class _OutboxDB(_ClaimDB):
+    async def execute(self, statement, params):
+        sql = str(statement)
+        self.statements.append(sql)
+        self.params.append(params)
+        if "INSERT INTO candidate_recommendation_refresh_retries" in sql:
+            return _ClaimResult(scalar="candidate-1")
+        return _ClaimResult()
+
+
+@pytest.mark.asyncio
+async def test_transactional_completion_handoff_inserts_one_pending_outbox_row():
+    db = _OutboxDB(None)
+    claimed = await jobs_service._schedule_recommendation_refresh_retry_in_transaction(
+        db, "candidate-1", 7
+    )
+    assert claimed is True
+    assert "ON CONFLICT (candidate_id) DO NOTHING" in db.statements[0]
+    assert "RETURNING candidate_id" in db.statements[0]
+
+
+@pytest.mark.asyncio
+async def test_transactional_handoff_reactivates_profile_not_ready_and_clears_claim_state():
+    db = _ClaimDB(
+        {"target_revision": 7, "status": "failed", "last_error": "profile_not_ready"}
+    )
+    claimed = await jobs_service._schedule_recommendation_refresh_retry_in_transaction(
+        db, "candidate-1", 7
+    )
+    assert claimed is True
+    assert "claim_token = NULL" in db.statements[2]
+    assert "completed_at = NULL" in db.statements[2]
+
+
+@pytest.mark.asyncio
+async def test_voice_completion_reactivates_only_profile_not_ready_terminal_rows(monkeypatch):
+    db = _ClaimDB(
+        {"target_revision": 7, "status": "failed", "last_error": "profile_not_ready"}
+    )
+    monkeypatch.setattr(jobs_service, "SessionLocal", lambda: db)
+
+    claimed = await jobs_service._schedule_recommendation_refresh_retry(
+        "candidate-1", 7, "voice_intake_completed", immediate=True,
+        claim_voice_completion=True,
+    )
+
+    assert claimed is True
+    assert "completed_at = NULL" in db.statements[1]
+    assert db.params[1]["revision"] == 7
+
+
+@pytest.mark.asyncio
+async def test_voice_completion_does_not_overwrite_running_or_unrelated_terminal_rows(
+    monkeypatch,
+):
+    for row in (
+        {"target_revision": 7, "status": "running", "last_error": None},
+        {"target_revision": 7, "status": "failed", "last_error": "retrieval_failed"},
+        {"target_revision": 8, "status": "pending", "last_error": None},
+    ):
+        db = _ClaimDB(row)
+        monkeypatch.setattr(jobs_service, "SessionLocal", lambda: db)
+        claimed = await jobs_service._schedule_recommendation_refresh_retry(
+            "candidate-1", 7, "voice_intake_completed", immediate=True,
+            claim_voice_completion=True,
+        )
+        assert claimed is False
+        assert len(db.statements) == 1
+
+
+@pytest.mark.asyncio
+async def test_same_revision_completion_claim_is_idempotent_and_newer_revision_wins(
+    monkeypatch,
+):
+    db = _ClaimDB(
+        {"target_revision": 7, "status": "failed", "last_error": "profile_not_ready"}
+    )
+    monkeypatch.setattr(jobs_service, "SessionLocal", lambda: db)
+    first = await jobs_service._schedule_recommendation_refresh_retry(
+        "candidate-1", 7, "voice_intake_completed", immediate=True,
+        claim_voice_completion=True,
+    )
+    second = await jobs_service._schedule_recommendation_refresh_retry(
+        "candidate-1", 7, "voice_intake_completed", immediate=True,
+        claim_voice_completion=True,
+    )
+    assert first is True
+    assert second is False
+
+    newer = _ClaimDB({"target_revision": 6, "status": "pending", "last_error": None})
+    monkeypatch.setattr(jobs_service, "SessionLocal", lambda: newer)
+    superseded = await jobs_service._schedule_recommendation_refresh_retry(
+        "candidate-1", 7, "voice_intake_completed", immediate=True,
+        claim_voice_completion=True,
+    )
+    assert superseded is True
+    assert "ON CONFLICT (candidate_id) DO UPDATE" in newer.statements[1]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "status",
