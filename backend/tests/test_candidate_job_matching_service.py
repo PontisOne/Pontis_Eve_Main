@@ -2154,7 +2154,7 @@ def test_refresh_preserves_active_database_filtering(monkeypatch):
     assert state["inserted"] == ["active"]
 
 
-def test_refresh_skips_resume_only_candidate_until_voice_intake_completes(monkeypatch):
+def test_refresh_allows_resume_only_candidate_before_voice_intake_completes(monkeypatch):
     state = {
         "jobs": {
             "java-job": {
@@ -2166,43 +2166,25 @@ def test_refresh_skips_resume_only_candidate_until_voice_intake_completes(monkey
         ,
         "candidate": {"skills": ["Java"]},
     }
-    monkeypatch.setattr(matcher, "voice_intake_completed", lambda candidate: False)
     monkeypatch.setattr(
         matcher, "build_candidate_text", lambda candidate: "Java Backend Developer"
     )
     monkeypatch.setattr(
         matcher,
         "generate_embedding",
-        lambda text: pytest.fail("matching must not embed resume-only profiles"),
+        lambda text: [0.1],
     )
-
-    asyncio.run(
-        matcher.refresh_candidate_job_matches(
-            "candidate",
-            {"skills": ["Java"]},
-            _typed_session_factory(state),
-        )
-    )
-
-    assert "inserted" not in state
-
-    monkeypatch.setattr(matcher, "voice_intake_completed", VOICE_INTAKE_COMPLETED)
-    monkeypatch.setattr(matcher, "generate_embedding", lambda text: [0.1])
     monkeypatch.setattr(
         matcher,
         "search_job_chunks",
         lambda vector, limit, country_code=None: [("java-job", 0.9)],
     )
     monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda candidate: {})
-    state["candidate"] = {
-        "skills": ["Java"],
-        "current_role": "Java Backend Developer",
-        "raw_data": {"voice_intake": {"status": "completed"}},
-    }
+
     asyncio.run(
         matcher.refresh_candidate_job_matches(
             "candidate",
-            {"skills": ["Java"], "raw_data": {"voice_intake": {"status": "completed"}}},
+            {"skills": ["Java"]},
             _typed_session_factory(state),
         )
     )
