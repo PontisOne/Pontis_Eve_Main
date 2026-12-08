@@ -593,7 +593,7 @@ function StepParsing({ onComplete, parsingReady, parsingError }) {
   );
 }
 
-function StepBuildProfile({ onTalkToEve, onTypeInstead, processingStatus, processingError, onRetry }) {
+function StepBuildProfile({ onTalkToEve, processingStatus, processingError, onRetry }) {
   const processing = processingStatus !== "completed";
   return (
     <div className="flex min-h-[560px] flex-col justify-between" data-testid="onboarding-build-profile">
@@ -614,15 +614,6 @@ function StepBuildProfile({ onTalkToEve, onTypeInstead, processingStatus, proces
         <PrimaryButton disabled={processing} onClick={onTalkToEve} testId="onboarding-talk-to-eve">
           Talk to Eve
         </PrimaryButton>
-        <button
-          type="button"
-          disabled={processing}
-          onClick={onTypeInstead}
-          data-testid="onboarding-type-instead"
-          className="w-full rounded-full border border-black/[0.14] bg-white py-3.5 text-[14px] font-medium text-[#1F1F1F] transition-colors hover:bg-black/[0.03]"
-        >
-          Type instead
-        </button>
       </div>
     </div>
   );
@@ -1325,17 +1316,11 @@ export default function Onboarding() {
     setShowWelcome(false);
   };
 
-  const openTextIntake = () => {
-    const current = loadOnboardingState();
-    saveOnboardingState({ ...current, activeTab: "profile", newlyOnboarded: true });
-    navigate("/dashboard");
-  };
-
   const continueInChat = () => {
     const current = loadOnboardingState();
-    saveOnboardingState({ ...current, activeTab: "profile", newlyOnboarded: true, voicePausePending: false });
+    saveOnboardingState({ ...current, voicePausePending: false });
     setShowVoicePause(false);
-    navigate("/dashboard");
+    setStep(5);
   };
 
   const resumeVoiceCall = () => {
@@ -1432,7 +1417,6 @@ export default function Onboarding() {
           {step === 3 && (parsedProfile || resumeProcessingStatus) ? (
             <StepBuildProfile
               onTalkToEve={() => setStep(4)}
-              onTypeInstead={openTextIntake}
               processingStatus={resumeProcessingStatus}
               processingError={parsingError}
               onRetry={retryResumeProcessing}

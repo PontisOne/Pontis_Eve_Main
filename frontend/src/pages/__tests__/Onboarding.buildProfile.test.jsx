@@ -82,11 +82,11 @@ describe("Build Your Profile screen", () => {
     expect(view.container.querySelector('[data-testid="onboarding-parsing-typewriter"]')).toBeFalsy();
     expect(view.container.textContent).not.toContain("Your resume is just the baseline");
     expect(view.container.querySelector('[data-testid="onboarding-talk-to-eve"]').disabled).toBe(true);
-    expect(view.container.querySelector('[data-testid="onboarding-type-instead"]').disabled).toBe(true);
+    expect(view.container.querySelector('[data-testid="onboarding-type-instead"]')).toBeFalsy();
     view.unmount();
   });
 
-  it("enables both Build Your Profile actions only after completed status", async () => {
+  it("enables Talk to Eve only after completed status", async () => {
     axios.get.mockResolvedValue({ data: { parsing_status: "completed", name: "Ada Lovelace" } });
     const view = renderOnboarding();
     saveOnboardingState({ step: 3, authenticated: true, candidateId: "candidate-1", candidateToken: "candidate-token", resumeProcessingStatus: "pending" });
@@ -94,7 +94,7 @@ describe("Build Your Profile screen", () => {
     const refreshed = renderOnboarding();
     expect(await waitForSelector(refreshed.container, '[data-testid="onboarding-build-profile"]')).toBeTruthy();
     expect(refreshed.container.querySelector('[data-testid="onboarding-talk-to-eve"]').disabled).toBe(false);
-    expect(refreshed.container.querySelector('[data-testid="onboarding-type-instead"]').disabled).toBe(false);
+    expect(refreshed.container.querySelector('[data-testid="onboarding-type-instead"]')).toBeFalsy();
     expect(refreshed.container.querySelector('[data-testid="onboarding-parsing-typewriter"]')).toBeFalsy();
     refreshed.unmount();
   });
@@ -107,7 +107,7 @@ describe("Build Your Profile screen", () => {
     const refreshed = renderOnboarding();
     expect(await waitForSelector(refreshed.container, '[data-testid="resume-processing-error"]')).toBeTruthy();
     expect(refreshed.container.querySelector('[data-testid="onboarding-talk-to-eve"]').disabled).toBe(true);
-    expect(refreshed.container.querySelector('[data-testid="onboarding-type-instead"]').disabled).toBe(true);
+    expect(refreshed.container.querySelector('[data-testid="onboarding-type-instead"]')).toBeFalsy();
     expect(refreshed.container.querySelector('[data-testid="onboarding-parsing-typewriter"]')).toBeFalsy();
     refreshed.unmount();
   });
@@ -142,18 +142,4 @@ describe("Build Your Profile screen", () => {
     view.unmount();
   });
 
-  it("routes Type instead to the existing Dashboard chat workspace", () => {
-    saveOnboardingState({
-      step: 3,
-      authenticated: true,
-      candidateId: "candidate-1",
-      candidateToken: "candidate-token",
-      parsedProfile: { name: "Ada Lovelace", candidate_id: "candidate-1" },
-    });
-    const view = renderOnboarding();
-    act(() => view.container.querySelector('[data-testid="onboarding-type-instead"]').click());
-    expect(mockNavigate).toHaveBeenCalledWith("/dashboard");
-    expect(loadOnboardingState()).toMatchObject({ activeTab: "profile", newlyOnboarded: true });
-    view.unmount();
-  });
 });

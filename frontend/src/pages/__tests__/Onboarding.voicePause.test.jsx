@@ -26,6 +26,17 @@ function renderOnboarding() {
   return { container, unmount: () => act(() => { root.unmount(); container.remove(); }) };
 }
 
+async function waitForSelector(container, selector, attempts = 20) {
+  for (let index = 0; index < attempts; index += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    const element = container.querySelector(selector);
+    if (element) return element;
+  }
+  return null;
+}
+
 describe("Want to pick this up later screen", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -53,12 +64,39 @@ describe("Want to pick this up later screen", () => {
     view.unmount();
   });
 
-  it("continues in the existing Dashboard chat workspace", () => {
-    saveOnboardingState({ step: 4, authenticated: true, candidateId: "candidate-1", candidateToken: "candidate-token", voicePausePending: true });
+  it("continues to the existing Summary page without opening Dashboard directly", async () => {
+    saveOnboardingState({
+      step: 4,
+      authenticated: true,
+      candidateId: "candidate-1",
+      candidateToken: "candidate-token",
+      voicePausePending: true,
+      voiceIntakeCompleted: false,
+      voiceIntakeProgress: 3,
+      parsedProfile: {
+        name: "Ada Lovelace",
+        current_role: "Principal Engineer",
+        voice_intake_summary_source: {
+          current_role: "Principal Engineer",
+          preferred_roles: ["A role building reliable products"],
+        },
+      },
+    });
     const view = renderOnboarding();
     act(() => view.container.querySelector('[data-testid="onboarding-continue-in-chat"]').click());
+    expect(await waitForSelector(view.container, '[data-testid="onboarding-summary-list"]')).toBeTruthy();
+    expect(mockNavigate).not.toHaveBeenCalledWith("/dashboard");
+    expect(view.container.querySelector('[data-testid="onboarding-summary-list"]').textContent).toContain("Principal Engineer");
+    expect(view.container.querySelector('[data-testid="onboarding-summary-list"]').textContent).toContain("A role building reliable products");
+    expect(view.container.querySelector('[data-testid="voice-intake-partial-banner"]')).toBeTruthy();
+    expect(loadOnboardingState()).toMatchObject({
+      candidateId: "candidate-1",
+      candidateToken: "candidate-token",
+      voiceIntakeProgress: 3,
+      voicePausePending: false,
+    });
+    act(() => view.container.querySelector('[data-testid="onboarding-enter-dashboard"]').click());
     expect(mockNavigate).toHaveBeenCalledWith("/dashboard");
-    expect(loadOnboardingState()).toMatchObject({ activeTab: "profile", newlyOnboarded: true, voicePausePending: false });
     view.unmount();
   });
 
