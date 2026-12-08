@@ -505,15 +505,23 @@ async def test_recovery_skips_matching_only_after_durable_marker(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_matching_failure_keeps_side_effect_stage_recoverable(monkeypatch):
+async def test_matching_failure_does_not_fail_chat_side_effect_stage(monkeypatch):
     session = SideEffectSession()
     monkeypatch.setattr(service, "SessionLocal", lambda: session, raising=False)
     monkeypatch.setattr(service, "_sync_profile_updates_to_ledger", lambda *_: _noop(), raising=False)
     monkeypatch.setattr(service, "profile_cache", SimpleNamespace(invalidate=lambda *_: _noop()), raising=False)
-    async def failed_matching(*_):
-        return False
+    async def failed_schedule(*_args, **_kwargs):
+        raise RuntimeError("retry queue unavailable")
 
-    monkeypatch.setattr(service, "_trigger_matching", failed_matching, raising=False)
+    async def current_profile(*_args):
+        return {"matching_profile_revision": 1}
+
+    async def complete_strength(*_args):
+        return 95
+
+    monkeypatch.setattr(service, "_schedule_matching_refresh", failed_schedule, raising=False)
+    monkeypatch.setattr(service, "_get_candidate_row", current_profile, raising=False)
+    monkeypatch.setattr(service, "_effective_profile_strength_percent", complete_strength, raising=False)
     request = service.ChatRequest(
         candidate_id="candidate-1", session_id="session-1", request_id="request-1",
         messages=[service.ChatMessageIn(role="user", content="hello")],
@@ -521,12 +529,11 @@ async def test_matching_failure_keeps_side_effect_stage_recoverable(monkeypatch)
     active_token = service._active_chat_request.set(request)
     owner_token = service._active_chat_owner_token.set("owner-1")
     try:
-        with pytest.raises(RuntimeError, match="matching side effect did not complete"):
-            await service._complete_chat_profile_side_effects(request, {"skills": ["Python"]})
+        await service._complete_chat_profile_side_effects(request, {"skills": ["Python"]})
     finally:
         service._active_chat_owner_token.reset(owner_token)
         service._active_chat_request.reset(active_token)
-    assert session.state["stage"] == "side_effects_pending"
+    assert session.state["stage"] == "side_effects_completed"
 
 
 @pytest.mark.asyncio

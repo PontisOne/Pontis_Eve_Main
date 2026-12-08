@@ -3282,6 +3282,13 @@ async def _trigger_matching(
         from candidate_job_matching_service import refresh_candidate_job_matches
 
         candidate = await _get_candidate_row(candidate_id)
+        completion = await _effective_profile_strength_percent(candidate_id, candidate)
+        if completion < 90:
+            logger.info(
+                "[matching] skipped candidate=%s profile_completion=%s (<90)",
+                candidate_id, completion,
+            )
+            return True
         # candidate_preferences is the authoritative persisted source for
         # career intent. Attach it to the matching profile without changing
         # the retrieval or recommendation persistence flow.
@@ -5406,6 +5413,7 @@ def _configure_chat_dependencies() -> None:
             advance_voice_intake_from_chat=_advance_voice_intake_from_chat,
             voice_intake_completed_for_matching=_voice_intake_completed_for_matching,
             trigger_matching=_trigger_matching,
+            schedule_matching_refresh=_schedule_recommendation_refresh_retry,
             certification_extraction_updates=_certification_extraction_updates,
             certification_question=_certification_question,
             education_duplicate=_education_duplicate,
