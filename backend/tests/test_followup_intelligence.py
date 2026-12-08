@@ -82,6 +82,19 @@ def test_direct_question_acknowledgement_and_refusal_do_not_trigger_follow_up():
     ).action == "answer_candidate_query"
 
 
+def test_embedded_missing_information_question_is_direct_and_not_a_field_answer():
+    message = "I said which info of me is missing"
+    plan = service._build_conversation_plan(
+        latest_message=message,
+        next_topic={"field": "certifications", "question": "Any certifications?"},
+        mutation={},
+        exploration_proposals=[],
+    )
+    assert plan.action == "answer_candidate_query"
+    assert plan.should_ask is False
+    assert service._deterministic_chat_field_fallback(message, "certifications") == {}
+
+
 def test_partially_known_experience_does_not_create_redundant_follow_up():
     context = service._build_candidate_conversation_context(
         {"experience_years": 3, "raw_data": {}}, []

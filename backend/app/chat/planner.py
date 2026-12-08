@@ -65,6 +65,10 @@ def _is_direct_candidate_question(message: str) -> bool:
             r"^(what|why|how|can|could|do|does|are|is|where|when|which|who)\b",
             normalized,
         )
+        or re.search(
+            r"\b(?:what|which)\s+(?:information|info|details?|fields?)\b",
+            normalized,
+        )
     )
 
 

@@ -250,6 +250,10 @@ def _deterministic_chat_field_fallback(
 ) -> dict[str, Any]:
     if not field or field not in _CHAT_EXTRACTION_FIELDS:
         return {}
+    from app.chat.planner import _is_direct_candidate_question
+
+    if _is_direct_candidate_question(message):
+        return {}
     if message.strip().casefold() in {
         "keep", "keep it", "yes", "yes.", "ok", "okay", "no", "no.",
     }:
@@ -7268,6 +7272,9 @@ async def _llm_driven_chat_turn(
     exploration_dropped: list[dict[str, str]] = []
     narrative_fact_proposals: list[dict[str, Any]] = []
     narrative_facts_added: list[dict[str, Any]] = []
+    from app.chat.planner import _is_direct_candidate_question
+
+    latest_is_direct_question = _is_direct_candidate_question(last_user.content)
     try:
         extraction_response = await openai_client.chat.completions.create(
             model=SARVAM_MODEL,
@@ -7313,6 +7320,8 @@ async def _llm_driven_chat_turn(
             extraction_raw[:1000],
         )
 
+    if latest_is_direct_question:
+        narrative_fact_proposals = []
     if request.candidate_id and narrative_fact_proposals:
         try:
             narrative_facts_added = await _persist_narrative_facts(
@@ -7330,7 +7339,9 @@ async def _llm_driven_chat_turn(
             if _is_explicit_correction_message(last_user.content):
                 raise RuntimeError("correction fact persistence failed") from fact_error
 
-    if last_user.content.strip().casefold() in {"why", "why?", "ok", "okay", "keep it"}:
+    if latest_is_direct_question:
+        extracted = {"updates": {}, "remove": {}, "is_confirmation": False}
+    elif last_user.content.strip().casefold() in {"why", "why?", "ok", "okay", "keep it"}:
         extracted = {"updates": {}, "remove": {}, "is_confirmation": False}
 
     answered_field = _chat_answered_field(combined[:-1], current_questions)
@@ -7593,9 +7604,14 @@ async def _llm_driven_chat_turn(
         pending_questions=current_questions,
         pending_confirmation=mutation.get("pending_confirmation"),
     )
+    missing_topics = ", ".join(
+        str(item.get("topic_id") or item.get("field") or item.get("question"))
+        for item in current_questions
+        if item.get("topic_id") or item.get("field") or item.get("question")
+    ) or "None"
     reply_system = EVE_SYSTEM_TEMPLATE.format(
         profile_context=_reply_profile_context(after, mutation),
-        missing_fields="None",
+        missing_fields=missing_topics,
         profile_completion_guidance="Use only the NEXT TOPIC supplied below.",
     )
     reply_system += (
@@ -8014,17 +8030,14 @@ async def _chat_impl(
 
         logger.info(
             (
-                "[eve-cache-flow] candidate=%s cache_checked=true "
+                "[chat-flow] candidate=%s llm_required=true "
                 "evaluating_profile_update=true"
             ),
             request.candidate_id,
         )
         # Every candidate message is interpreted by Sarvam with the current
-        # profile and conversation context. Legacy keyword preflight is not a
-        # decision source and cannot create a persistence shortcut.
-        cache_decision = _profile_improvement_preflight(
-            last_user.content, current_eligible_questions
-        ) or {
+        # profile and conversation context. This branch never returns a reply.
+        cache_decision = {
             "status": "SEND_TO_LLM",
             "updates": None,
             "confidence": 0.0,
@@ -8061,7 +8074,7 @@ async def _chat_impl(
             )
             logger.info(
                 (
-                    "[eve-cache-flow] candidate=%s decision=handled_before_llm "
+                    "[chat-flow] candidate=%s unexpected_preflight_branch "
                     "confidence=high updates=%s"
                 ),
                 request.candidate_id,
@@ -8086,7 +8099,7 @@ async def _chat_impl(
         if cache_decision["status"] == "SEND_TO_LLM":
             logger.info(
                 (
-                    "[eve-cache-flow] candidate=%s decision=%s confidence"
+                    "[chat-flow] candidate=%s decision=%s confidence"
                     "=%.2f topic=%s "
                     "reasons=%s"
                 ),
