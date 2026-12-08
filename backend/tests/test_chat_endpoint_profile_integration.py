@@ -200,7 +200,7 @@ async def test_profile_chat_requests_structured_sarvam_output_without_search_too
         )
     )
 
-    assert response.reply == "Got it. What would you like to work on next?"
+    assert response.reply == "Which profile field would you like to edit or work on next?"
     assert captured_requests
     assert "tools" not in captured_requests[0]
     assert captured_requests[0]["response_format"] == {"type": "json_object"}

@@ -95,6 +95,27 @@ def test_embedded_missing_information_question_is_direct_and_not_a_field_answer(
     assert service._deterministic_chat_field_fallback(message, "certifications") == {}
 
 
+def test_profile_missing_questions_are_direct_conversation_intent():
+    for message in (
+        "what else do you need",
+        "i just want you to ask me any missing details in my profile",
+    ):
+        plan = service._build_conversation_plan(
+            latest_message=message,
+            next_topic=None,
+            mutation={},
+            exploration_proposals=[],
+        )
+        assert plan.action == "answer_candidate_query"
+        assert plan.should_ask is False
+
+
+def test_empty_template_asks_for_a_profile_field_not_a_generic_handoff():
+    assert service._chat_template_reply({}, None) == (
+        "Which profile field would you like to edit or work on next?"
+    )
+
+
 def test_partially_known_experience_does_not_create_redundant_follow_up():
     context = service._build_candidate_conversation_context(
         {"experience_years": 3, "raw_data": {}}, []

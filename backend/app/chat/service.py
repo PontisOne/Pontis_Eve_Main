@@ -402,7 +402,7 @@ def _chat_template_reply(result: dict[str, Any], next_topic: dict[str, Any] | No
         parts.append("I have a profile change ready for your confirmation.")
     if next_topic and not result.get("pending_confirmation"):
         parts.append(f"Next: {next_topic['question']}")
-    return " ".join(parts) or "Got it. What would you like to work on next?"
+    return " ".join(parts) or "Which profile field would you like to edit or work on next?"
 
 
 _CHAT_CONTEXT_LABELS = {
@@ -7635,54 +7635,75 @@ async def _llm_driven_chat_turn(
         + "\nNATURAL FOLLOW-UP RULE: Prefer one evidence-backed follow-up about a useful detail "
         "the candidate just volunteered over a generic profile-field question. If the latest "
         "message is a direct question, acknowledgement, refusal, or topic change, answer or "
-        "acknowledge it without inserting a profile question. Never invent candidate details."
+        "acknowledge it without inserting a profile question. For questions about missing "
+        "profile information, answer from the supplied profile, ledger, and conversation "
+        "history; never use a generic handoff such as 'What would you like to work on next?'. "
+        "Never invent candidate details."
         + "\nLABELED CANDIDATE CONTEXT:\n"
         + _format_reply_context(candidate_context, mutation, conversation_plan, last_user.content)
     )
     reply_raw = ""
     reply_source = "reply_call"
-    try:
-        reply_response = await openai_client.chat.completions.create(
-            model=SARVAM_MODEL,
-            messages=[{"role": "system", "content": reply_system}] + _without_chat_search_context(combined),
-            temperature=0.4,
-            _telemetry={
-                "workflow": "chat_reply",
-                "function_name": "chat",
-                "candidate_id": request.candidate_id,
-                "endpoint": "/api/chat",
-                "session_id": request.session_id,
-            },
-        )
-        reply_raw = reply_response.choices[0].message.content or ""
-        if not reply_raw.strip() or reply_raw.lstrip().startswith(("{", "```")):
-            raise ValueError("reply call did not return free text")
-        from app.chat.planner import validate_candidate_reply
+    reply_error: Exception | None = None
+    from app.chat.planner import validate_candidate_reply
 
-        reply_validation_reason = validate_candidate_reply(
-            reply_raw, conversation_plan, candidate_context
-        )
-        if reply_validation_reason:
-            logger.warning(
-                "[chat-reply] reply_validation_failed reason=%s",
-                reply_validation_reason,
+    for attempt in range(2):
+        try:
+            reply_response = await openai_client.chat.completions.create(
+                model=SARVAM_MODEL,
+                messages=[{"role": "system", "content": reply_system}] + _without_chat_search_context(combined),
+                temperature=0.4,
+                _telemetry={
+                    "workflow": "chat_reply",
+                    "function_name": "chat",
+                    "candidate_id": request.candidate_id,
+                    "endpoint": "/api/chat",
+                    "session_id": request.session_id,
+                },
             )
-            raise ValueError(reply_validation_reason)
-        guard_reason = _reply_guard_reason(reply_raw, mutation)
-        if guard_reason:
-            logger.warning("[chat-reply] reply_guard_triggered reason=%s", guard_reason)
-            raise ValueError(guard_reason)
-        if mutation["pending_confirmation"] and not re.search(
-            r"\b(?:confirm|confirmation|reject|replace)\b", reply_raw, re.I
-        ):
-            raise ValueError("reply did not ask for confirmation")
-        reply = reply_raw.strip()
-    except Exception as reply_error:
-        reply_source = "template"
-        logger.warning("[chat-reply] failed error=%s", reply_error)
-        reply = _chat_template_reply(
-            mutation,
-            next_topic if conversation_plan.should_ask else None,
+            reply_raw = reply_response.choices[0].message.content or ""
+            if not reply_raw.strip() or reply_raw.lstrip().startswith(("{", "```")):
+                raise ValueError("reply call did not return free text")
+            reply_validation_reason = validate_candidate_reply(
+                reply_raw, conversation_plan, candidate_context
+            )
+            if reply_validation_reason:
+                raise ValueError(reply_validation_reason)
+            guard_reason = _reply_guard_reason(reply_raw, mutation)
+            if guard_reason:
+                raise ValueError(guard_reason)
+            if mutation["pending_confirmation"] and not re.search(
+                r"\b(?:confirm|confirmation|reject|replace)\b", reply_raw, re.I
+            ):
+                raise ValueError("reply did not ask for confirmation")
+            reply = reply_raw.strip()
+            reply_source = "reply_retry" if attempt else "reply_call"
+            break
+        except Exception as reply_exception:
+            reply_error = reply_exception
+            logger.warning(
+                "[chat-reply] llm_attempt_failed attempt=%s error=%s",
+                attempt + 1, reply_exception,
+            )
+            if attempt == 0:
+                reply_system += (
+                    "\n\nCORRECTION: Your previous draft was invalid: "
+                    + str(reply_exception)
+                    + ". Return one concise, human, context-aware reply to the candidate. "
+                    "Do not use a generic handoff, do not ask for a profile field unless "
+                    "the conversation plan explicitly requires it, and do not claim any "
+                    "save not listed in the turn status."
+                )
+    else:
+        reply_source = "availability_notice"
+        reply = (
+            "Eve is temporarily unavailable right now. Please come back in a little "
+            "while and we'll continue from here."
+        )
+        logger.warning(
+            "[chat-reply] availability_notice candidate=%s error=%s",
+            request.candidate_id,
+            reply_error,
         )
     reply = sanitize_llm_text(_finalize_chat_reply(reply, response_path="reply composition"))
     if request.candidate_id:
