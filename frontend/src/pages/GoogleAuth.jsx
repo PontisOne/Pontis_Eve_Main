@@ -40,7 +40,7 @@ export default function GoogleAuth() {
         }
         const state = { ...loadOnboardingState(), authenticated: true,
           candidateId: session.candidate_id || null, candidateToken: null,
-          googleRegistrationToken: session.google_registration_token || null,
+          googleRegistrationToken: null,
           isFirstTime: session.is_first_time === true,
           profile: session.profile || session.linkedin_profile || null };
         state.jobSearchStatus = state.profile?.job_search_status || null;

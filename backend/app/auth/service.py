@@ -605,6 +605,18 @@ def _set_candidate_session_cookie(response: Any, token: str) -> None:
         path="/",
     )
 
+
+def _set_google_registration_cookie(response: Any, token: str) -> None:
+    response.set_cookie(
+        key="eve_google_registration",
+        value=token,
+        max_age=GOOGLE_REGISTRATION_TTL_SECONDS,
+        httponly=True,
+        secure=_oauth_cookie_secure(),
+        samesite="lax",
+        path="/api/onboarding",
+    )
+
 def _oauth_cookie_secure() -> bool:
     return (
         _runtime_environment() in _PRODUCTION_ENVIRONMENTS
@@ -943,6 +955,11 @@ async def _find_or_create_linkedin_candidate(
     """Map the stable LinkedIn subject; email is never used to merge identities."""
     subject = claims["sub"]
     profile = _linkedin_profile_from_claims(claims)
+    if not profile["email"]:
+        raise HTTPException(
+            status_code=400,
+            detail="LinkedIn did not provide a verified email address. Please use a LinkedIn account with a verified email.",
+        )
     async with SessionLocal() as db:
         existing_result = await db.execute(
             text("""

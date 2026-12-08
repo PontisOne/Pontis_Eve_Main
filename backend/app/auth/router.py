@@ -32,11 +32,18 @@ for _name in dir(_service):
 async def exchange_oauth_session(exchange_code: str = Form(...)):
     session = await _consume_oauth_exchange(exchange_code)
     response = JSONResponse(
-        {key: value for key, value in session.items() if key != "candidate_token"}
+        {
+            key: value
+            for key, value in session.items()
+            if key not in {"candidate_token", "google_registration_token"}
+        }
     )
     candidate_token = session.get("candidate_token")
     if candidate_token:
         _set_candidate_session_cookie(response, candidate_token)
+    registration_token = session.get("google_registration_token")
+    if registration_token:
+        _set_google_registration_cookie(response, registration_token)
     return response
 
 @router.post("/auth/local-development")

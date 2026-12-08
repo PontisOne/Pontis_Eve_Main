@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from fastapi import APIRouter, BackgroundTasks, File, Header, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Cookie, File, Header, HTTPException, UploadFile
 from sqlalchemy import text
 
 from app.resumes.service import ResumeProcessingDependencies, run_resume_parse_in_background
@@ -47,13 +47,14 @@ async def parse_resume(
     existing_id: str | None = None,
     authorization: str | None = Header(default=None),
     google_registration: str | None = Header(default=None, alias="X-Google-Registration"),
+    google_registration_cookie: str | None = Cookie(default=None, alias="eve_google_registration"),
 ):
     deps = _deps()
     processing = deps.processing
     if existing_id:
         processing.verify_candidate_session(processing.get_bearer_token(authorization), existing_id)
-    elif google_registration:
-        processing.verify_google_registration(google_registration)
+    elif google_registration or google_registration_cookie:
+        processing.verify_google_registration(google_registration or google_registration_cookie)
     else:
         raise HTTPException(status_code=401, detail="A candidate session is required before uploading a resume.")
     filename = file.filename or "resume.pdf"
