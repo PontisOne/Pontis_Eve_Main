@@ -369,6 +369,9 @@ function Dashboard() {
   const [couponOffer, setCouponOffer] = React.useState(null);
   const [couponApplying, setCouponApplying] = React.useState(false);
   const [resumeFixCreditBalance, setResumeFixCreditBalance] = React.useState(null);
+  const jobsRequestSequenceRef = React.useRef(0);
+  const userProfileRef = React.useRef(userProfile);
+  userProfileRef.current = userProfile;
 
   const [centerView, setCenterView] = React.useState("swipe"); // "swipe" | "chat" | "voice"
   // Tracks whether the user has explicitly chosen a center view (popup, toggle, mic).
@@ -709,22 +712,27 @@ function Dashboard() {
   }, [userProfile.strengthPercent]);
 
   // Load real job recommendations from backend
-  const fetchJobs = React.useCallback((requestMore = false) => {
-    if (!candidateId || !hasJobsAccess) {
-      setAvailableJobs([]);
-      setMatchingJobsTotal(0);
-      setSelectedJob(null);
+  const fetchJobs = React.useCallback((requestMore = false, profileOverride = null) => {
+    const requestSequence = ++jobsRequestSequenceRef.current;
+    setAvailableJobs([]);
+    setMatchingJobsTotal(0);
+    setSelectedJob(null);
+    setRecommendationsPending(false);
+    setJobsLoading(true);
+    const profileForRequest = profileOverride || userProfileRef.current;
+    const canAccessJobs = Number(profileForRequest?.strengthPercent) >= 90;
+    if (!candidateId || !canAccessJobs) {
       setJobsLoading(false);
-      setRecommendationsPending(false);
       return;
     }
     setJobsError(false);
     axios
       .get(`${API}/candidate/${candidateId}/jobs`, { params: {
         ...(requestMore ? { request_more: true } : {}),
-        type: userProfile?.opportunity_type === "intern" ? "intern" : "jobs",
+        type: profileForRequest?.opportunity_type === "intern" ? "intern" : "jobs",
       }})
       .then((res) => {
+        if (requestSequence !== jobsRequestSequenceRef.current) return;
         const pending = res.headers?.["x-recommendations-pending"] === "true";
         setRecommendationsPending(pending);
         if (pending) {
@@ -734,13 +742,18 @@ function Dashboard() {
           setJobsLoading(true);
           return;
         }
-        setAvailableJobs(res.data || []);
+        const nextJobs = Array.isArray(res.data) ? res.data : [];
+        setAvailableJobs(nextJobs);
         const total = Number(res.headers?.["x-total-matching-jobs"]);
-        setMatchingJobsTotal(Number.isFinite(total) ? total : (res.data || []).length);
-        setSelectedJob((prev) => prev ?? (res.data?.[0] || null));
+        setMatchingJobsTotal(Number.isFinite(total) ? total : nextJobs.length);
+        setSelectedJob((prev) => {
+          if (!nextJobs.length) return null;
+          return nextJobs.find((job) => job.id === prev?.id) || nextJobs[0];
+        });
         setJobsLoading(false);
       })
       .catch((error) => {
+        if (requestSequence !== jobsRequestSequenceRef.current) return;
         setRecommendationsPending(false);
         if (error?.response?.status === 403 && error.response.data?.detail?.code === "daily_job_limit_reached") {
           setShowSubscriptionPopup(true);
@@ -750,7 +763,7 @@ function Dashboard() {
         setJobsError(true);
         setJobsLoading(false);
       });
-  }, [candidateId, hasJobsAccess, userProfile?.opportunity_type]);
+  }, [candidateId]);
 
   const opportunityType = userProfile?.opportunity_type === "intern" ? "intern" : "jobs";
   // The selected center view and the candidate's primary opportunity preference
@@ -895,6 +908,7 @@ function Dashboard() {
       // profile that was actually persisted by the backend.
       if (candidateId) {
         const refreshedProfile = await refreshProfile();
+        fetchJobs(false, refreshedProfile);
         if (refreshedProfile && affectedSections.length > 0) {
           setProfileNavigationRequest({ sections: affectedSections, requestId: `${Date.now()}-${turnId}` });
         }
@@ -906,7 +920,7 @@ function Dashboard() {
     } finally {
       if (turnId === latestChatTurnRef.current) setSending(false);
     }
-  }, [candidateId, getChatSessionId, refreshProfile]);
+  }, [candidateId, fetchJobs, getChatSessionId, refreshProfile]);
 
   const retryLastChat = React.useCallback(() => {
     if (!failedChatRequest || sending) return;

@@ -1037,6 +1037,7 @@ async def test_successful_trigger_persists_recommendations_and_completes_retry(m
             "matching_profile_revision": 7,
             "current_role": "Python Developer",
             "skills": ["Python"],
+            "parsing_status": "completed",
             "raw_data": {"voice_intake": {"status": "completed"}},
         },
         "jobs": {

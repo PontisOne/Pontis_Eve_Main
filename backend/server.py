@@ -3340,16 +3340,18 @@ async def _trigger_matching(
             )
             logger.warning("[matching] candidate=%s is missing; refresh will not retry", candidate_id)
             return result
-        completion = await _effective_profile_strength_percent(candidate_id, candidate)
-        if completion < 90:
+        parsing_status = str(candidate.get("parsing_status") or "").lower()
+        if parsing_status != "completed":
             logger.info(
-                "[matching] skipped candidate=%s profile_completion=%s (<90)",
-                candidate_id, completion,
+                "[matching] skipped candidate=%s resume_parsing_status=%s",
+                candidate_id,
+                parsing_status,
             )
             return MatchingRefreshResult(
-                "profile_not_ready", candidate_id,
+                "profile_not_ready",
+                candidate_id,
                 snapshot_revision=int(candidate.get("matching_profile_revision") or 0),
-                failure_stage="profile_completion_below_threshold",
+                failure_stage="resume_parsing_not_completed",
                 retryable=False,
             )
         # candidate_preferences is the authoritative persisted source for

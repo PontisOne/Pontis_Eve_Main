@@ -424,7 +424,11 @@ async def get_candidate_jobs(
     # exposing recommendations produced from an older profile.
     current_revision = int(candidate.get("matching_profile_revision") or 0)
     refreshed_revision = candidate.get("last_full_recommendation_revision")
-    if current_revision and int(refreshed_revision or -1) != current_revision:
+    revisions_current = (
+        refreshed_revision is not None
+        and int(refreshed_revision) == current_revision
+    )
+    if not revisions_current:
         logger.info(
             "[jobs-zero-diagnostics] candidate=%s result=empty reason=refresh_pending "
             "profile_strength=%s opportunity_type=%s current_revision=%s "

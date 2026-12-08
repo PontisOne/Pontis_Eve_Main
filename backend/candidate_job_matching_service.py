@@ -198,7 +198,9 @@ def voice_intake_completed(candidate: dict[str, Any]) -> bool:
 
 
 def candidate_ready_for_matching(candidate: dict[str, Any]) -> tuple[bool, str]:
-    """Use persisted profile signal, rather than resumable intake status."""
+    """Require completed intake and usable profile text."""
+    if not voice_intake_completed(candidate):
+        return False, "voice_intake_not_completed"
     candidate_text = build_candidate_text(candidate)
     if not candidate_text.strip():
         return False, "empty_candidate_profile_text"
