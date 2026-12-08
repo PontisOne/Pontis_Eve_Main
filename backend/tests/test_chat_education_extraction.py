@@ -165,3 +165,25 @@ async def test_education_extraction_receives_original_answer_question_and_contex
     )
     assert captured["target_field"] == "education"
     assert "JNTU Hyderabad" in captured["candidate_response"]
+
+
+def test_voice_education_merge_collapses_degree_variants_and_missing_institution():
+    merged = server._merge_voice_into_profile(
+        {
+            "education": [
+                {"degree": "B.Tech", "institution": "CMR Engineering College"},
+                {"degree": "B.Tech", "institution": ""},
+            ],
+            "raw_data": {},
+        },
+        {
+            "education": [
+                {
+                    "degree": "B.Tech in Electronics and Communication Engineering",
+                    "institution": "",
+                }
+            ]
+        },
+    )
+    assert len(merged["education"]) == 1
+    assert merged["education"][0]["institution"] == "CMR Engineering College"

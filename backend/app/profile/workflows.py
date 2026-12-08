@@ -810,6 +810,18 @@ async def _apply_profile_updates_in_transaction(
                     "onsite": "On-site",
                     "flexible": "Flexible",
                 }.get(remote_key, value.strip())
+                if remote_key not in {
+                    "remote", "remote only", "hybrid", "on site", "on-site",
+                    "onsite", "flexible",
+                }:
+                    if "remote" in remote_key:
+                        value = "Remote"
+                    elif "hybrid" in remote_key:
+                        value = "Hybrid"
+                    elif "on site" in remote_key or "onsite" in remote_key:
+                        value = "On-site"
+                    elif "flexib" in remote_key:
+                        value = "Flexible"
             elif not isinstance(value, bool):
                 continue
             has_preference_payload = True
@@ -1311,8 +1323,10 @@ def _normalize_certifications(certifications: Any) -> list[str]:
             "not applicable",
         }:
             continue
-        strict_key = _normalize_profile_key(cleaned)
-        relaxed_key = _certification_relaxed_key(cleaned)
+        dedupe_text = re.sub(r"^\d+\s+", "", cleaned).strip()
+        dedupe_text = re.sub(r"\bfast\s+api\b", "FastAPI", dedupe_text, flags=re.IGNORECASE)
+        strict_key = _normalize_profile_key(dedupe_text)
+        relaxed_key = _certification_relaxed_key(dedupe_text)
         if strict_key in seen_strict or relaxed_key in seen_relaxed:
             continue
         seen_strict.add(strict_key)
@@ -1611,10 +1625,27 @@ def _merge_education(existing: Any, new_items: Any) -> list:
         degree = _normalize_profile_key(
             entry.get("degree") or entry.get("field_of_study") or ""
         )
+        # Treat a specialization as enrichment, not a second degree record.
+        degree = re.split(r"\b(?:in|of)\b", degree, maxsplit=1)[0].strip()
         institution = _normalize_profile_key(
             entry.get("institution") or entry.get("school") or ""
         )
         return f"{institution}|{degree}"
+
+    def _same_education_record(left: dict, right: dict) -> bool:
+        left_key = _education_key(left)
+        right_key = _education_key(right)
+        if left_key == right_key:
+            return True
+        left_institution = left_key.split("|", 1)[0]
+        right_institution = right_key.split("|", 1)[0]
+        left_degree = left_key.split("|", 1)[1]
+        right_degree = right_key.split("|", 1)[1]
+        return bool(
+            left_degree
+            and left_degree == right_degree
+            and (not left_institution or not right_institution)
+        )
 
     def _merge_education_entry(target: dict, source: dict) -> dict:
         merged_entry = dict(target)
@@ -1647,15 +1678,32 @@ def _merge_education(existing: Any, new_items: Any) -> list:
 
     merged = [dict(e) for e in existing_items if isinstance(e, dict)]
     index_by_key: dict[str, int] = {}
-    for idx, entry in enumerate(merged):
-        index_by_key[_education_key(entry)] = idx
+    deduped: list[dict] = []
+    for entry in merged:
+        duplicate_index = next(
+            (idx for idx, existing in enumerate(deduped)
+             if _same_education_record(existing, entry)),
+            None,
+        )
+        if duplicate_index is None:
+            index_by_key[_education_key(entry)] = len(deduped)
+            deduped.append(entry)
+        else:
+            deduped[duplicate_index] = _merge_education_entry(
+                deduped[duplicate_index], entry
+            )
+    merged = deduped
 
     for item in new_values:
         if not isinstance(item, dict):
             continue
         key = _education_key(item)
-        if key in index_by_key:
-            idx = index_by_key[key]
+        idx = next(
+            (existing_index for existing_index, existing in enumerate(merged)
+             if _same_education_record(existing, item)),
+            index_by_key.get(key),
+        )
+        if idx is not None:
             merged[idx] = _merge_education_entry(merged[idx], item)
             continue
         merged.append(dict(item))

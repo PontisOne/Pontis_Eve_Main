@@ -140,3 +140,18 @@ def test_reply_validation_keeps_follow_up_to_one_grounded_question():
     plan = service.ConversationPlan(action="ask_follow_up", topic="project", should_ask=True)
     assert validate_candidate_reply("What did you personally implement?", plan, context) is None
     assert validate_candidate_reply("What did you implement? And what was hard?", plan, context)
+
+
+def test_chat_extraction_unwraps_singleton_scalar_arrays():
+    _, extracted = service._parse_chat_extraction(
+        '{"updates":{"expected_salary":["7lpa"]},"remove":{}}'
+    )
+    assert extracted["updates"] == {"expected_salary": "7lpa"}
+
+
+def test_acknowledgement_reply_can_contain_one_natural_question():
+    context = service._build_candidate_conversation_context({"raw_data": {}}, [])
+    plan = service.ConversationPlan(
+        action="acknowledge_and_continue", should_ask=False
+    )
+    assert validate_candidate_reply("Thanks, I saved that. What would you like to explore?", plan, context) is None

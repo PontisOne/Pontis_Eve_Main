@@ -205,6 +205,11 @@ class TestBug1AnyNotAddedAsCertification:
             "Java Full Stack"
         ]
 
+    def test_normalize_certifications_collapses_fastapi_variants(self):
+        assert server._normalize_certifications(
+            ["FastAPI", "Fast API", "5 FastAPI certifications"]
+        ) == ["FastAPI"]
+
     def test_normalize_certifications_rejects_bare_technology_names(self):
         assert server._normalize_certifications(
             ["AWS", "Java", "Python", "Google Cloud"]

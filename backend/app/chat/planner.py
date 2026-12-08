@@ -183,7 +183,11 @@ def validate_candidate_reply(reply: str, plan: Any, context: Any) -> str | None:
     action = getattr(plan, "action", "")
     if should_ask and "?" not in reply:
         return "reply omitted the planned question"
-    if not should_ask and action != "answer_candidate_query" and "?" in reply:
+    if (
+        not should_ask
+        and action not in {"answer_candidate_query", "acknowledge_and_continue"}
+        and "?" in reply
+    ):
         return "reply asked a question when the plan did not select one"
 
     known_fields = {

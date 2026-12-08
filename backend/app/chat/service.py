@@ -312,9 +312,18 @@ def _parse_chat_extraction(raw_output: Any) -> tuple[dict[str, Any], dict[str, A
             value = _coerce_list_field_value(value)
             if isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value):
                 updates[field] = value
-        elif field in _CHAT_SCALAR_FIELDS and isinstance(value, (str, bool, int, float)) and not isinstance(value, list):
-            if not isinstance(value, str) or value.strip():
-                updates[field] = value.strip() if isinstance(value, str) else value
+        elif field in _CHAT_SCALAR_FIELDS:
+            # Sarvam occasionally wraps a scalar in a one-item JSON array even
+            # though the extraction contract calls for a scalar. Preserve the
+            # value instead of dropping the whole update; multiple values are
+            # still invalid for a scalar field.
+            if isinstance(value, list):
+                if len(value) != 1:
+                    continue
+                value = value[0]
+            if isinstance(value, (str, bool, int, float)) and not isinstance(value, list):
+                if not isinstance(value, str) or value.strip():
+                    updates[field] = value.strip() if isinstance(value, str) else value
     removals: dict[str, Any] = {}
     for field, value in field_items(payload.get("remove")):
         if field not in _CHAT_EXTRACTION_FIELDS:
@@ -7600,14 +7609,25 @@ async def _llm_driven_chat_turn(
             logger.warning("[intake-ledger] could not record skipped question: %s", state_error)
     excluded = set(requested) | set(extracted["updates"]) | ({answered_field} if answered_field else set())
     next_topic = _next_chat_topic(current_questions, excluded=excluded)
+    reply_questions = current_questions
     if request.candidate_id:
         try:
             fresh_questions = await _build_authoritative_missing_questions(
                 after_row, after.get("_prefs_row")
             )
+            reply_questions = fresh_questions
             next_topic = _next_chat_topic(fresh_questions, excluded=excluded)
-        except Exception:
-            pass
+        except Exception as question_error:
+            # Never let a stale questionnaire override the live profile state.
+            # If the authoritative DB-backed check is unavailable, answer the
+            # candidate without proposing another profile question.
+            logger.warning(
+                "[chat-questions] authoritative profile check failed candidate=%s error=%s",
+                request.candidate_id,
+                question_error,
+            )
+            reply_questions = []
+            next_topic = None
     conversation_plan = _build_conversation_plan(
         latest_message=last_user.content,
         next_topic=next_topic,
@@ -7647,12 +7667,12 @@ async def _llm_driven_chat_turn(
     candidate_context = _build_candidate_conversation_context(
         after,
         combined,
-        pending_questions=current_questions,
+        pending_questions=reply_questions,
         pending_confirmation=mutation.get("pending_confirmation"),
     )
     missing_topics = ", ".join(
         str(item.get("topic_id") or item.get("field") or item.get("question"))
-        for item in current_questions
+        for item in reply_questions
         if item.get("topic_id") or item.get("field") or item.get("question")
     ) or "None"
     reply_system = EVE_SYSTEM_TEMPLATE.format(
@@ -7746,14 +7766,21 @@ async def _llm_driven_chat_turn(
                     "save not listed in the turn status."
                 )
     else:
-        reply_source = "availability_notice" if provider_failed else "retry_notice"
-        reply = (
-            "Eve is temporarily unavailable right now. Please come back in a little "
-            "while and we'll continue from here."
-            if provider_failed
-            else "I couldn't safely process that reply just now. Please send it again "
-            "and we'll continue with your profile."
-        )
+        if not provider_failed and any(
+            mutation.get(key)
+            for key in ("added", "updated", "already_present", "removed", "pending_confirmation", "failed")
+        ):
+            reply_source = "mutation_template"
+            reply = _chat_template_reply(mutation, reply_next_topic)
+        else:
+            reply_source = "availability_notice" if provider_failed else "retry_notice"
+            reply = (
+                "Eve is temporarily unavailable right now. Please come back in a little "
+                "while and we'll continue from here."
+                if provider_failed
+                else "I couldn't safely process that reply just now. Please send it again "
+                "and we'll continue with your profile."
+            )
         logger.warning(
             "[chat-reply] %s candidate=%s error=%s",
             reply_source,
