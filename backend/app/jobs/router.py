@@ -80,9 +80,10 @@ async def update_job_search_status(
             text(
                 """
                 INSERT INTO candidate_preferences
-                    (id, candidate_id, job_search_status, created_at, updated_at)
+                    (id, candidate_id, job_search_status, open_to_opportunities,
+                     created_at, updated_at)
                 VALUES
-                    (:id, :cid, :status, now(), now())
+                    (:id, :cid, :status, TRUE, now(), now())
                 ON CONFLICT (candidate_id) DO UPDATE SET
                     job_search_status = EXCLUDED.job_search_status,
                     updated_at = now()

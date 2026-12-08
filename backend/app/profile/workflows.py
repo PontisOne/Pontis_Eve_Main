@@ -1165,6 +1165,7 @@ async def _apply_profile_updates_in_transaction(
         "expected_salary": existing_raw.get("expected_salary")
         or existing_raw.get("salary_expectation"),
         "willing_to_relocate": existing_raw.get("willing_to_relocate"),
+        "open_to_opportunities": existing_raw.get("open_to_opportunities"),
     }
     if any(value not in (None, "", []) for value in preference_payload.values()):
         await _upsert_candidate_preferences(candidate_id, preference_payload, db=db)
@@ -1758,6 +1759,7 @@ def _merge_voice_into_profile(existing: dict, voice: dict) -> dict:
         "preferred_locations",
         "expected_salary",
         "willing_to_relocate",
+        "open_to_opportunities",
     )
     for field in preference_fields:
         value = voice.get(field)
@@ -1898,6 +1900,7 @@ async def _upsert_candidate_preferences(
         voice.get("expected_salary") or voice.get("salary_expectation")
     )
     willing_to_relocate = voice.get("willing_to_relocate")
+    open_to_opportunities = voice.get("open_to_opportunities")
     notice_period = _availability_to_notice_period(
         voice.get("notice_period") or voice.get("availability")
     )
@@ -1911,6 +1914,7 @@ async def _upsert_candidate_preferences(
             expected_salary,
             notice_period,
             willing_to_relocate is not None,
+            open_to_opportunities is not None,
         )
     ):
         return
@@ -1921,7 +1925,7 @@ async def _upsert_candidate_preferences(
                 "SELECT id, preferred_roles, preferred_locations, "
                 "preferred_industries, "
                 "employment_types, remote_preference, expected_salary, "
-                "willing_to_relocate, notice_period FROM candidate_preferences "
+                "willing_to_relocate, open_to_opportunities, notice_period FROM candidate_preferences "
                 "WHERE candidate_id = :cid LIMIT 1"
             ),
             {"cid": candidate_id},
@@ -1976,6 +1980,11 @@ async def _upsert_candidate_preferences(
         ):
             set_parts.append("willing_to_relocate = :willing_to_relocate")
             params["willing_to_relocate"] = bool(willing_to_relocate)
+        if open_to_opportunities is not None and open_to_opportunities != existing.get(
+            "open_to_opportunities"
+        ):
+            set_parts.append("open_to_opportunities = :open_to_opportunities")
+            params["open_to_opportunities"] = bool(open_to_opportunities)
         if not set_parts:
             return
         set_parts.append("updated_at = now()")
@@ -1998,6 +2007,9 @@ async def _upsert_candidate_preferences(
         "remote_preference": remote_preference or None,
         "expected_salary": expected_salary or None,
         "willing_to_relocate": willing_to_relocate,
+        "open_to_opportunities": (
+            True if open_to_opportunities is None else bool(open_to_opportunities)
+        ),
         "notice_period": notice_period or None,
     }
     async with _preference_session(db) as db:
@@ -2007,13 +2019,13 @@ async def _upsert_candidate_preferences(
                 "             (id, candidate_id, preferred_roles, preferred"
                 "_locations, preferred_industries,\n                     emp"
                 "loyment_types, remote_preference, expected_salary, willing"
-                "_to_relocate,\n                     notice_period, created_"
+                "_to_relocate, open_to_opportunities,\n                     notice_period, created_"
                 "at, updated_at)\n                VALUES\n                   "
                 " (:id, :cid, CAST(:preferred_roles AS jsonb), CAST(:prefer"
                 "red_locations AS jsonb),\n                     CAST(:prefer"
                 "red_industries AS jsonb), CAST(:employment_types AS jsonb)"
                 ",\n                     :remote_preference, :expected_salar"
-                "y, :willing_to_relocate, :notice_period, now(), now())\n   "
+                "y, :willing_to_relocate, :open_to_opportunities, :notice_period, now(), now())\n   "
                 "         "
             ),
             insert_params,

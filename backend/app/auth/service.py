@@ -625,6 +625,17 @@ def _consume_oauth_state(response: RedirectResponse, provider: str) -> None:
         samesite="lax",
     )
 
+async def _insert_default_candidate_preferences(db: Any, candidate_id: str) -> None:
+    await db.execute(
+        text("""
+            INSERT INTO candidate_preferences
+                (id, candidate_id, open_to_opportunities, created_at, updated_at)
+            VALUES (:id, :candidate_id, TRUE, now(), now())
+        """),
+        {"id": str(uuid.uuid4()), "candidate_id": candidate_id},
+    )
+
+
 async def _find_or_create_local_candidate(email: str) -> tuple[str, bool, bool]:
     """Find an allowlisted local candidate or create a pending candidate."""
     async with SessionLocal() as db:
@@ -661,6 +672,7 @@ async def _find_or_create_local_candidate(email: str) -> tuple[str, bool, bool]:
             """),
             {"id": candidate_id, "email": email},
         )
+        await _insert_default_candidate_preferences(db, candidate_id)
         await db.commit()
         return candidate_id, True, True
 
@@ -958,6 +970,7 @@ async def _find_or_create_linkedin_candidate(
                 "email": profile["email"],
             },
         )
+        await _insert_default_candidate_preferences(db, candidate_id)
         identity_result = await db.execute(
             text("""
             INSERT INTO oauth_identities (id, provider, provider_subject, candidate_id)
@@ -1064,6 +1077,7 @@ async def _resolve_google_identity(
                 "email": profile["email"],
             },
         )
+        await _insert_default_candidate_preferences(db, candidate_id)
         resolved_id, created = await _create_google_identity_or_resolve_winner(
             db,
             candidate_id=candidate_id,
