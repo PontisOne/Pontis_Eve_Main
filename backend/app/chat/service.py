@@ -7461,32 +7461,42 @@ async def _schedule_chat_matching_if_eligible(
     """Enqueue matching after a committed, relevant profile change only."""
     try:
         candidate = await _get_candidate_row(candidate_id)
-        after_percent = await _effective_profile_strength_percent(candidate_id, candidate)
-        if after_percent < 90:
+        parsing_status = str(candidate.get("parsing_status") or "").lower()
+        if parsing_status != "completed":
             logger.info(
-                "[matching] chat candidate=%s below_completion=%s; not scheduled",
-                candidate_id, after_percent,
+                "[matching] chat candidate=%s resume_parsing_status=%s; not scheduled",
+                candidate_id, parsing_status,
             )
             return False
-        before_percent = 0
-        if before_profile is not None:
-            before_percent = await _effective_profile_strength_percent(
-                candidate_id, before_profile
+        ready = _voice_intake_completed_for_matching(candidate)
+        if not ready:
+            logger.info(
+                "[matching] chat candidate=%s readiness check failed; not scheduled",
+                candidate_id,
             )
+            return False
         relevant = set(updates) & _MATCHING_RELEVANT_CHAT_FIELDS
-        if before_percent >= 90 and not relevant:
+        if not relevant:
             return False
+        if before_profile is not None:
+            changed = any(
+                _chat_field_values(before_profile, field)
+                != _chat_field_values(candidate, field)
+                for field in relevant
+            )
+            if not changed:
+                return False
         target_revision = int(candidate.get("matching_profile_revision") or 0)
         await _schedule_matching_refresh(
             candidate_id,
             target_revision,
-            "chat_profile_reached_90" if before_percent < 90 else "chat_relevant_profile_change",
+            "chat_relevant_profile_change",
             immediate=True,
         )
         logger.info(
             "[matching] chat candidate=%s scheduled target_revision=%s reason=%s",
             candidate_id, target_revision,
-            "reached_90" if before_percent < 90 else "relevant_change",
+            "relevant_change",
         )
         return True
     except Exception as error:

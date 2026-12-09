@@ -100,7 +100,12 @@ def test_jobs_router_uses_trigger_matching_for_required_refresh(monkeypatch):
     monkeypatch.setattr("candidate_job_matching_service.refresh_candidate_job_matches", direct_refresh)
 
     async def _candidate():
-        return {"current_role": "Software Engineer", "raw_data": {"voice_intake": {"status": "completed"}}}
+        return {
+            "current_role": "Software Engineer",
+            "matching_profile_revision": 0,
+            "last_full_recommendation_revision": 0,
+            "raw_data": {"voice_intake": {"status": "completed"}},
+        }
 
     async def _strength():
         return 90

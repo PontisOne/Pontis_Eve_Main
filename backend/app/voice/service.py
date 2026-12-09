@@ -66,6 +66,7 @@ class VoiceDependencies:
     trigger_matching: Callable[..., Any]
     save_voice_intake_resume: Callable[..., Any]
     schedule_voice_intake_matching: Callable[..., Any]
+    schedule_matching_refresh_in_transaction: Callable[..., Any]
     sync_voice_ledger: Callable[..., Any]
     sync_profile_updates_to_ledger: Callable[..., Any]
     extract_narrative_facts: Callable[..., Any]
@@ -116,6 +117,7 @@ def configure_dependencies(dependencies: VoiceDependencies) -> None:
     global _parse_raw_data, _normalize_for_frontend, _merge_voice_into_profile
     global _upsert_candidate_preferences, _increment_matching_profile_revision
     global _trigger_matching, _save_voice_intake_resume, _schedule_voice_intake_matching
+    global _schedule_matching_refresh_in_transaction
     global _sync_voice_ledger, _sync_profile_updates_to_ledger
     global _extract_narrative_facts, _persist_narrative_facts
     global _build_voice_intake_resume_from_notes, _llm_analyze_intake
@@ -149,6 +151,9 @@ def configure_dependencies(dependencies: VoiceDependencies) -> None:
     _trigger_matching = dependencies.trigger_matching
     _save_voice_intake_resume = dependencies.save_voice_intake_resume
     _schedule_voice_intake_matching = dependencies.schedule_voice_intake_matching
+    _schedule_matching_refresh_in_transaction = (
+        dependencies.schedule_matching_refresh_in_transaction
+    )
     _sync_voice_ledger = dependencies.sync_voice_ledger
     _sync_profile_updates_to_ledger = dependencies.sync_profile_updates_to_ledger
     _extract_narrative_facts = dependencies.extract_narrative_facts
@@ -1762,6 +1767,18 @@ async def _persist_voice_intake_profile_state(
         if matching_changed:
             await _increment_matching_profile_revision(db, candidate_id)
         await _upsert_candidate_preferences(candidate_id, voice_data, db=db)
+        if voice_intake_state.get("status") == "completed":
+            revision_result = await db.execute(
+                text(
+                    "SELECT matching_profile_revision FROM candidates "
+                    "WHERE id = :cid FOR UPDATE"
+                ),
+                {"cid": candidate_id},
+            )
+            target_revision = int(revision_result.scalar() or 0)
+            await _schedule_matching_refresh_in_transaction(
+                db, candidate_id, target_revision
+            )
         await db.commit()
 
     await profile_cache.invalidate(candidate_id)
@@ -2117,9 +2134,6 @@ async def _candidate_voice_intake(
         intake_status=voice_intake_state["status"],
     )
 
-    if voice_intake_state["status"] == "completed":
-        asyncio.ensure_future(_trigger_matching(request.candidate_id))
-
     # Return updated profile so dashboard can refresh immediately
     updated_candidate = await _get_candidate_row(request.candidate_id)
     updated_profile_row = (
@@ -2372,7 +2386,6 @@ async def _candidate_voice_intake_progress(
             "[voice-intake] persisted progress status=%s; matching refresh deferred",
             resume_status,
         )
-    _schedule_voice_intake_matching(request.candidate_id, resume_status)
     _voice_intake_timing(
         "request_finished",
         request_id=request_id,

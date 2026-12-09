@@ -40,6 +40,8 @@ def _candidate():
         "experience_years": 3,
         "opportunity_type": "jobs",
         "subscription_active": True,
+        "matching_profile_revision": 0,
+        "last_full_recommendation_revision": 0,
         "raw_data": {"country": "India"},
     }
 

@@ -380,23 +380,6 @@ async def get_candidate_jobs(
     profile_strength = await _effective_profile_strength_percent(
         candidate_id, candidate
     )
-    voice_ready = _voice_intake_completed_for_matching(candidate)
-    if not voice_ready:
-        logger.warning(
-            "[jobs-zero-diagnostics] candidate=%s blocked=voice_intake_not_ready "
-            "profile_strength=%s opportunity_type=%s",
-            candidate_id,
-            profile_strength,
-            opportunity_type,
-        )
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "voice_intake_required",
-                "message": "Complete Voice Intake before personalized job recomm"
-                "endations are available.",
-            },
-        )
     if profile_strength < 90:
         logger.warning(
             "[jobs-zero-diagnostics] candidate=%s blocked=profile_strength_below_90 "
@@ -424,7 +407,11 @@ async def get_candidate_jobs(
     # exposing recommendations produced from an older profile.
     current_revision = int(candidate.get("matching_profile_revision") or 0)
     refreshed_revision = candidate.get("last_full_recommendation_revision")
-    if current_revision and int(refreshed_revision or -1) != current_revision:
+    revisions_current = (
+        refreshed_revision is not None
+        and int(refreshed_revision) == current_revision
+    )
+    if not revisions_current:
         logger.info(
             "[jobs-zero-diagnostics] candidate=%s result=empty reason=refresh_pending "
             "profile_strength=%s opportunity_type=%s current_revision=%s "
@@ -654,7 +641,7 @@ async def get_candidate_jobs(
     if total_matching_jobs == 0:
         logger.warning(
             "[jobs-zero-diagnostics] candidate=%s result=zero_jobs "
-            "profile_strength=%s voice_ready=%s opportunity_type=%s "
+            "profile_strength=%s opportunity_type=%s "
             "request_more=%s active_subscription=%s current_revision=%s "
             "refreshed_revision=%s stored_recommendations=%s "
             "eligible_recommendations=%s "
@@ -662,7 +649,6 @@ async def get_candidate_jobs(
             "returned_rows=%s",
             candidate_id,
             profile_strength,
-            voice_ready,
             opportunity_type,
             request_more,
             _has_active_subscription(candidate),

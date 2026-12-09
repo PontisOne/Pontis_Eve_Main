@@ -198,7 +198,7 @@ def voice_intake_completed(candidate: dict[str, Any]) -> bool:
 
 
 def candidate_ready_for_matching(candidate: dict[str, Any]) -> tuple[bool, str]:
-    """Use persisted profile signal, rather than resumable intake status."""
+    """Require usable persisted profile text; Voice Intake is optional."""
     candidate_text = build_candidate_text(candidate)
     if not candidate_text.strip():
         return False, "empty_candidate_profile_text"
@@ -209,8 +209,6 @@ def candidate_ready_for_matching(candidate: dict[str, Any]) -> tuple[bool, str]:
         except Exception:
             raw = {}
     intake = raw.get("voice_intake") if isinstance(raw, dict) else {}
-    if (not isinstance(raw, dict) or not raw) and not candidate.get("current_role"):
-        return False, "voice_intake_state_missing"
     status = intake.get("status") if isinstance(intake, dict) else "profile_data"
     status = status or "profile_data"
     return True, f"profile_text_available_voice_intake_{status or 'unknown'}"

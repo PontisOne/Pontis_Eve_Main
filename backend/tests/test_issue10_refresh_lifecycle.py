@@ -93,7 +93,7 @@ async def test_trigger_matching_schedules_retry_for_unsuccessful_refresh(monkeyp
             return PreferencesResult()
 
     async def get_candidate(_candidate_id):
-        return {"matching_profile_revision": 12}
+        return {"matching_profile_revision": 12, "parsing_status": "completed"}
 
     async def refresh(*_args):
         return False
@@ -103,7 +103,7 @@ async def test_trigger_matching_schedules_retry_for_unsuccessful_refresh(monkeyp
 
     monkeypatch.setattr(server, "_get_candidate_row", get_candidate)
     async def profile_strength(*_args):
-        return 100
+        return 10
 
     monkeypatch.setattr(server, "_effective_profile_strength_percent", profile_strength)
     monkeypatch.setattr(server, "SessionLocal", lambda: PreferencesSession())
@@ -115,6 +115,33 @@ async def test_trigger_matching_schedules_retry_for_unsuccessful_refresh(monkeyp
     assert scheduled == [
             (("c-1", 12, "persistence_failed"), {"immediate": False})
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parsing_status", ["pending", "failed", None, ""])
+async def test_trigger_matching_rejects_incomplete_resume_parsing(
+    monkeypatch, parsing_status
+):
+    refresh = False
+
+    async def get_candidate(_candidate_id):
+        return {
+            "matching_profile_revision": 12,
+            "parsing_status": parsing_status,
+        }
+
+    async def unexpected_refresh(*_args, **_kwargs):
+        nonlocal refresh
+        refresh = True
+
+    monkeypatch.setattr(server, "_get_candidate_row", get_candidate)
+    monkeypatch.setattr(matcher, "refresh_candidate_job_matches", unexpected_refresh)
+
+    result = await server._trigger_matching("c-1")
+
+    assert result.status == "profile_not_ready"
+    assert result.failure_stage == "resume_parsing_not_completed"
+    assert refresh is False
 
 
 @pytest.mark.asyncio
@@ -159,7 +186,13 @@ async def test_trigger_matching_does_not_retry_terminal_results(monkeypatch, sta
             retryable=False,
         )
 
-    monkeypatch.setattr(server, "_get_candidate_row", lambda _id: value({"matching_profile_revision": 12}))
+    monkeypatch.setattr(
+        server,
+        "_get_candidate_row",
+        lambda _id: value(
+            {"matching_profile_revision": 12, "parsing_status": "completed"}
+        ),
+    )
     monkeypatch.setattr(server, "_effective_profile_strength_percent", lambda *_args: value(100))
     monkeypatch.setattr(server, "SessionLocal", lambda: PreferencesSession())
     monkeypatch.setattr(server, "_schedule_recommendation_refresh_retry", lambda *args, **kwargs: scheduled.append((args, kwargs)))
