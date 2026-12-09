@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import base64
 import hashlib
 import hmac
@@ -4839,6 +4839,7 @@ _AUTH_HELPER_NAMES = (
     "_google_profile_from_userinfo",
     "_resolve_google_identity",
 )
+
 _AUTH_DEFAULTS = {name: getattr(_auth_service, name) for name in _AUTH_IMPLEMENTATION_NAMES}
 _AUTH_DEFAULTS.update({name: getattr(_auth_service, name) for name in _AUTH_HELPER_NAMES})
 for _auth_name in _AUTH_IMPLEMENTATION_NAMES:
