@@ -425,12 +425,12 @@ def get_canonical_preferences(candidate: dict, prefs_row: dict | None = None) ->
         parsed_resume.get("preferred_locations"),
         parsed_resume.get("location_preferences"),
     )
-    preferred_industries = (
-        _jlist(p.get("preferred_industries"))
-        or _jlist(raw.get("preferred_industries"))
-        or _jlist(raw.get("target_industries"))
-        or _jlist(parsed_resume.get("preferred_industries"))
-        or _jlist(parsed_resume.get("target_industries"))
+    preferred_industries = _authoritative_list(
+        "preferred_industries",
+        raw.get("preferred_industries"),
+        raw.get("target_industries"),
+        parsed_resume.get("preferred_industries"),
+        parsed_resume.get("target_industries"),
     )
     employment_types = _authoritative_list(
         "employment_types",

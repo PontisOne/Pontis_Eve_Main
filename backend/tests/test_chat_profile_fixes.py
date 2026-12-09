@@ -32,6 +32,37 @@ from profile_strength_service import (
     get_canonical_preferences,
 )
 
+
+def test_canonical_preferences_do_not_resurrect_stale_industries_for_fresher():
+    candidate = {
+        "experience_years": 0,
+        "raw_data": {"preferred_industries": ["legacy consulting"]},
+        "parsed_resume_json": {"target_industries": ["legacy consulting"]},
+    }
+    prefs = {"preferred_roles": [], "preferred_industries": []}
+
+    canonical = get_canonical_preferences(candidate, prefs)
+
+    assert canonical["preferred_industries"] == []
+
+
+def test_canonical_preferences_do_not_resurrect_stale_industries_for_experienced():
+    candidate = {
+        "experience_years": 8,
+        "current_role": "Staff Engineer",
+        "raw_data": {"preferred_industries": ["legacy consulting"]},
+        "parsed_resume_json": {"preferred_industries": ["legacy consulting"]},
+    }
+    prefs = {
+        "preferred_roles": ["Engineering Manager"],
+        "preferred_industries": [],
+    }
+
+    canonical = get_canonical_preferences(candidate, prefs)
+
+    assert canonical["preferred_roles"] == ["Engineering Manager"]
+    assert canonical["preferred_industries"] == []
+
 # ---------------------------------------------------------------------------
 # Helpers shared across tests
 # ---------------------------------------------------------------------------
