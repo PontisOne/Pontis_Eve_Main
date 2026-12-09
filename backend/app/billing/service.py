@@ -12,6 +12,8 @@ import httpx
 from fastapi import HTTPException
 from sqlalchemy import text
 
+from app.job_ingestion.lifecycle import candidate_visible_where
+
 logger = logging.getLogger(__name__)
 SessionLocal = None
 _parse_raw_data = None
@@ -759,7 +761,13 @@ async def _claim_resume_fix_entitlement(
     }
 
 async def _claim_daily_job_access(
-    candidate_id: str, candidate: dict, request_more: bool = False, access_date=None
+    candidate_id: str,
+    candidate: dict,
+    request_more: bool = False,
+    access_date=None,
+    *,
+    eligible_ids: list[str] | None = None,
+    opportunity_type: str = "jobs",
 ) -> bool:
     """Persist and enforce the free daily job allowance. Returns whether it applies."""
     if _has_active_subscription(candidate):
@@ -791,12 +799,17 @@ async def _claim_daily_job_access(
             )
 
         slots = max(0, FREE_DAILY_JOB_LIMIT - used)
-        if slots:
+        if slots and eligible_ids:
             candidates = await db.execute(
-                text("""
+                text(f"""
                 SELECT cjr.id
                 FROM candidate_job_recommendations cjr
-                WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
+                JOIN job_descriptions jd ON jd.id = cjr.job_id
+                WHERE cjr.candidate_id = :cid
+                  AND cjr.id = ANY(CAST(:eligible_ids AS uuid[]))
+                  AND cjr.hidden_at IS NULL
+                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+                  AND {candidate_visible_where("jd")}
                   AND NOT EXISTS (
                     SELECT 1 FROM candidate_daily_job_access access
                     WHERE access.candidate_id = cjr.candidate_id
@@ -806,7 +819,12 @@ async def _claim_daily_job_access(
                          cjr.match_score DESC NULLS LAST
                 LIMIT :slots
             """),
-                {"cid": candidate_id, "slots": slots},
+                {
+                    "cid": candidate_id,
+                    "slots": slots,
+                    "eligible_ids": eligible_ids,
+                    "opportunity_type": opportunity_type,
+                },
             )
             for row in candidates.fetchall():
                 await db.execute(
