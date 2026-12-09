@@ -843,9 +843,12 @@ function Dashboard() {
   // under the newest candidate message.
   const latestChatTurnRef = React.useRef(0);
   const chatMessageSequenceRef = React.useRef(0);
+  const activeChatAbortControllerRef = React.useRef(null);
   const [profileNavigationRequest, setProfileNavigationRequest] = React.useState(null);
 
   const _sendToEve = React.useCallback(async (historyPayload, turnId, requestId) => {
+    const abortController = new AbortController();
+    activeChatAbortControllerRef.current = abortController;
     setSending(true);
     try {
       const res = await axios.post(`${API}/chat`, {
@@ -853,7 +856,7 @@ function Dashboard() {
         session_id: getChatSessionId(),
         request_id: requestId,
         candidate_id: candidateId,
-      });
+      }, { signal: abortController.signal });
       if (turnId !== latestChatTurnRef.current) return;
       setChatError(null);
       setFailedChatRequest(null);
@@ -902,13 +905,34 @@ function Dashboard() {
         }
       }
     } catch (err) {
+      if (abortController.signal.aborted || err?.code === "ERR_CANCELED") {
+        return;
+      }
       console.error("chat request failed", err);
       setChatError("Eve could not complete that message. You can retry safely.");
       setFailedChatRequest({ historyPayload, turnId, requestId });
     } finally {
+      if (activeChatAbortControllerRef.current === abortController) {
+        activeChatAbortControllerRef.current = null;
+      }
       if (turnId === latestChatTurnRef.current) setSending(false);
     }
   }, [candidateId, fetchJobs, getChatSessionId, refreshProfile]);
+
+  const pauseChat = React.useCallback(() => {
+    if (!sending) return;
+    latestChatTurnRef.current += 1;
+    activeChatAbortControllerRef.current?.abort();
+    activeChatAbortControllerRef.current = null;
+    setSending(false);
+    setFailedChatRequest(null);
+    setChatError("Eve paused this response. You can send another message when ready.");
+  }, [sending]);
+
+  React.useEffect(() => () => {
+    activeChatAbortControllerRef.current?.abort();
+    activeChatAbortControllerRef.current = null;
+  }, []);
 
   const retryLastChat = React.useCallback(() => {
     if (!failedChatRequest || sending) return;
@@ -956,6 +980,8 @@ function Dashboard() {
     const nextChats = [...chats, userMsg];
     setChats(nextChats);
     setInputValue("");
+    setChatError(null);
+    setFailedChatRequest(null);
 
     // The backend owns the durable transcript and supplies the complete
     // conversation to Sarvam. Send only this new turn so the request stays
@@ -1298,6 +1324,7 @@ function Dashboard() {
                 setInputValue={setInputValue}
                 onSend={handleSendMessage}
                 sending={sending}
+                onPause={pauseChat}
                 composerFocusToken={composerFocusToken}
                 pendingConfirmation={pendingConfirmation}
                 confirmationState={confirmationState}
@@ -1488,6 +1515,7 @@ function Dashboard() {
                 setInputValue={setInputValue}
                 onSend={handleSendMessage}
                 sending={sending}
+                onPause={pauseChat}
                 composerFocusToken={composerFocusToken}
                 onMicClick={async () => {
                   userChoseCenterViewRef.current = true;

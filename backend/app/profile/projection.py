@@ -553,6 +553,52 @@ def normalize_for_frontend(
         "profile_strength_detail": strength,
         "recommendation_readiness": strength.get("recommendation_readiness"),
     }
+    if isinstance(raw_data.get("profile_writer"), dict):
+        writer_profile = raw_data["profile_writer"]
+        writer_display = writer_profile.get("display") or {}
+        writer_filters = writer_profile.get("filters") or {}
+        profile["profile_writer"] = writer_profile
+        profile["profile_writer_display"] = writer_display
+        profile["profile_writer_filters"] = writer_profile.get("filters") or {}
+        profile["profile_writer_to_confirm"] = writer_profile.get("to_confirm") or []
+        # The writer is authoritative for candidate-facing content once a
+        # valid result exists. Keep legacy keys in the response for clients
+        # that have not migrated yet, but source their values from the writer.
+        if writer_display.get("headline"):
+            profile["headline"] = writer_display["headline"]
+        if writer_display.get("summary"):
+            profile["bio"] = writer_display["summary"]
+        writer_skills = writer_display.get("skills") or []
+        if writer_skills:
+            profile["keySkills"] = [
+                item.get("name")
+                for item in writer_skills
+                if isinstance(item, dict) and item.get("name")
+            ]
+        writer_experience = writer_display.get("experience") or []
+        if writer_experience:
+            profile["experience"] = [
+                {
+                    **item,
+                    "start_date": item.get("start"),
+                    "end_date": item.get("end"),
+                }
+                for item in writer_experience
+                if isinstance(item, dict)
+            ]
+        writer_education = writer_display.get("education") or []
+        if writer_education:
+            profile["education"] = [
+                {
+                    "degree": item.get("credential", ""),
+                    "institution": item.get("institution"),
+                    "end_date": item.get("year"),
+                }
+                for item in writer_education
+                if isinstance(item, dict)
+            ]
+        if writer_filters.get("target_titles"):
+            profile["preferred_roles"] = writer_filters["target_titles"]
     if isinstance(raw_data.get("voice_intake_summary"), dict):
         profile["voice_intake_summary_source"] = raw_data["voice_intake_summary"]
     if voice_resume:

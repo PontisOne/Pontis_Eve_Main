@@ -229,6 +229,17 @@ def build_candidate_text(candidate: dict[str, Any]) -> str:
     if narrative:
         parts.append("Validated Professional Narrative:\n" + "\n".join(narrative))
 
+    writer = raw_data.get("profile_writer")
+    semantic_documents = writer.get("semantic_documents") if isinstance(writer, dict) else None
+    if isinstance(semantic_documents, list):
+        writer_text = [
+            str(item.get("text") or "").strip()
+            for item in semantic_documents
+            if isinstance(item, dict) and str(item.get("text") or "").strip()
+        ]
+        if writer_text:
+            parts.append("Profile Writer Semantic Documents:\n" + "\n".join(writer_text))
+
     # Use parsed_resume_text if available, else resume_text
     resume_text = (
         candidate.get("parsed_resume_text") or candidate.get("resume_text") or ""

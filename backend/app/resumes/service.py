@@ -57,6 +57,7 @@ class ResumeProcessingDependencies:
     normalize_for_frontend: Callable[[dict], dict]
     resolve_candidate_document_path: Callable[[str, str, str | None], Path | None]
     seed_employment_gaps: Callable[[str, dict], Awaitable[None]] | None = None
+    run_profile_ai: Callable[[str], Awaitable[Any]] | None = None
 
 
 def extract_resume_text(
@@ -189,6 +190,9 @@ async def run_resume_parse_in_background(
             resume_text=resume_text,
             existing_id=candidate_id,
         )
+        if dependencies.run_profile_ai:
+            logger.info("[resume-background] profile_ai_trigger candidate_id=%s source=resume", candidate_id)
+            asyncio.create_task(dependencies.run_profile_ai(candidate_id))
         logger.info("[resume-background] completed candidate_id=%s", candidate_id)
         asyncio.ensure_future(dependencies.trigger_matching(candidate_id))
         if dependencies.seed_employment_gaps:

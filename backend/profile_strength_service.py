@@ -2133,6 +2133,47 @@ def calculate_profile_strength_v2(
         else _parse_raw(candidate.get("raw_data"))
     )
 
+    # Prompt-first V3 analyst results are authoritative when present. The
+    # legacy deterministic calculator remains the compatibility fallback for
+    # candidates who have not yet received an analyst run.
+    eve_ai = raw.get("eve_ai") if isinstance(raw, dict) else None
+    stored_analyst = eve_ai.get("analyst") if isinstance(eve_ai, dict) else None
+    if isinstance(stored_analyst, dict):
+        try:
+            from app.profile.eve_ai import AnalystResult, meter_from_analyst
+
+            analyst = AnalystResult.model_validate(stored_analyst)
+            meter = meter_from_analyst(analyst)
+            dimensions = {
+                item["id"]: {
+                    "resume_level": item["resume_level"],
+                    "conversation_level": item["conversation_level"],
+                    "evidence": item["evidence"],
+                    "gap": item["gap"],
+                }
+                for item in meter["dimensions"]
+            }
+            return {
+                "profile_strength": {"percent": meter["percent"], "label": meter["label"]},
+                "percent": meter["percent"],
+                "label": meter["label"],
+                "dimensions": dimensions,
+                "eve_ai": eve_ai,
+                "roles_open": meter["roles_open"],
+                "visible_to_adam": meter["visible_to_adam"],
+                "ninety_percent_guidance": {
+                    "current_percent": meter["percent"],
+                    "remaining_percent_to_90": max(0, 90 - meter["percent"]),
+                    "items": [
+                        {"question": item["gap"], "topic_id": item["id"]}
+                        for item in meter["dimensions"]
+                        if item["gap"]
+                    ],
+                },
+            }
+        except (TypeError, ValueError, ValidationError, KeyError) as exc:
+            logger.warning("[profile_strength] invalid stored Eve analyst result: %s", exc)
+
     # Resolve parsed_resume fallback for fields not yet in DB columns
     parsed_resume = _parse_raw(candidate.get("parsed_resume_json"))
 

@@ -68,4 +68,30 @@ describe("ChatHub composer", () => {
     });
     expect(onSend).toHaveBeenCalledTimes(2);
   });
+
+  it("shows a working state with a pause control while Eve is responding", () => {
+    const onPause = jest.fn();
+    act(() => {
+      root.render(
+        <ChatHub
+          chats={[]}
+          inputValue="Draft message"
+          setInputValue={jest.fn()}
+          onSend={onSend}
+          sending={true}
+          onPause={onPause}
+        />
+      );
+    });
+
+    expect(container.querySelector('[data-testid="typing-indicator"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="chat-pause-btn"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="chat-send-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="chat-text-input"]').disabled).toBe(true);
+
+    act(() => {
+      container.querySelector('[data-testid="chat-pause-btn"]').click();
+    });
+    expect(onPause).toHaveBeenCalledTimes(1);
+  });
 });

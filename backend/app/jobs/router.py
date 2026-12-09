@@ -35,6 +35,20 @@ SessionLocal = None
 _authorize_candidate = None
 _get_candidate_row = None
 _effective_profile_strength_percent = None
+
+
+def _roles_are_open(candidate: dict) -> bool:
+    """Honor the V3 soft gate; retain the legacy 90% fallback pre-analyst."""
+    try:
+        from profile_strength_service import calculate_profile_strength_v2
+
+        detail = calculate_profile_strength_v2(candidate)
+        if "roles_open" in detail:
+            return bool(detail["roles_open"])
+        return float(detail.get("percent") or 0) >= 90
+    except (TypeError, ValueError, KeyError):
+        logger.exception("[jobs] failed to evaluate V3 role gate")
+    return False
 _parse_raw_data = None
 _candidate_storage_dir = None
 _is_candidate_resume_path = None
@@ -193,7 +207,7 @@ async def get_opportunities(
     Scoped strictly by candidate_id â€” never returns another candidate's data.
     """
     candidate = await _get_candidate_row(candidate_id)
-    if await _effective_profile_strength_percent(candidate_id, candidate) < 90:
+    if not _roles_are_open(candidate):
         raise HTTPException(
             status_code=403,
             detail={
@@ -377,10 +391,8 @@ async def get_candidate_jobs(
         )
         or "jobs"
     )
-    profile_strength = await _effective_profile_strength_percent(
-        candidate_id, candidate
-    )
-    if profile_strength < 90:
+    profile_strength = await _effective_profile_strength_percent(candidate_id, candidate)
+    if not _roles_are_open(candidate):
         logger.warning(
             "[jobs-zero-diagnostics] candidate=%s blocked=profile_strength_below_90 "
             "profile_strength=%s opportunity_type=%s",

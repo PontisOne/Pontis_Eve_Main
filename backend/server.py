@@ -4952,6 +4952,9 @@ def _configure_voice_dependencies() -> None:
             parse_experience_date=_parse_experience_date,
             detect_employment_gap=_detect_employment_gap,
             detect_correction_updates=_chat_service._detect_explicit_correction_updates,
+            run_profile_ai=lambda candidate_id: _chat_service._run_eve_profile_ai_background(
+                candidate_id, None, []
+            ),
         )
     )
 
@@ -5122,6 +5125,9 @@ def _resume_processing_dependencies(
         normalize_for_frontend=_normalize_for_frontend,
         resolve_candidate_document_path=_resolve_candidate_document_path,
         seed_employment_gaps=_seed_employment_gaps_after_parse,
+        run_profile_ai=lambda candidate_id: _chat_service._run_eve_profile_ai_background(
+            candidate_id, None, []
+        ),
     )
 
 
