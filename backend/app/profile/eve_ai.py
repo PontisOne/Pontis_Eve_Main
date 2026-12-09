@@ -390,8 +390,12 @@ async def run_analyst(client: Any, model: str, inputs: dict[str, Any]) -> dict[s
     analyst = AnalystResult.model_validate(_json_content(response))
     meter = meter_from_analyst(analyst)
     logger.info(
-        "[eve-ai] analyst_success percent=%s label=%s roles_open=%s visible_to_adam=%s",
+        "[eve-ai] analyst_success percent=%s label=%s roles_open=%s visible_to_adam=%s levels=%s",
         meter["percent"], meter["label"], meter["roles_open"], meter["visible_to_adam"],
+        ",".join(
+            f"{item.id}:r{item.resume_level}/c{item.conversation_level}"
+            for item in analyst.dimensions
+        ),
     )
     return {"analyst": analyst.model_dump(mode="json"), "meter": meter}
 
@@ -415,14 +419,33 @@ async def run_writer(client: Any, model: str, inputs: dict[str, Any]) -> dict[st
         "temperature": 0.2,
         "max_tokens": 4500,
     }
-    try:
-        response = await client.chat.completions.create(**request, response_format=WRITER_SCHEMA)
-    except Exception as strict_error:
-        logger.warning("[eve-ai] writer_strict_schema_rejected error=%s; retry=json_object", type(strict_error).__name__)
-        response = await client.chat.completions.create(**request, response_format={"type": "json_object"})
-    payload = _json_content(response)
-    _validate_writer_shape(payload)
-    result = ProfileWriterResult.model_validate(payload).model_dump(mode="json")
+    response_format = WRITER_SCHEMA
+    last_error: Exception | None = None
+    result: dict[str, Any] | None = None
+    for attempt in range(2):
+        try:
+            response = await client.chat.completions.create(
+                **request, response_format=response_format
+            )
+            payload = _json_content(response)
+            _validate_writer_shape(payload)
+            result = ProfileWriterResult.model_validate(payload).model_dump(mode="json")
+            break
+        except Exception as error:
+            last_error = error
+            if attempt == 0:
+                logger.warning(
+                    "[eve-ai] writer_output_invalid attempt=1 error=%s retry=json_object",
+                    type(error).__name__,
+                )
+                response_format = {"type": "json_object"}
+            else:
+                logger.error(
+                    "[eve-ai] writer_output_invalid attempt=2 error=%s",
+                    type(error).__name__,
+                )
+    if result is None:
+        raise ValueError("profile writer returned no valid profile") from last_error
     logger.info(
         "[eve-ai] writer_success experience=%d skills=%d documents=%d confirmations=%d changes=%d",
         len(result["display"].get("experience") or []),

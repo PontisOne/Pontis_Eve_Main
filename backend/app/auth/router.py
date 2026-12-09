@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import urllib.parse
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, Cookie, Form, HTTPException
@@ -119,62 +120,100 @@ async def linkedin_callback(
     error_description: str | None = None,
     linkedin_oauth_state: str | None = Cookie(default=None),
 ):
-    _validate_linkedin_configuration()
-    transaction_id, transaction_secret = await _consume_oauth_transaction(
-        "linkedin", state, linkedin_oauth_state
+    request_id = str(uuid.uuid4())
+    stage = "configuration"
+    logger.info(
+        "LinkedIn callback received request_id=%s has_code=%s has_state=%s has_error=%s",
+        request_id,
+        bool(code),
+        bool(state),
+        bool(error),
     )
-    error_redirect = f"{FRONTEND_URL}/?auth_error=linkedin_cancelled"
-    if error:
-        logger.info(
-            "LinkedIn authorization declined category=%s",
-            "access_denied" if error == "access_denied" else "provider_error",
-        )
-        response = RedirectResponse(url=error_redirect, status_code=302)
-        _consume_oauth_state(response, "linkedin")
-        return response
-    if not code:
-        raise HTTPException(
-            status_code=400, detail="LinkedIn authorization code is missing."
-        )
     try:
-        transaction_data = json.loads(transaction_secret)
-        nonce = transaction_data["nonce"]
-    except (TypeError, ValueError, KeyError) as exc:
-        raise HTTPException(status_code=400, detail="Invalid OAuth exchange.") from exc
-    token_payload = await _exchange_linkedin_authorization_code(code)
-    claims = await _validate_linkedin_id_token(token_payload["id_token"], nonce)
-    candidate_id, needs_onboarding, is_first_time = await _find_or_create_linkedin_candidate(claims)
-    profile = _linkedin_profile_from_claims(claims)
+        _validate_linkedin_configuration()
+        stage = "state_consumption"
+        transaction_id, transaction_secret = await _consume_oauth_transaction(
+            "linkedin", state, linkedin_oauth_state
+        )
+        error_redirect = f"{FRONTEND_URL}/?auth_error=linkedin_cancelled"
+        if error:
+            logger.info(
+                "LinkedIn authorization declined request_id=%s category=%s",
+                request_id,
+                "access_denied" if error == "access_denied" else "provider_error",
+            )
+            response = RedirectResponse(url=error_redirect, status_code=302)
+            _consume_oauth_state(response, "linkedin")
+            return response
+        if not code:
+            raise HTTPException(
+                status_code=400, detail="LinkedIn authorization code is missing."
+            )
+        stage = "transaction_secret"
+        try:
+            transaction_data = json.loads(transaction_secret)
+            nonce = transaction_data["nonce"]
+        except (TypeError, ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid OAuth exchange.") from exc
+        stage = "token_exchange"
+        token_payload = await _exchange_linkedin_authorization_code(code)
+        logger.info("LinkedIn token exchange succeeded request_id=%s", request_id)
+        stage = "id_token_validation"
+        claims = await _validate_linkedin_id_token(token_payload["id_token"], nonce)
+        logger.info("LinkedIn ID token accepted request_id=%s", request_id)
+        stage = "identity_resolution"
+        candidate_id, needs_onboarding, is_first_time = await _find_or_create_linkedin_candidate(claims)
+        logger.info(
+            "LinkedIn identity resolved request_id=%s candidate_present=%s needs_onboarding=%s first_time=%s",
+            request_id,
+            bool(candidate_id),
+            needs_onboarding,
+            is_first_time,
+        )
+        profile = _linkedin_profile_from_claims(claims)
 
-    candidate_token = (
-        _issue_candidate_session_token(candidate_id) if candidate_id else ""
-    )
-    exchange_code = await _create_oauth_exchange(
-        transaction_id,
-        {
-            "candidate_id": candidate_id,
-            "candidate_token": candidate_token,
-            "profile": profile,
-            "needs_onboarding": needs_onboarding,
-            "is_first_time": is_first_time,
-        },
-    )
-    if candidate_id and not needs_onboarding:
+        stage = "session_creation"
+        candidate_token = (
+            _issue_candidate_session_token(candidate_id) if candidate_id else ""
+        )
+        stage = "exchange_creation"
+        exchange_code = await _create_oauth_exchange(
+            transaction_id,
+            {
+                "candidate_id": candidate_id,
+                "candidate_token": candidate_token,
+                "profile": profile,
+                "needs_onboarding": needs_onboarding,
+                "is_first_time": is_first_time,
+            },
+        )
         redirect_url = (
             f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
         )
-    elif candidate_id and needs_onboarding:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
+        response = RedirectResponse(url=redirect_url, status_code=302)
+        _consume_oauth_state(response, "linkedin")
+        logger.info("LinkedIn callback succeeded request_id=%s", request_id)
+        return response
+    except HTTPException as exc:
+        logger.warning(
+            "LinkedIn callback failed request_id=%s stage=%s status=%s exception_type=%s",
+            request_id,
+            stage,
+            exc.status_code,
+            type(exc).__name__,
         )
-    else:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
+        raise
+    except Exception as exc:
+        logger.exception(
+            "LinkedIn callback failed request_id=%s stage=%s exception_type=%s",
+            request_id,
+            stage,
+            type(exc).__name__,
         )
-
-    response = RedirectResponse(url=redirect_url, status_code=302)
-    _consume_oauth_state(response, "linkedin")
-    return response
+        raise HTTPException(
+            status_code=502,
+            detail="LinkedIn sign-in could not be completed.",
+        ) from exc
 
 @router.get("/auth/google/init")
 async def google_init(redirect: bool = True):

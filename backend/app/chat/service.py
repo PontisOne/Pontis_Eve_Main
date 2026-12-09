@@ -7578,6 +7578,34 @@ async def _run_eve_profile_ai_background(
             for turn in voice_turns
             if isinstance(turn, dict)
         )
+        if not voice_transcript:
+            # Older/interrupted voice runs may have a durable transcript row
+            # but no reconstructed raw_data.voice_intake.completed_turns.
+            # Include that transcript so the analyst cannot score the profile
+            # as if the voice conversation never happened.
+            async with SessionLocal() as db:
+                voice_rows = await db.execute(
+                    text("""
+                        SELECT transcript
+                        FROM candidate_voice_intakes
+                        WHERE candidate_id = :cid
+                          AND transcript IS NOT NULL
+                          AND transcript <> ''
+                        ORDER BY created_at DESC
+                        LIMIT 20
+                    """),
+                    {"cid": candidate_id},
+                )
+                voice_transcript = "\n\n".join(
+                    str(row[0] or "")
+                    for row in voice_rows.fetchall()
+                    if row[0]
+                )
+            if voice_transcript:
+                logger.info(
+                    "[eve-ai] voice_transcript_recovered candidate=%s chars=%d source=candidate_voice_intakes",
+                    candidate_id, len(voice_transcript),
+                )
         chat_messages = await _load_chat_window(candidate_id, session_id)
         chat_transcript = "\n".join(
             f"{'Candidate' if item.get('role') == 'user' else 'Eve'}: {item.get('content', '')}"
@@ -9087,6 +9115,17 @@ async def _chat_impl(
         "reject_confirmation = explicit rejection; decline_confirmation = explicit decline; cancel = explicit cancellation; "
         "clarify = insufficient or ambiguous information; no_profile_change = no profile mutation is requested."
     )
+    system_prompt += (
+        "\n\nDIRECT ANSWER RULE: A candidate statement that explicitly names a target "
+        "role or role family is a profile update, never ordinary conversation. "
+        "For example, 'I am looking for Python developer roles' MUST return "
+        "intent=profile_update with an add or update operation on preferred_roles "
+        "and a JSON array containing the stated role. If the candidate narrows an "
+        "earlier target, update preferred_roles to the narrower direction. Do not "
+        "ask the same target-role question after the candidate has answered it. "
+        "The same rule applies to explicit answers about location, work mode, "
+        "availability, salary, industries, or employment type."
+    )
 
     # The persisted session is the source of truth for the complete conversation.
     # The frontend sends only the new turn; `combined` therefore contains all
@@ -9205,6 +9244,63 @@ async def _chat_impl(
                     logger.info("[chat-parse] using salvaged first decision after retry failure")
         except Exception as retry_error:
             logger.warning("[chat-parse] Sarvam validation retry failed: %s", retry_error)
+
+    # A JSON-valid conversation/no-op decision can still be semantically wrong
+    # when the latest candidate turn answers a missing profile topic. Ask the
+    # same LLM to audit that decision once, with the latest turn and the known
+    # missing fields made explicit. This is intentionally model-owned; it is
+    # not keyword extraction or a deterministic profile writer.
+    if (
+        eve_decision is not None
+        and request.candidate_id
+        and not eve_decision.operations
+        and eve_decision.intent in {"conversation", "no_profile_change"}
+        and (missing_preference_fields or current_eligible_questions)
+        and last_user.content.strip()
+    ):
+        audit_prompt = (
+            "Semantic review required. Re-read the latest candidate message and "
+            "the immediately preceding Eve question. The prior decision classified "
+            "the turn as ordinary conversation with no profile operation. Check "
+            "whether the candidate actually answered a missing profile topic. If "
+            "the candidate explicitly names a target role, return profile_update "
+            "with preferred_roles. If the candidate explicitly answers another "
+            "missing topic, return the matching canonical operation. If the turn "
+            "does not provide profile information, keep conversation/no_profile_change. "
+            "Return the complete decision JSON only. Do not invent or infer values.\n"
+            f"Missing canonical preference fields: {json.dumps(missing_preference_fields)}\n"
+            f"Current eligible questions: {json.dumps(current_eligible_questions, default=str)[:4000]}"
+        )
+        logger.info(
+            "[chat-semantic-review] candidate=%s first_intent=%s missing_preferences=%s",
+            request.candidate_id, eve_decision.intent, missing_preference_fields,
+        )
+        try:
+            audit_response, search_messages = await _chat_completion_with_search_tools(
+                messages=messages + [{"role": "system", "content": audit_prompt}],
+                candidate_id=request.candidate_id,
+                session_id=request.session_id,
+                enable_tools=search_tools_available,
+            )
+            audited, audit_error = _parse_eve_chat_decision(
+                audit_response.choices[0].message.content or "", return_error=True
+            )
+            if audited is not None:
+                logger.info(
+                    "[chat-semantic-review] candidate=%s audited_intent=%s operations=%d",
+                    request.candidate_id, audited.intent, len(audited.operations),
+                )
+                eve_decision = audited
+            else:
+                logger.warning(
+                    "[chat-semantic-review] candidate=%s rejected reason=%s",
+                    request.candidate_id, audit_error or "invalid_decision",
+                )
+        except Exception as audit_error:
+            logger.warning(
+                "[chat-semantic-review] candidate=%s failed error=%s",
+                request.candidate_id, type(audit_error).__name__,
+            )
     response_path = (
         "structured composition" if eve_decision is not None else "fallback composition"
     )

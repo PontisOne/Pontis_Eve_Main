@@ -956,6 +956,10 @@ async def _find_or_create_linkedin_candidate(
     subject = claims["sub"]
     profile = _linkedin_profile_from_claims(claims)
     if not profile["email"]:
+        logger.warning(
+            "LinkedIn identity rejected category=missing_verified_email subject_present=%s",
+            bool(subject),
+        )
         raise HTTPException(
             status_code=400,
             detail="LinkedIn did not provide a verified email address. Please use a LinkedIn account with a verified email.",

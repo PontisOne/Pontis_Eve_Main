@@ -407,6 +407,7 @@ async def test_successful_linkedin_callback_creates_short_lived_exchange_code(
 @pytest.mark.asyncio
 async def test_linkedin_id_token_validation_failure_cannot_issue_candidate_session(
     monkeypatch,
+    caplog,
 ):
     monkeypatch.setattr(server, "LINKEDIN_CLIENT_ID", "client-id")
     monkeypatch.setattr(server, "LINKEDIN_CLIENT_SECRET", "client-secret")
@@ -441,6 +442,44 @@ async def test_linkedin_id_token_validation_failure_cannot_issue_candidate_sessi
             code="code", state="state", linkedin_oauth_state="state"
         )
     assert exc.value.status_code == 400
+    assert "stage=id_token_validation" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_linkedin_callback_sanitizes_unexpected_downstream_failure(monkeypatch):
+    monkeypatch.setattr(server, "LINKEDIN_CLIENT_ID", "client-id")
+    monkeypatch.setattr(server, "LINKEDIN_CLIENT_SECRET", "client-secret")
+    monkeypatch.setattr(
+        server,
+        "LINKEDIN_REDIRECT_URI",
+        "https://api.example.test/api/auth/linkedin/callback",
+    )
+
+    async def consume_transaction(provider, returned_state, stored_state):
+        return "transaction-id", json.dumps({"nonce": "nonce"})
+
+    async def exchange(code, verifier=None):
+        return {"id_token": "id-token"}
+
+    async def validate_id_token(id_token, nonce):
+        return {"sub": "member-id", "email": "member@example.test", "email_verified": True}
+
+    async def unexpected_identity(claims):
+        raise RuntimeError("internal identity mapping detail")
+
+    monkeypatch.setattr(server, "_consume_oauth_transaction", consume_transaction)
+    monkeypatch.setattr(server, "_exchange_linkedin_authorization_code", exchange)
+    monkeypatch.setattr(server, "_validate_linkedin_id_token", validate_id_token)
+    monkeypatch.setattr(server, "_find_or_create_linkedin_candidate", unexpected_identity)
+
+    with pytest.raises(HTTPException) as exc:
+        await server.linkedin_callback(
+            code="code", state="state", linkedin_oauth_state="state"
+        )
+
+    assert exc.value.status_code == 502
+    assert exc.value.detail == "LinkedIn sign-in could not be completed."
+    assert "internal identity mapping detail" not in str(exc.value.detail)
 
 
 @pytest.mark.asyncio
