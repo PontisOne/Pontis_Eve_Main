@@ -327,6 +327,42 @@ def _json_content(response: Any) -> dict[str, Any]:
     return payload
 
 
+def _writer_schema_diagnostics(payload: dict[str, Any]) -> dict[str, Any]:
+    required_display_fields = (
+        "headline",
+        "summary",
+        "highlights",
+        "experience",
+        "skills",
+        "education",
+    )
+    display = payload.get("display")
+    display_keys = list(display) if isinstance(display, dict) else []
+    return {
+        "top_level_keys": list(payload),
+        "display_exists": "display" in payload,
+        "display_type": type(display).__name__,
+        "display_keys": display_keys,
+        "display_missing_fields": [
+            key for key in required_display_fields if not isinstance(display, dict) or key not in display
+        ],
+        "display_unexpected_fields": (
+            [key for key in display if key not in required_display_fields]
+            if isinstance(display, dict)
+            else []
+        ),
+        "field_types": {
+            key: type(payload.get(key)).__name__
+            for key in (
+                "filters",
+                "semantic_documents",
+                "to_confirm",
+                "change_summary",
+            )
+        },
+    }
+
+
 def _validate_writer_shape(payload: dict[str, Any]) -> None:
     """Validate the parts that JSON mode cannot enforce on Sarvam."""
     def required(mapping: Any, keys: tuple[str, ...], label: str) -> dict[str, Any]:
@@ -423,29 +459,76 @@ async def run_writer(client: Any, model: str, inputs: dict[str, Any]) -> dict[st
     last_error: Exception | None = None
     result: dict[str, Any] | None = None
     for attempt in range(2):
+        payload: dict[str, Any] | None = None
+        logger.info(
+            "[eve-ai] WRITER_RETRY attempt=%d model=%s response_format=%s",
+            attempt + 1,
+            model,
+            "WRITER_SCHEMA" if attempt == 0 else "json_object",
+        )
         try:
             response = await client.chat.completions.create(
                 **request, response_format=response_format
             )
+            raw_content = response.choices[0].message.content or ""
+            logger.info(
+                "[eve-ai] WRITER_RAW_RESPONSE attempt=%d model=%s content=%s response_structure=%s",
+                attempt + 1,
+                model,
+                raw_content,
+                repr(response),
+            )
             payload = _json_content(response)
+            diagnostics = _writer_schema_diagnostics(payload)
+            logger.info(
+                "[eve-ai] WRITER_SCHEMA_DIAGNOSTICS attempt=%d model=%s %s",
+                attempt + 1,
+                model,
+                diagnostics,
+            )
             _validate_writer_shape(payload)
             result = ProfileWriterResult.model_validate(payload).model_dump(mode="json")
+            logger.info(
+                "[eve-ai] WRITER_SCHEMA_DIAGNOSTICS attempt=%d model=%s parsing_succeeded=true validation_succeeded=true",
+                attempt + 1,
+                model,
+            )
             break
         except Exception as error:
             last_error = error
+            if isinstance(payload, dict):
+                failure_keys = _writer_schema_diagnostics(payload)
+            else:
+                failure_keys = {"top_level_keys": [], "parse_succeeded": False}
+            logger.exception(
+                "[eve-ai] WRITER_VALIDATION_FAILED attempt=%d model=%s error_type=%s error=%s diagnostics=%s",
+                attempt + 1,
+                model,
+                type(error).__name__,
+                str(error),
+                failure_keys,
+            )
             if attempt == 0:
                 logger.warning(
-                    "[eve-ai] writer_output_invalid attempt=1 error=%s retry=json_object",
+                    "[eve-ai] WRITER_RETRY attempt=1 model=%s retrying=true next_response_format=json_object error=%s",
+                    model,
                     type(error).__name__,
                 )
                 response_format = {"type": "json_object"}
             else:
                 logger.error(
-                    "[eve-ai] writer_output_invalid attempt=2 error=%s",
+                    "[eve-ai] WRITER_RETRY attempt=2 model=%s retrying=false error=%s",
+                    model,
                     type(error).__name__,
                 )
     if result is None:
+        logger.error(
+            "[eve-ai] WRITER_FINAL_STATUS model=%s success=false error=%s",
+            model,
+            type(last_error).__name__ if last_error else "unknown",
+        )
         raise ValueError("profile writer returned no valid profile") from last_error
+    logger.info("[eve-ai] WRITER_FINAL_STATUS model=%s success=true", model)
     logger.info(
         "[eve-ai] writer_success experience=%d skills=%d documents=%d confirmations=%d changes=%d",
         len(result["display"].get("experience") or []),
