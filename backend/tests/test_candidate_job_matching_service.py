@@ -17,6 +17,22 @@ from qdrant_service import RetrievalDiagnostics, SearchResults  # noqa: E402
 VOICE_INTAKE_COMPLETED = matcher.voice_intake_completed
 
 
+def test_refresh_job_row_combines_skills_required_not_industry():
+    row = [
+        "job-1", "Backend Engineer", "Build APIs", "", ["Python"],
+        "Acme", "Engineering", "Hyderabad", "Full-time", "1-3 years",
+        "mid-level", "", "Hyderabad", "Telangana", "India", False,
+        "FinTech", ["FastAPI"], {}, "onsite", "jobs", "Own APIs",
+    ]
+
+    details = matcher._refresh_job_details_from_row(row)
+
+    assert details["skills"] == ["Python", "FastAPI"]
+    assert details["skills_required"] == ["FastAPI"]
+    assert details["industry"] == "FinTech"
+    assert "FinTech" not in details["skills"]
+
+
 class _MarkerResult:
     def __init__(self, rowcount):
         self.rowcount = rowcount

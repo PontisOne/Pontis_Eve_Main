@@ -1279,6 +1279,35 @@ def _job_text(
     return " ".join(part for part in parts if part)
 
 
+def _refresh_job_details_from_row(row: Any) -> dict[str, Any]:
+    """Normalize one refresh query row using the SELECT column order."""
+    return {
+        "title": row[1] or "",
+        "description": row[2] or "",
+        "requirements": " ".join(str(value) for value in (row[3], row[9]) if value),
+        "skills": [*(row[4] or []), *(row[17] or [])]
+        if isinstance(row[4], list) and isinstance(row[17], list)
+        else (row[4] or row[17] or []),
+        "company_name": row[5] or "",
+        "department": row[6] or "",
+        "location": row[7] or "",
+        "employment_type": row[8] or "",
+        "experience_required": row[9] or "",
+        "experience_level": row[10] or "",
+        "salary_range": row[11] or "",
+        "city": row[12] or "",
+        "state": row[13] or "",
+        "country": row[14] or "",
+        "remote": row[15],
+        "industry": row[16] or "",
+        "skills_required": row[17] or [],
+        "structured_data": row[18] if len(row) > 18 and row[18] else {},
+        "remote_policy": row[19] if len(row) > 19 and row[19] else "",
+        "opportunity_type": (row[20] if len(row) > 20 else None) or "jobs",
+        "responsibilities": row[21] if len(row) > 21 else None,
+    }
+
+
 def normalize_job_experience(
     job_text: Any = "", experience_required: Any = "", experience_level: Any = ""
 ) -> tuple[float | None, float | None]:
@@ -3129,37 +3158,8 @@ async def refresh_candidate_job_matches(
             {**params, "opportunity_type": opportunity_type},
         )
         job_details = {
-            str(r[0]): {
-                "title": r[1] or "",
-                "description": r[2] or "",
-                # ATS normalizers may place experience and skills in either the
-                # legacy columns or their normalized counterparts.  Feed both to
-                # the existing text/evidence routines without changing storage.
-                "requirements": " ".join(str(value) for value in (r[3], r[9]) if value),
-                "skills": [*(r[4] or []), *(r[16] or [])]
-                if isinstance(r[4], list) and isinstance(r[16], list)
-                else (r[4] or r[16] or []),
-                "company_name": r[5] or "",
-                "department": r[6] or "",
-                "location": r[7] or "",
-                "employment_type": r[8] or "",
-                "experience_required": r[9] or "",
-                "experience_level": r[10] or "",
-                "salary_range": r[11] or "",
-                "city": r[12] or "",
-                "state": r[13] or "",
-                "country": r[14] or "",
-                "remote": r[15],
-                "industry": r[16] or "",
-                "skills_required": r[17] or [],
-                "structured_data": r[18] or {},
-                "remote_policy": r[19] or "",
-                # Legacy test/session adapters and pre-migration rows do not expose
-                # the new column; those are ordinary jobs by definition.
-                "opportunity_type": (r[20] if len(r) > 20 else None) or "jobs",
-                "responsibilities": r[21] if len(r) > 21 else None,
-            }
-            for r in rows.fetchall()
+            str(row[0]): _refresh_job_details_from_row(row)
+            for row in rows.fetchall()
         }
 
     if not job_details:
