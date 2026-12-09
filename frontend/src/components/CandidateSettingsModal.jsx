@@ -112,10 +112,11 @@ export default function CandidateSettingsModal({
 
   const handleDelete = async (event) => {
     event.preventDefault();
-    if (!candidateId || !candidateToken || deleting) return;
+    if (!candidateId || deleting) return;
     setDeleting(true);
     try {
       await axios.delete(`${API}/candidate/${candidateId}/account`, {
+        withCredentials: true,
         headers: AuthHeader(candidateToken),
       });
       toast.success("Your account was deleted.");
@@ -124,6 +125,7 @@ export default function CandidateSettingsModal({
       onDeleteSuccess?.();
     } catch (error) {
       const detail = getApiErrorMessage(error);
+      setFormError(detail);
       setDeleting(false);
     }
   };
@@ -132,7 +134,7 @@ export default function CandidateSettingsModal({
     event.preventDefault();
     setFormError("");
     setSendSuccess("");
-    if (!candidateId || !candidateToken) {
+    if (!candidateId) {
       setFormError("Your session expired. Please sign in again.");
       return;
     }
@@ -156,7 +158,7 @@ export default function CandidateSettingsModal({
           subject: cleanedSubject,
           message: cleanedMessage,
         },
-        { headers: AuthHeader(candidateToken) }
+        { withCredentials: true, headers: AuthHeader(candidateToken) }
       );
       setSendSuccess("Thanks, your message was sent.");
       toast.success("Message sent to support.");

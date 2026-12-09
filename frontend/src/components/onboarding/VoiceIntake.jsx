@@ -244,10 +244,10 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
     setProfileFetchError(null);
     try {
       const token = loadOnboardingState().candidateToken;
-      if (!token) throw new Error("Your candidate session has expired. Please sign in again.");
       if (!profileFetchRef.current) {
         profileFetchRef.current = axios.get(`${API}/candidate/${resolvedCandidateId}/profile`, {
-          headers: { Authorization: `Bearer ${token}` },
+          withCredentials: true,
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
         }).finally(() => { profileFetchRef.current = null; });
       }
       const response = await profileFetchRef.current;
