@@ -93,6 +93,7 @@ class VoiceDependencies:
     parse_experience_date: Callable[..., Any]
     detect_employment_gap: Callable[..., Any]
     detect_correction_updates: Callable[..., dict]
+    run_profile_ai: Callable[[str], Any] | None = None
 
 
 _dependencies: VoiceDependencies | None = None
@@ -2109,6 +2110,9 @@ async def _candidate_voice_intake(
         request.candidate_id, voice_intake_state, request.provider_event_id
     )
     await _sync_profile_updates_to_ledger(request.candidate_id, voice_data, "vapi")
+    if voice_intake_state.get("status") == "completed" and _deps().run_profile_ai:
+        logger.info("[voice-intake] profile_ai_trigger candidate_id=%s source=voice status=completed", request.candidate_id)
+        asyncio.create_task(_deps().run_profile_ai(request.candidate_id))
 
     # 6. Mark intake as completed only when the actual intake questions have all been answered.
     async with SessionLocal() as db:
@@ -2375,6 +2379,9 @@ async def _candidate_voice_intake_progress(
     )
     await _sync_voice_ledger(request.candidate_id, resume)
     await _sync_profile_updates_to_ledger(request.candidate_id, voice_data, "vapi")
+    if resume.get("status") == "completed" and _deps().run_profile_ai:
+        logger.info("[voice-intake] profile_ai_trigger candidate_id=%s source=voice_progress status=completed", request.candidate_id)
+        asyncio.create_task(_deps().run_profile_ai(request.candidate_id))
     resume_status = resume.get("status")
     if resume_status == "completed":
         logger.info(

@@ -2954,10 +2954,43 @@ async def refresh_candidate_job_matches(
             retryable=False,
         )
 
-    # Preserve the existing broad candidate-semantic retrieval.
+    # Retrieve writer documents independently when available. This preserves
+    # the writer's document type/ref boundaries instead of flattening all
+    # profile prose into one embedding. The legacy aggregate remains a safe
+    # fallback for profiles that predate the writer.
     try:
-        query_vector = generate_embedding(candidate_text)
-        job_scores = search_job_chunks(query_vector, limit=QDRANT_TOP_K)
+        raw_data = candidate.get("raw_data") or {}
+        if isinstance(raw_data, str):
+            raw_data = json.loads(raw_data)
+        writer = raw_data.get("profile_writer") if isinstance(raw_data, dict) else None
+        documents = writer.get("semantic_documents") if isinstance(writer, dict) else None
+        if isinstance(documents, list) and documents:
+            logger.info(
+                "[matching] semantic_document_retrieval candidate=%s documents=%d",
+                candidate_id, len(documents),
+            )
+            score_by_job: dict[str, float] = {}
+            for document in documents:
+                text_value = str(document.get("text") or "").strip()
+                if not text_value:
+                    continue
+                for job_id, score in search_job_chunks(
+                    generate_embedding(text_value), limit=QDRANT_TOP_K
+                ):
+                    score_by_job[job_id] = max(score_by_job.get(job_id, float("-inf")), score)
+            job_scores = sorted(score_by_job.items(), key=lambda item: item[1], reverse=True)[:QDRANT_TOP_K]
+            if not job_scores:
+                logger.warning(
+                    "[matching] semantic_documents_empty_results candidate=%s fallback=aggregate",
+                    candidate_id,
+                )
+                job_scores = search_job_chunks(generate_embedding(candidate_text), limit=QDRANT_TOP_K)
+        else:
+            logger.info(
+                "[matching] semantic_document_retrieval_unavailable candidate=%s fallback=aggregate",
+                candidate_id,
+            )
+            job_scores = search_job_chunks(generate_embedding(candidate_text), limit=QDRANT_TOP_K)
     except Exception as exc:
         return MatchingRefreshResult(
             "retrieval_failed", candidate_id, snapshot_revision=snapshot_revision,

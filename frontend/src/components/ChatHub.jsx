@@ -1,5 +1,5 @@
 import React from "react";
-import { Plus, Send, ChevronDown, Phone, Mic } from "lucide-react";
+import { Plus, Send, Pause, ChevronDown, Phone, Mic } from "lucide-react";
 
 function CallSummaryPill({ label, time }) {
   return (
@@ -75,6 +75,7 @@ export default function ChatHub({
   setInputValue,
   onSend,
   sending,
+  onPause,
   onMicClick,
   composerFocusToken,
   pendingConfirmation,
@@ -141,7 +142,9 @@ export default function ChatHub({
         {sending && (
           <div
             data-testid="typing-indicator"
-            className="flex items-center gap-1.5 pl-1"
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-2 pl-1 text-[12px] text-[#9A9A98]"
           >
             <span className="w-1.5 h-1.5 rounded-full bg-[#B5B5B3] animate-pulse" />
             <span
@@ -152,6 +155,7 @@ export default function ChatHub({
               className="w-1.5 h-1.5 rounded-full bg-[#B5B5B3] animate-pulse"
               style={{ animationDelay: "240ms" }}
             />
+            <span className="ml-1">Eve is working on itâ€¦</span>
           </div>
         )}
       </div>
@@ -189,6 +193,7 @@ export default function ChatHub({
         <form
           onSubmit={onSend}
           data-testid="chat-input-area"
+          aria-busy={sending}
           className="flex items-end gap-2 bg-white border border-black/[0.06] rounded-2xl pl-3 pr-1.5 py-1.5 shadow-[0_2px_6px_rgba(0,0,0,0.03)] focus-within:border-black/[0.14] transition-colors"
         >
           <button
@@ -196,6 +201,7 @@ export default function ChatHub({
             className="w-7 h-7 rounded-full flex items-center justify-center text-[#9A9A98] hover:bg-black/[0.04]"
             data-testid="chat-attach-btn"
             aria-label="Attach"
+            disabled={sending}
           >
             <Plus className="w-4 h-4" strokeWidth={1.75} />
           </button>
@@ -226,21 +232,35 @@ export default function ChatHub({
               type="button"
               data-testid="chat-mic-btn"
               onClick={onMicClick}
+              disabled={sending}
               className="w-8 h-8 rounded-full flex items-center justify-center text-[#9A9A98] hover:bg-black/[0.04] transition-colors"
               aria-label="Voice intake"
             >
               <Mic className="w-4 h-4" strokeWidth={1.75} />
             </button>
           )}
-          <button
-            type="submit"
-            data-testid="chat-send-btn"
-            disabled={sending || !inputValue.trim()}
-            className="w-8 h-8 rounded-full bg-[#1F1F1F] text-white flex items-center justify-center disabled:opacity-40 hover:bg-black transition-colors"
-            aria-label="Send"
-          >
-            <Send className="w-3.5 h-3.5" strokeWidth={2} />
-          </button>
+          {sending ? (
+            <button
+              type="button"
+              data-testid="chat-pause-btn"
+              onClick={onPause}
+              className="w-8 h-8 rounded-full bg-[#1F1F1F] text-white flex items-center justify-center hover:bg-black transition-colors"
+              aria-label="Pause Eve"
+              title="Pause Eve"
+            >
+              <Pause className="w-3.5 h-3.5" strokeWidth={2.25} fill="currentColor" />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              data-testid="chat-send-btn"
+              disabled={!inputValue.trim()}
+              className="w-8 h-8 rounded-full bg-[#1F1F1F] text-white flex items-center justify-center disabled:opacity-40 hover:bg-black transition-colors"
+              aria-label="Send"
+            >
+              <Send className="w-3.5 h-3.5" strokeWidth={2} />
+            </button>
+          )}
         </form>
       </div>
     </section>
