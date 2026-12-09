@@ -1332,8 +1332,8 @@ export default function Onboarding() {
 
   const saveJobSearchStatus = async () => {
     const state = loadOnboardingState();
-    if (!state.candidateId || !state.candidateToken) {
-      setJobSearchStatusError("Your account is still being set up. Please continue with resume upload first.");
+    if (!state.candidateId) {
+      setJobSearchStatusError("Your account is still being set up. Please sign in again and try once more.");
       return;
     }
     setJobSearchStatusSaving(true);
@@ -1341,7 +1341,7 @@ export default function Onboarding() {
     try {
       await axios.put(`${API}/candidate/${state.candidateId}/job-search-status`,
         { status: jobSearchStatus },
-        { headers: { Authorization: `Bearer ${state.candidateToken}` } });
+        { withCredentials: true, headers: state.candidateToken ? { Authorization: `Bearer ${state.candidateToken}` } : {} });
       saveOnboardingState({ ...state, jobSearchStatus, jobSearchStatusPending: false });
       setShowJobSearchStatus(false);
       setStep(2);
