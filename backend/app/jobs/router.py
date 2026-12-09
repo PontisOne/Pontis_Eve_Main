@@ -401,30 +401,11 @@ async def get_candidate_jobs(
         stored_recommendation_experience_eligibility,
     )
 
-    # A stored row is not current until a full refresh has successfully
-    # committed for the candidate's latest matching profile revision. Return
-    # an empty current set while that refresh is pending or failed rather than
-    # exposing recommendations produced from an older profile.
+    # Recommendation rows remain displayable while a newer profile revision is
+    # awaiting refresh. Each stored row is still revalidated below against the
+    # latest candidate profile and current job metadata before it is returned.
     current_revision = int(candidate.get("matching_profile_revision") or 0)
     refreshed_revision = candidate.get("last_full_recommendation_revision")
-    revisions_current = (
-        refreshed_revision is not None
-        and int(refreshed_revision) == current_revision
-    )
-    if not revisions_current:
-        logger.info(
-            "[jobs-zero-diagnostics] candidate=%s result=empty reason=refresh_pending "
-            "profile_strength=%s opportunity_type=%s current_revision=%s "
-            "refreshed_revision=%s",
-            candidate_id,
-            profile_strength,
-            opportunity_type,
-            current_revision,
-            refreshed_revision,
-        )
-        if response is not None:
-            response.headers["X-Recommendations-Pending"] = "true"
-        return []
 
     async def eligible_recommendation_ids(db):
         rows = await db.execute(
@@ -586,7 +567,12 @@ async def get_candidate_jobs(
     # product-calendar date for both its claim and response.
     access_date = _product_current_date()
     limited = await _claim_daily_job_access(
-        candidate_id, candidate, request_more, access_date
+        candidate_id,
+        candidate,
+        request_more,
+        access_date,
+        eligible_ids=eligible_ids,
+        opportunity_type=opportunity_type,
     )
 
     async with SessionLocal() as db:
@@ -987,6 +973,7 @@ async def get_tracked_jobs(
                 LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
                 WHERE cjr.candidate_id = :cid
                   AND cjr.tracked_at IS NOT NULL
+                  AND cjr.hidden_at IS NULL
                   AND {candidate_visible_where("jd")}
                 ORDER BY cjr.tracked_at DESC
             """),

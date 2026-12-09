@@ -360,7 +360,6 @@ function Dashboard() {
   const [confirmationState, setConfirmationState] = React.useState("idle");
   const [jobsLoading, setJobsLoading] = React.useState(true);
   const [jobsError, setJobsError] = React.useState(false);
-  const [recommendationsPending, setRecommendationsPending] = React.useState(false);
   const [profileLoadError, setProfileLoadError] = React.useState(false);
   const [showSubscriptionPopup, setShowSubscriptionPopup] = React.useState(false);
   const [showSubscriptionPlanPopup, setShowSubscriptionPlanPopup] = React.useState(false);
@@ -717,7 +716,6 @@ function Dashboard() {
     setAvailableJobs([]);
     setMatchingJobsTotal(0);
     setSelectedJob(null);
-    setRecommendationsPending(false);
     setJobsLoading(true);
     const profileForRequest = profileOverride || userProfileRef.current;
     const canAccessJobs = Number(profileForRequest?.strengthPercent) >= 90;
@@ -733,15 +731,6 @@ function Dashboard() {
       }})
       .then((res) => {
         if (requestSequence !== jobsRequestSequenceRef.current) return;
-        const pending = res.headers?.["x-recommendations-pending"] === "true";
-        setRecommendationsPending(pending);
-        if (pending) {
-          setAvailableJobs([]);
-          setMatchingJobsTotal(0);
-          setSelectedJob(null);
-          setJobsLoading(true);
-          return;
-        }
         const nextJobs = Array.isArray(res.data) ? res.data : [];
         setAvailableJobs(nextJobs);
         const total = Number(res.headers?.["x-total-matching-jobs"]);
@@ -754,7 +743,6 @@ function Dashboard() {
       })
       .catch((error) => {
         if (requestSequence !== jobsRequestSequenceRef.current) return;
-        setRecommendationsPending(false);
         if (error?.response?.status === 403 && error.response.data?.detail?.code === "daily_job_limit_reached") {
           setShowSubscriptionPopup(true);
           setJobsLoading(false);
@@ -830,9 +818,9 @@ function Dashboard() {
 
   React.useEffect(() => {
     fetchJobs();
-    const interval = setInterval(fetchJobs, recommendationsPending ? 5000 : 60000);
+    const interval = setInterval(fetchJobs, 60000);
     return () => clearInterval(interval);
-  }, [fetchJobs, recommendationsPending]);
+  }, [fetchJobs, hasJobsAccess]);
 
   const refreshDocuments = React.useCallback(() => {
     if (!candidateId) return Promise.resolve();
