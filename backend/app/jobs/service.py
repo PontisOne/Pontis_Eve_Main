@@ -467,6 +467,7 @@ async def _get_job_match_improvement_row(candidate_id: str, rec_id: str) -> dict
             FROM candidate_job_recommendations cjr
             JOIN job_descriptions jd ON jd.id = cjr.job_id
             WHERE cjr.id = :rid AND cjr.candidate_id = :cid
+              AND cjr.hidden_at IS NULL
               AND {candidate_visible_where("jd")}
             LIMIT 1
         """),
