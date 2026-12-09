@@ -970,6 +970,9 @@ class ChatResponse(BaseModel):
     confirmation_status: Literal["pending", "confirmed", "rejected", "expired"] | None = None
     confirmation: dict[str, Any] | None = None
     candidate_intelligence: dict[str, Any] | None = None
+    # Sequence of the background analyst/writer run this turn queued; the
+    # client refreshes the profile until that run has finished.
+    profile_refresh_seq: int | None = None
 
 
 class CandidateContextFact(BaseModel):
@@ -1415,11 +1418,38 @@ async def get_candidate_chat(
     session_id: str | None = Query(default=None, max_length=160),
     authorization: str | None = Header(default=None),
 ):
-    """Return the persisted candidate/session conversation."""
+    """Return the candidate's conversation.
+
+    With the prompt-first chat, Eve remembers every session, so the whole
+    history across sessions is returned and the candidate sees the same
+    conversation on any device.
+    """
     _authorize_candidate(candidate_id, authorization)
     await _get_candidate_row(candidate_id)
+    from app.chat import eve_v3
+
+    if eve_v3.prompt_first_chat_enabled():
+        from app.profile import eve_context
+
+        messages, _ = await eve_context.load_chat_history(SessionLocal, candidate_id)
+        return {"messages": messages}
     messages = await _load_chat_window(candidate_id, session_id)
     return {"messages": messages}
+
+
+async def get_chat_opening(
+    candidate_id: str,
+    session_id: str,
+    authorization: str | None = None,
+) -> dict[str, Any]:
+    """Return Eve's generated first message for a candidate with no chat yet."""
+    _authorize_candidate(candidate_id, authorization)
+    await _get_candidate_row(candidate_id)
+    from app.chat import eve_v3
+
+    if not eve_v3.prompt_first_chat_enabled():
+        return {"reply": None, "created": False}
+    return await eve_v3.opening_message(candidate_id, session_id)
 
 
 
@@ -7788,143 +7818,27 @@ def _model_profile_snapshot(profile: dict[str, Any] | None) -> str:
 
 async def _run_eve_profile_ai_background(
     candidate_id: str,
-    session_id: str | None,
-    new_messages: list[dict[str, Any]],
-) -> None:
-    """Run the V3 analyst and profile writer without delaying chat replies."""
-    logger.info(
-        "[eve-ai] background_start candidate=%s session=%s source=chat new_messages=%d",
-        candidate_id, session_id, len(new_messages),
-    )
-    try:
-        from app.profile.eve_ai import run_analyst, run_writer
+    session_id: str | None = None,
+    new_messages: list[dict[str, Any]] | None = None,
+    *,
+    source: str = "chat",
+) -> int | None:
+    """Queue the analyst and profile writer for the candidate's newest input.
 
-        candidate = await _get_candidate_row(candidate_id)
-        raw = _parse_raw_data(candidate.get("raw_data"))
-        previous_writer = raw.get("profile_writer") or {}
-        voice = raw.get("voice_intake") or {}
-        voice_turns = voice.get("completed_turns") or []
-        voice_transcript = "\n".join(
-            f"Eve: {turn.get('question', '')}\nCaller: {turn.get('answer', '')}"
-            for turn in voice_turns
-            if isinstance(turn, dict)
-        )
-        if not voice_transcript:
-            # Older/interrupted voice runs may have a durable transcript row
-            # but no reconstructed raw_data.voice_intake.completed_turns.
-            # Include that transcript so the analyst cannot score the profile
-            # as if the voice conversation never happened.
-            async with SessionLocal() as db:
-                voice_rows = await db.execute(
-                    text("""
-                        SELECT transcript
-                        FROM candidate_voice_intakes
-                        WHERE candidate_id = :cid
-                          AND transcript IS NOT NULL
-                          AND transcript <> ''
-                        ORDER BY created_at DESC
-                        LIMIT 20
-                    """),
-                    {"cid": candidate_id},
-                )
-                voice_transcript = "\n\n".join(
-                    str(row[0] or "")
-                    for row in voice_rows.fetchall()
-                    if row[0]
-                )
-            if voice_transcript:
-                logger.info(
-                    "[eve-ai] voice_transcript_recovered candidate=%s chars=%d source=candidate_voice_intakes",
-                    candidate_id, len(voice_transcript),
-                )
-        chat_messages = await _load_chat_window(candidate_id, session_id)
-        chat_transcript = "\n".join(
-            f"{'Candidate' if item.get('role') == 'user' else 'Eve'}: {item.get('content', '')}"
-            for item in chat_messages
-            if isinstance(item, dict) and item.get("role") in {"user", "assistant"}
-        )
-        resume = {
-            "parsed_resume": _parse_raw_data(candidate.get("parsed_resume_json")),
-            "resume_text": candidate.get("parsed_resume_text") or candidate.get("resume_text") or "",
-        }
-        ai_inputs = {
-            "RESUME": resume,
-            "PREVIOUS_PROFILE": previous_writer,
-            "VOICE_TRANSCRIPT": voice_transcript,
-            "CHAT_TRANSCRIPT": chat_transcript,
-            "NEW_MESSAGES": new_messages,
-        }
-        ai_payload: dict[str, Any] = {}
-        try:
-            ai_payload["analyst"] = await run_analyst(openai_client, SARVAM_MODEL, ai_inputs)
-        except Exception:
-            logger.exception("[eve-ai] analyst failed candidate=%s; retaining last good result", candidate_id)
-        try:
-            writer_inputs = dict(ai_inputs)
-            writer_inputs["ANALYST"] = ai_payload.get("analyst") or {}
-            ai_payload["profile_writer"] = await run_writer(
-                openai_client, SARVAM_MODEL, writer_inputs
-            )
-        except Exception:
-            logger.exception("[eve-ai] profile writer failed candidate=%s; retaining last good result", candidate_id)
-        if not ai_payload:
-            logger.warning("[eve-ai] no_valid_outputs candidate=%s", candidate_id)
-            return
-        async with SessionLocal() as db:
-            async with db.begin():
-                if ai_payload.get("analyst"):
-                    analyst_payload = ai_payload["analyst"].get("analyst") or {}
-                    await db.execute(
-                        text("""
-                        UPDATE candidates
-                        SET raw_data = jsonb_set(
-                            COALESCE(raw_data, '{}'::jsonb), '{eve_ai}',
-                            jsonb_set(
-                                COALESCE(raw_data->'eve_ai', '{}'::jsonb),
-                                '{analyst}', CAST(:analyst AS jsonb), true
-                            ), true
-                        ), updated_at = now()
-                        WHERE id = :cid
-                          AND COALESCE(raw_data->'profile_writer', '{}'::jsonb)
-                              = CAST(:previous_writer AS jsonb)
-                        """),
-                        {
-                            "analyst": json.dumps(analyst_payload),
-                            "previous_writer": json.dumps(previous_writer),
-                            "cid": candidate_id,
-                        },
-                    )
-                if ai_payload.get("profile_writer"):
-                    writer_result = await db.execute(
-                        text("""
-                        UPDATE candidates
-                        SET raw_data = jsonb_set(
-                            COALESCE(raw_data, '{}'::jsonb), '{profile_writer}',
-                            CAST(:writer AS jsonb), true
-                        ), updated_at = now()
-                        WHERE id = :cid
-                          AND COALESCE(raw_data->'profile_writer', '{}'::jsonb)
-                              = CAST(:previous_writer AS jsonb)
-                        """),
-                        {
-                            "writer": json.dumps(ai_payload["profile_writer"]),
-                            "previous_writer": json.dumps(previous_writer),
-                            "cid": candidate_id,
-                        },
-                    )
-                    if getattr(writer_result, "rowcount", 1) == 0:
-                        logger.info(
-                            "[eve-ai] discarded stale writer result candidate=%s",
-                            candidate_id,
-                        )
-                        return
-        await profile_cache.invalidate(candidate_id)
-        logger.info(
-            "[eve-ai] background_persisted candidate=%s analyst=%s writer=%s",
-            candidate_id, bool(ai_payload.get("analyst")), bool(ai_payload.get("profile_writer")),
-        )
+    All channels share one versioned runner (``app.profile.eve_runner``): it
+    reads the full voice and chat history itself, works out which candidate
+    messages are new since the writer last ran, and saves a result only if no
+    newer run has already been saved. ``session_id`` and ``new_messages`` are
+    accepted for call-site compatibility.
+    """
+    del session_id, new_messages
+    from app.profile import eve_runner
+
+    try:
+        return await eve_runner.request_profile_ai(candidate_id, source=source)
     except Exception:
-        logger.exception("[eve-ai] background profile analysis failed candidate=%s", candidate_id)
+        logger.exception("[eve-ai] could not queue profile analysis candidate=%s", candidate_id)
+        return None
 
 
 async def _persist_chat_profile_update_background(
@@ -10393,6 +10307,12 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
                 progress["profile_updates_payload"],
                 matching_completed=bool(progress.get("matching_completed_at")),
             )
+        from app.chat import eve_v3
+
+        if eve_v3.prompt_first_chat_enabled():
+            response = await eve_v3.chat_turn(request)
+            await _complete_chat_request(request, response)
+            return response
         response = await _chat_impl(
             request,
             authorization=authorization,

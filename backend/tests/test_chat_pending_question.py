@@ -48,7 +48,7 @@ def test_analyst_evidence_is_truncated():
 
 
 @pytest.mark.asyncio
-async def test_writer_fills_missing_display_fields_from_analyst():
+async def test_writer_rejects_empty_output_instead_of_filling_defaults():
     response = SimpleNamespace(
         choices=[
             SimpleNamespace(
@@ -65,13 +65,12 @@ async def test_writer_fills_missing_display_fields_from_analyst():
                 async def create(**_kwargs):
                     return response
 
-    result = await run_writer(
-        Client(),
-        "sarvam",
-        {"ANALYST": {"analyst": {"dimensions": [{"evidence": "Python APIs"}]}}},
-    )
-    assert result["display"]["highlights"] == ["Python APIs"]
-    assert result["display"]["experience"] == []
+    with pytest.raises(ValueError, match="no valid profile"):
+        await run_writer(
+            Client(),
+            "sarvam",
+            {"ANALYST": {"analyst": {"dimensions": [{"evidence": "Python APIs"}]}}},
+        )
 
 
 def test_voice_analysis_cache_reuses_same_normalized_transcript():

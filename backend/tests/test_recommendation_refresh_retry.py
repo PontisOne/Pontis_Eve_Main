@@ -44,7 +44,9 @@ def test_retry_worker_claim_uses_fencing_and_recovery_constants():
 def test_retry_worker_has_independent_subsystem_exception_boundaries():
     source = (Path(__file__).parents[1] / "app/workers/retry.py").read_text(encoding="utf-8")
     worker = source[source.index("async def retry_worker") :]
-    assert worker.count("except asyncio.CancelledError") == 2
+    # Outbound events, recommendation refreshes, and Eve/Vapi recovery.
+    assert worker.count("except asyncio.CancelledError") == 3
+    assert "recovery error" in worker
     assert "outbound event worker error" in worker
     assert "recommendation refresh worker error" in worker
     assert "for eid in due" in worker

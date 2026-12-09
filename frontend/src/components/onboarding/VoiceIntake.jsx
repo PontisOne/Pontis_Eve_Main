@@ -52,11 +52,7 @@ export function buildVoiceIntakeAssistantOverrides({ firstName, candidateId, can
   const projects = Array.isArray(p.projects) ? p.projects : [];
   const hobbies = Array.isArray(p.hobbies) ? p.hobbies : [];
   const vir = p.voice_intake_resume || {};
-  const firstMissingQuestion = Array.isArray(p.missing_questions)
-    ? p.missing_questions.find(
-      (item) => typeof item?.question === "string" && item.question.trim()
-    )?.question.trim()
-    : "";
+  const eveAi = p.eve_ai || {};
 
   // Build structured intake context for LLM — no hardcoded question numbers
   const completedTopics = (vir.known_topics || []).join(", ");
@@ -102,6 +98,12 @@ export function buildVoiceIntakeAssistantOverrides({ firstName, candidateId, can
       career_gap_start: p.career_gap_start || "",
       career_gap_end: p.career_gap_end || "",
       career_gap_context: p.career_gap_context || "",
+      // Prompt-first context for the Vapi assistant prompt.
+      resumeText: eveAi.resume_text || "",
+      linkedinText: eveAi.linkedin_text || "",
+      resumeNotes: eveAi.resume_notes || "",
+      alreadyCovered: eveAi.already_covered || "",
+      returningCaller: isResume || isVoiceIntakeCompleteStatus(vir.status) ? "yes" : "no",
     },
     metadata: {
       candidateId: resolvedCandidateId,
@@ -109,21 +111,15 @@ export function buildVoiceIntakeAssistantOverrides({ firstName, candidateId, can
     },
   };
 
-  // When resuming a partial intake, set firstMessage so VAPI is explicitly
-  // instructed to continue at the saved question, not restart from question 1.
+  // A fresh call uses the assistant's own opening from the Vapi prompt, which
+  // already has the resume. Only returning callers get a short welcome back;
+  // the prompt's alreadyCovered context stops Eve repeating earlier answers.
+  const returningName = p.name ? p.name.split(" ")[0] : (firstName || "");
   if (isResume) {
-    const answeredCount = Array.isArray(vir.completed_turns) ? vir.completed_turns.length : 0;
-    const resumeName = p.name ? p.name.split(" ")[0] : (firstName || "");
     overrides.firstMessage =
-      `Welcome back${resumeName ? `, ${resumeName}` : ""}! We were in the middle of your voice intake — you've answered ${answeredCount} question${answeredCount === 1 ? "" : "s"} so far. Let me continue where we left off. ${currentQuestion}`;
+      `Welcome back${returningName ? `, ${returningName}` : ""}. Let's pick up where we left off. ${currentQuestion}`;
   } else if (isVoiceIntakeCompleteStatus(vir.status)) {
-    const completedName = p.name ? p.name.split(" ")[0] : (firstName || "");
-    overrides.firstMessage = `Welcome back${completedName ? `, ${completedName}` : ""}. How can I help you improve your profile?`;
-  } else if (firstMissingQuestion) {
-    const freshName = p.name ? p.name.split(" ")[0] : (firstName || "");
-    overrides.firstMessage =
-      `Hi${freshName ? `, ${freshName}` : ""}! I’ve reviewed your resume. ` +
-      `I’ll ask a few focused questions to complete your profile. ${firstMissingQuestion}`;
+    overrides.firstMessage = `Welcome back${returningName ? `, ${returningName}` : ""}. How can I help you improve your profile?`;
   }
 
   return overrides;

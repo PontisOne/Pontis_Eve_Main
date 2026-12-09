@@ -100,6 +100,20 @@ function mockRequests(profileResponses) {
   });
 }
 
+// Routes chat replies in order; Eve's opening request gets its own answer so
+// it never consumes a reply meant for a candidate message.
+function mockChatReplies(replies, opening = { reply: null, created: false }) {
+  const queue = [...replies];
+  axios.post.mockImplementation((url) => {
+    if (url.includes("/chat/opening")) return Promise.resolve({ data: opening });
+    return Promise.resolve(queue.shift());
+  });
+}
+
+function chatTurnCalls() {
+  return axios.post.mock.calls.filter(([url]) => !url.includes("/chat/opening"));
+}
+
 function renderDashboard() {
   return render(<Dashboard />);
 }
@@ -342,9 +356,10 @@ describe("Dashboard chat flow regressions", () => {
       makeProfile({ profile_strength_percent: 90 }),
       makeProfile({ profile_strength_percent: 90, salary_expectation: "7-10 LPA" }),
     ]);
-    axios.post
-      .mockResolvedValueOnce({ data: { reply: "AWS Certificate has been removed.", profile_updates: null } })
-      .mockResolvedValueOnce({ data: { reply: "I've noted your expected salary of 7-10 LPA.", profile_updates: { salary_expectation: "7-10 LPA" } } });
+    mockChatReplies([
+      { data: { reply: "AWS Certificate has been removed.", profile_updates: null } },
+      { data: { reply: "I've noted your expected salary of 7-10 LPA.", profile_updates: { salary_expectation: "7-10 LPA" } } },
+    ]);
 
     renderResult = renderDashboard();
     await waitForSelector(renderResult.container, '[data-testid="jobs-deck"]');
@@ -360,7 +375,7 @@ describe("Dashboard chat flow regressions", () => {
     act(() => { setInputValue(input, "I am expecting 7-10 LPA"); send.click(); });
     await waitForCondition(() => renderResult.container.textContent.includes("I've noted your expected salary of 7-10 LPA."));
 
-    const secondRequest = axios.post.mock.calls[1][1];
+    const secondRequest = chatTurnCalls()[1][1];
     expect(secondRequest.messages.at(-1)).toEqual({ role: "user", content: "I am expecting 7-10 LPA" });
     expect(renderResult.container.querySelector('[data-testid="chat-transcript"]').textContent).toContain("7-10 LPA");
   });
@@ -377,6 +392,26 @@ describe("Dashboard chat flow regressions", () => {
     await waitForSelector(renderResult.container, '[data-testid="chat-hub"]');
 
     expect(renderResult.container.querySelector('[data-testid="chat-suggestion"]')).toBeNull();
-    expect(axios.post).not.toHaveBeenCalled();
+    expect(chatTurnCalls()).toHaveLength(0);
+  });
+
+  it("shows Eve's generated opening instead of a fixed missing-question greeting", async () => {
+    mockRequests([makeProfile({
+      missing_questions: [{
+        topic_id: "expected_salary",
+        question: "What salary range are you targeting?",
+        status: "NOT_ASKED",
+      }],
+    })]);
+    mockChatReplies([], { reply: "Hi Asha, I read your resume. What drew you to payments work?", created: true });
+    renderResult = renderDashboard();
+    await waitForSelector(renderResult.container, '[data-testid="chat-hub"]');
+    await waitForCondition(() => renderResult.container.textContent.includes("What drew you to payments work?"));
+
+    expect(renderResult.container.textContent).not.toContain("What salary range are you targeting?");
+    const [url, body, config] = axios.post.mock.calls.find(([called]) => called.includes("/chat/opening"));
+    expect(url).toContain("/candidate/cand-123/chat/opening");
+    expect(body).toBeNull();
+    expect(config.__eveSilentError).toBe(true);
   });
 });

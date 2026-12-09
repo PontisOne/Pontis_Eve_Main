@@ -1,0 +1,661 @@
+"""Versioned analyst + profile-writer runs for every candidate input.
+
+Every channel (resume upload, voice call, chat message, manual edit) calls
+``request_profile_ai``. A request takes the next sequence number for the
+candidate in ``candidate_eve_ai_state`` and starts a run. A finished run is
+saved only when its sequence is newer than the last saved one, so an older run
+that finishes late can never overwrite a newer profile. When the writer
+succeeds, its filters are copied into ``candidate_preferences`` and a matching
+refresh is queued in the durable recommendation-refresh retry table.
+
+If the process stops mid-run, the request stays pending (requested_seq is
+ahead of completed_seq) and ``resume_stale_runs`` picks it up again.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+from sqlalchemy import text
+
+from app.profile import eve_ai, eve_context
+
+logger = logging.getLogger(__name__)
+
+STALE_RUN_SECONDS = 600
+
+
+@dataclass(frozen=True)
+class EveRunnerDependencies:
+    session_factory: Callable[[], Any]
+    client: Any
+    model: str
+    get_candidate_row: Callable[[str], Awaitable[dict[str, Any]]]
+    increment_matching_profile_revision: Callable[[Any, str], Awaitable[None]]
+    invalidate_profile_cache: Callable[[str], Awaitable[Any]] | None = None
+
+
+_dependencies: EveRunnerDependencies | None = None
+# In-process coalescing: one active run per candidate; extra requests made
+# while it runs collapse into a single follow-up run.
+_active: dict[str, asyncio.Task[Any]] = {}
+_rerun: set[str] = set()
+
+
+def configure_dependencies(dependencies: EveRunnerDependencies) -> None:
+    global _dependencies
+    _dependencies = dependencies
+
+
+def _deps() -> EveRunnerDependencies:
+    if _dependencies is None:
+        raise RuntimeError("Eve runner dependencies are not configured")
+    return _dependencies
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    return value if isinstance(value, list) else []
+
+
+async def _bump_sequence(
+    candidate_id: str, source: str, edit: dict[str, Any] | None
+) -> int:
+    async with _deps().session_factory() as db:
+        async with db.begin():
+            result = await db.execute(
+                text("""
+                    INSERT INTO candidate_eve_ai_state
+                        (candidate_id, requested_seq, status, last_source,
+                         pending_edits, requested_at, updated_at)
+                    VALUES (:cid, 1, 'pending', :source,
+                            CASE WHEN CAST(:edit AS jsonb) IS NULL THEN '[]'::jsonb
+                                 ELSE jsonb_build_array(
+                                     CAST(:edit AS jsonb)
+                                     || jsonb_build_object('seq', 1))
+                            END,
+                            now(), now())
+                    ON CONFLICT (candidate_id) DO UPDATE SET
+                        requested_seq = candidate_eve_ai_state.requested_seq + 1,
+                        status = 'pending',
+                        last_source = EXCLUDED.last_source,
+                        pending_edits = CASE
+                            WHEN CAST(:edit AS jsonb) IS NULL
+                                THEN candidate_eve_ai_state.pending_edits
+                            ELSE candidate_eve_ai_state.pending_edits
+                                || jsonb_build_array(
+                                CAST(:edit AS jsonb)
+                                || jsonb_build_object(
+                                    'seq', candidate_eve_ai_state.requested_seq + 1))
+                        END,
+                        requested_at = now(),
+                        updated_at = now()
+                    RETURNING requested_seq
+                """),
+                {
+                    "cid": candidate_id,
+                    "source": source,
+                    "edit": json.dumps(edit) if edit else None,
+                },
+            )
+            row = result.fetchone()
+    return int(row[0])
+
+
+async def request_profile_ai(
+    candidate_id: str,
+    *,
+    source: str,
+    edit: dict[str, Any] | None = None,
+) -> int:
+    """Queue an analyst + writer run for the candidate and return its sequence.
+
+    ``edit`` records a manual profile edit; the writer receives it as a
+    candidate-authored NEW_MESSAGES entry so the edit becomes part of the
+    profile instead of being overwritten by the next run.
+    """
+    seq = await _bump_sequence(candidate_id, source, edit)
+    logger.info(
+        "[eve-runner] requested candidate=%s seq=%d source=%s",
+        candidate_id,
+        seq,
+        source,
+    )
+    _schedule(candidate_id)
+    return seq
+
+
+def _schedule(candidate_id: str) -> None:
+    active = _active.get(candidate_id)
+    if active is not None and not active.done():
+        _rerun.add(candidate_id)
+        return
+    task = asyncio.create_task(_drain(candidate_id))
+    _active[candidate_id] = task
+
+
+async def _drain(candidate_id: str) -> None:
+    try:
+        while True:
+            _rerun.discard(candidate_id)
+            await run_latest(candidate_id)
+            if candidate_id not in _rerun:
+                return
+    finally:
+        _active.pop(candidate_id, None)
+
+
+async def get_state(candidate_id: str) -> dict[str, Any]:
+    async with _deps().session_factory() as db:
+        result = await db.execute(
+            text("""
+                SELECT requested_seq, completed_seq, failed_seq, status, last_error,
+                       writer_seen_candidate_messages, pending_edits, updated_at
+                FROM candidate_eve_ai_state WHERE candidate_id = :cid
+            """),
+            {"cid": candidate_id},
+        )
+        row = result.mappings().fetchone()
+    if not row:
+        return {
+            "requested_seq": 0,
+            "completed_seq": 0,
+            "failed_seq": 0,
+            "status": "idle",
+            "last_error": None,
+            "writer_seen_candidate_messages": 0,
+            "pending_edits": [],
+        }
+    state = dict(row)
+    state["pending_edits"] = _as_list(state.get("pending_edits"))
+    return state
+
+
+_EDIT_OVERLAY_KEYS: dict[str, tuple[str, ...]] = {
+    "name": ("name",),
+    "headline": ("headline",),
+    "location": ("location",),
+    "bio": ("bio",),
+    "experience_years": ("experience_years",),
+    "skills": ("keySkills", "skills"),
+    "certifications": ("certifications",),
+    "preferred_roles": ("preferred_roles",),
+    "hobbies": ("hobbies",),
+    "availability": ("availability", "notice_period"),
+    "salary_expectation": ("salary_expectation",),
+    "additional_information": ("additional_information",),
+}
+
+
+def _overlay_experience(records: list[Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": f"exp-{index}",
+            "title": record.get("title", ""),
+            "company": record.get("company", ""),
+            "start_date": record.get("start_date") or record.get("startDate") or "",
+            "end_date": record.get("end_date") or record.get("endDate") or "",
+            "dates": record.get("dates", ""),
+            "description": record.get("description", ""),
+        }
+        for index, record in enumerate(records)
+        if isinstance(record, dict)
+    ]
+
+
+def _overlay_education(records: list[Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "degree": record.get("degree", ""),
+            "institution": record.get("institution", ""),
+            "dates": record.get("dates", ""),
+            "end_date": record.get("end_date") or record.get("endDate") or "",
+        }
+        for record in records
+        if isinstance(record, dict)
+    ]
+
+
+def apply_pending_edits(payload: dict[str, Any], edits: list[Any]) -> dict[str, Any]:
+    """Show manual edits immediately, before the writer has absorbed them.
+
+    The writer's display overrides the legacy columns, so without this overlay
+    a saved edit would vanish from the profile until the next run completes.
+    Edits apply oldest first, so the newest value wins.
+    """
+    ordered = sorted(
+        (edit for edit in edits if isinstance(edit, dict)),
+        key=lambda edit: int(edit.get("seq") or 0),
+    )
+    for edit in ordered:
+        changes = _as_dict(edit.get("changes"))
+        for field, value in changes.items():
+            if field == "work_experience" and isinstance(value, list):
+                payload["experience"] = _overlay_experience(value)
+            elif field == "education" and isinstance(value, list):
+                payload["education"] = _overlay_education(value)
+            else:
+                for key in _EDIT_OVERLAY_KEYS.get(field, ()):
+                    payload[key] = value
+    return payload
+
+
+def _edit_message(edit: dict[str, Any]) -> str:
+    changes = _as_dict(edit.get("changes"))
+    rendered = "; ".join(
+        f"{field.replace('_', ' ')}: {json.dumps(value, ensure_ascii=False)}"
+        for field, value in changes.items()
+    )
+    return (
+        "I edited my profile directly and want these values used, replacing "
+        f"anything earlier: {rendered}"
+    )
+
+
+async def run_latest(candidate_id: str) -> None:
+    """Run the analyst and writer for the candidate's newest requested sequence."""
+    deps = _deps()
+    state = await get_state(candidate_id)
+    seq = int(state.get("requested_seq") or 0)
+    if seq <= int(state.get("completed_seq") or 0):
+        return
+    try:
+        candidate = await deps.get_candidate_row(candidate_id)
+    except Exception:
+        logger.exception(
+            "[eve-runner] candidate lookup failed candidate=%s", candidate_id
+        )
+        await _mark_failed(candidate_id, seq, "candidate lookup failed")
+        return
+    raw = _as_dict(candidate.get("raw_data"))
+    previous_writer = _as_dict(raw.get("profile_writer"))
+
+    voice = await eve_context.load_voice_transcript(deps.session_factory, candidate_id)
+    chat_messages, _ = await eve_context.load_chat_history(
+        deps.session_factory, candidate_id
+    )
+    candidate_messages = [item for item in chat_messages if item["role"] == "user"]
+    seen = int(state.get("writer_seen_candidate_messages") or 0)
+    if seen > len(candidate_messages):
+        seen = 0
+    new_messages: list[dict[str, str]] = [
+        {"role": "user", "content": item["content"]}
+        for item in candidate_messages[seen:]
+    ]
+    edits = [
+        edit for edit in state.get("pending_edits") or [] if isinstance(edit, dict)
+    ]
+    new_messages.extend(
+        {"role": "user", "content": _edit_message(edit)} for edit in edits
+    )
+
+    inputs = {
+        "RESUME": {"resume_text": eve_context.resume_text(candidate)},
+        "PREVIOUS_PROFILE": previous_writer,
+        "VOICE_TRANSCRIPT": eve_context.keep_newest(
+            voice, eve_context.VOICE_TRANSCRIPT_BUDGET
+        ),
+        "CHAT_TRANSCRIPT": eve_context.keep_newest(
+            eve_context.chat_transcript(chat_messages),
+            eve_context.CHAT_TRANSCRIPT_BUDGET,
+        ),
+        "NEW_MESSAGES": new_messages,
+    }
+
+    analyst: dict[str, Any] | None = None
+    writer: dict[str, Any] | None = None
+    errors: list[str] = []
+    results: list[dict[str, Any] | BaseException] = await asyncio.gather(
+        eve_ai.run_analyst(deps.client, deps.model, inputs),
+        eve_ai.run_writer(deps.client, deps.model, inputs),
+        return_exceptions=True,
+    )
+    analyst_result, writer_result = results
+    if isinstance(analyst_result, BaseException):
+        errors.append(f"analyst: {type(analyst_result).__name__}")
+        logger.warning(
+            "[eve-runner] analyst failed candidate=%s seq=%d; keeping last good result",
+            candidate_id,
+            seq,
+        )
+    else:
+        analyst = analyst_result
+    if isinstance(writer_result, BaseException):
+        errors.append(f"writer: {type(writer_result).__name__}")
+        logger.warning(
+            "[eve-runner] writer failed candidate=%s seq=%d; keeping previous profile",
+            candidate_id,
+            seq,
+        )
+    else:
+        writer = writer_result
+
+    if analyst is None and writer is None:
+        await _mark_failed(candidate_id, seq, "; ".join(errors))
+        return
+
+    saved = await _save(
+        candidate_id,
+        seq,
+        analyst=analyst,
+        writer=writer,
+        seen_candidate_messages=len(candidate_messages) if writer is not None else seen,
+        consumed_edit_seqs=[int(edit.get("seq") or 0) for edit in edits]
+        if writer is not None
+        else [],
+        error="; ".join(errors) or None,
+        previous_documents=previous_writer.get("semantic_documents"),
+    )
+    if not saved:
+        return
+    if deps.invalidate_profile_cache is not None:
+        try:
+            await deps.invalidate_profile_cache(candidate_id)
+        except Exception:
+            logger.warning(
+                "[eve-runner] profile cache invalidation failed candidate=%s",
+                candidate_id,
+            )
+
+
+async def _mark_failed(candidate_id: str, seq: int, error: str) -> None:
+    async with _deps().session_factory() as db:
+        async with db.begin():
+            await db.execute(
+                text("""
+                    UPDATE candidate_eve_ai_state
+                    SET failed_seq = GREATEST(failed_seq, :seq),
+                        status = CASE WHEN requested_seq <= :seq
+                                      THEN 'failed' ELSE status END,
+                        last_error = :error, updated_at = now()
+                    WHERE candidate_id = :cid
+                """),
+                {"cid": candidate_id, "seq": seq, "error": error[:500]},
+            )
+    logger.error(
+        "[eve-runner] run failed candidate=%s seq=%d error=%s", candidate_id, seq, error
+    )
+
+
+def preferences_from_filters(filters: dict[str, Any]) -> dict[str, Any]:
+    """Map writer filters onto candidate_preferences columns (only known values)."""
+    values: dict[str, Any] = {}
+    titles = [
+        str(item).strip()
+        for item in filters.get("target_titles") or []
+        if str(item).strip()
+    ]
+    if titles:
+        values["preferred_roles"] = titles
+    base = _as_dict(filters.get("base_location"))
+    locations = [str(base.get("city") or "").strip()] + [
+        str(item).strip() for item in filters.get("target_countries") or []
+    ]
+    locations = list(dict.fromkeys(item for item in locations if item))
+    if locations:
+        values["preferred_locations"] = locations
+    industries = [
+        str(item).strip()
+        for item in filters.get("industries") or []
+        if str(item).strip()
+    ]
+    if industries:
+        values["preferred_industries"] = industries
+    employment_labels = {
+        "full_time": "Full-time",
+        "part_time": "Part-time",
+        "contract": "Contract",
+        "freelance": "Freelance",
+        "internship": "Internship",
+    }
+    employment = [
+        employment_labels[item]
+        for item in filters.get("employment_types") or []
+        if item in employment_labels
+    ]
+    if employment:
+        values["employment_types"] = employment
+    modes = [
+        item
+        for item in filters.get("work_modes") or []
+        if item in {"remote", "hybrid", "on_site"}
+    ]
+    if len(modes) == 1:
+        values["remote_preference"] = {
+            "remote": "Remote",
+            "hybrid": "Hybrid",
+            "on_site": "On-site",
+        }[modes[0]]
+    elif len(modes) > 1:
+        values["remote_preference"] = "Flexible"
+    salary = eve_context._salary_text(_as_dict(filters.get("salary")))
+    if salary:
+        values["expected_salary"] = salary
+    availability = str(filters.get("availability_text") or "").strip()
+    if availability:
+        values["notice_period"] = availability
+    return values
+
+
+async def _sync_preferences(
+    db: Any, candidate_id: str, filters: dict[str, Any]
+) -> bool:
+    """Replace candidate_preferences values with the writer's latest filters.
+
+    The writer already applies "later statements win", so its values replace
+    older ones instead of being merged with them. Unknown values never clear
+    an existing column. Returns True when anything changed.
+    """
+    values = preferences_from_filters(filters)
+    if not values:
+        return False
+    result = await db.execute(
+        text("""
+            SELECT preferred_roles, preferred_locations, preferred_industries,
+                   employment_types, remote_preference, expected_salary, notice_period
+            FROM candidate_preferences WHERE candidate_id = :cid LIMIT 1
+        """),
+        {"cid": candidate_id},
+    )
+    existing = result.mappings().fetchone()
+    json_columns = {
+        "preferred_roles",
+        "preferred_locations",
+        "preferred_industries",
+        "employment_types",
+    }
+    if existing is None:
+        columns = ", ".join(values)
+        placeholders = ", ".join(
+            f"CAST(:{key} AS jsonb)" if key in json_columns else f":{key}"
+            for key in values
+        )
+        params = {
+            key: json.dumps(value) if key in json_columns else value
+            for key, value in values.items()
+        }
+        await db.execute(
+            text(
+                "INSERT INTO candidate_preferences "
+                f"(id, candidate_id, {columns}, updated_at) "
+                f"VALUES (gen_random_uuid(), :cid, {placeholders}, now())"
+            ),
+            {"cid": candidate_id, **params},
+        )
+        return True
+    changes = {}
+    for key, value in values.items():
+        current = existing.get(key)
+        if key in json_columns:
+            current = _as_list(current)
+        if current != value:
+            changes[key] = value
+    if not changes:
+        return False
+    assignments = ", ".join(
+        f"{key} = CAST(:{key} AS jsonb)" if key in json_columns else f"{key} = :{key}"
+        for key in changes
+    )
+    params = {
+        key: json.dumps(value) if key in json_columns else value
+        for key, value in changes.items()
+    }
+    await db.execute(
+        text(
+            f"UPDATE candidate_preferences SET {assignments}, updated_at = now() "
+            "WHERE candidate_id = :cid"
+        ),
+        {"cid": candidate_id, **params},
+    )
+    return True
+
+
+async def _save(
+    candidate_id: str,
+    seq: int,
+    *,
+    analyst: dict[str, Any] | None,
+    writer: dict[str, Any] | None,
+    seen_candidate_messages: int,
+    consumed_edit_seqs: list[int],
+    error: str | None,
+    previous_documents: Any = None,
+) -> bool:
+    deps = _deps()
+    async with deps.session_factory() as db:
+        async with db.begin():
+            locked = await db.execute(
+                text(
+                    "SELECT completed_seq FROM candidate_eve_ai_state "
+                    "WHERE candidate_id = :cid FOR UPDATE"
+                ),
+                {"cid": candidate_id},
+            )
+            row = locked.fetchone()
+            if row is None or int(row[0]) >= seq:
+                logger.info(
+                    "[eve-runner] discarded stale run candidate=%s seq=%d",
+                    candidate_id,
+                    seq,
+                )
+                return False
+            eve_ai_patch: dict[str, Any] = {"input_seq": seq}
+            if analyst is not None:
+                eve_ai_patch["analyst"] = analyst["analyst"]
+                eve_ai_patch["meter"] = analyst["meter"]
+            if writer is not None:
+                dates = eve_ai.analyse_experience_dates(writer["display"]["experience"])
+                eve_ai_patch["resume_notes"] = eve_ai.resume_notes(dates)
+                eve_ai_patch["experience_total"] = {
+                    "years": dates["years"],
+                    "months": dates["months"],
+                }
+            set_writer = (
+                "jsonb_set(base, '{profile_writer}', CAST(:writer AS jsonb), true)"
+                if writer is not None
+                else "base"
+            )
+            await db.execute(
+                text(f"""
+                    UPDATE candidates
+                    SET raw_data = (
+                        SELECT jsonb_set({set_writer}, '{{eve_ai}}',
+                            COALESCE(base->'eve_ai', '{{}}'::jsonb)
+                                || CAST(:patch AS jsonb),
+                            true)
+                        FROM (
+                            SELECT COALESCE(raw_data, '{{}}'::jsonb) AS base
+                        ) AS current
+                    ),
+                    updated_at = now()
+                    WHERE id = :cid
+                """),
+                {
+                    "cid": candidate_id,
+                    "patch": json.dumps(eve_ai_patch),
+                    **({"writer": json.dumps(writer)} if writer is not None else {}),
+                },
+            )
+            await db.execute(
+                text("""
+                    UPDATE candidate_eve_ai_state
+                    SET completed_seq = :seq,
+                        status = CASE WHEN requested_seq <= :seq
+                                      THEN 'completed' ELSE 'pending' END,
+                        last_error = :error,
+                        writer_seen_candidate_messages = :seen,
+                        pending_edits = COALESCE((
+                            SELECT jsonb_agg(edit)
+                            FROM jsonb_array_elements(pending_edits) AS edit
+                            WHERE NOT ((edit->>'seq')::bigint
+                                       = ANY(CAST(:consumed AS bigint[])))
+                        ), '[]'::jsonb),
+                        completed_at = now(), updated_at = now()
+                    WHERE candidate_id = :cid
+                """),
+                {
+                    "cid": candidate_id,
+                    "seq": seq,
+                    "error": error,
+                    "seen": seen_candidate_messages,
+                    "consumed": consumed_edit_seqs,
+                },
+            )
+            matching_changed = False
+            if writer is not None:
+                preferences_changed = await _sync_preferences(
+                    db, candidate_id, writer["filters"]
+                )
+                documents_changed = writer["semantic_documents"] != previous_documents
+                matching_changed = preferences_changed or documents_changed
+            if matching_changed:
+                await deps.increment_matching_profile_revision(db, candidate_id)
+    logger.info(
+        "[eve-runner] saved candidate=%s seq=%d analyst=%s writer=%s "
+        "matching_refresh=%s",
+        candidate_id,
+        seq,
+        analyst is not None,
+        writer is not None,
+        matching_changed,
+    )
+    return True
+
+
+async def resume_stale_runs(limit: int = 20) -> int:
+    """Restart runs left pending by a stopped process. Returns how many restarted."""
+    async with _deps().session_factory() as db:
+        result = await db.execute(
+            text("""
+                SELECT candidate_id FROM candidate_eve_ai_state
+                WHERE requested_seq > GREATEST(completed_seq, failed_seq)
+                  AND updated_at < now() - (:stale * interval '1 second')
+                ORDER BY updated_at
+                LIMIT :limit
+            """),
+            {"stale": STALE_RUN_SECONDS, "limit": limit},
+        )
+        candidates = [str(row[0]) for row in result.fetchall()]
+    for candidate_id in candidates:
+        if candidate_id in _active:
+            continue
+        await request_profile_ai(candidate_id, source="recovery")
+    return len(candidates)
