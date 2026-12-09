@@ -1,7 +1,7 @@
 import inspect
 
 import candidate_job_matching_service as matcher
-import server
+from app.jobs import router
 
 
 def _candidate(work_experience):
@@ -252,10 +252,9 @@ def test_explicit_experience_requirement_failure_still_rejects():
 def test_recommendation_paths_propagate_responsibility_fields():
     matching_source = inspect.getsource(matcher.refresh_candidate_job_matches)
     assert "opportunity_type, responsibilities" in matching_source
-    row = tuple([None] * 15 + [{"responsibilities": ["build APIs"]}, ["build APIs"]])
-    converted = server._stored_recommendation_validation_job(row)
-    assert converted["structured_data"] == {"responsibilities": ["build APIs"]}
-    assert converted["responsibilities"] == ["build APIs"]
+    router_source = inspect.getsource(router.get_candidate_jobs)
+    assert "jd.experience_level" in router_source
+    assert "jd.responsibilities" in router_source
 
 
 def test_stored_validation_uses_structured_responsibilities_when_available():

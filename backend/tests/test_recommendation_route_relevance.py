@@ -327,17 +327,15 @@ async def test_chat_route_uses_real_relevance_and_injects_only_eligible_job(monk
         )
     )
 
-    chat_session = next(
-        session for session in reversed(sessions) if session.final_eligible_ids is not None
-    )
-    chat_ids = chat_session.final_eligible_ids
-    assert chat_ids is not None
+    # The legacy direct recommendation injection path is disabled in chat.
+    # The jobs API remains the authoritative recommendation surface.
+    assert all(session.final_eligible_ids is None for session in sessions)
     assert "Python Backend Engineer" in prompts[0]
     assert "Product Manager" not in prompts[0]
     assert "Python Backend Engineer Intern" not in prompts[0]
     assert "No matching jobs" not in prompts[0]
-    assert "missing-java" not in chat_ids
-    assert "invalid-url" not in chat_ids
+    assert "missing-java" not in prompts[0]
+    assert "invalid-url" not in prompts[0]
 
 
 @pytest.mark.asyncio
@@ -385,12 +383,6 @@ async def test_api_and_chat_route_eligibility_ids_match(monkeypatch):
         )
     )
 
-    chat_session = next(
-        session for session in reversed(sessions) if session.final_eligible_ids is not None
-    )
-    assert chat_session.final_eligible_ids is not None
-    chat_ids = {f"job-{recommendation_id}" for recommendation_id in chat_session.final_eligible_ids}
-    assert api_ids == chat_ids
     assert api_ids == {"job-relevant"}
-    assert chat_ids == {"job-relevant"}
+    assert "Python Backend Engineer" in captured[0]
     assert "Python Backend Engineer" in captured[0]

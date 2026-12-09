@@ -32,7 +32,8 @@ def test_go_is_extracted_only_in_programming_language_contexts():
         job = normalize_greenhouse(
             {"id": phrase, "title": "Engineer", "content": phrase}, "A"
         )
-        assert "Go" in job["skills_required"], phrase
+        assert "Go" in job["skills"], phrase
+        assert "Go" not in job["skills_required"], phrase
 
 
 def test_go_is_not_extracted_from_ordinary_english_contexts():
@@ -133,7 +134,8 @@ def test_business_tools_are_extracted_case_insensitively_and_deduplicated():
 def test_business_tools_use_whole_word_matching():
     jd = "The team works on Salesforce integrations and Workday reporting in Excel."
     job = normalize_greenhouse({"id": "g", "title": "Analyst", "content": jd}, "A")
-    assert set(job["skills_required"]) == {"Salesforce", "Workday", "Excel"}
+    assert set(job["skills"]) == {"Salesforce", "Workday", "Excel"}
+    assert job["skills_required"] == []
     negative = normalize_greenhouse(
         {
             "id": "g2",

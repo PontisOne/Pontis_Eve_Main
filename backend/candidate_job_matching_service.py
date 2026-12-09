@@ -386,8 +386,10 @@ _EXPERIENCE_NUMBER_WORDS = {
 }
 
 
-def _normalize(term: str) -> str:
+def _normalize(term: Any) -> str:
     """Normalize punctuation and whitespace for whole-term comparison."""
+    if not isinstance(term, str):
+        return ""
     term = term.lower().strip()
     # Collapse internal whitespace
     term = re.sub(r"\s+", " ", term)
@@ -584,12 +586,49 @@ def _target_role_score(
         if not role_toks:
             continue
         title_hit = len(role_toks & title_tokens) / len(role_toks)
-        # Description-only mentions are not role evidence; the title must
-        # share at least one meaningful role token first.
-        if title_hit <= 0:
-            continue
         text_hit = len(role_toks & text_tokens) / len(role_toks)
+        normalized_role = _normalize_text(role).casefold()
+        normalized_title = _normalize_text(job_title).casefold()
+        software_role = (
+            any(token in normalized_role.split() for token in ("developer", "engineer"))
+            and "software engineer" in normalized_title
+        )
+        ai_ml_role = (
+            ("ai" in normalized_role.split() or "artificial intelligence" in normalized_role)
+            and any(term in normalized_title for term in ("machine learning", "ml engineer"))
+        )
+        if title_hit <= 0 and (software_role or ai_ml_role):
+            specialization_evidence = (
+                bool(text_tokens & (_ROLE_TECHNOLOGY_TOKENS | {"machine", "learning", "models", "model"}))
+                if ai_ml_role
+                else bool(text_tokens & (_role_tokens(role) & _ROLE_TECHNOLOGY_TOKENS))
+            )
+            if specialization_evidence:
+                title_hit = 0.5
+        # A generic title may omit the candidate's specialization. Permit
+        # description evidence only when it contains both the role-family
+        # signal and the relevant technology; this prevents an incidental
+        # technology mention from making an unrelated role eligible.
+        if title_hit <= 0:
+            relationship = classify_role_relationship(role, job_title)
+            related_family = relationship.relationship in {
+                "exact",
+                "equivalent",
+                "related",
+                "transition",
+                "adjacent",
+            }
+            role_family_in_text = bool(
+                (_role_tokens(role) & _BROAD_ROLE_TOKENS) & text_tokens
+            )
+            technology_in_text = bool(
+                (_role_tokens(role) & _ROLE_TECHNOLOGY_TOKENS) & text_tokens
+            )
+            if (not related_family and not (role_family_in_text and technology_in_text)) or text_hit < 0.5:
+                continue
         score = title_hit * 0.8 + text_hit * 0.2
+        if title_hit <= 0:
+            score = min(text_hit * 0.6, 0.6)
         best = max(best, score)
     lexical = min(best, 1.0)
     if semantic_role_score is None:
@@ -1240,11 +1279,42 @@ def _job_text(
     return " ".join(part for part in parts if part)
 
 
+def _refresh_job_details_from_row(row: Any) -> dict[str, Any]:
+    """Normalize one refresh query row using the SELECT column order."""
+    return {
+        "title": row[1] or "",
+        "description": row[2] or "",
+        "requirements": " ".join(str(value) for value in (row[3], row[9]) if value),
+        "skills": [*(row[4] or []), *(row[17] or [])]
+        if isinstance(row[4], list) and isinstance(row[17], list)
+        else (row[4] or row[17] or []),
+        "company_name": row[5] or "",
+        "department": row[6] or "",
+        "location": row[7] or "",
+        "employment_type": row[8] or "",
+        "experience_required": row[9] or "",
+        "experience_level": row[10] or "",
+        "salary_range": row[11] or "",
+        "city": row[12] or "",
+        "state": row[13] or "",
+        "country": row[14] or "",
+        "remote": row[15],
+        "industry": row[16] or "",
+        "skills_required": row[17] or [],
+        "structured_data": row[18] if len(row) > 18 and row[18] else {},
+        "remote_policy": row[19] if len(row) > 19 and row[19] else "",
+        "opportunity_type": (row[20] if len(row) > 20 else None) or "jobs",
+        "responsibilities": row[21] if len(row) > 21 else None,
+    }
+
+
 def normalize_job_experience(
-    job_text: Any = "", experience_required: Any = ""
+    job_text: Any = "", experience_required: Any = "", experience_level: Any = ""
 ) -> tuple[float | None, float | None]:
     """Normalize explicit experience from any source into common min/max years."""
-    return _job_experience_bounds(_job_text("", job_text, experience_required))
+    return _job_experience_bounds(
+        _job_text("", job_text, experience_required, experience_level)
+    )
 
 
 def _job_experience_bounds(job_text: str) -> tuple[float | None, float | None]:
@@ -1309,7 +1379,7 @@ def _job_experience_bounds(job_text: str) -> tuple[float | None, float | None]:
             max_years = years
 
     if min_years is not None and max_years is not None and max_years < min_years:
-        max_years = None
+        return None, None
 
     return min_years, max_years
 
@@ -1353,6 +1423,22 @@ def experience_eligibility(
     """Central hard gate applied before scoring, regardless of job source."""
     min_years, max_years = normalize_job_experience(job_text, experience_required)
     reason = None
+    normalized_experience_text = _normalize_text(
+        _job_text("", job_text, experience_required)
+    ).casefold()
+    invalid_metadata = bool(
+        re.search(
+            r"\b(\d+(?:\.\d+)?)\s*(?:-|\u2013|\u2014|to)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)",
+            normalized_experience_text,
+        )
+        and any(
+            float(match.group(1)) > float(match.group(2))
+            for match in re.finditer(
+                r"\b(\d+(?:\.\d+)?)\s*(?:-|\u2013|\u2014|to)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)",
+                normalized_experience_text,
+            )
+        )
+    )
     if (
         candidate_years is not None
         and min_years is not None
@@ -1374,6 +1460,9 @@ def experience_eligibility(
         "eligible": reason is None,
         "decision": "eligible" if reason is None else "rejected",
         "rejection_reason": reason,
+        "metadata_status": "invalid" if invalid_metadata else (
+            "unknown" if min_years is None and max_years is None else "valid"
+        ),
     }
     logger.info(
         "[experience-eligibility] candidate_years=%s job_min_years=%s "
@@ -1400,7 +1489,15 @@ def stored_recommendation_experience_eligibility(
     job_text = _job_text(
         job.get("title", ""),
         job.get("description", ""),
-        job.get("requirements", ""),
+        " ".join(
+            str(value)
+            for value in (
+                job.get("requirements", ""),
+                job.get("experience_required", ""),
+                job.get("experience_level", ""),
+            )
+            if value
+        ),
         job.get("skills") or job.get("skills_required") or [],
     )
     # Normalize once here so retrieval uses the same stored-job interpretation
@@ -1423,7 +1520,15 @@ def stored_recommendation_relevance(
     signals = _build_candidate_signals(candidate)
     job_title = _normalize_text(job.get("title"))
     job_description = _normalize_text(job.get("description"))
-    job_requirements = job.get("requirements") or ""
+    job_requirements = " ".join(
+        str(value)
+        for value in (
+            job.get("requirements") or "",
+            job.get("experience_required") or "",
+            job.get("experience_level") or "",
+        )
+        if value
+    )
     job_skills = _combined_job_skills(job)
     job_text = _job_text(job_title, job_description, job_requirements, job_skills)
     reconciliation = _candidate_experience_reconciliation(candidate)
@@ -1533,7 +1638,14 @@ def _job_passes_skills_or_role(
 
 
 def _normalize_structured_required_skills(value: Any) -> list[str]:
-    """Keep only usable structured mandatory skill names, conservatively."""
+    """Return only explicit mandatory skills from structured job metadata.
+
+    Older ATS rows commonly stored a flat list in ``skills_required``; those
+    remain mandatory for backwards compatibility.  Newer normalized rows may
+    store dictionaries containing ``required``/``mandatory`` or
+    ``preferred``/``optional`` metadata.  Preferred skills must never become a
+    hard eligibility gate merely because they were extracted from a job post.
+    """
     if isinstance(value, str):
         values = [value]
     elif isinstance(value, list):
@@ -1547,6 +1659,9 @@ def _normalize_structured_required_skills(value: Any) -> list[str]:
         if isinstance(item, str):
             candidates = skill_values(item)
         elif isinstance(item, dict):
+            marker = item.get("required", item.get("mandatory"))
+            if marker is False or item.get("preferred") is True or item.get("optional") is True:
+                continue
             raw_name = item.get("name") or item.get("skill")
             candidates = skill_values(raw_name) if isinstance(raw_name, str) else []
         else:
@@ -1723,7 +1838,15 @@ def _preference_eligibility(
     job_text = _job_text(
         job.get("title", ""),
         job.get("description", ""),
-        job.get("requirements", ""),
+        " ".join(
+            str(value)
+            for value in (
+                job.get("requirements", ""),
+                job.get("experience_required", ""),
+                job.get("experience_level", ""),
+            )
+            if value
+        ),
         job.get("skills"),
     )
     experience = experience_eligibility(
@@ -1874,18 +1997,33 @@ def _build_candidate_signals(candidate: dict[str, Any]) -> dict[str, Any]:
             skills_raw = json.loads(skills_raw)
         except Exception:
             skills_raw = []
-    skills = [s["name"] if isinstance(s, dict) else str(s) for s in skills_raw if s]
+    skills = [
+        (s.get("name") or s.get("skill") or "") if isinstance(s, dict) else str(s)
+        for s in skills_raw
+        if isinstance(s, (str, dict)) and s
+    ]
+    skills = [
+        skill.strip()
+        for skill in skills
+        if isinstance(skill, str) and skill.strip() and not skill.strip().isdigit()
+    ]
 
     # Also include voice-extracted skills from raw_data; they may not yet be
     # merged into the skills column.
     voice_skills = raw_data.get("skills") or []
     if isinstance(voice_skills, list):
-        seen = {s.lower() for s in skills}
+        seen = {s.casefold() for s in skills if isinstance(s, str)}
         for vs in voice_skills:
-            name = vs["name"] if isinstance(vs, dict) else str(vs)
-            if name and name.lower() not in seen:
+            name = (
+                vs.get("name") or vs.get("skill") or ""
+                if isinstance(vs, dict)
+                else vs if isinstance(vs, str) else ""
+            )
+            if isinstance(name, str):
+                name = name.strip()
+            if name and isinstance(name, str) and name.casefold() not in seen:
                 skills.append(name)
-                seen.add(name.lower())
+                seen.add(name.casefold())
 
     # Past roles from work experience
     work_exp = candidate.get("work_experience") or []
@@ -3007,6 +3145,7 @@ async def refresh_candidate_job_matches(
             text(f"""
                 SELECT id, title, description, requirements, skills, company_name,
                        department, location, employment_type, experience_required,
+                       experience_level,
                        salary_range, city, state, country, remote, industry,
                        skills_required, structured_data, remote_policy,
                        opportunity_type, responsibilities
@@ -3019,36 +3158,8 @@ async def refresh_candidate_job_matches(
             {**params, "opportunity_type": opportunity_type},
         )
         job_details = {
-            str(r[0]): {
-                "title": r[1] or "",
-                "description": r[2] or "",
-                # ATS normalizers may place experience and skills in either the
-                # legacy columns or their normalized counterparts.  Feed both to
-                # the existing text/evidence routines without changing storage.
-                "requirements": " ".join(str(value) for value in (r[3], r[9]) if value),
-                "skills": [*(r[4] or []), *(r[16] or [])]
-                if isinstance(r[4], list) and isinstance(r[16], list)
-                else (r[4] or r[16] or []),
-                "company_name": r[5] or "",
-                "department": r[6] or "",
-                "location": r[7] or "",
-                "employment_type": r[8] or "",
-                "experience_required": r[9] or "",
-                "salary_range": r[10] or "",
-                "city": r[11] or "",
-                "state": r[12] or "",
-                "country": r[13] or "",
-                "remote": r[14],
-                "industry": r[15] or "",
-                "skills_required": r[16] or [],
-                "structured_data": r[17] or {},
-                "remote_policy": r[18] or "",
-                # Legacy test/session adapters and pre-migration rows do not expose
-                # the new column; those are ordinary jobs by definition.
-                "opportunity_type": (r[19] if len(r) > 19 else None) or "jobs",
-                "responsibilities": r[20] if len(r) > 20 else None,
-            }
-            for r in rows.fetchall()
+            str(row[0]): _refresh_job_details_from_row(row)
+            for row in rows.fetchall()
         }
 
     if not job_details:

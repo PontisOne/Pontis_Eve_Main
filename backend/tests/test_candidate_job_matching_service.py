@@ -17,6 +17,22 @@ from qdrant_service import RetrievalDiagnostics, SearchResults  # noqa: E402
 VOICE_INTAKE_COMPLETED = matcher.voice_intake_completed
 
 
+def test_refresh_job_row_combines_skills_required_not_industry():
+    row = [
+        "job-1", "Backend Engineer", "Build APIs", "", ["Python"],
+        "Acme", "Engineering", "Hyderabad", "Full-time", "1-3 years",
+        "mid-level", "", "Hyderabad", "Telangana", "India", False,
+        "FinTech", ["FastAPI"], {}, "onsite", "jobs", "Own APIs",
+    ]
+
+    details = matcher._refresh_job_details_from_row(row)
+
+    assert details["skills"] == ["Python", "FastAPI"]
+    assert details["skills_required"] == ["FastAPI"]
+    assert details["industry"] == "FinTech"
+    assert "FinTech" not in details["skills"]
+
+
 class _MarkerResult:
     def __init__(self, rowcount):
         self.rowcount = rowcount
@@ -82,6 +98,53 @@ def test_required_skill_extraction_ignores_responsibility_prose_and_headings():
     assert "manage risk" not in [skill.lower() for skill in extracted]
 
 
+def test_nullable_matching_terms_are_safe():
+    assert matcher._normalize(None) == ""
+    assert not matcher._term_in_text(None, "Python backend", {"python", "backend"})
+
+
+def test_preferred_structured_skills_do_not_become_mandatory():
+    assert matcher._normalize_structured_required_skills([
+        {"name": "Python", "required": True},
+        {"name": "Docker", "preferred": True},
+        {"name": "Kubernetes", "optional": True},
+    ]) == ["Python"]
+
+
+def test_malformed_candidate_skill_metadata_is_ignored():
+    signals = matcher._build_candidate_signals({
+        "skills": [None, {"skill": "Python"}, {"name": None}, 42],
+        "raw_data": {"skills": [None, {"name": "FastAPI"}, {"skill": None}]},
+    })
+    assert signals["skills"] == ["Python", "FastAPI"]
+
+
+def test_generic_title_can_match_role_family_and_specialization_in_description():
+    signals = {
+        "target_roles": ["Java Backend Developer"],
+        "has_explicit_target_roles": True,
+        "skills": ["Java"],
+    }
+    assert matcher._job_passes_skills_or_role(
+        signals,
+        "Software Engineer I",
+        "Build Java backend APIs and services",
+        required_skills=["Java"],
+    )
+
+
+def test_generic_title_with_unrelated_description_does_not_match_role():
+    signals = {
+        "target_roles": ["Java Backend Developer"],
+        "has_explicit_target_roles": True,
+        "skills": ["Java"],
+    }
+    assert not matcher._job_passes_skills_or_role(
+        signals,
+        "Software Engineer I",
+        "Build responsive frontend interfaces with React",
+        required_skills=["Java"],
+    )
 def test_fresh_semantic_target_role_survives_final_filtering(monkeypatch):
     state: dict[str, Any] = {
         "jobs": {
