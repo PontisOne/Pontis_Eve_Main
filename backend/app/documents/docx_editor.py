@@ -1,0 +1,139 @@
+"""Style-preserving DOCX resume edits.
+
+This service edits a copy of the original package. It never reconstructs a
+document from parsed profile JSON and never mutates the source file.
+"""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from docx import Document
+from docx.oxml import OxmlElement
+from docx.text.paragraph import Paragraph
+
+from .section_mapper import section_for_heading
+
+
+class UnsupportedDocxEdit(ValueError):
+    """The document structure is not safe for an automatic edit."""
+
+
+def _copy_paragraph_format(source: Paragraph, target: Paragraph) -> None:
+    target.style = source.style
+    target.paragraph_format.alignment = source.paragraph_format.alignment
+    target.paragraph_format.left_indent = source.paragraph_format.left_indent
+    target.paragraph_format.right_indent = source.paragraph_format.right_indent
+    target.paragraph_format.first_line_indent = source.paragraph_format.first_line_indent
+    target.paragraph_format.space_before = source.paragraph_format.space_before
+    target.paragraph_format.space_after = source.paragraph_format.space_after
+    target.paragraph_format.line_spacing = source.paragraph_format.line_spacing
+
+
+def _copy_run_format(source: Paragraph, target_run: Any) -> None:
+    source_run = next(iter(source.runs), None)
+    if source_run is None:
+        return
+    target_run.font.name = source_run.font.name
+    target_run.font.size = source_run.font.size
+    target_run.font.bold = source_run.font.bold
+    target_run.font.italic = source_run.font.italic
+    target_run.font.underline = source_run.font.underline
+    target_run.font.color.rgb = source_run.font.color.rgb
+
+
+def _insert_after(paragraph: Paragraph, text: str, *, bullet: bool = False) -> Paragraph:
+    new_element = OxmlElement("w:p")
+    paragraph._p.addnext(new_element)
+    inserted = Paragraph(new_element, paragraph._parent)
+    _copy_paragraph_format(paragraph, inserted)
+    if bullet:
+        inserted.style = paragraph.style if "List" in paragraph.style.name else "List Bullet"
+    run = inserted.add_run(text)
+    _copy_run_format(paragraph, run)
+    return inserted
+
+
+def _paragraphs(document: Document) -> list[Paragraph]:
+    return list(document.paragraphs)
+
+
+def _section_paragraphs(document: Document, heading: Paragraph) -> list[Paragraph]:
+    paragraphs = _paragraphs(document)
+    heading_index = next((index for index, paragraph in enumerate(paragraphs) if paragraph._p is heading._p), None)
+    if heading_index is None:
+        raise UnsupportedDocxEdit("The DOCX section heading could not be resolved.")
+    start = heading_index + 1
+    for index in range(start, len(paragraphs)):
+        if section_for_heading(paragraphs[index].text):
+            return paragraphs[start:index]
+    return paragraphs[start:]
+
+
+def _resolve_entry(
+    document: Document,
+    heading: Paragraph,
+    change: dict[str, Any],
+) -> Paragraph:
+    candidates = [p for p in _section_paragraphs(document, heading) if p.text.strip()]
+    identifier = str(change.get("target_entry_identifier") or "").strip().casefold()
+    if identifier:
+        matches = [p for p in candidates if identifier in p.text.casefold()]
+        if len(matches) != 1:
+            raise UnsupportedDocxEdit("DOCX entry target is ambiguous or was not found.")
+        return matches[0]
+    target_index = change.get("target_entry")
+    if isinstance(target_index, int) and 0 <= target_index < len(candidates):
+        return candidates[target_index]
+    raise UnsupportedDocxEdit("A stable DOCX entry target is required.")
+
+
+def locate_sections(document: Document) -> dict[str, Paragraph]:
+    sections: dict[str, Paragraph] = {}
+    for paragraph in _paragraphs(document):
+        section = section_for_heading(paragraph.text)
+        if section and section not in sections:
+            sections[section] = paragraph
+    return sections
+
+
+def apply_changes(source: Path, destination: Path, changes: list[dict[str, Any]]) -> None:
+    """Apply approved section changes to a copy of ``source`` atomically."""
+    if source.suffix.casefold() != ".docx":
+        raise UnsupportedDocxEdit("Only DOCX originals are supported by this editor.")
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="eve-docx-") as temp_dir:
+        working = Path(temp_dir) / source.name
+        shutil.copy2(source, working)
+        document = Document(str(working))
+        sections = locate_sections(document)
+        existing_text = {paragraph.text.strip().casefold() for paragraph in _paragraphs(document)}
+        for change in changes:
+            section = str(change.get("section") or "")
+            content = str(change.get("content") or "").strip()
+            action = str(change.get("action") or "add_skill" if section == "skills" else change.get("action") or "add_entry")
+            if section not in {"summary", "skills", "work_experience", "projects", "education", "certifications"} or action not in {"add_entry", "update_entry", "add_detail", "add_skill"} or not content:
+                raise UnsupportedDocxEdit("Invalid DOCX section change.")
+            if content.casefold() in existing_text:
+                continue
+            heading = sections.get(section)
+            if heading is None:
+                raise UnsupportedDocxEdit(f"No recognizable {section} heading was found.")
+            if action in {"update_entry", "add_detail"}:
+                target = _resolve_entry(document, heading, change)
+                _insert_after(target, content, bullet=section in {"work_experience", "projects", "certifications"})
+            elif action == "add_entry":
+                section_paragraphs = _section_paragraphs(document, heading)
+                anchor = section_paragraphs[-1] if section_paragraphs else heading
+                _insert_after(anchor, content, bullet=False)
+            else:
+                _insert_after(heading, content, bullet=True)
+            existing_text.add(content.casefold())
+        temporary_destination = destination.with_name(f".{destination.name}.tmp")
+        document.save(str(temporary_destination))
+        temporary_destination.replace(destination)

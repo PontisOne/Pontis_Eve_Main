@@ -18,6 +18,7 @@ from app.job_ingestion.lifecycle import candidate_visible_where
 from app.job_ingestion.normalize import normalize_opportunity_type as _normalize_opportunity_type
 from location_matching import country_eligible
 from skill_normalization import canonical_skill_key
+from app.documents.renderer import DocxRenderError, render_docx_to_pdf
 from .service import (
     _application_resume_filename,
     _application_resume_path,
@@ -81,6 +82,17 @@ class JobMatchImprovementRequest(BaseModel):
     fix_credit_claim_id: str | None = None
     confirmed_skills: list[str] = Field(default_factory=list)
 
+
+class ResumeChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=6000)
+
+
+class ResumeChatRequest(BaseModel):
+    resume: dict[str, Any] = Field(default_factory=dict)
+    messages: list[ResumeChatMessage] = Field(default_factory=list, max_length=30)
+    message: str = Field(min_length=1, max_length=4000)
+
 @router.put("/candidate/{candidate_id}/job-search-status")
 async def update_job_search_status(
     candidate_id: str,
@@ -124,7 +136,9 @@ async def download_application_resume(
     # company name supplied by the browser for a persisted document.
     job = await _get_job_match_improvement_row(candidate_id, rec_id)
     raw_data = _parse_raw_data(candidate.get("raw_data"))
-    source = raw_data.get("updated_resume_file_path")
+    source = raw_data.get("updated_resume_file_path") or raw_data.get("edited_resume_storage_key")
+    if isinstance(source, str) and not Path(source).is_absolute():
+        source = str((_candidate_storage_dir(candidate_id) / "resume" / Path(source).name).resolve())
     source_path = Path(source).resolve() if isinstance(source, str) and source else None
     if (
         not _is_candidate_resume_path(candidate_id, source_path)
@@ -135,9 +149,10 @@ async def download_application_resume(
     # not read a presentation alias: it was the route by which valid jobs were
     # previously persisted as generic ``company_<candidate>.pdf`` artifacts.
     company_name = str(job.get("company_name") or "").strip() or "Company"
-    filename = _application_resume_filename(
-        company_name, str(candidate.get("name") or "Candidate")
-    )
+    edited_mime = raw_data.get("edited_resume_mime_type") or "application/pdf"
+    edited_suffix = ".docx" if edited_mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" else ".pdf"
+    filename = _application_resume_filename(company_name, str(candidate.get("name") or "Candidate"))
+    filename = f"{Path(filename).stem}{edited_suffix}"
     storage_key = _application_resume_storage_key(rec_id, filename)
     destination = _application_resume_path(candidate_id, rec_id, filename)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -192,10 +207,39 @@ async def download_application_resume(
         await db.commit()
     return FileResponse(
         str(destination),
-        media_type="application/pdf",
+        media_type=edited_mime,
         filename=filename,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@router.get("/candidate/{candidate_id}/jobs/{rec_id}/resume/preview")
+async def preview_application_resume(
+    candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
+):
+    """Render the immutable/latest DOCX artifact as an authenticated PDF preview."""
+    _authorize_candidate(candidate_id, authorization)
+    candidate = await _get_candidate_row(candidate_id)
+    await _get_job_match_improvement_row(candidate_id, rec_id)
+    raw_data = _parse_raw_data(candidate.get("raw_data"))
+    mime = str(raw_data.get("edited_resume_mime_type") or raw_data.get("original_resume_mime_type") or "").lower()
+    if mime != "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        raise HTTPException(status_code=415, detail="A DOCX resume preview is not available for this document.")
+    key = raw_data.get("edited_resume_storage_key") or raw_data.get("original_resume_storage_key")
+    source = _resolve_candidate_document_path(candidate_id, "resume", key)
+    if not source or not source.is_file():
+        raise HTTPException(status_code=404, detail="The DOCX resume artifact was not found.")
+    fingerprint = str(raw_data.get("edited_resume_fingerprint") or raw_data.get("original_resume_fingerprint") or "")
+    if not fingerprint:
+        fingerprint = __import__("hashlib").sha256(source.read_bytes()).hexdigest()
+    preview_dir = (_candidate_storage_dir(candidate_id) / "resume" / "previews").resolve()
+    preview_path = preview_dir / f"{fingerprint}.pdf"
+    if not preview_path.is_file():
+        try:
+            await asyncio.to_thread(render_docx_to_pdf, source, preview_path)
+        except DocxRenderError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return FileResponse(str(preview_path), media_type="application/pdf", headers={"Cache-Control": "private, max-age=300"})
 
 @router.get("/candidate/{candidate_id}/opportunities")
 async def get_opportunities(
@@ -763,6 +807,8 @@ async def get_job_match_improvement(
         else None,
         "resume": _resume_editor_payload(candidate),
         "job_url": row.get("job_url") or None,
+        "job_title": row.get("title") or "the selected role",
+        "original_resume_mime_type": _parse_raw_data(candidate.get("raw_data")).get("original_resume_mime_type"),
         "required_skills": required_skills,
         **gaps,
     }
@@ -821,6 +867,51 @@ async def get_job_match_improvement(
         ),
     )
     return response_payload
+
+
+@router.post("/candidate/{candidate_id}/jobs/{rec_id}/resume-chat")
+async def resume_chat(
+    candidate_id: str,
+    rec_id: str,
+    request: ResumeChatRequest,
+    authorization: str | None = Header(default=None),
+):
+    """Ask Eve for resume guidance without mutating candidate data."""
+    _authorize_candidate(candidate_id, authorization)
+    candidate = await _get_candidate_row(candidate_id)
+    row = await _get_job_match_improvement_row(candidate_id, rec_id)
+    canonical_resume = _resume_editor_payload(candidate)
+    allowed_resume = request.resume if isinstance(request.resume, dict) else {}
+    context = {
+        "resume": {key: allowed_resume.get(key, value) for key, value in canonical_resume.items()},
+        "job": {"title": row.get("title"), "description": row.get("description"), "requirements": row.get("requirements"), "skills": row.get("skills") or row.get("skills_required") or []},
+        "conversation": [item.model_dump() for item in request.messages],
+        "latest_message": request.message,
+    }
+    schema = {"type": "json_schema", "json_schema": {"name": "eve_resume_chat", "strict": True, "schema": {"type": "object", "properties": {
+        "message": {"type": "string"}, "question": {"type": ["string", "null"]}, "affected_sections": {"type": "array", "items": {"type": "string"}}, "resume_changes": {"type": ["object", "null"]}, "document_changes": {"type": "array", "items": {"type": "object", "properties": {"change_id": {"type": ["string", "null"]}, "section": {"type": "string", "enum": ["summary", "skills", "work_experience", "projects", "education", "certifications"]}, "action": {"type": "string", "enum": ["add_entry", "update_entry", "add_detail", "add_skill"]}, "target_entry": {"type": ["integer", "null"]}, "target_entry_identifier": {"type": ["string", "null"]}, "content": {"type": "string"}, "candidate_evidence": {"type": "string"}, "requires_approval": {"type": "boolean"}}, "required": ["change_id", "section", "action", "target_entry", "target_entry_identifier", "content", "candidate_evidence", "requires_approval"], "additionalProperties": False}}, "approval_required": {"type": "boolean"}
+    }, "required": ["message", "question", "affected_sections", "resume_changes", "document_changes", "approval_required"], "additionalProperties": False}}}
+    prompt = """You are Eve, a careful resume coach. Use only facts in RESUME and the candidate's messages. Never invent skills, employers, dates, achievements, metrics, or credentials. Ask a concise follow-up question when evidence is missing. Only return resume_changes and document_changes when the candidate explicitly supplied enough facts. For document_changes choose add_skill for a new skill, add_entry for a genuinely new project/education/certification/role, and update_entry or add_detail for an existing entry. Identify existing entries with target_entry_identifier using stable employer, project, institution, or certification text; use target_entry only as a secondary index hint. Never target an unrelated entry. Return JSON matching the schema."""
+    try:
+        from app.providers.registry import openai_client
+        response = await openai_client.chat.completions.create(
+            model=os.environ.get("SARVAM_MODEL", "sarvam-105b"),
+            messages=[{"role": "system", "content": prompt}, {"role": "user", "content": json.dumps(context, ensure_ascii=False, default=str)}],
+            temperature=0.2,
+            max_tokens=1200,
+            response_format=schema,
+            _telemetry={"workflow": "resume_chat", "candidate_id": candidate_id, "job_id": rec_id},
+        )
+        payload = json.loads(response.choices[0].message.content or "{}")
+        if not isinstance(payload, dict) or not isinstance(payload.get("message"), str):
+            raise ValueError("invalid Eve response")
+        for change in payload.get("document_changes") or []:
+            if change.get("requires_approval") is not True or not str(change.get("candidate_evidence") or "").strip():
+                raise ValueError("unapproved or unevidenced document change")
+        return payload
+    except Exception as exc:
+        logger.warning("Resume chat unavailable for candidate %s: %s", candidate_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Eve is temporarily unavailable. Your resume draft is unchanged.") from exc
 
 @router.post("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")
 async def improve_job_match(

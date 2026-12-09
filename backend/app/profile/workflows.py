@@ -7,6 +7,7 @@ functions retain their existing SQL, ordering, locking and error behavior.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 
 _MOVED_NAMES = ["_merge_resume_into_existing_profile","_upsert_candidate","_apply_profile_updates","_apply_profile_updates_in_transaction","_normalize_certifications","_normalize_skills","_merge_skills","_merge_work_experience","_merge_projects","_normalize_projects","_projects_explicitly_named_in_work_experience","_merge_education","_merge_voice_into_profile","_normalize_preferred_roles","_normalize_preference_list","_normalize_employment_types","_upsert_candidate_preferences"]
@@ -199,7 +200,10 @@ async def _upsert_candidate(
 
         dest_dir = DOCS_DIR / cid / "resume"
         dest_dir.mkdir(parents=True, exist_ok=True)
-        stored_name = f"{uuid.uuid4()}.pdf"
+        # Keep the immutable upload in its original format.  The edited
+        # artifact is created separately by the resume-editor save workflow.
+        suffix = Path(original_filename).suffix.lower()
+        stored_name = f"{uuid.uuid4()}{suffix if suffix in {'.pdf', '.doc', '.docx'} else '.bin'}"
         dest_path = dest_dir / stored_name
         dest_path.write_bytes(file_bytes)
 
@@ -231,6 +235,14 @@ async def _upsert_candidate(
                     )
                 except Exception:
                     existing_raw_data = {}
+            existing_raw_data["original_resume_filename"] = original_filename
+            existing_raw_data["original_resume_storage_key"] = stored_name
+            existing_raw_data["original_resume_mime_type"] = (
+                "application/pdf" if suffix == ".pdf" else
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                if suffix == ".docx" else "application/msword"
+            )
+            existing_raw_data["original_resume_fingerprint"] = fingerprint
             existing_raw_data["certifications"] = _candidate_certification_sources(
                 {
                     "raw_data": existing_raw_data,
@@ -407,6 +419,14 @@ async def _upsert_candidate(
                     "raw_data": json.dumps(
                         _append_demonstrated_skill_evidence(
                             {
+                                "original_resume_filename": original_filename,
+                                "original_resume_storage_key": stored_name,
+                                "original_resume_mime_type": (
+                                    "application/pdf" if suffix == ".pdf" else
+                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                                    if suffix == ".docx" else "application/msword"
+                                ),
+                                "original_resume_fingerprint": fingerprint,
                                 "certifications": _candidate_certification_sources(
                                     {"parsed_resume_json": parsed}
                                 ),

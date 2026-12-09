@@ -3,7 +3,7 @@ FROM python:3.11-slim
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y poppler-utils postgresql-client \
+    && apt-get install -y --no-install-recommends poppler-utils postgresql-client libreoffice-writer libreoffice-core fonts-liberation fonts-dejavu \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
