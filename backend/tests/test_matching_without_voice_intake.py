@@ -1,4 +1,4 @@
-"""Matching readiness must not depend on Voice Intake completion."""
+"""Matching readiness waits for an active Voice Intake to finish."""
 
 import sys
 from pathlib import Path
@@ -18,8 +18,8 @@ def test_completed_resume_profile_is_matchable_with_incomplete_voice_intake(monk
         }
     )
 
-    assert ready is True
-    assert reason == "profile_text_available_voice_intake_in_progress"
+    assert ready is False
+    assert reason == "voice_intake_in_progress"
 
 
 def test_empty_profile_remains_not_ready_without_voice_intake_requirement(monkeypatch):

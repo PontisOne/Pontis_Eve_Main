@@ -65,6 +65,48 @@ _MATCHING_RELEVANT_CHAT_FIELDS = {
     "current_company", "experience_years", "education", "certifications",
     "projects", "expected_salary", "salary_expectation", "notice_period",
 }
+
+_PENDING_REMOTE_OPTIONS = ("remote", "hybrid", "onsite", "flexible")
+_PENDING_FIELD_OPTIONS = {
+    "remote_preference": list(_PENDING_REMOTE_OPTIONS),
+    "employment_types": ["full_time", "part_time", "contract", "freelance", "internship"],
+    "employment_type": ["full_time", "part_time", "contract", "freelance", "internship"],
+}
+
+
+def match_remote_preference(value: str | None) -> str | None:
+    """Resolve an unambiguous work-mode answer without accepting guesses."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    normalized = re.sub(r"[^\w]+", " ", value.casefold(), flags=re.UNICODE).strip()
+    normalized = re.sub(r"\s+", " ", normalized)
+    if re.search(r"\b(?:not|no)\s+remote\b|\banything\s+but\s+(?:office|onsite)\b", normalized):
+        return None
+    found: set[str] = set()
+    if re.search(r"\b(?:remote|work from home|wfh|fully remote)\b", normalized):
+        found.add("remote")
+    if re.search(r"\bhybrid\b", normalized):
+        found.add("hybrid")
+    if re.search(r"\b(?:onsite|on site|office|in office)\b", normalized):
+        found.add("onsite")
+    if re.search(
+        r"\b(?:flexible|open to anything|open for any thing|open for anything|"
+        r"any|anything|doesn t matter|does not matter|don t care|no preference)\b",
+        normalized,
+    ):
+        found.add("flexible")
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _exact_remote_preference(value: str | None) -> str | None:
+    normalized = re.sub(r"[^a-z]+", " ", str(value or "").casefold()).strip()
+    return {
+        "remote": "remote",
+        "hybrid": "hybrid",
+        "onsite": "onsite",
+        "on site": "onsite",
+        "flexible": "flexible",
+    }.get(normalized)
 MutationResult = dict[str, Any]
 
 
@@ -1389,12 +1431,17 @@ CREATE TABLE IF NOT EXISTS candidate_chat_sessions (
     candidate_id    UUID NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
     session_id      TEXT NOT NULL,
     messages        JSONB NOT NULL DEFAULT '[]',
+    chat_state      JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 )
 """
 CREATE_CHAT_SESSIONS_IDX = """
 CREATE INDEX IF NOT EXISTS idx_ccs_candidate ON candidate_chat_sessions(candidate_id)
+"""
+ALTER_CHAT_SESSIONS_STATE = """
+ALTER TABLE candidate_chat_sessions
+    ADD COLUMN IF NOT EXISTS chat_state JSONB NOT NULL DEFAULT '{}'::jsonb
 """
 CREATE_PROFILE_CONFIRMATIONS_TABLE = """
 CREATE TABLE IF NOT EXISTS candidate_profile_confirmations (
@@ -1554,6 +1601,7 @@ SAFETY AND HONESTY:
 async def _ensure_chat_sessions_table():
     async with SessionLocal() as db:
         await db.execute(text(CREATE_CHAT_SESSIONS_TABLE))
+        await db.execute(text(ALTER_CHAT_SESSIONS_STATE))
         await db.execute(text(CREATE_CHAT_SESSIONS_IDX))
         await db.commit()
 
@@ -1953,7 +2001,8 @@ async def _resolve_pending_confirmation(
                 ),
                 {"id": confirmation_id, "cid": candidate_id, "sid": session_id},
             )
-            row = result.fetchone()
+            fetchone = getattr(result, "fetchone", None)
+            row = fetchone() if callable(fetchone) else None
             if not row:
                 return False
             stored = row[0]
@@ -2100,6 +2149,188 @@ async def _load_chat_window(
     return msgs if isinstance(msgs, list) else []
 
 
+async def _load_chat_session_state(
+    candidate_id: str, session_id: str | None = None
+) -> dict[str, Any]:
+    """Load durable non-message conversation state for one candidate session."""
+    async with SessionLocal() as db:
+        clause = "AND session_id = :sid" if session_id else ""
+        result = await db.execute(
+            text(
+                "SELECT chat_state FROM candidate_chat_sessions WHERE candidate_id = :cid "
+                f"{clause} ORDER BY updated_at DESC LIMIT 1"
+            ),
+            {"cid": candidate_id, **({"sid": session_id} if session_id else {})},
+        )
+        fetchone = getattr(result, "fetchone", None)
+        row = fetchone() if callable(fetchone) else None
+    state = row[0] if row else {}
+    if isinstance(state, str):
+        try:
+            state = json.loads(state)
+        except (TypeError, ValueError):
+            state = {}
+    return state if isinstance(state, dict) else {}
+
+
+async def _save_chat_session_state(
+    candidate_id: str, session_id: str, state: dict[str, Any]
+) -> None:
+    """Update state under the same session lock used for transcript writes."""
+    async with SessionLocal() as db:
+        async with db.begin():
+            await _assert_chat_request_owner(db)
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+                {"lock_key": f"eve-chat:{candidate_id}:{session_id}"},
+            )
+            result = await db.execute(
+                text(
+                    "SELECT id FROM candidate_chat_sessions "
+                    "WHERE candidate_id = :cid AND session_id = :sid FOR UPDATE"
+                ),
+                {"cid": candidate_id, "sid": session_id},
+            )
+            row = result.fetchone()
+            payload = json.dumps(state, default=str)
+            if row:
+                await db.execute(
+                    text(
+                        "UPDATE candidate_chat_sessions SET chat_state = CAST(:state AS jsonb), "
+                        "updated_at = now() WHERE id = :id"
+                    ),
+                    {"state": payload, "id": row[0]},
+                )
+            else:
+                await db.execute(
+                    text(
+                        "INSERT INTO candidate_chat_sessions "
+                        "(id, candidate_id, session_id, messages, chat_state) VALUES "
+                        "(gen_random_uuid(), :cid, :sid, '[]'::jsonb, CAST(:state AS jsonb))"
+                    ),
+                    {"cid": candidate_id, "sid": session_id, "state": payload},
+                )
+
+
+def _pending_question_options(field: str) -> list[str]:
+    return list(_PENDING_FIELD_OPTIONS.get(field) or [])
+
+
+def _pending_question_state(topic: dict[str, Any]) -> dict[str, Any] | None:
+    field = str(topic.get("field") or topic.get("topic_id") or "").strip()
+    options = _pending_question_options(field)
+    if not field or not options:
+        return None
+    return {
+        "field": field,
+        "options": options,
+        "attempts": 0,
+        "asked_at": datetime.now(UTC).isoformat(),
+    }
+
+
+async def _resolve_pending_question(
+    *,
+    pending: dict[str, Any],
+    question: str,
+    answer: str,
+    candidate_id: str,
+    session_id: str,
+) -> tuple[dict[str, Any], str]:
+    """Resolve one pending answer through one strict Sarvam decision."""
+    field = str(pending.get("field") or "")
+    options = [str(item).casefold() for item in pending.get("options") or []]
+    matched = _exact_remote_preference(answer) if field == "remote_preference" else None
+    if matched in options:
+        return {
+            "intent": "answer", "field": field, "value": matched, "confidence": 1.0
+        }, "rule"
+    if not options:
+        return {
+            "intent": "offtopic", "field": field, "value": "unclear", "confidence": 0.0
+        }, "none"
+    from app.profile.eve_ai import extract_json
+
+    schema = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "eve_pending_answer",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "intent": {"type": "string", "enum": ["answer", "question", "offtopic", "correction"]},
+                    "field": {"type": ["string", "null"], "enum": [field, None]},
+                    "value": {"type": "string", "enum": [*options, "unclear"]},
+                    "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                },
+                "required": ["intent", "field", "value", "confidence"],
+                "additionalProperties": False,
+            },
+        },
+    }
+    prompt = {
+        "pending_question": question,
+        "candidate_message": answer,
+        "current_field": field,
+        "allowed_values": options,
+        "current_profile": "Only resolve the pending field; do not route to another field.",
+    }
+    try:
+        response = await openai_client.chat.completions.create(
+            model=SARVAM_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Classify only the candidate's answer to the pending question. "
+                        "Return the strict schema. A question or unrelated message is "
+                        "question/offtopic and must have value=unclear. Never infer a "
+                        "different field, combine options, or write confirmation text."
+                    ),
+                },
+                {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
+            ],
+            temperature=0,
+            max_tokens=80,
+            response_format=schema,
+            _telemetry={
+                "workflow": "chat_pending_resolution",
+                "function_name": "_resolve_pending_question",
+                "candidate_id": candidate_id,
+                "endpoint": "/api/chat",
+                "session_id": session_id,
+            },
+        )
+        raw = response.choices[0].message.content or ""
+        finish_reason = getattr(response.choices[0], "finish_reason", None)
+        logger.info(
+            "[chat-pending-llm] candidate=%s field=%s finish_reason=%s raw=%s",
+            candidate_id, field, finish_reason, raw[:300],
+        )
+        payload = extract_json(raw) or {}
+        intent = str(payload.get("intent") or "offtopic").casefold()
+        value = str(payload.get("value") or "unclear").casefold().strip()
+        confidence = float(payload.get("confidence") or 0)
+        if (
+            payload.get("field") == field
+            and value in options
+            and intent in {"answer", "correction"}
+            and confidence >= CHAT_PROFILE_UPDATE_CONFIDENCE_THRESHOLD
+        ):
+            return {
+                "intent": intent, "field": field, "value": value,
+                "confidence": confidence,
+            }, "llm"
+        return {
+            "intent": intent if intent in {"question", "offtopic", "answer", "correction"} else "offtopic",
+            "field": field, "value": "unclear", "confidence": confidence,
+        }, "llm"
+    except Exception:
+        logger.exception("[chat-pending-llm] resolution failed candidate=%s field=%s", candidate_id, field)
+    return {
+        "intent": "offtopic", "field": field, "value": "unclear", "confidence": 0.0
+    }, "none"
 async def _save_chat_window(
     candidate_id: str, session_id: str, messages: list[dict]
 ) -> None:
@@ -7629,7 +7860,11 @@ async def _run_eve_profile_ai_background(
         except Exception:
             logger.exception("[eve-ai] analyst failed candidate=%s; retaining last good result", candidate_id)
         try:
-            ai_payload["profile_writer"] = await run_writer(openai_client, SARVAM_MODEL, ai_inputs)
+            writer_inputs = dict(ai_inputs)
+            writer_inputs["ANALYST"] = ai_payload.get("analyst") or {}
+            ai_payload["profile_writer"] = await run_writer(
+                openai_client, SARVAM_MODEL, writer_inputs
+            )
         except Exception:
             logger.exception("[eve-ai] profile writer failed candidate=%s; retaining last good result", candidate_id)
         if not ai_payload:
@@ -8525,6 +8760,15 @@ async def _chat_impl(
     confirmation_id: str | None = None
     confirmation_status: Literal["pending", "confirmed", "rejected", "expired"] | None = None
     confirmation_mutation_committed = False
+    chat_state: dict[str, Any] = {}
+    pending_question: dict[str, Any] | None = None
+    pending_resolution: dict[str, Any] | None = None
+    pending_match = "none"
+    pending_persisted = False
+    pending_verified = False
+    pending_classifier_handled = False
+    pending_turn_reply: str | None = None
+    pending_turn_updates: dict[str, Any] | None = None
     if request.candidate_id:
         try:
             row = await _get_candidate_row(request.candidate_id)
@@ -8614,6 +8858,22 @@ async def _chat_impl(
             persisted_window = await _load_chat_window(
                 request.candidate_id, request.session_id
             )
+            chat_state = await _load_chat_session_state(
+                request.candidate_id, request.session_id
+            )
+            raw_pending = chat_state.get("pending_question")
+            if isinstance(raw_pending, dict) and raw_pending.get("field"):
+                pending_question = raw_pending
+                current_eligible_questions = [
+                    item for item in current_eligible_questions
+                    if str(item.get("field") or item.get("topic_id") or "")
+                    not in set(chat_state.get("unknown_topics") or [])
+                ]
+                profile_context += (
+                    "\n\nACTIVE PENDING QUESTION (authoritative):\n"
+                    + json.dumps(pending_question, default=str)
+                    + "\nResolve this answer before asking a different profile question."
+                )
             pending_confirmation = await _load_pending_confirmation(
                 request.candidate_id, request.session_id
             )
@@ -8625,6 +8885,193 @@ async def _chat_impl(
                 )
         except HTTPException:
             pass
+
+    if pending_question and request.candidate_id:
+        from app.chat.planner import _is_direct_candidate_question
+
+        pending_field = str(pending_question.get("field") or "")
+        pending_topic = next(
+            (
+                item for item in current_eligible_questions
+                if str(item.get("field") or item.get("topic_id") or "") == pending_field
+            ),
+            {"field": pending_field, "question": ""},
+        )
+        pending_answer_is_question = _is_direct_candidate_question(last_user.content)
+        decision, pending_match = await _resolve_pending_question(
+            pending=pending_question,
+            question=str(pending_topic.get("question") or ""),
+            answer=last_user.content,
+            candidate_id=request.candidate_id,
+            session_id=request.session_id,
+        )
+        pending_classifier_handled = True
+        pending_intent = decision.get("intent")
+        resolved = decision.get("value") if pending_intent in {"answer", "correction"} else None
+        if pending_answer_is_question:
+            pending_intent = "question"
+            resolved = None
+        if resolved:
+            proposed = {
+                "remote": "Remote", "hybrid": "Hybrid", "onsite": "On-site",
+                "flexible": "Flexible", "full_time": "Full-time",
+                "part_time": "Part-time", "contract": "Contract",
+                "freelance": "Freelance", "internship": "Internship",
+            }.get(str(resolved), resolved)
+            profile_field = "employment_types" if pending_field == "employment_type" else pending_field
+            pending_resolution = {"field": profile_field, "value": proposed}
+            try:
+                await _persist_chat_profile_update_background(
+                    request.candidate_id, {profile_field: proposed}
+                )
+                refreshed = await _get_candidate_row(request.candidate_id)
+                refreshed_profile = _normalize_for_frontend(refreshed)
+                async with SessionLocal() as db:
+                    pref_result = await db.execute(
+                        text(
+                            "SELECT * FROM candidate_preferences WHERE candidate_id = :cid LIMIT 1"
+                        ),
+                        {"cid": request.candidate_id},
+                    )
+                    pref_row = pref_result.mappings().fetchone()
+                refreshed_profile["_prefs_row"] = dict(pref_row) if pref_row else None
+                pending_verified = (
+                    str(_chat_field_values(refreshed_profile, profile_field) or "").casefold()
+                    == str(proposed).casefold()
+                )
+                pending_persisted = pending_verified
+                if pending_verified:
+                    pending_question = None
+                    chat_state["pending_question"] = None
+                    pending_turn_updates = {profile_field: proposed}
+                    pending_turn_reply = (
+                        f"I've updated your {profile_field.replace('_', ' ')} to {proposed}."
+                    )
+                    next_item = next(
+                        (
+                            item for item in current_eligible_questions
+                            if str(item.get("field") or item.get("topic_id") or "") != profile_field
+                            and item.get("question")
+                        ),
+                        None,
+                    )
+                    if next_item:
+                        pending_turn_reply += f" {next_item['question']}"
+            except Exception:
+                logger.exception(
+                    "[chat-pending] verified write failed candidate=%s field=%s",
+                    request.candidate_id, profile_field,
+                )
+                pending_turn_reply = (
+                    "I couldn't save that change yet, so your profile is unchanged. "
+                    f"Which do you prefer: {', '.join(pending_question.get('options') or [])}?"
+                )
+        elif pending_intent not in {"question", "offtopic"}:
+            attempts = int(pending_question.get("attempts") or 0) + 1
+            pending_question["attempts"] = attempts
+            if attempts >= 2:
+                unknown = set(chat_state.get("unknown_topics") or [])
+                unknown.add(pending_field)
+                chat_state["unknown_topics"] = sorted(unknown)
+                chat_state["pending_question"] = None
+                pending_question = None
+                next_item = next(
+                    (
+                        item for item in current_eligible_questions
+                        if str(item.get("field") or item.get("topic_id") or "") != pending_field
+                        and item.get("question")
+                    ),
+                    None,
+                )
+                pending_turn_reply = (
+                    "We can revisit that preference later."
+                    + (f" {next_item['question']}" if next_item else "")
+                )
+            else:
+                chat_state["pending_question"] = pending_question
+                pending_turn_reply = (
+                    "Let me ask that another way. "
+                    f"Which do you prefer: {', '.join(pending_question.get('options') or [])}?"
+                )
+        else:
+            chat_state["pending_question"] = pending_question
+            pending_turn_reply = (
+                "I can come back to that. "
+                f"Which do you prefer: {', '.join(pending_question.get('options') or [])}?"
+            )
+        logger.info(
+            "[chat-pending] candidate=%s field=%s matched_by=%s value=%s persisted=%s verified=%s attempts=%s",
+            request.candidate_id, pending_field, pending_match,
+            (pending_turn_updates or {}).get(pending_field),
+            pending_persisted, pending_verified,
+            int((pending_question or {}).get("attempts") or 0),
+        )
+
+    if pending_question and request.candidate_id and not pending_classifier_handled:
+        from app.chat.planner import _is_direct_candidate_question
+        pending_answer_is_question = _is_direct_candidate_question(last_user.content)
+        if not pending_answer_is_question:
+            resolved, pending_match = await _resolve_pending_question(
+                pending=pending_question,
+                question=str(pending_topic.get("question") or ""),
+                answer=last_user.content,
+                candidate_id=request.candidate_id,
+                session_id=request.session_id,
+            )
+            if resolved:
+                proposed = {
+                    "remote": "Remote",
+                    "hybrid": "Hybrid",
+                    "onsite": "On-site",
+                    "flexible": "Flexible",
+                }.get(resolved, resolved)
+                pending_resolution = {"field": pending_field, "value": proposed}
+                try:
+                    await _persist_chat_profile_update_background(
+                        request.candidate_id, {pending_field: proposed}
+                    )
+                    refreshed = await _get_candidate_row(request.candidate_id)
+                    refreshed_profile = _normalize_for_frontend(refreshed)
+                    async with SessionLocal() as db:
+                        pref_result = await db.execute(
+                            text(
+                                "SELECT * FROM candidate_preferences WHERE candidate_id = :cid LIMIT 1"
+                            ),
+                            {"cid": request.candidate_id},
+                        )
+                        pref_row = pref_result.mappings().fetchone()
+                    refreshed_profile["_prefs_row"] = dict(pref_row) if pref_row else None
+                    pending_verified = (
+                        str(_chat_field_values(refreshed_profile, pending_field) or "").casefold()
+                        == str(proposed).casefold()
+                    )
+                    pending_persisted = pending_verified
+                    if pending_verified:
+                        pending_question = None
+                        chat_state["pending_question"] = None
+                        logger.info(
+                            "[chat-pending] candidate=%s field=%s matched_by=%s value=%s persisted=true verified=true attempts=%s",
+                            request.candidate_id, pending_field, pending_match, proposed,
+                            int(chat_state.get("pending_question", {}).get("attempts", 0)) if isinstance(chat_state.get("pending_question"), dict) else 0,
+                        )
+                except Exception:
+                    logger.exception("[chat-pending] persistence failed candidate=%s field=%s", request.candidate_id, pending_field)
+            else:
+                attempts = int(pending_question.get("attempts") or 0) + 1
+                pending_question["attempts"] = attempts
+                if attempts >= 2:
+                    unknown = set(chat_state.get("unknown_topics") or [])
+                    unknown.add(pending_field)
+                    chat_state["unknown_topics"] = sorted(unknown)
+                    chat_state["pending_question"] = None
+                    pending_question = None
+                else:
+                    chat_state["pending_question"] = pending_question
+        logger.info(
+            "[chat-pending] legacy resolver candidate=%s field=%s matched_by=%s",
+            request.candidate_id, pending_field, pending_match,
+        )
+        await _save_chat_session_state(request.candidate_id, request.session_id, chat_state)
 
     # Resolve profile mutations before the LLM sees them.  The model is useful
     # for extraction, but it must never choose an ambiguous database target.
@@ -8662,6 +9109,46 @@ async def _chat_impl(
                 status_code=503,
                 detail="Your message could not be saved. Please try again.",
             ) from history_error
+    if pending_classifier_handled:
+        previous_assistant = next(
+            (
+                str(item.get("content") or "")
+                for item in reversed(persisted_window)
+                if item.get("role") == "assistant"
+            ),
+            "",
+        )
+        if pending_turn_reply == previous_assistant:
+            pending_turn_reply = (
+                "Please choose one option so I can continue: "
+                + ", ".join((pending_question or {}).get("options") or ["remote", "hybrid", "on-site", "flexible"])
+                + "."
+            )
+        await _save_chat_session_state(request.candidate_id, request.session_id, chat_state)
+        await _save_chat_window(
+            request.candidate_id,
+            request.session_id,
+            _without_chat_search_context(combined)
+            + [{"role": "assistant", "content": pending_turn_reply or "Please choose one option to continue."}],
+        )
+        if pending_turn_updates:
+            logger.info(
+                "[chat-pending] verified_diff candidate=%s updates=%s",
+                request.candidate_id, pending_turn_updates,
+            )
+        asyncio.create_task(
+            _run_eve_profile_ai_background(
+                request.candidate_id,
+                request.session_id,
+                [{"role": "user", "content": last_user.content}],
+            )
+        )
+        return ChatResponse(
+            reply=pending_turn_reply or "Please choose one option to continue.",
+            session_id=request.session_id,
+            request_id=request.request_id,
+            profile_updates=pending_turn_updates,
+        )
     # Destination and intent are Sarvam decisions. Do not bind an answer to a
     # previous question with local substring/regex routing.
     authoritative_topic = None
@@ -9255,6 +9742,7 @@ async def _chat_impl(
         and request.candidate_id
         and not eve_decision.operations
         and eve_decision.intent in {"conversation", "no_profile_change"}
+        and not pending_resolution
         and (missing_preference_fields or current_eligible_questions)
         and last_user.content.strip()
     ):
@@ -9391,6 +9879,15 @@ async def _chat_impl(
                 confirmation_mutation_committed = True
             else:
                 profile_updates = None
+
+    # A successfully resolved pending question is authoritative for this turn.
+    # Do not let the broad planner or semantic review replace it with a no-op.
+    if pending_resolution and pending_persisted and pending_verified:
+        profile_updates = {
+            pending_resolution["field"]: pending_resolution["value"]
+        }
+        profile_mutation_committed = True
+        committed_profile_updates = dict(profile_updates)
 
     if eve_decision is not None and request.candidate_id and confirmation_status != "confirmed":
         for operation in eve_decision.operations:
@@ -9679,6 +10176,19 @@ async def _chat_impl(
     if eve_decision is None:
         clean_reply = _dedupe_profile_save_acknowledgement(clean_reply)
 
+    if (
+        not anything_persisted
+        and re.search(
+            r"\b(?:noted|saved|updated|added|changed)\b.{0,80}\b(?:profile|preference|role|skill|work)\b",
+            clean_reply,
+            re.IGNORECASE,
+        )
+    ):
+        clean_reply = (
+            "I haven't changed your profile yet. Tell me the exact detail you'd "
+            "like me to update."
+        )
+
     # A direct candidate statement can demonstrate a skill already on their
     # profile even when it does not produce a normal profile field update.
     # Use the pre-turn profile so an LLM-extracted new skill cannot qualify.
@@ -9726,6 +10236,54 @@ async def _chat_impl(
         response_path=response_path,
     )
     clean_reply = sanitize_llm_text(clean_reply)
+    previous_assistant = next(
+        (
+            str(item.get("content") or "")
+            for item in reversed(persisted_window)
+            if item.get("role") == "assistant"
+        ),
+        "",
+    )
+    if previous_assistant and clean_reply.strip() == previous_assistant.strip():
+        clean_reply = "I want to make sure I understood you correctly. What would you like to update next?"
+
+    if request.candidate_id:
+        # Persist the question only after the candidate-facing response has
+        # been composed, so a restart resumes from exactly what was shown.
+        next_question_text = eve_decision.next_question if eve_decision else None
+        next_topic = next(
+            (
+                item for item in current_eligible_questions
+                if next_question_text
+                and str(item.get("question") or "").strip() == str(next_question_text).strip()
+            ),
+            None,
+        )
+        if not next_topic and next_question_text and len(current_eligible_questions) == 1:
+            next_topic = current_eligible_questions[0]
+        if pending_resolution:
+            next_topic = None
+        if pending_question and int(pending_question.get("attempts") or 0) == 1:
+            options_text = ", ".join(pending_question.get("options") or [])
+            clean_reply = (
+                "Thanks — let me make sure I capture that correctly. "
+                f"Which do you prefer: {options_text}?"
+            )
+            next_topic = {
+                "field": pending_question.get("field"),
+                "question": clean_reply,
+            }
+        next_pending = _pending_question_state(next_topic) if next_topic else None
+        if next_pending and pending_question and next_pending.get("field") == pending_question.get("field"):
+            next_pending["attempts"] = int(pending_question.get("attempts") or 0)
+        if next_pending and not pending_resolution:
+            chat_state["pending_question"] = next_pending
+        elif not pending_question or pending_resolution:
+            chat_state["pending_question"] = None
+        try:
+            await _save_chat_session_state(request.candidate_id, request.session_id, chat_state)
+        except Exception as state_error:
+            logger.warning("[chat-pending] could not persist composed question: %s", state_error)
 
     parse_audit = _chat_parse_audit.get()
     applied_operations = list((profile_updates or {}).keys())

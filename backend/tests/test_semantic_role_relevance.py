@@ -143,12 +143,22 @@ def test_authoritative_preferences_fail_closed_when_signals_are_missing():
         "willing_to_relocate": None,
     })
     assert set(failures) == {
-        "preferred_roles",
         "preferred_locations",
         "employment_types",
         "remote_preference",
         "willing_to_relocate",
     }
+
+
+def test_missing_role_signal_is_backfilled_from_target_roles():
+    candidate = {
+        "id": "candidate-role-backfill",
+        "target_roles": ["Python Backend Developer"],
+        "_prefs_row": {"preferred_roles": ["Python Backend Developer"]},
+    }
+    signals = {"target_roles": []}
+    assert _preference_signal_guard(candidate, signals) == []
+    assert signals["target_roles"] == ["Python Backend Developer"]
 
 
 def test_candidate_preferences_override_conflicting_raw_data():

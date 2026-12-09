@@ -33,6 +33,21 @@ from starlette.requests import Request as StarletteRequest
 logger = logging.getLogger(__name__)
 
 
+def _voice_transcript_hash(transcript: str | None) -> str:
+    normalized = re.sub(r"\s+", " ", str(transcript or "").casefold()).strip()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _cached_voice_analysis(existing_vi: dict[str, Any], transcript: str) -> dict[str, Any] | None:
+    cache = existing_vi.get("analysis_cache")
+    if not isinstance(cache, dict):
+        return None
+    if cache.get("transcript_hash") != _voice_transcript_hash(transcript):
+        return None
+    result = cache.get("result")
+    return result if isinstance(result, dict) else None
+
+
 def _is_explicit_correction_message(message: str) -> bool:
     return bool(
         re.search(
@@ -2283,19 +2298,32 @@ async def _candidate_voice_intake_progress(
         voice_notes, transcript
     )
     stage_started = time.monotonic()
-    llm_analysis = await _llm_analyze_intake(
-        candidate,
-        completed_turns,
-        pending_question,
-        authoritative_next_question=(
-            existing_vi.get("current_question")
-            or existing_vi.get("next_question")
-            or ""
-        ),
-        vapi_call_id=timing_vapi_call_id,
-        endpoint=endpoint,
-        request_id=request_id,
-    )
+    cached_analysis = _cached_voice_analysis(existing_vi, transcript)
+    cached_voice_data = None
+    if isinstance(cached_analysis, dict) and "llm_analysis" in cached_analysis:
+        llm_analysis = cached_analysis.get("llm_analysis") or {}
+        cached_voice_data = cached_analysis.get("voice_data")
+    else:
+        llm_analysis = cached_analysis
+    if llm_analysis is not None:
+        logger.info(
+            "[voice-intake] analysis_cache_hit candidate=%s transcript_hash=%s",
+            request.candidate_id, _voice_transcript_hash(transcript),
+        )
+    else:
+        llm_analysis = await _llm_analyze_intake(
+            candidate,
+            completed_turns,
+            pending_question,
+            authoritative_next_question=(
+                existing_vi.get("current_question")
+                or existing_vi.get("next_question")
+                or ""
+            ),
+            vapi_call_id=timing_vapi_call_id,
+            endpoint=endpoint,
+            request_id=request_id,
+        )
     correction = _detect_correction_updates(transcript, candidate)
     correction_updates = dict(correction.get("updates") or {})
     if correction.get("remove", {}).get("current_company"):
@@ -2337,14 +2365,15 @@ async def _candidate_voice_intake_progress(
         resume["vapi_call_id"] = incoming_vapi_call_id
     if request.termination_reason:
         resume["termination_reason"] = request.termination_reason
-
     await _save_voice_intake_resume(request.candidate_id, resume)
     voice_data_source = _voice_intake_turns_to_transcript(
         resume.get("completed_turns") or []
     )
     stage_started = time.monotonic()
     voice_data = (
-        await _extract_voice_info(
+        cached_voice_data
+        if isinstance(cached_voice_data, dict)
+        else await _extract_voice_info(
             voice_data_source or transcript,
             request.candidate_id,
             timing_vapi_call_id,
@@ -2365,6 +2394,11 @@ async def _candidate_voice_intake_progress(
     voice_data = _validate_voice_current_employment(
         voice_data, voice_data_source or transcript
     )
+    resume["analysis_cache"] = {
+        "transcript_hash": _voice_transcript_hash(transcript),
+        "result": {"llm_analysis": llm_analysis, "voice_data": voice_data},
+    }
+    await _save_voice_intake_resume(request.candidate_id, resume)
     stage_started = time.monotonic()
     await _persist_voice_intake_profile_state(
         request.candidate_id, candidate, voice_data, resume
