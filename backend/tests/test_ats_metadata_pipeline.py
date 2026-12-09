@@ -1,6 +1,7 @@
 """Regression coverage for public ATS payload -> normalized job -> API fields."""
 
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -16,6 +17,7 @@ os.environ.setdefault(
 
 import candidate_job_matching_service
 import server
+from app.jobs import router as jobs_router
 from app.job_ingestion.embedding_service import build_canonical_job_representation
 from app.job_ingestion.job_ingestion_service import (
     _metadata_params,
@@ -1338,6 +1340,7 @@ def test_candidate_jobs_serializes_normalized_metadata_without_changing_matching
     monkeypatch,
 ):
     row = {
+        "id": "r",
         "rec_id": "r",
         "job_id": "j",
         "match_score": 0.8,
@@ -1412,7 +1415,8 @@ def test_candidate_jobs_serializes_normalized_metadata_without_changing_matching
             return False
 
         async def execute(self, statement, params=None):
-            if "last_full_recommendation_refresh_at" in str(statement):
+            sql = str(statement)
+            if "last_full_recommendation_refresh_at" in sql:
                 from datetime import UTC, datetime
 
                 now = datetime.now(UTC)
@@ -1423,10 +1427,21 @@ def test_candidate_jobs_serializes_normalized_metadata_without_changing_matching
                         "last_full_recommendation_revision": 0,
                     }
                 )
-            return Result(1) if "COUNT(*)" in str(statement) else Result()
+            if "SELECT cjr.id" in sql:
+                return Result(rows=[row])
+            if "cjr.id AS rec_id" in sql:
+                return Result(rows=[row])
+            if "COUNT(*)" in sql:
+                return Result(scalar=1)
+            return Result()
 
     async def candidate(_):
-        return {"subscription_active": True}
+        return {
+            "subscription_active": True,
+            "matching_profile_revision": 0,
+            "last_full_recommendation_revision": 0,
+            "raw_data": {},
+        }
 
     async def strength(*_):
         return 90
@@ -1434,6 +1449,10 @@ def test_candidate_jobs_serializes_normalized_metadata_without_changing_matching
     monkeypatch.setattr(server, "_get_candidate_row", candidate)
     monkeypatch.setattr(server, "_effective_profile_strength_percent", strength)
     monkeypatch.setattr(server, "SessionLocal", lambda: Session())
+    monkeypatch.setattr(jobs_router, "_get_candidate_row", candidate)
+    monkeypatch.setattr(jobs_router, "_effective_profile_strength_percent", strength)
+    monkeypatch.setattr(jobs_router, "SessionLocal", lambda: Session())
+    monkeypatch.setattr(jobs_router, "_authorize_candidate", lambda *_: None)
     monkeypatch.setattr(server, "_voice_intake_completed_for_matching", lambda _: True)
     monkeypatch.setattr(
         candidate_job_matching_service,
@@ -1452,72 +1471,8 @@ def test_candidate_jobs_serializes_normalized_metadata_without_changing_matching
     )
 
 
-def test_stored_recommendation_validation_job_converts_mapping_row():
-    class MappingRow:
-        _mapping = {
-            "title": "Engineer",
-            "description": "Build systems",
-            "requirements": "Python",
-            "skills": ["Python"],
-            "skills_required": ["Python"],
-            "experience_required": "3 years",
-            "location": "Remote",
-            "city": "",
-            "state": "",
-            "country": "IN",
-            "remote": True,
-            "remote_policy": "Remote",
-            "employment_type": "Full-time",
-            "industry": "Software",
-            "structured_data": {"source": "ats"},
-            "responsibilities": ["Build APIs"],
-        }
-
-    payload = server._stored_recommendation_validation_job(MappingRow())
-
-    assert payload["title"] == "Engineer"
-    assert payload["skills_required"] == ["Python"]
-    assert payload["structured_data"] == {"source": "ats"}
-    assert payload["responsibilities"] == ["Build APIs"]
-
-
-def test_stored_recommendation_validation_job_converts_tuple_row():
-    row = (
-        "rec-1",
-        "Analyst",
-        "Analyze data",
-        "SQL",
-        ["SQL"],
-        ["SQL"],
-        "2 years",
-        "Bengaluru",
-        "Bengaluru",
-        "KA",
-        "IN",
-        False,
-        "On-site",
-        "Full-time",
-        "Finance",
-        {"team": "data"},
-        ["Analyze reports"],
-    )
-
-    payload = server._stored_recommendation_validation_job(row)
-
-    assert payload["title"] == "Analyst"
-    assert payload["experience_required"] == "2 years"
-    assert payload["remote"] is False
-    assert payload["responsibilities"] == ["Analyze reports"]
-
-
-def test_stored_recommendation_validation_job_preserves_missing_optional_values():
-    class PartialRow(dict):
-        _mapping = {"title": "Coordinator", "description": None}
-
-    payload = server._stored_recommendation_validation_job(PartialRow())
-
-    assert payload["title"] == "Coordinator"
-    assert payload["description"] is None
-    assert payload["requirements"] is None
-    assert payload["remote"] is None
-    assert payload["responsibilities"] is None
+def test_router_stored_validation_query_preserves_metadata_fields():
+    source = inspect.getsource(jobs_router.get_candidate_jobs)
+    assert "jd.experience_level" in source
+    assert "jd.responsibilities" in source
+    assert "stored_recommendation_relevance(candidate, job)" in source

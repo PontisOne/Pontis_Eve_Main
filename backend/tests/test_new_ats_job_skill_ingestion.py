@@ -90,7 +90,7 @@ def test_meaningful_jd_uses_mocked_llm_and_populates_both_fields(monkeypatch):
             self.chat = types.SimpleNamespace(completions=Completions())
 
     monkeypatch.setitem(
-        sys.modules, "groq_client", types.SimpleNamespace(GroqClientPool=Client)
+        sys.modules, "sarvam_client", types.SimpleNamespace(SarvamClient=Client)
     )
     job = {
         "ats_job_id": "fallback",
@@ -134,7 +134,7 @@ def test_missing_primary_keys_do_not_skip_pool_fallback(monkeypatch):
             self.chat = types.SimpleNamespace(completions=Completions())
 
     monkeypatch.setitem(
-        sys.modules, "groq_client", types.SimpleNamespace(GroqClientPool=Client)
+        sys.modules, "sarvam_client", types.SimpleNamespace(SarvamClient=Client)
     )
     job = {
         "ats_job_id": "numbered",

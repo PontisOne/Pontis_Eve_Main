@@ -274,6 +274,19 @@ def _extract_jd_skills(description: Any) -> list[str]:
     return _normalize_skill_values(found)
 
 
+def _extract_explicit_jd_skills(description: Any) -> list[str]:
+    """Extract known skills only from explicitly mandatory JD sections."""
+    text = _html_text(description)
+    section = re.search(
+        r"(?:required\s+skills?|required\s+qualifications?|technical\s+skills?|"
+        r"must[- ]have|mandatory\s+skills?|qualifications\s+required)\s*:?"
+        r"(?P<body>.*?)(?=\n\s*(?:preferred|nice\s+to\s+have|responsibilities|benefits|about\b)|\Z)",
+        text,
+        re.I | re.S,
+    )
+    return _extract_jd_skills(section.group("body")) if section else []
+
+
 _GO_LANGUAGE_CONTEXT = re.compile(
     r"(?:"
     r"\bgo\s*/\s*golang\b|"
@@ -659,18 +672,22 @@ def _metadata(
         for field, value in undisclosed.items()
         if not _text(result.get(field))
     }
-    # ``skills_required`` is a required JSON column.  Preserve explicitly
-    # supplied ATS skills first, then the conservative labelled-JD extraction,
-    # and represent a genuinely unknown skill set as an empty JSON list rather
-    # than SQL NULL.  This is intentionally not a guessed skill list.
-    result["skills_required"] = _normalize_skill_values(
+    # ``skills_required`` is a required JSON column. Keep provider-supplied
+    # and explicitly labelled requirements there. Broad technologies merely
+    # mentioned in prose are general job skills, not mandatory requirements.
+    # They remain available through ``skills`` for search and ranking.
+    explicit_required = _normalize_skill_values(
         [
             *_skill_list(result["skills_required"]),
             *_skill_list(evidence.get("skills_required")),
-            *_extract_jd_skills(description),
+            *_extract_explicit_jd_skills(description),
         ]
     )
-    result["skills"] = result.get("skills_required")
+    general_skills = _normalize_skill_values(
+        [*explicit_required, *_extract_jd_skills(description)]
+    )
+    result["skills_required"] = explicit_required
+    result["skills"] = general_skills
     # This column is NOT NULL.  A stated requirement (for example, "5+ years")
     # is useful evidence but is deliberately not converted into a guessed
     # seniority bucket.  When neither source states experience, retain an

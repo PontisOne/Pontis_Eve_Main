@@ -431,6 +431,7 @@ async def get_candidate_jobs(
             text("""
             SELECT cjr.id, jd.title, jd.description, jd.requirements,
                    jd.skills, jd.skills_required, jd.experience_required,
+                   jd.experience_level, jd.responsibilities,
                    jd.location, jd.city, jd.state, jd.country,
                    jd.employment_type, jd.remote, jd.remote_policy,
                    jd.structured_data, jd.industry, jd.salary_range
@@ -452,6 +453,8 @@ async def get_candidate_jobs(
             "skills",
             "skills_required",
             "experience_required",
+            "experience_level",
+            "responsibilities",
             "location",
             "city",
             "state",

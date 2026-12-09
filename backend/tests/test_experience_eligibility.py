@@ -17,6 +17,8 @@ def test_supported_experience_formats_normalize_to_common_bounds():
     assert normalize_job_experience("2-4 years") == (2.0, 4.0)
     assert normalize_job_experience("2 to 4 years") == (2.0, 4.0)
     assert normalize_job_experience("1\N{EN DASH}3 yrs") == (1.0, 3.0)
+    assert normalize_job_experience("", "0-2 years") == (0.0, 2.0)
+    assert normalize_job_experience("", "", "1 to 3 years") == (1.0, 3.0)
 
 
 def test_minimum_experience_matrix():
@@ -33,6 +35,13 @@ def test_upper_bound_violation_is_hard_rejection():
     result = experience_eligibility(5, "2-4 years")
     assert result["decision"] == "rejected"
     assert result["rejection_reason"] == "candidate_above_job_maximum"
+
+
+def test_contradictory_experience_range_is_invalid_and_neutral():
+    assert normalize_job_experience("5-2 years") == (None, None)
+    result = experience_eligibility(1, "5-2 years")
+    assert result["eligible"] is True
+    assert result["metadata_status"] == "invalid"
 
 
 def test_unknown_requirements_are_neutral_not_exact_matches():
