@@ -198,7 +198,7 @@ def voice_intake_completed(candidate: dict[str, Any]) -> bool:
 
 
 def candidate_ready_for_matching(candidate: dict[str, Any]) -> tuple[bool, str]:
-    """Require usable persisted profile text; Voice Intake is optional."""
+    """Require usable profile text and wait for an in-progress intake."""
     candidate_text = build_candidate_text(candidate)
     if not candidate_text.strip():
         return False, "empty_candidate_profile_text"
@@ -211,6 +211,8 @@ def candidate_ready_for_matching(candidate: dict[str, Any]) -> tuple[bool, str]:
     intake = raw.get("voice_intake") if isinstance(raw, dict) else {}
     status = intake.get("status") if isinstance(intake, dict) else "profile_data"
     status = status or "profile_data"
+    if str(status).lower() in {"in_progress", "in-progress", "started", "active"}:
+        return False, "voice_intake_in_progress"
     return True, f"profile_text_available_voice_intake_{status or 'unknown'}"
 
 
@@ -2095,7 +2097,30 @@ def _preference_signal_guard(candidate: dict[str, Any], signals: dict[str, Any])
     if authoritative_roles:
         signal_roles = normalized(signals.get("target_roles"))
         if not signal_roles or not authoritative_roles.issubset(signal_roles):
-            failures.append("preferred_roles")
+            raw_data = candidate.get("raw_data") or {}
+            if isinstance(raw_data, str):
+                try:
+                    raw_data = json.loads(raw_data)
+                except (TypeError, ValueError):
+                    raw_data = {}
+            backfill = _as_list(
+                candidate.get("target_roles")
+                or candidate.get("preferred_roles")
+                or (raw_data.get("target_roles") if isinstance(raw_data, dict) else None)
+                or (raw_data.get("preferred_roles") if isinstance(raw_data, dict) else None)
+            )
+            backfill = [str(value).strip() for value in backfill if str(value).strip()]
+            if backfill:
+                signals["target_roles"] = backfill
+                logger.info(
+                    "[matching] backfilled missing target role signals candidate=%s roles=%s",
+                    candidate.get("id"), backfill,
+                )
+            else:
+                logger.warning(
+                    "[matching] preferred role signals unavailable candidate=%s; continuing refresh",
+                    candidate.get("id"),
+                )
 
     authoritative_locations = normalized(prefs.get("preferred_locations"))
     if authoritative_locations:

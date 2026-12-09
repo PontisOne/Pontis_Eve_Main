@@ -9,11 +9,35 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 logger = logging.getLogger(__name__)
+
+
+def extract_json(value: str | None) -> dict[str, Any] | None:
+    """Extract the first JSON object from a provider response.
+
+    Sarvam may include reasoning tags or a small amount of surrounding text
+    even when JSON mode is requested.  Callers still validate the returned
+    object against their own contract; this helper only removes transport
+    noise and never invents fields.
+    """
+    if not isinstance(value, str):
+        return None
+    cleaned = re.sub(r"<think\b[^>]*>.*?</think>", "", value, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<think\b[^>]*>.*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = json.loads(cleaned[start : end + 1])
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 DIMENSIONS = (
     "story_motivation",
@@ -46,6 +70,11 @@ class AnalystDimension(BaseModel):
     resume_level: int = Field(ge=0, le=4)
     conversation_level: int = Field(ge=0, le=4)
     gap: str = Field(default="", max_length=1000)
+
+    @field_validator("evidence", mode="before")
+    @classmethod
+    def truncate_evidence(cls, value: Any) -> str:
+        return str(value or "")[:500]
 
 
 class AnalystResult(BaseModel):
@@ -209,7 +238,7 @@ rough or unverified figures. When uncertain choose the lower level.
 Levels: 0 nothing; 1 hinted or vague; 2 basic claim without specifics;
 3 specific enough for a recruiter without guessing; 4 specific and rich,
 including reasons, scope or numbers. Evidence must be a short phrase from
-the resume or candidate, never from Eve. Gap is the most useful missing detail
+the resume or candidate, never from Eve, and must be 500 characters or less. Gap is the most useful missing detail
 that would raise conversation_level by one. A candidate who says they have no
 project, internship or pay range after being asked counts as answered.
 
@@ -321,9 +350,49 @@ def meter_from_analyst(result: AnalystResult) -> dict[str, Any]:
 
 def _json_content(response: Any) -> dict[str, Any]:
     content = response.choices[0].message.content or ""
-    payload = json.loads(content)
-    if not isinstance(payload, dict):
+    payload = extract_json(content)
+    if payload is None:
         raise ValueError("model output was not a JSON object")
+    return payload
+
+
+def _writer_defaults(inputs: dict[str, Any]) -> dict[str, Any]:
+    analyst = inputs.get("ANALYST") or inputs.get("ANALYST_RESULT") or {}
+    if isinstance(analyst, dict) and isinstance(analyst.get("analyst"), dict):
+        analyst = analyst["analyst"]
+    dimensions = analyst.get("dimensions") if isinstance(analyst, dict) else []
+    evidence = [
+        str(item.get("evidence") or "")[:500]
+        for item in dimensions or []
+        if isinstance(item, dict) and item.get("evidence")
+    ][:3]
+    return {
+        "display": {
+            "headline": None, "summary": " ".join(evidence),
+            "highlights": evidence, "experience": [], "skills": [], "education": [],
+        },
+        "filters": {
+            "base_location": {"city": None, "region": None, "country": None},
+            "work_modes": [], "target_countries": [], "work_authorization": [],
+            "licences": [], "salary": {"min": None, "max": None, "currency": None,
+            "period": None, "flexible": None, "stated_as": None},
+            "availability_text": None, "available_in_weeks": None,
+            "employment_types": [], "current_level": None, "target_levels": [],
+            "target_titles": [], "industries": [], "search_context": None,
+        },
+        "semantic_documents": [], "to_confirm": [], "change_summary": [],
+    }
+
+
+def _complete_writer_payload(payload: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
+    defaults = _writer_defaults(inputs)
+    for key, value in defaults.items():
+        if key not in payload:
+            payload[key] = value
+    for key, value in defaults["display"].items():
+        payload["display"].setdefault(key, value)
+    for key, value in defaults["filters"].items():
+        payload["filters"].setdefault(key, value)
     return payload
 
 
@@ -377,17 +446,37 @@ async def run_analyst(client: Any, model: str, inputs: dict[str, Any]) -> dict[s
         len(str(inputs.get("CHAT_TRANSCRIPT") or "")),
         len(inputs.get("NEW_MESSAGES") or []),
     )
-    response = await client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": ANALYST_PROMPT},
-            {"role": "user", "content": json.dumps(inputs, ensure_ascii=False, default=str)},
-        ],
-        temperature=0.2,
-        max_tokens=1200,
-        response_format=ANALYST_SCHEMA,
-    )
-    analyst = AnalystResult.model_validate(_json_content(response))
+    analyst = None
+    last_error: Exception | None = None
+    for attempt in range(2):
+        response = None
+        max_tokens = 1200 if attempt == 0 else 2400
+        try:
+            response = await client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": ANALYST_PROMPT},
+                    {"role": "user", "content": json.dumps(inputs, ensure_ascii=False, default=str)},
+                ],
+                temperature=0.2,
+                max_tokens=max_tokens,
+                response_format=ANALYST_SCHEMA,
+            )
+            analyst = AnalystResult.model_validate(_json_content(response))
+            break
+        except Exception as error:
+            last_error = error
+            raw = ""
+            finish_reason = None
+            if response is not None:
+                raw = response.choices[0].message.content or ""
+                finish_reason = getattr(response.choices[0], "finish_reason", None)
+            logger.warning(
+                "[eve-ai] analyst_output_invalid attempt=%d finish_reason=%s raw=%s error=%s",
+                attempt + 1, finish_reason, raw[:300], type(error).__name__,
+            )
+    if analyst is None:
+        raise ValueError("analyst returned no valid result") from last_error
     meter = meter_from_analyst(analyst)
     logger.info(
         "[eve-ai] analyst_success percent=%s label=%s roles_open=%s visible_to_adam=%s levels=%s",
@@ -423,16 +512,28 @@ async def run_writer(client: Any, model: str, inputs: dict[str, Any]) -> dict[st
     last_error: Exception | None = None
     result: dict[str, Any] | None = None
     for attempt in range(2):
+        response = None
         try:
+            request["max_tokens"] = 4500 if attempt == 0 else 8000
             response = await client.chat.completions.create(
                 **request, response_format=response_format
             )
             payload = _json_content(response)
+            payload = _complete_writer_payload(payload, inputs)
             _validate_writer_shape(payload)
             result = ProfileWriterResult.model_validate(payload).model_dump(mode="json")
             break
         except Exception as error:
             last_error = error
+            raw = ""
+            finish_reason = None
+            if response is not None:
+                raw = response.choices[0].message.content or ""
+                finish_reason = getattr(response.choices[0], "finish_reason", None)
+            logger.warning(
+                "[eve-ai] writer_output_invalid attempt=%d finish_reason=%s raw=%s error=%s",
+                attempt + 1, finish_reason, raw[:300], type(error).__name__,
+            )
             if attempt == 0:
                 logger.warning(
                     "[eve-ai] writer_output_invalid attempt=1 error=%s retry=json_object",
