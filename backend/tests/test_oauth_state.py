@@ -26,6 +26,12 @@ async def test_oauth_state_rejects_missing_and_mismatched_values(provider):
 @pytest.mark.asyncio
 async def test_google_init_binds_state_to_http_only_cookie(monkeypatch):
     monkeypatch.setattr(server, "GOOGLE_CLIENT_ID", "configured-google-client")
+    monkeypatch.setattr(server, "GOOGLE_CLIENT_SECRET", "configured-google-secret")
+    monkeypatch.setattr(
+        server,
+        "GOOGLE_REDIRECT_URI",
+        "https://api.example.test/api/auth/google/callback",
+    )
     monkeypatch.setattr(server, "LINKEDIN_CLIENT_ID", "configured-linkedin-client")
     monkeypatch.setattr(server, "LINKEDIN_CLIENT_SECRET", "configured-linkedin-secret")
     monkeypatch.setattr(

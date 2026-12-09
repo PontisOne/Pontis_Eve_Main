@@ -19,7 +19,7 @@ export default function GoogleAuth() {
     const exchangeCode = searchParams.get("exchange_code");
     const authError = searchParams.get("auth_error");
     if (authError) {
-      setError(authError === "linkedin_cancelled" ? "LinkedIn sign-in was cancelled." : "Sign-in could not be completed. Please try again.");
+      setError(authError === "linkedin_cancelled" ? "LinkedIn sign-in was cancelled." : authError === "google_cancelled" ? "Google sign-in was cancelled." : "Sign-in could not be completed. Please try again.");
       window.history.replaceState({}, "", "/");
       setResolvingSession(false);
       return;

@@ -4834,6 +4834,7 @@ _AUTH_HELPER_NAMES = (
     "_validate_linkedin_configuration",
     "_exchange_linkedin_authorization_code",
     "_validate_linkedin_id_token",
+    "_fetch_linkedin_userinfo",
     "_linkedin_profile_from_claims",
     "_find_or_create_linkedin_candidate",
     "_google_profile_from_userinfo",

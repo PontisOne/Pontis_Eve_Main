@@ -161,6 +161,27 @@ async def linkedin_callback(
         stage = "id_token_validation"
         claims = await _validate_linkedin_id_token(token_payload["id_token"], nonce)
         logger.info("LinkedIn ID token accepted request_id=%s", request_id)
+        if not _linkedin_profile_from_claims(claims)["email"]:
+            stage = "userinfo_fetch"
+            userinfo = await _fetch_linkedin_userinfo(token_payload.get("access_token"))
+            if userinfo.get("sub") != claims.get("sub"):
+                raise HTTPException(
+                    status_code=400, detail="LinkedIn identity validation failed."
+                )
+            claims = {
+                **claims,
+                **{
+                    key: userinfo[key]
+                    for key in ("email", "email_verified", "name", "picture")
+                    if key in userinfo
+                },
+            }
+            logger.info(
+                "LinkedIn UserInfo accepted request_id=%s email_claim_present=%s email_verified=%s",
+                request_id,
+                bool(claims.get("email")),
+                claims.get("email_verified") is True,
+            )
         stage = "identity_resolution"
         candidate_id, needs_onboarding, is_first_time = await _find_or_create_linkedin_candidate(claims)
         logger.info(
@@ -217,8 +238,9 @@ async def linkedin_callback(
 
 @router.get("/auth/google/init")
 async def google_init(redirect: bool = True):
-    if not GOOGLE_CLIENT_ID:
-        raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
+    _validate_google_configuration(
+        GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI
+    )
     state = secrets.token_urlsafe(32)
     code_verifier = secrets.token_urlsafe(64)
     code_challenge = (
@@ -258,114 +280,146 @@ async def google_init(redirect: bool = True):
 
 @router.get("/auth/google/callback")
 async def google_callback(
-    code: str,
+    code: str | None = None,
     state: str | None = None,
+    error: str | None = None,
+    error_description: str | None = None,
     google_oauth_state: str | None = Cookie(default=None),
 ):
-    if not GOOGLE_CLIENT_ID:
-        raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
-    transaction_id, code_verifier = await _consume_oauth_transaction(
-        "google", state, google_oauth_state
+    request_id = str(uuid.uuid4())
+    stage = "configuration"
+    logger.info(
+        "Google callback received request_id=%s has_code=%s has_state=%s has_error=%s",
+        request_id,
+        bool(code),
+        bool(state),
+        bool(error),
     )
-
-    async with httpx.AsyncClient() as client:
-        token_resp = await client.post(
-            "https://oauth2.googleapis.com/token",
-            data={
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": GOOGLE_REDIRECT_URI,
-                "client_id": GOOGLE_CLIENT_ID,
-                "client_secret": GOOGLE_CLIENT_SECRET,
-                "code_verifier": code_verifier,
-            },
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
+    try:
+        _validate_google_configuration(
+            GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI
         )
-        if token_resp.status_code != 200:
-            raise HTTPException(status_code=400, detail="Google token exchange failed.")
-        try:
-            token_payload = token_resp.json()
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(
-                status_code=400, detail="Google token exchange failed."
-            ) from exc
-        access_token = (
-            token_payload.get("access_token")
-            if isinstance(token_payload, dict)
-            else None
+        stage = "state_consumption"
+        transaction_id, code_verifier = await _consume_oauth_transaction(
+            "google", state, google_oauth_state
         )
-        if not isinstance(access_token, str) or not access_token:
-            raise HTTPException(status_code=400, detail="Google token exchange failed.")
-
-        userinfo_resp = await client.get(
-            "https://www.googleapis.com/oauth2/v3/userinfo",
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
-        if userinfo_resp.status_code != 200:
-            raise HTTPException(
-                status_code=400, detail="Failed to fetch Google profile."
+        if error:
+            logger.info(
+                "Google authorization declined request_id=%s category=%s",
+                request_id,
+                "access_denied" if error == "access_denied" else "provider_error",
             )
-        try:
-            userinfo = userinfo_resp.json()
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(
-                status_code=400, detail="Google identity response is invalid."
-            ) from exc
+            response = RedirectResponse(
+                url=f"{FRONTEND_URL}/?auth_error=google_cancelled", status_code=302
+            )
+            _consume_oauth_state(response, "google")
+            return response
+        if not code:
+            raise HTTPException(status_code=400, detail="Google authorization code is missing.")
 
-    profile = _google_profile_from_userinfo(userinfo)
-    candidate_id, candidate_needs_onboarding, is_first_time = await _resolve_google_identity(profile)
-    registration_blocked = (
-        not candidate_id
-        and not candidate_needs_onboarding
-        and not profile.get("email")
-    )
-    needs_onboarding = (
-        candidate_needs_onboarding
-        and not registration_blocked
-    )
-    account_linking_required = False
+        stage = "token_exchange"
+        async with httpx.AsyncClient() as client:
+            token_resp = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": GOOGLE_REDIRECT_URI,
+                    "client_id": GOOGLE_CLIENT_ID,
+                    "client_secret": GOOGLE_CLIENT_SECRET,
+                    "code_verifier": code_verifier,
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            if token_resp.status_code != 200:
+                raise HTTPException(status_code=400, detail="Google token exchange failed.")
+            try:
+                token_payload = token_resp.json()
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(
+                    status_code=400, detail="Google token exchange failed."
+                ) from exc
+            access_token = (
+                token_payload.get("access_token")
+                if isinstance(token_payload, dict)
+                else None
+            )
+            if not isinstance(access_token, str) or not access_token:
+                raise HTTPException(status_code=400, detail="Google token exchange failed.")
+            logger.info("Google token exchange succeeded request_id=%s", request_id)
 
-    test_email = os.environ.get("TEST_CANDIDATE_EMAIL", "").strip()
-    if (
-        test_email
-        and (profile.get("email") or "").strip().lower() == test_email.lower()
-    ):
-        needs_onboarding = True
+            stage = "userinfo_fetch"
+            userinfo_resp = await client.get(
+                "https://www.googleapis.com/oauth2/v3/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if userinfo_resp.status_code != 200:
+                raise HTTPException(status_code=400, detail="Failed to fetch Google profile.")
+            try:
+                userinfo = userinfo_resp.json()
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(
+                    status_code=400, detail="Google identity response is invalid."
+                ) from exc
 
-    candidate_token = (
-        _issue_candidate_session_token(candidate_id) if candidate_id else ""
-    )
-    google_registration_token = ""
-    if needs_onboarding and profile.get("email"):
-        google_registration_token = _issue_google_registration_token(
-            profile["google_id"], profile["email"]
+        stage = "identity_validation"
+        profile = _google_profile_from_userinfo(userinfo)
+        stage = "identity_resolution"
+        candidate_id, candidate_needs_onboarding, is_first_time = await _resolve_google_identity(profile)
+        registration_blocked = (
+            not candidate_id
+            and not candidate_needs_onboarding
+            and not profile.get("email")
         )
-    exchange_code = await _create_oauth_exchange(
-        transaction_id,
-        {
-            "candidate_id": candidate_id,
-            "candidate_token": candidate_token,
-            "profile": profile,
-            "needs_onboarding": needs_onboarding,
-            "is_first_time": is_first_time,
-            "google_registration_token": google_registration_token,
-            "account_linking_required": account_linking_required,
-            "google_registration_blocked": registration_blocked,
-        },
-    )
-    if candidate_id and not needs_onboarding:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-    elif candidate_id and needs_onboarding:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
-    else:
-        redirect_url = (
-            f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}"
-        )
+        needs_onboarding = candidate_needs_onboarding and not registration_blocked
+        account_linking_required = False
 
-    response = RedirectResponse(url=redirect_url, status_code=302)
-    _consume_oauth_state(response, "google")
-    return response
+        test_email = os.environ.get("TEST_CANDIDATE_EMAIL", "").strip()
+        if test_email and (profile.get("email") or "").strip().lower() == test_email.lower():
+            needs_onboarding = True
+
+        stage = "session_creation"
+        candidate_token = _issue_candidate_session_token(candidate_id) if candidate_id else ""
+        google_registration_token = ""
+        if needs_onboarding and profile.get("email"):
+            google_registration_token = _issue_google_registration_token(
+                profile["google_id"], profile["email"]
+            )
+        stage = "exchange_creation"
+        exchange_code = await _create_oauth_exchange(
+            transaction_id,
+            {
+                "candidate_id": candidate_id,
+                "candidate_token": candidate_token,
+                "profile": profile,
+                "needs_onboarding": needs_onboarding,
+                "is_first_time": is_first_time,
+                "google_registration_token": google_registration_token,
+                "account_linking_required": account_linking_required,
+                "google_registration_blocked": registration_blocked,
+            },
+        )
+        response = RedirectResponse(
+            url=f"{FRONTEND_URL}/?exchange_code={urllib.parse.quote(exchange_code)}",
+            status_code=302,
+        )
+        _consume_oauth_state(response, "google")
+        logger.info("Google callback succeeded request_id=%s", request_id)
+        return response
+    except HTTPException as exc:
+        logger.warning(
+            "Google callback failed request_id=%s stage=%s status=%s exception_type=%s",
+            request_id,
+            stage,
+            exc.status_code,
+            type(exc).__name__,
+        )
+        raise
+    except Exception as exc:
+        logger.exception(
+            "Google callback failed request_id=%s stage=%s exception_type=%s",
+            request_id,
+            stage,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=502, detail="Google sign-in could not be completed.") from exc

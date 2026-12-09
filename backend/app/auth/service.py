@@ -706,6 +706,32 @@ GOOGLE_REDIRECT_URI = os.environ.get(
     "GOOGLE_REDIRECT_URI", "http://localhost:3000/auth/google/callback"
 )
 
+
+def _validate_google_configuration(
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    redirect_uri: str | None = None,
+) -> None:
+    client_id = GOOGLE_CLIENT_ID if client_id is None else client_id
+    client_secret = GOOGLE_CLIENT_SECRET if client_secret is None else client_secret
+    redirect_uri = GOOGLE_REDIRECT_URI if redirect_uri is None else redirect_uri
+    if not client_id or not client_secret or not redirect_uri:
+        logger.error(
+            "Google OAuth configuration incomplete client_id_configured=%s "
+            "client_secret_configured=%s redirect_uri_configured=%s",
+            bool(client_id),
+            bool(client_secret),
+            bool(redirect_uri),
+        )
+        raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
+    parsed = urllib.parse.urlparse(redirect_uri)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.fragment:
+        raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
+    if _runtime_environment() in _PRODUCTION_ENVIRONMENTS and parsed.scheme != "https":
+        raise HTTPException(
+            status_code=503, detail="Google OAuth is not configured securely."
+        )
+
 _LINKEDIN_TOKEN_ERROR_CATEGORIES = {
     "invalid_client",
     "invalid_client_id",
@@ -737,6 +763,42 @@ LINKEDIN_AUTHORIZATION_ENDPOINT = "https://www.linkedin.com/oauth/v2/authorizati
 LINKEDIN_TOKEN_ENDPOINT = "https://www.linkedin.com/oauth/v2/accessToken"
 
 LINKEDIN_JWKS_URI = "https://www.linkedin.com/oauth/openid/jwks"
+
+LINKEDIN_USERINFO_ENDPOINT = "https://api.linkedin.com/v2/userinfo"
+
+
+async def _fetch_linkedin_userinfo(access_token: str) -> dict[str, Any]:
+    """Fetch optional identity claims that LinkedIn may omit from the ID token."""
+    if not isinstance(access_token, str) or not access_token:
+        raise HTTPException(status_code=502, detail="LinkedIn profile lookup failed.")
+    request_id = str(uuid.uuid4())
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(
+                LINKEDIN_USERINFO_ENDPOINT,
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+    except httpx.RequestError as exc:
+        logger.warning(
+            "LinkedIn UserInfo request failed request_id=%s exception_type=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=502, detail="LinkedIn profile lookup failed.") from exc
+    if response.status_code != 200:
+        logger.warning(
+            "LinkedIn UserInfo rejected request_id=%s upstream_status=%s",
+            request_id,
+            response.status_code,
+        )
+        raise HTTPException(status_code=502, detail="LinkedIn profile lookup failed.")
+    try:
+        payload = response.json()
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=502, detail="LinkedIn profile lookup failed.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=502, detail="LinkedIn profile lookup failed.")
+    return payload
 
 def _linkedin_configuration_status() -> dict[str, bool]:
     """Return presence-only diagnostics; never include credential values."""

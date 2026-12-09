@@ -20,6 +20,7 @@ def _b64_int(value):
 class _Response:
     def __init__(self, payload):
         self.payload = payload
+        self.status_code = 200
 
     def raise_for_status(self):
         return None
@@ -213,3 +214,32 @@ async def test_linkedin_id_token_nonce_is_checked_when_provider_returns_it(monke
     ]
     with pytest.raises(HTTPException):
         await server._validate_linkedin_id_token(token, "different-nonce")
+
+
+@pytest.mark.asyncio
+async def test_linkedin_userinfo_supplies_optional_verified_email(monkeypatch):
+    class _UserInfoClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+        async def get(self, url, **kwargs):
+            assert url == server.LINKEDIN_USERINFO_ENDPOINT
+            assert kwargs["headers"]["Authorization"] == "Bearer access-token"
+            return _Response(
+                {
+                    "sub": "linkedin-subject",
+                    "email": "member@example.test",
+                    "email_verified": True,
+                }
+            )
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", _UserInfoClient)
+    payload = await server._fetch_linkedin_userinfo("access-token")
+    assert payload["email"] == "member@example.test"
+    assert payload["email_verified"] is True
