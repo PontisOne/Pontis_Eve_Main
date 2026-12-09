@@ -594,9 +594,10 @@ describe("E2E regression: partial call -> disconnect -> mic -> resumes at next q
     expect(overrides.firstMessage).not.toMatch(/^Hi |^Hello |^Welcome to/i);
   });
 
-  it("firstMessage references the number of already-answered questions", () => {
+  it("firstMessage resumes naturally without reciting an answered-question count", () => {
     const overrides = micClickOverrides();
-    expect(overrides.firstMessage).toContain("2 questions");
+    expect(overrides.firstMessage).toContain("pick up where we left off");
+    expect(overrides.firstMessage).not.toMatch(/\d+ questions?/);
   });
 
   it("firstMessage addresses the candidate by first name", () => {
@@ -635,7 +636,7 @@ describe("E2E regression: partial call -> disconnect -> mic -> resumes at next q
     );
   });
 
-  it("starts fresh intake with the backend-selected missing profile question", () => {
+  it("lets the Vapi prompt open a fresh intake instead of a fixed missing question", () => {
     const overrides = buildVoiceIntakeAssistantOverrides({
       firstName: "Alex",
       candidateId: "cid-fresh",
@@ -647,8 +648,35 @@ describe("E2E regression: partial call -> disconnect -> mic -> resumes at next q
         ],
       },
     });
-    expect(overrides.firstMessage).toContain("Alex");
-    expect(overrides.firstMessage).toContain("What kind of role are you targeting next?");
+    expect(overrides.firstMessage).toBeUndefined();
+  });
+
+  it("sends resume text, resume notes and already-covered facts to Vapi", () => {
+    const overrides = buildVoiceIntakeAssistantOverrides({
+      firstName: "Alex",
+      candidateId: "cid-ctx",
+      candidateProfile: {
+        name: "Alex Smith",
+        eve_ai: {
+          resume_text: "Alex Smith. Product Manager at Acme, 2019 - present.",
+          resume_notes: "Total experience: 6 years 2 months.",
+          already_covered: "Already known, do not ask again: based in Pune.",
+        },
+      },
+    });
+    expect(overrides.variableValues).toMatchObject({
+      resumeText: "Alex Smith. Product Manager at Acme, 2019 - present.",
+      linkedinText: "",
+      resumeNotes: "Total experience: 6 years 2 months.",
+      alreadyCovered: "Already known, do not ask again: based in Pune.",
+    });
+  });
+
+  it("sends empty context variables before the profile AI has run", () => {
+    const overrides = buildVoiceIntakeAssistantOverrides({ firstName: "Alex", candidateId: "c", candidateProfile: {} });
+    expect(overrides.variableValues.resumeText).toBe("");
+    expect(overrides.variableValues.alreadyCovered).toBe("");
+    expect(overrides.variableValues.returningCaller).toBe("no");
   });
 
   it("firstMessage is welcome-back greeting when intake is completed (returning candidate)", () => {
@@ -670,6 +698,7 @@ describe("E2E regression: partial call -> disconnect -> mic -> resumes at next q
     expect(overrides.firstMessage).toContain("Welcome back");
     expect(overrides.firstMessage).toContain("Alex");
     expect(overrides.firstMessage).toContain("How can I help you improve your profile?");
+    expect(overrides.variableValues.returningCaller).toBe("yes");
   });
 });
 

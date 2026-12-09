@@ -23,6 +23,9 @@ class ProfilePersistenceDependencies:
     http_exception: Callable[..., Exception]
     get_candidate_row_callback: Callable[[str], Any] | None = None
     load_certificates_callback: Callable[[str], Any] | None = None
+    # Adds prompt-first Eve state (run status, jobs gate, Vapi context and the
+    # pending manual-edit overlay) to the payload: (candidate_id, payload, row).
+    enrich_payload_callback: Callable[[str, dict, dict], Any] | None = None
 
 
 async def get_candidate_row(
@@ -118,4 +121,6 @@ async def get_candidate_profile_payload(
     payload["missing_questions"] = await dependencies.build_missing_questions(
         enriched, enriched["_prefs_row"]
     )
+    if dependencies.enrich_payload_callback is not None:
+        await dependencies.enrich_payload_callback(candidate_id, payload, enriched)
     return payload

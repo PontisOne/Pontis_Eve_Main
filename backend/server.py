@@ -603,6 +603,63 @@ async def _get_candidate_profile_payload(candidate_id: str) -> dict:
     return payload
 
 
+async def _enrich_profile_payload(candidate_id: str, payload: dict, candidate: dict) -> None:
+    """Add prompt-first Eve state and overlay manual edits not yet written."""
+    from app.profile.eve_runner import apply_pending_edits
+
+    payload["eve_ai"] = await _build_eve_ai_payload(candidate_id, payload, candidate)
+    apply_pending_edits(payload, payload["eve_ai"].get("pending_edits") or [])
+
+
+async def _build_eve_ai_payload(candidate_id: str, payload: dict, candidate: dict) -> dict:
+    """Expose prompt-first run status, the soft jobs gate and Vapi context."""
+    from app.profile import eve_context, eve_runner
+
+    detail = payload.get("profile_strength_detail") or {}
+    percent = payload.get("profile_strength_percent") or 0
+    result: dict = {
+        "status": {"requested_seq": 0, "completed_seq": 0, "failed_seq": 0, "status": "idle"},
+        "roles_open": bool(detail["roles_open"]) if "roles_open" in detail else percent >= 90,
+        "visible_to_adam": bool(detail.get("visible_to_adam")),
+        "resume_text": "",
+        "resume_notes": "",
+        "already_covered": "",
+        "pending_edits": [],
+    }
+    try:
+        state = await eve_runner.get_state(candidate_id)
+        result["status"] = {
+            key: state.get(key) for key in ("requested_seq", "completed_seq", "failed_seq", "status")
+        }
+        result["pending_edits"] = state.get("pending_edits") or []
+    except Exception as exc:
+        logger.warning("[eve-ai] state read failed for candidate=%s: %s", candidate_id, type(exc).__name__)
+    try:
+        raw = _parse_raw_data(candidate.get("raw_data"))
+        eve_state = raw.get("eve_ai") if isinstance(raw.get("eve_ai"), dict) else {}
+        writer = raw.get("profile_writer") if isinstance(raw.get("profile_writer"), dict) else None
+        result["resume_text"] = eve_context.resume_text(candidate)
+        result["resume_notes"] = str(eve_state.get("resume_notes") or "")
+        preferences = candidate.get("_prefs_row") or {
+            "preferred_roles": payload.get("preferred_roles"),
+            "preferred_locations": payload.get("preferred_locations"),
+            "remote_preference": payload.get("remote_preference"),
+            "expected_salary": (
+                payload.get("salary_expectation")
+                if isinstance(payload.get("salary_expectation"), str)
+                else None
+            ),
+            "notice_period": payload.get("notice_period"),
+            "willing_to_relocate": payload.get("willing_to_relocate"),
+        }
+        result["already_covered"] = eve_context.build_already_known(
+            writer, eve_state.get("analyst"), preferences
+        )
+    except Exception as exc:
+        logger.warning("[eve-ai] context build failed for candidate=%s: %s", candidate_id, type(exc).__name__)
+    return result
+
+
 async def _load_candidate_certificates(candidate_id: str) -> list[dict]:
     return await _profile_load_candidate_certificates(
         candidate_id, _profile_persistence_dependencies()
@@ -619,6 +676,7 @@ def _profile_persistence_dependencies() -> ProfilePersistenceDependencies:
         http_exception=HTTPException,
         get_candidate_row_callback=_get_candidate_row,
         load_certificates_callback=_load_candidate_certificates,
+        enrich_payload_callback=_enrich_profile_payload,
     )
 
 
@@ -629,7 +687,14 @@ def _profile_update_dependencies() -> ProfileUpdateDependencies:
         profile_update_transaction=_profile_update_transaction,
         trigger_matching=_trigger_matching,
         get_profile_payload=_get_candidate_profile_payload,
+        request_profile_ai=_request_manual_edit_profile_ai,
     )
+
+
+async def _request_manual_edit_profile_ai(candidate_id: str, **kwargs) -> int:
+    from app.profile import eve_runner
+
+    return await eve_runner.request_profile_ai(candidate_id, **kwargs)
 
 
 def _profile_strength_dependencies() -> ProfileStrengthDependencies:
@@ -3881,6 +3946,41 @@ CREATE_VAPI_EVENTS_CALL_INDEX = """
 CREATE INDEX IF NOT EXISTS idx_cvpe_candidate_call
 ON candidate_voice_provider_events(candidate_id, vapi_call_id)
 """
+ALTER_VOICE_INTAKES_ADD_CALL_ID = """
+ALTER TABLE candidate_voice_intakes ADD COLUMN IF NOT EXISTS vapi_call_id TEXT
+"""
+CREATE_VOICE_INTAKES_CALL_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_cvi_candidate_call
+ON candidate_voice_intakes(candidate_id, vapi_call_id)
+WHERE vapi_call_id IS NOT NULL
+"""
+ALTER_VAPI_EVENTS_ADD_RETRY = """
+ALTER TABLE candidate_voice_provider_events
+    ADD COLUMN IF NOT EXISTS attempt_count INTEGER NOT NULL DEFAULT 1,
+    ADD COLUMN IF NOT EXISTS last_error TEXT,
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+"""
+CREATE_EVE_AI_STATE_TABLE = """
+CREATE TABLE IF NOT EXISTS candidate_eve_ai_state (
+    candidate_id UUID PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE,
+    requested_seq BIGINT NOT NULL DEFAULT 0,
+    completed_seq BIGINT NOT NULL DEFAULT 0,
+    failed_seq BIGINT NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'idle',
+    last_source TEXT,
+    last_error TEXT,
+    writer_seen_candidate_messages INTEGER NOT NULL DEFAULT 0,
+    pending_edits JSONB NOT NULL DEFAULT '[]'::jsonb,
+    requested_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+)
+"""
+CREATE_EVE_AI_STATE_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_ceas_pending
+ON candidate_eve_ai_state(updated_at)
+WHERE requested_seq > completed_seq
+"""
 
 ALTER_CANDIDATE_JOB_RECS_ADD_REASON = """
 ALTER TABLE candidate_job_recommendations
@@ -3926,6 +4026,11 @@ async def _ensure_voice_intake_table():
         await db.execute(text(CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX))
         await db.execute(text(CREATE_VAPI_EVENTS_TABLE))
         await db.execute(text(CREATE_VAPI_EVENTS_CALL_INDEX))
+        await db.execute(text(ALTER_VOICE_INTAKES_ADD_CALL_ID))
+        await db.execute(text(CREATE_VOICE_INTAKES_CALL_INDEX))
+        await db.execute(text(ALTER_VAPI_EVENTS_ADD_RETRY))
+        await db.execute(text(CREATE_EVE_AI_STATE_TABLE))
+        await db.execute(text(CREATE_EVE_AI_STATE_INDEX))
         await db.commit()
 
 
@@ -5036,7 +5141,7 @@ def _configure_voice_dependencies() -> None:
             detect_employment_gap=_detect_employment_gap,
             detect_correction_updates=_chat_service._detect_explicit_correction_updates,
             run_profile_ai=lambda candidate_id: _chat_service._run_eve_profile_ai_background(
-                candidate_id, None, []
+                candidate_id, source="voice"
             ),
         )
     )
@@ -5209,7 +5314,7 @@ def _resume_processing_dependencies(
         resolve_candidate_document_path=_resolve_candidate_document_path,
         seed_employment_gaps=_seed_employment_gaps_after_parse,
         run_profile_ai=lambda candidate_id: _chat_service._run_eve_profile_ai_background(
-            candidate_id, None, []
+            candidate_id, source="resume"
         ),
     )
 
@@ -5404,6 +5509,11 @@ async def _ensure_schema() -> None:
             CREATE_CANDIDATE_INTAKE_LEDGER_EVENT_INDEX,
             CREATE_VAPI_EVENTS_TABLE,
             CREATE_VAPI_EVENTS_CALL_INDEX,
+            ALTER_VOICE_INTAKES_ADD_CALL_ID,
+            CREATE_VOICE_INTAKES_CALL_INDEX,
+            ALTER_VAPI_EVENTS_ADD_RETRY,
+            CREATE_EVE_AI_STATE_TABLE,
+            CREATE_EVE_AI_STATE_INDEX,
             ALTER_CANDIDATE_JOB_RECS_ADD_REASON,
             CREATE_DAILY_JOB_ACCESS_TABLE,
             CREATE_DAILY_JOB_ACCESS_INDEX,
@@ -5444,9 +5554,38 @@ def _configure_retry_worker_dependencies() -> None:
             "_fail_recommendation_refresh_retry": _fail_recommendation_refresh_retry,
             "_terminate_recommendation_refresh_retry": _terminate_recommendation_refresh_retry,
             "_trigger_matching": _trigger_matching,
+            "_resume_stale_eve_runs": _eve_resume_stale_runs,
+            "_reprocess_failed_voice_events": _reprocess_failed_voice_events,
             "logger": logger,
         }
     )
+
+
+def _configure_eve_runner_dependencies() -> None:
+    from app.profile import eve_runner as _eve_runner
+
+    _eve_runner.configure_dependencies(
+        _eve_runner.EveRunnerDependencies(
+            session_factory=SessionLocal,
+            client=openai_client,
+            model=SARVAM_MODEL,
+            get_candidate_row=_get_candidate_row,
+            increment_matching_profile_revision=_increment_matching_profile_revision,
+            invalidate_profile_cache=profile_cache.invalidate,
+        )
+    )
+
+
+async def _eve_resume_stale_runs() -> int:
+    from app.profile import eve_runner as _eve_runner
+
+    _configure_eve_runner_dependencies()
+    return await _eve_runner.resume_stale_runs()
+
+
+async def _reprocess_failed_voice_events() -> int:
+    _configure_voice_dependencies()
+    return await _voice_service.reprocess_failed_voice_events()
 
 
 async def _retry_worker() -> None:
@@ -5473,6 +5612,7 @@ def _shutdown_durable_indexing() -> None:
 
 
 def _configure_lifecycle_dependencies() -> None:
+    _configure_eve_runner_dependencies()
     _configure_retry_worker_dependencies()
     _lifecycle_middleware.configure_dependencies(
         {

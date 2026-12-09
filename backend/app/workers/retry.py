@@ -18,6 +18,8 @@ _reschedule_contention_retry = None
 _fail_recommendation_refresh_retry = None
 _terminate_recommendation_refresh_retry = None
 _trigger_matching = None
+_resume_stale_eve_runs = None
+_reprocess_failed_voice_events = None
 
 
 def configure_dependencies(dependencies: dict[str, Any]) -> None:
@@ -129,5 +131,21 @@ async def retry_worker() -> None:
             raise
         except Exception as e:
             logger.warning("[retry] recommendation refresh worker error: %s", e)
+
+        # Analyst/writer runs left pending by a stopped process, and Vapi
+        # end-of-call reports whose processing failed, are picked up again
+        # here so no candidate input is silently lost.
+        for label, job in (
+            ("eve profile runs", _resume_stale_eve_runs),
+            ("voice provider events", _reprocess_failed_voice_events),
+        ):
+            if job is None:
+                continue
+            try:
+                await job()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning("[retry] %s recovery error: %s", label, e)
 
         await asyncio.sleep(5)

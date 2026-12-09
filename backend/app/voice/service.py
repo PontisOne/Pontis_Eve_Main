@@ -1947,18 +1947,37 @@ async def _candidate_voice_intake(
     # 1. Validate candidate exists only after cheap request validation.
     candidate = await _get_candidate_row(request.candidate_id)
 
-    # 2. Idempotency: check for recent duplicate (same candidate, same transcript hash)
+    # 2. Idempotency. The browser and the Vapi webhook can both submit the
+    # same call with slightly different transcripts. A call is identified by
+    # its Vapi call id: a submission that is not longer than what is already
+    # stored for that call is a duplicate. Without a call id, an identical
+    # transcript within ten minutes is a duplicate.
+    call_id = timing_vapi_call_id
     async with SessionLocal() as db:
-        dup = await db.execute(
-            text("""
-                SELECT id FROM candidate_voice_intakes
-                WHERE candidate_id = :cid
-                  AND md5(transcript) = md5(:transcript)
-                  AND created_at > now() - interval '10 minutes'
-                LIMIT 1
-            """),
-            {"cid": request.candidate_id, "transcript": transcript},
-        )
+        if call_id:
+            dup = await db.execute(
+                text("""
+                    SELECT id FROM candidate_voice_intakes
+                    WHERE candidate_id = :cid
+                      AND (vapi_call_id = :call_id
+                           OR (md5(transcript) = md5(:transcript)
+                               AND created_at > now() - interval '10 minutes'))
+                      AND length(transcript) >= length(:transcript)
+                    LIMIT 1
+                """),
+                {"cid": request.candidate_id, "call_id": call_id, "transcript": transcript},
+            )
+        else:
+            dup = await db.execute(
+                text("""
+                    SELECT id FROM candidate_voice_intakes
+                    WHERE candidate_id = :cid
+                      AND md5(transcript) = md5(:transcript)
+                      AND created_at > now() - interval '10 minutes'
+                    LIMIT 1
+                """),
+                {"cid": request.candidate_id, "transcript": transcript},
+            )
         if dup.fetchone():
             logger.info("Duplicate voice intake ignored")
             _voice_intake_timing(
@@ -1978,17 +1997,20 @@ async def _candidate_voice_intake(
     async with SessionLocal() as db:
         await db.execute(
             text(
-                "\n                INSERT INTO candidate_voice_intakes\n     "
-                "               (id, candidate_id, transcript, voice_notes,"
-                " status, created_at)\n                VALUES (:id, :cid, :t"
-                "ranscript, CAST(:notes AS jsonb), 'processing', now())\n   "
-                "         "
+                """
+                INSERT INTO candidate_voice_intakes
+                    (id, candidate_id, transcript, voice_notes, status, created_at,
+                     vapi_call_id)
+                VALUES (:id, :cid, :transcript, CAST(:notes AS jsonb), 'processing',
+                        now(), :call_id)
+                """
             ),
             {
                 "id": intake_id,
                 "cid": request.candidate_id,
                 "transcript": transcript,
                 "notes": json.dumps(voice_notes),
+                "call_id": call_id,
             },
         )
         await db.commit()
@@ -2105,8 +2127,11 @@ async def _candidate_voice_intake(
     if correction_updates:
         voice_data = {**voice_data, "_correction_updates": correction_updates}
 
-    # 5. Merge into existing profile, preferences, and resume state.
+    # 5. Merge into existing profile, preferences, and resume state. Reload the
+    # candidate first: narrative facts were saved above, and merging into the
+    # snapshot read before that would overwrite them.
     stage_started = time.monotonic()
+    existing_candidate = await _get_candidate_row(request.candidate_id)
     merged = await _persist_voice_intake_profile_state(
         request.candidate_id,
         existing_candidate,
@@ -2125,9 +2150,16 @@ async def _candidate_voice_intake(
         request.candidate_id, voice_intake_state, request.provider_event_id
     )
     await _sync_profile_updates_to_ledger(request.candidate_id, voice_data, "vapi")
-    if voice_intake_state.get("status") == "completed" and _deps().run_profile_ai:
-        logger.info("[voice-intake] profile_ai_trigger candidate_id=%s source=voice status=completed", request.candidate_id)
-        asyncio.create_task(_deps().run_profile_ai(request.candidate_id))
+    # Every saved call updates the profile writer and the meter, whether or
+    # not the older topic tracker considers the intake complete. A call that
+    # ends early still contains answers.
+    if _deps().run_profile_ai:
+        logger.info(
+            "[voice-intake] profile_ai_trigger candidate_id=%s source=voice status=%s",
+            request.candidate_id,
+            voice_intake_state.get("status"),
+        )
+        await _deps().run_profile_ai(request.candidate_id)
 
     # 6. Mark intake as completed only when the actual intake questions have all been answered.
     async with SessionLocal() as db:
@@ -2509,67 +2541,169 @@ async def vapi_webhook(request: StarletteRequest):
             candidate_id = None
 
         if candidate_id and transcript.strip():
-            async with SessionLocal() as db:
-                result = await db.execute(
-                    text(
-                        "\n                        INSERT INTO candidate_voice_provider_"
-                        "events\n                            (provider_event_id, candida"
-                        "te_id, vapi_call_id, transcript_hash, event_type, payload)\n   "
-                        "                     VALUES (:event_id, :candidate_id, NULLIF("
-                        ":call_id, ''), :hash, :event_type, CAST(:payload AS jsonb))\n  "
-                        "                      ON CONFLICT (provider_event_id) DO NOTHI"
-                        "NG\n                        RETURNING provider_event_id\n       "
-                        "             "
-                    ),
-                    {
-                        "event_id": provider_event_id,
-                        "candidate_id": candidate_id,
-                        "call_id": call_id,
-                        "hash": transcript_hash,
-                        "event_type": event_type,
-                        "payload": json.dumps({"type": event_type, "call_id": call_id}),
-                    },
-                )
-                await db.commit()
-            if not result.fetchone():
+            claimed = await _claim_voice_provider_event(
+                provider_event_id=provider_event_id,
+                candidate_id=candidate_id,
+                call_id=call_id,
+                transcript=transcript,
+                transcript_hash=transcript_hash,
+                event_type=event_type,
+            )
+            if not claimed:
                 return {"status": "duplicate", "provider_event_id": provider_event_id}
-            try:
-                outcome = await candidate_voice_intake(
-                    VoiceCandidateIntakeRequest(
-                        transcript=transcript,
-                        candidate_id=candidate_id,
-                        vapi_call_id=call_id or None,
-                        provider_event_id=provider_event_id,
-                    ),
-                    authorization=f"Bearer {_issue_candidate_session_token(candidate_id)}",
-                )
-                async with SessionLocal() as db:
-                    await db.execute(
-                        text("""
-                        UPDATE candidate_voice_provider_events
-                        SET status = 'processed', processed_at = now()
-                        WHERE provider_event_id = :event_id
-                    """),
-                        {"event_id": provider_event_id},
-                    )
-                    await db.commit()
-                return {
-                    "status": "processed",
-                    "provider_event_id": provider_event_id,
-                    "intake_status": outcome.get("status"),
-                }
-            except Exception:
-                async with SessionLocal() as db:
-                    await db.execute(
-                        text("""
-                        UPDATE candidate_voice_provider_events SET status = 'failed'
-                        WHERE provider_event_id = :event_id
-                    """),
-                        {"event_id": provider_event_id},
-                    )
-                    await db.commit()
-                raise
+            outcome = await _process_voice_provider_event(
+                provider_event_id, candidate_id, call_id, transcript
+            )
+            return {
+                "status": "processed",
+                "provider_event_id": provider_event_id,
+                "intake_status": outcome.get("status"),
+            }
     return {"status": "ok"}
+
+
+VOICE_EVENT_MAX_ATTEMPTS = 5
+VOICE_EVENT_STALE_MINUTES = 10
+
+
+async def _claim_voice_provider_event(
+    *,
+    provider_event_id: str,
+    candidate_id: str,
+    call_id: str,
+    transcript: str,
+    transcript_hash: str,
+    event_type: str,
+) -> bool:
+    """Claim a Vapi event for processing; True when this worker owns it.
+
+    A new event is inserted. An event that previously failed, or that has
+    been stuck in processing (the worker died), is claimed again so Vapi's
+    own retry is processed instead of being answered as a duplicate. The
+    transcript is kept on the event so the retry worker can reprocess it.
+    """
+    async with SessionLocal() as db:
+        result = await db.execute(
+            text("""
+                INSERT INTO candidate_voice_provider_events
+                    (provider_event_id, candidate_id, vapi_call_id, transcript_hash,
+                     event_type, payload, status, attempt_count, updated_at)
+                VALUES (:event_id, :candidate_id, NULLIF(:call_id, ''), :hash,
+                        :event_type, CAST(:payload AS jsonb), 'processing', 1, now())
+                ON CONFLICT (provider_event_id) DO UPDATE SET
+                    status = 'processing',
+                    attempt_count = candidate_voice_provider_events.attempt_count + 1,
+                    payload = EXCLUDED.payload,
+                    updated_at = now()
+                WHERE candidate_voice_provider_events.status = 'failed'
+                   OR (candidate_voice_provider_events.status = 'processing'
+                       AND candidate_voice_provider_events.updated_at
+                           < now() - (:stale_minutes * interval '1 minute'))
+                RETURNING provider_event_id
+            """),
+            {
+                "event_id": provider_event_id,
+                "candidate_id": candidate_id,
+                "call_id": call_id,
+                "hash": transcript_hash,
+                "event_type": event_type,
+                "payload": json.dumps(
+                    {"type": event_type, "call_id": call_id, "transcript": transcript}
+                ),
+                "stale_minutes": VOICE_EVENT_STALE_MINUTES,
+            },
+        )
+        await db.commit()
+    return result.fetchone() is not None
+
+
+async def _process_voice_provider_event(
+    provider_event_id: str, candidate_id: str, call_id: str, transcript: str
+) -> dict[str, Any]:
+    """Run voice intake for a claimed event and record the outcome on it."""
+    try:
+        outcome = await candidate_voice_intake(
+            VoiceCandidateIntakeRequest(
+                transcript=transcript,
+                candidate_id=candidate_id,
+                vapi_call_id=call_id or None,
+                provider_event_id=provider_event_id,
+            ),
+            authorization=f"Bearer {_issue_candidate_session_token(candidate_id)}",
+        )
+    except Exception as error:
+        async with SessionLocal() as db:
+            await db.execute(
+                text("""
+                    UPDATE candidate_voice_provider_events
+                    SET status = 'failed', last_error = :error, updated_at = now()
+                    WHERE provider_event_id = :event_id
+                """),
+                {"event_id": provider_event_id, "error": type(error).__name__},
+            )
+            await db.commit()
+        raise
+    async with SessionLocal() as db:
+        await db.execute(
+            text("""
+                UPDATE candidate_voice_provider_events
+                SET status = 'processed', processed_at = now(), last_error = NULL,
+                    updated_at = now()
+                WHERE provider_event_id = :event_id
+            """),
+            {"event_id": provider_event_id},
+        )
+        await db.commit()
+    return outcome if isinstance(outcome, dict) else {}
+
+
+async def reprocess_failed_voice_events(limit: int = 10) -> int:
+    """Retry failed or stuck end-of-call reports with backoff; returns attempts made."""
+    async with SessionLocal() as db:
+        result = await db.execute(
+            text("""
+                UPDATE candidate_voice_provider_events AS event
+                SET status = 'processing', attempt_count = event.attempt_count + 1,
+                    updated_at = now()
+                WHERE event.provider_event_id IN (
+                    SELECT provider_event_id FROM candidate_voice_provider_events
+                    WHERE attempt_count < :max_attempts
+                      AND payload ? 'transcript'
+                      AND (
+                        (status = 'failed'
+                         AND updated_at < now() - (attempt_count * interval '1 minute'))
+                        OR (status = 'processing'
+                            AND updated_at < now() - (:stale_minutes * interval '1 minute'))
+                      )
+                    ORDER BY updated_at
+                    LIMIT :limit
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING event.provider_event_id, event.candidate_id, event.vapi_call_id,
+                          event.payload->>'transcript' AS transcript
+            """),
+            {
+                "max_attempts": VOICE_EVENT_MAX_ATTEMPTS,
+                "stale_minutes": VOICE_EVENT_STALE_MINUTES,
+                "limit": limit,
+            },
+        )
+        claimed = [dict(row) for row in result.mappings().fetchall()]
+        await db.commit()
+    for event in claimed:
+        try:
+            await _process_voice_provider_event(
+                str(event["provider_event_id"]),
+                str(event["candidate_id"]),
+                str(event.get("vapi_call_id") or ""),
+                str(event.get("transcript") or ""),
+            )
+        except Exception:
+            logger.warning(
+                "[vapi-webhook] reprocessing failed provider_event_id=%s",
+                event["provider_event_id"],
+            )
+    return len(claimed)
 
 
 VOICE_IMPLEMENTATIONS = {

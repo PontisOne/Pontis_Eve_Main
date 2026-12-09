@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -15,6 +16,8 @@ from app.profile.persistence import (
     load_candidate_certificates,
 )
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class ProfileUpdateDependencies:
@@ -23,6 +26,7 @@ class ProfileUpdateDependencies:
     profile_update_transaction: Callable[[Any], Any]
     trigger_matching: Callable[[str], Any]
     get_profile_payload: Callable[[str], Any]
+    request_profile_ai: Callable[..., Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -41,6 +45,7 @@ async def update_profile(
         else await get_candidate_row(candidate_id, dependencies.persistence)
     )
     raw = dependencies.persistence.parse_raw_data(existing.get("raw_data"))
+    previous_raw = dict(raw)
     parsed = dependencies.persistence.parse_raw_data(existing.get("parsed_resume_json"))
 
     def clean_text(value: Any, limit: int = 5000) -> str:
@@ -212,7 +217,66 @@ async def update_profile(
     await dependencies.persistence.profile_cache.invalidate(candidate_id)
     if matching_changed:
         asyncio.ensure_future(dependencies.trigger_matching(candidate_id))
+    changes = _manual_edit_changes(
+        fields_set,
+        {
+            "name": (name, existing.get("name") or ""),
+            "headline": (headline, existing.get("current_role") or ""),
+            "location": (location, existing.get("location") or ""),
+            "bio": (bio, existing.get("summary") or ""),
+            "experience_years": (
+                body.experience_years,
+                existing.get("experience_years"),
+            ),
+            "skills": (skills, existing.get("skills") or []),
+            "work_experience": (work_experience, existing.get("work_experience") or []),
+            "education": (education, existing.get("education") or []),
+            "certifications": (
+                certifications,
+                previous_raw.get("certifications") or [],
+            ),
+            "preferred_roles": (preferred_roles, previous_preferred_roles),
+            "hobbies": (
+                hobbies,
+                previous_raw.get("hobbies") or previous_raw.get("interests") or [],
+            ),
+            "availability": (availability, previous_raw.get("availability") or ""),
+            "salary_expectation": (
+                salary_expectation,
+                previous_raw.get("expected_salary") or "",
+            ),
+            "additional_information": (
+                additional_information,
+                previous_raw.get("additional_information") or "",
+            ),
+        },
+    )
+    if changes and dependencies.request_profile_ai is not None:
+        # The profile writer is authoritative for the displayed profile, so a
+        # manual edit is handed to it as the candidate's own words. Until the
+        # run completes, the profile payload overlays the pending values.
+        try:
+            await dependencies.request_profile_ai(
+                candidate_id, source="manual_edit", edit={"changes": changes}
+            )
+        except Exception as exc:  # the edit itself is already saved
+            logger.warning(
+                "[profile] manual edit writer request failed candidate=%s error=%s",
+                candidate_id,
+                type(exc).__name__,
+            )
     return await dependencies.get_profile_payload(candidate_id)
+
+
+def _manual_edit_changes(
+    fields_set: set[str], values: dict[str, tuple[Any, Any]]
+) -> dict[str, Any]:
+    """Return only the supplied fields whose value really changed."""
+    return {
+        field: new
+        for field, (new, old) in values.items()
+        if field in fields_set and new is not None and new != old
+    }
 
 
 async def get_profile_strength(

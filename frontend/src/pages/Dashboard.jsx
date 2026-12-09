@@ -22,6 +22,7 @@ import VoiceIntake from "../components/onboarding/VoiceIntake";
 import BillingPage from "../components/BillingPage";
 import { getVoiceIntakeCenterView } from "../lib/voiceIntakeRouting";
 import { API, BACKEND_URL } from "../lib/apiConfig";
+import { profileRolesOpen, waitForProfileRefresh } from "../lib/eveAi";
 
 export { getVoiceIntakeCenterView };
 
@@ -346,6 +347,7 @@ function Dashboard() {
     { id: "msg-1", sender: "eve", content: "Hi there — I'm Eve, your career partner on Pontis. How can I help you today?" },
   ]);
   const [chatRestored, setChatRestored] = React.useState(false);
+  const [openingFailed, setOpeningFailed] = React.useState(false);
   const [inputValue, setInputValue] = React.useState("");
   const [composerFocusToken, setComposerFocusToken] = React.useState(0);
   const [availableJobs, setAvailableJobs] = React.useState([]);
@@ -379,7 +381,7 @@ function Dashboard() {
   // Snapshot of the profile used to start VoiceIntake — always fetched fresh before mounting.
   const [voiceIntakeProfile, setVoiceIntakeProfile] = React.useState(null);
   const [opportunitiesCount, setOpportunitiesCount] = React.useState(0);
-  const hasJobsAccess = userProfile.strengthPercent >= 90;
+  const hasJobsAccess = profileRolesOpen(userProfile);
   const handleSidebarTabChange = React.useCallback((tab) => {
     setActiveTabPersisted(tab);
     setRightPanelTab(tab);
@@ -485,6 +487,7 @@ function Dashboard() {
           profile_strength_detail: data.profile_strength_detail ?? null,
           recommendation_readiness: data.recommendation_readiness ?? null,
           missing_questions: data.missing_questions ?? [],
+          eve_ai: data.eve_ai ?? null,
         };
         setUserProfile((prev) => {
           // The persisted payload is authoritative.  In particular, do not
@@ -625,6 +628,17 @@ function Dashboard() {
     sessionIdRef.current = null;
   }, [candidateId]);
 
+  const applyRestoredChat = React.useCallback((msgs) => {
+    if (!Array.isArray(msgs) || msgs.length === 0) return false;
+    setChats(msgs.map((m, i) => ({
+      id: `r-${i}`,
+      sender: m.role === "user" ? "user" : "eve",
+      content: m.content,
+    })));
+    setChatRestored(true);
+    return true;
+  }, []);
+
   // Restore persisted chat history from backend on mount
   React.useEffect(() => {
     if (!candidateId) return;
@@ -635,16 +649,31 @@ function Dashboard() {
       })
       .then((res) => {
         const msgs = res.data?.messages;
-        if (!Array.isArray(msgs) || msgs.length === 0) return;
-        const restored = msgs.map((m, i) => ({
-          id: `r-${i}`,
-          sender: m.role === "user" ? "user" : "eve",
-          content: m.content,
-        }));
-        setChats(restored);
-        setChatRestored(true);
+        if (applyRestoredChat(msgs)) return undefined;
+        // No conversation yet: Eve writes her own first message from the
+        // resume, voice call and profile instead of a fixed questionnaire.
+        return axios
+          .post(`${API}/candidate/${candidateId}/chat/opening`, null, {
+            params: { session_id: chatSessionId },
+            __eveSilentError: true,
+          })
+          .then((opening) => {
+            const reply = opening.data?.reply;
+            if (reply) {
+              setChats((prev) => (prev.length <= 1 ? [{ id: "msg-1", sender: "eve", content: reply }] : prev));
+              setChatRestored(true);
+              return undefined;
+            }
+            // Another tab may have created the opening first; show it.
+            return axios
+              .get(`${API}/candidate/${candidateId}/chat`, { params: { session_id: chatSessionId } })
+              .then((again) => {
+                if (!applyRestoredChat(again.data?.messages)) setOpeningFailed(true);
+              });
+          })
+          .catch(() => setOpeningFailed(true));
       })
-      .catch(() => {});
+      .catch(() => setOpeningFailed(true));
     axios
       .get(`${API}/candidate/${candidateId}/chat/confirmation`, {
         params: { session_id: chatSessionId },
@@ -656,7 +685,8 @@ function Dashboard() {
 
   // Update greeting once real profile loads - personalise with name, never ask for already-known info
   React.useEffect(() => {
-    if (chatRestored) return;
+    // Fallback only: used when Eve's generated opening is unavailable.
+    if (chatRestored || !openingFailed) return;
     const firstName = userProfile.name?.split(" ")[0];
     const hasResume = documents?.resume != null;
     const profileComplete = userProfile.headline && userProfile.keySkills?.length > 0;
@@ -674,7 +704,7 @@ function Dashboard() {
         : prev
     );
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatRestored, voiceIntakeInProgress, voiceIntakeResumeQuestion, userProfile.name, userProfile.headline, userProfile.keySkills?.length, userProfile.missing_questions, documents?.resume]);
+  }, [chatRestored, openingFailed, voiceIntakeInProgress, voiceIntakeResumeQuestion, userProfile.name, userProfile.headline, userProfile.keySkills?.length, userProfile.missing_questions, documents?.resume]);
   // Opportunities count
   React.useEffect(() => {
     if (!candidateId || !hasJobsAccess) {
@@ -718,7 +748,7 @@ function Dashboard() {
     setSelectedJob(null);
     setJobsLoading(true);
     const profileForRequest = profileOverride || userProfileRef.current;
-    const canAccessJobs = Number(profileForRequest?.strengthPercent) >= 90;
+    const canAccessJobs = profileRolesOpen(profileForRequest);
     if (!candidateId || !canAccessJobs) {
       setJobsLoading(false);
       return;
@@ -846,6 +876,15 @@ function Dashboard() {
   const activeChatAbortControllerRef = React.useRef(null);
   const [profileNavigationRequest, setProfileNavigationRequest] = React.useState(null);
 
+  const profileRefreshSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const _sendToEve = React.useCallback(async (historyPayload, turnId, requestId) => {
     const abortController = new AbortController();
     activeChatAbortControllerRef.current = abortController;
@@ -897,8 +936,19 @@ function Dashboard() {
       // Eve's reply is not a profile snapshot. Always reload after a
       // successful turn so the meter, Jobs gate, and profile fields use the
       // profile that was actually persisted by the backend.
+      // The profile writer runs in the background after the reply, so poll
+      // until the run for this turn (profile_refresh_seq) has finished. The
+      // composer is released first; polling never blocks the next message.
       if (candidateId) {
-        const refreshedProfile = await refreshProfile();
+        const refreshSeq = Number(res?.data?.profile_refresh_seq) || 0;
+        profileRefreshSeqRef.current = refreshSeq;
+        setSending(false);
+        const refreshedProfile = await waitForProfileRefresh({
+          seq: refreshSeq,
+          refresh: refreshProfile,
+          isCancelled: () => !mountedRef.current || profileRefreshSeqRef.current !== refreshSeq,
+        });
+        if (!mountedRef.current || profileRefreshSeqRef.current !== refreshSeq) return;
         fetchJobs(false, refreshedProfile);
         if (refreshedProfile && affectedSections.length > 0) {
           setProfileNavigationRequest({ sections: affectedSections, requestId: `${Date.now()}-${turnId}` });
@@ -1454,11 +1504,17 @@ function Dashboard() {
                 // Keep the candidate in Chat while the backend confirms the
                 // outcome. A local Voice Intake result is not authoritative.
                 setCenterView("chat");
-                const latest = await refreshProfile();
+                let latest = await refreshProfile();
+                // The voice transcript queues an analyst + writer run. Wait
+                // for it so the meter and the jobs gate reflect the call.
+                const voiceSeq = latest?.eve_ai?.status?.requested_seq;
+                if (voiceSeq) {
+                  latest = (await waitForProfileRefresh({ seq: voiceSeq, refresh: refreshProfile })) || latest;
+                }
                 const completed = isVoiceIntakeCompleteStatus(latest?.voice_intake_resume?.status);
                 const s = loadOnboardingState();
                 saveOnboardingState({ ...s, voiceIntakeCompleted: completed });
-                if (completed && latest?.strengthPercent >= 90) {
+                if (completed && profileRolesOpen(latest)) {
                   // Voice Intake is the completed navigation action. Release
                   // its temporary view override only after the persisted
                   // profile confirms completion, then restore Jobs.
