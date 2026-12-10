@@ -180,6 +180,14 @@ _TOPICS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.I,
         ),
     ),
+    (
+        "certifications",
+        re.compile(
+            r"\b(any|other|professional|hold|have) (\w+ )?certifications?\b"
+            r"|\bcertifications? (do|have) you\b",
+            re.I,
+        ),
+    ),
 )
 
 
@@ -231,6 +239,14 @@ class KnownFacts:
         ]
         if authorizations:
             facts["work authorization"] = ", ".join(authorizations)
+        display = eve_context._as_dict(writer.get("display"))
+        certifications = [
+            str(item.get("name")).strip()
+            for item in display.get("certifications") or []
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ]
+        if certifications:
+            facts["certifications"] = ", ".join(certifications)
         return cls(facts)
 
 
@@ -486,7 +502,13 @@ async def _generate(
 ) -> str:
     messages = [{"role": "system", "content": context.system_prompt}, *conversation]
     reply = await _complete(messages, candidate_id=candidate_id, session_id=session_id)
-    asked = previous_questions(context.history, context.voice_transcript)
+    # The latest message answers Eve's previous question, but history was
+    # loaded before it was saved; add it so that question counts as answered.
+    answered_history = [
+        *context.history,
+        {"role": "user", "content": latest_message},
+    ]
+    asked = previous_questions(answered_history, context.voice_transcript)
     repeats = find_repeats(
         reply, known=context.known, asked_before=asked, latest_message=latest_message
     )

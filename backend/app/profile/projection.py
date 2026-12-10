@@ -372,6 +372,43 @@ class ProfileProjectionDependencies:
     is_actual_location: Callable[[Any], bool]
 
 
+def _as_sentence(value: Any) -> str:
+    text = _profile_text(value)
+    if text and text[-1] not in ".!?":
+        text += "."
+    return text
+
+
+def _writer_role_description(role: dict) -> str:
+    """Join the writer's scope line and bullets into the description field.
+
+    The writer stores a role as ``scope`` plus ``bullets``; the frontend and
+    the PDF render ``description``. One line per item keeps the bullets apart.
+    """
+    lines = [_as_sentence(role.get("scope"))]
+    for bullet in role.get("bullets") or []:
+        text = bullet.get("text") if isinstance(bullet, dict) else bullet
+        lines.append(_as_sentence(text))
+    return "\n".join(line for line in lines if line)
+
+
+def _legacy_role_description(role: dict, legacy_experience: list[dict]) -> str:
+    """Fall back to the resume-parsed description of the same role."""
+    company = _profile_key(role.get("company"))
+    title = _profile_key(role.get("title"))
+    if not company:
+        return ""
+    matches = [
+        item
+        for item in legacy_experience
+        if _profile_key(item.get("company")) == company
+        and _profile_text(item.get("description"))
+    ]
+    exact = [item for item in matches if _profile_key(item.get("title")) == title]
+    chosen = exact or (matches if len(matches) == 1 else [])
+    return _profile_text(chosen[0]["description"]) if chosen else ""
+
+
 def normalize_for_frontend(
     candidate: dict, dependencies: ProfileProjectionDependencies
 ) -> dict:
@@ -582,10 +619,21 @@ def normalize_for_frontend(
                     **item,
                     "start_date": item.get("start"),
                     "end_date": item.get("end"),
+                    "description": _writer_role_description(item)
+                    or _legacy_role_description(item, experience),
                 }
                 for item in writer_experience
                 if isinstance(item, dict)
             ]
+        writer_certifications = dependencies.normalize_certifications(
+            [
+                item.get("name")
+                for item in writer_display.get("certifications") or []
+                if isinstance(item, dict) and item.get("name")
+            ]
+        )
+        if writer_certifications:
+            profile["certifications"] = writer_certifications
         writer_education = writer_display.get("education") or []
         if writer_education:
             profile["education"] = [

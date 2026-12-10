@@ -166,6 +166,14 @@ _WRITER_EDUCATION = _strict_object(
         "year": {"type": ["string", "null"]},
     }
 )
+_WRITER_CERTIFICATION = _strict_object(
+    {
+        "name": {"type": "string"},
+        "issuer": {"type": ["string", "null"]},
+        "year": {"type": ["string", "null"]},
+        "source": {"type": "string", "enum": ["resume", "candidate", "both"]},
+    }
+)
 _WRITER_DISPLAY = _strict_object(
     {
         "headline": {"type": ["string", "null"]},
@@ -174,6 +182,7 @@ _WRITER_DISPLAY = _strict_object(
         "experience": {"type": "array", "items": _WRITER_EXPERIENCE},
         "skills": {"type": "array", "items": _WRITER_SKILL},
         "education": {"type": "array", "items": _WRITER_EDUCATION},
+        "certifications": {"type": "array", "items": _WRITER_CERTIFICATION},
     }
 )
 _WRITER_FILTERS = _strict_object(
@@ -789,6 +798,20 @@ def _validate_writer_shape(payload: dict[str, Any]) -> dict[str, Any]:
         string(education["credential"], "education credential")
         optional_string(education["institution"], "education institution")
         optional_string(education["year"], "education year")
+    # Results saved before certifications joined the schema have no such key;
+    # treat a missing list as empty rather than rejecting the run.
+    certifications = display.setdefault("certifications", [])
+    if not isinstance(certifications, list):
+        raise ValueError("profile writer certifications must be a list")
+    for certification in certifications:
+        certification = required(
+            certification, ("name", "issuer", "year", "source"), "certification"
+        )
+        string(certification["name"], "certification name")
+        optional_string(certification["issuer"], "certification issuer")
+        optional_string(certification["year"], "certification year")
+        if certification["source"] not in _SKILL_SOURCES:
+            raise ValueError("profile writer certification source is invalid")
 
     if not isinstance(payload["semantic_documents"], list):
         raise ValueError("profile writer semantic documents must be a list")
