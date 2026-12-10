@@ -2478,18 +2478,75 @@ async def _candidate_voice_intake_progress(
 
 
 
-async def vapi_webhook(request: StarletteRequest):
-    """Authenticate and idempotently process Vapi's authoritative terminal report."""
-    webhook_secret = os.environ.get("VAPI_WEBHOOK_SECRET", "").strip()
-    if not webhook_secret:
-        raise HTTPException(status_code=503, detail="Vapi webhook is not configured.")
+VAPI_SIGNATURE_HEADER = "x-signature"
+VAPI_TIMESTAMP_HEADER = "x-timestamp"
+# Vapi reuses the original timestamp when it retries with backoff, so the
+# window must cover the whole retry plan, not only network delay.
+VAPI_SIGNATURE_MAX_AGE_SECONDS = 30 * 60
+
+
+def _vapi_hmac_valid(
+    secret: str,
+    body: bytes,
+    signature: str,
+    timestamp: str,
+    *,
+    now_ms: float | None = None,
+) -> bool:
+    """Verify a Vapi HMAC credential signature (sha256, hex).
+
+    Vapi signs ``{timestamp}.{raw body}`` when it sends a timestamp header,
+    otherwise the raw body. An optional ``sha256=`` prefix is accepted.
+    """
+    signature = signature.strip()
+    if signature.lower().startswith("sha256="):
+        signature = signature[len("sha256=") :]
+    if not signature:
+        return False
+    timestamp = timestamp.strip()
+    if timestamp:
+        try:
+            signed_at_ms = float(timestamp)
+        except ValueError:
+            return False
+        current_ms = time.time() * 1000 if now_ms is None else now_ms
+        if abs(current_ms - signed_at_ms) > VAPI_SIGNATURE_MAX_AGE_SECONDS * 1000:
+            return False
+        message = timestamp.encode("utf-8") + b"." + body
+    else:
+        message = body
+    expected = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(signature.lower(), expected)
+
+
+def _vapi_request_authenticated(
+    request: StarletteRequest, secret: str, body: bytes
+) -> bool:
+    signature = request.headers.get(VAPI_SIGNATURE_HEADER, "")
+    if signature:
+        return _vapi_hmac_valid(
+            secret, body, signature, request.headers.get(VAPI_TIMESTAMP_HEADER, "")
+        )
     supplied = request.headers.get("x-vapi-secret", "")
     if not supplied:
         supplied = _get_bearer_token(request.headers.get("authorization"))
-    if not hmac.compare_digest(supplied, webhook_secret):
+    return bool(supplied) and hmac.compare_digest(supplied, secret)
+
+
+async def vapi_webhook(request: StarletteRequest):
+    """Authenticate and idempotently process Vapi's authoritative terminal report.
+
+    Accepts a Vapi HMAC credential signature, or the shared secret sent as
+    ``x-vapi-secret`` or a Bearer token. All use ``VAPI_WEBHOOK_SECRET``.
+    """
+    webhook_secret = os.environ.get("VAPI_WEBHOOK_SECRET", "").strip()
+    if not webhook_secret:
+        raise HTTPException(status_code=503, detail="Vapi webhook is not configured.")
+    body = await request.body()
+    if not _vapi_request_authenticated(request, webhook_secret, body):
         raise HTTPException(status_code=401, detail="Invalid Vapi webhook signature.")
     try:
-        payload = await request.json()
+        payload = json.loads(body) if body else {}
     except (TypeError, ValueError):
         payload = {}
 

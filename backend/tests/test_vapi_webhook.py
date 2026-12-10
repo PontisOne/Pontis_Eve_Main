@@ -205,3 +205,68 @@ def test_manual_end_after_all_questions_does_not_complete(monkeypatch):
     assert response.status_code == 200
     assert response.json()["status"] == "processed"
     assert intake.await_args.args[0].transcript == "complete transcript"
+
+
+# ---------------------------------------------------------------------------
+# HMAC credential (Vapi "HMAC authentication", sha256, hex)
+# ---------------------------------------------------------------------------
+
+import hashlib  # noqa: E402
+import hmac  # noqa: E402
+import json  # noqa: E402
+import time  # noqa: E402
+
+_unsigned_client = TestClient(app)
+
+
+def _signed_post(payload, *, secret="test-secret", timestamp=None, prefix=""):
+    body = json.dumps(payload).encode("utf-8")
+    stamp = str(int(time.time() * 1000)) if timestamp is None else timestamp
+    message = f"{stamp}.".encode() + body if stamp else body
+    signature = hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+    headers = {"content-type": "application/json", "x-signature": prefix + signature}
+    if stamp:
+        headers["x-timestamp"] = stamp
+    return _unsigned_client.post("/api/webhooks/vapi", content=body, headers=headers)
+
+
+def test_vapi_webhook_accepts_valid_hmac_signature():
+    response = _signed_post({"type": "status-update"})
+    assert response.status_code == 200
+
+
+def test_vapi_webhook_accepts_hmac_without_timestamp_and_with_prefix():
+    response = _signed_post({"type": "status-update"}, timestamp="", prefix="sha256=")
+    assert response.status_code == 200
+
+
+def test_vapi_webhook_rejects_hmac_signed_with_wrong_secret():
+    response = _signed_post({"type": "status-update"}, secret="other-secret")
+    assert response.status_code == 401
+
+
+def test_vapi_webhook_rejects_stale_hmac_timestamp():
+    stale = str(int((time.time() - 3600) * 1000))
+    response = _signed_post({"type": "status-update"}, timestamp=stale)
+    assert response.status_code == 401
+
+
+def test_vapi_webhook_rejects_tampered_body():
+    body = json.dumps({"type": "status-update"}).encode()
+    stamp = str(int(time.time() * 1000))
+    signature = hmac.new(b"test-secret", f"{stamp}.".encode() + body, hashlib.sha256)
+    response = _unsigned_client.post(
+        "/api/webhooks/vapi",
+        content=json.dumps({"type": "end-of-call-report"}).encode(),
+        headers={
+            "content-type": "application/json",
+            "x-signature": signature.hexdigest(),
+            "x-timestamp": stamp,
+        },
+    )
+    assert response.status_code == 401
+
+
+def test_vapi_webhook_rejects_request_without_credentials():
+    response = _unsigned_client.post("/api/webhooks/vapi", json={"type": "x"})
+    assert response.status_code == 401
