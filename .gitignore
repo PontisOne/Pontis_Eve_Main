@@ -42,6 +42,18 @@ yarn-error.log*
 .pnpm-debug.log*
 dump.rdb
 
+# Agent notes and generated artifacts
+*.md
+.agents/
+.claude/
+skills-lock.json
+.pytest-tmp/
+*_tmp/
+*_tmp*/
+_pr*/
+backend/.pytest-*/
+backend/Users*.pytest-tmp*/
+
 # System files
 .DS_Store
 *.pem

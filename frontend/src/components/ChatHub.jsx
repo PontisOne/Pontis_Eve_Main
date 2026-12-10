@@ -1,5 +1,6 @@
 import React from "react";
 import { Plus, Send, Pause, ChevronDown, Phone, Mic } from "lucide-react";
+import { repairMojibake } from "@/lib/textEncoding";
 
 function CallSummaryPill({ label, time }) {
   return (
@@ -50,7 +51,7 @@ function EveMessage({ content }) {
   return (
     <div className="max-w-[92%] pr-2">
       <p className="text-[13.5px] leading-[1.65] text-[#1F1F1F] whitespace-pre-wrap font-normal">
-        {content}
+        {repairMojibake(content)}
       </p>
     </div>
   );
@@ -63,7 +64,7 @@ function UserMessage({ content }) {
         data-testid="user-message-bubble"
         className="max-w-[70%] bg-white border border-black/[0.06] rounded-2xl px-4 py-2 text-[13.5px] text-[#1F1F1F] font-normal shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
       >
-        {content}
+        {repairMojibake(content)}
       </div>
     </div>
   );
@@ -155,7 +156,7 @@ export default function ChatHub({
               className="w-1.5 h-1.5 rounded-full bg-[#B5B5B3] animate-pulse"
               style={{ animationDelay: "240ms" }}
             />
-            <span className="ml-1">Eve is working on itâ€¦</span>
+            <span className="ml-1">Eve is working on it…</span>
           </div>
         )}
       </div>

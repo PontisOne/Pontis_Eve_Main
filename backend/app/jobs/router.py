@@ -248,7 +248,7 @@ async def get_opportunities(
     _authorize_candidate(candidate_id, authorization)
     """
     Return recruiter-interested job opportunities for the given candidate.
-    Scoped strictly by candidate_id â€” never returns another candidate's data.
+    Scoped strictly by candidate_id — never returns another candidate's data.
     """
     candidate = await _get_candidate_row(candidate_id)
     if not _roles_are_open(candidate):
@@ -332,7 +332,7 @@ async def respond_to_opportunity(
     _authorize_candidate(candidate_id, authorization)
     """
     Store the candidate's interest/rejection for a specific opportunity.
-    Enforces candidate_id ownership â€” a candidate cannot respond on behalf of another.
+    Enforces candidate_id ownership — a candidate cannot respond on behalf of another.
     Prevents duplicate responses.
     On first response, durably enqueues an eve_outbound_events row and triggers delivery to Adam.
     """
@@ -357,7 +357,7 @@ async def respond_to_opportunity(
                 "candidate_response": rec["candidate_response"],
             }
 
-        # Update candidate response state (existing logic â€” unchanged)
+        # Update candidate response state (existing logic — unchanged)
         await db.execute(
             text("""
                 UPDATE recruiter_interest_requests
@@ -380,7 +380,7 @@ async def respond_to_opportunity(
                     {"cid": candidate_id, "jid": str(rec["job_id"])},
                 )
 
-        # Enqueue outbound event to Adam â€” only if adam_event_id is present
+        # Enqueue outbound event to Adam — only if adam_event_id is present
         eve_event_id: str | None = None
         if rec["adam_event_id"] and rec["job_id"] and rec["agency_id"]:
             eve_event_id = str(uuid.uuid4())
@@ -1237,7 +1237,7 @@ async def apply_job(
         if not rec:
             raise HTTPException(status_code=404, detail="Recommendation not found.")
 
-        # Fetch agency_id and title from the job â€” never from the candidate row
+        # Fetch agency_id and title from the job — never from the candidate row
         job_agency_id = None
         job_role = None
         if rec["job_id"]:
