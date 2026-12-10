@@ -272,6 +272,14 @@ def build_already_known(
     ]
     if licences:
         facts.append("licences " + _join(licences))
+    certifications = [
+        item.get("name")
+        for item in _as_dict(_as_dict(writer).get("display")).get("certifications")
+        or []
+        if isinstance(item, dict) and item.get("name")
+    ]
+    if certifications:
+        facts.append("certifications " + _join(certifications))
     if filters.get("target_titles"):
         facts.append("target roles " + _join(filters["target_titles"]))
     if filters.get("target_levels"):
