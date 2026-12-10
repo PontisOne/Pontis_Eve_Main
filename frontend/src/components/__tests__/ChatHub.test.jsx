@@ -94,4 +94,25 @@ describe("ChatHub composer", () => {
     });
     expect(onPause).toHaveBeenCalledTimes(1);
   });
+
+  it("repairs mojibake in chat content before rendering", () => {
+    act(() => {
+      root.render(
+        <ChatHub
+          chats={[
+            { id: "eve-1", sender: "eve", content: "Iâ€™ll review thisâ€¦" },
+            { id: "user-1", sender: "user", content: "Thanksâ€”that helps." },
+          ]}
+          inputValue=""
+          setInputValue={jest.fn()}
+          onSend={onSend}
+          sending={false}
+        />
+      );
+    });
+
+    expect(container.textContent).toContain("I'll review this…");
+    expect(container.textContent).toContain("Thanks—that helps.");
+    expect(container.textContent).not.toContain("â");
+  });
 });

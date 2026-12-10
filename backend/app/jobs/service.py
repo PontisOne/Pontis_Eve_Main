@@ -311,8 +311,8 @@ def _extract_required_skills_from_jd(job_text: str) -> list[str]:
     )
     text_value = re.sub(r"<[^>]+>", "", text_value)
     text_value = re.sub(r"\*\*([^*]+)\*\*", r"\n\1\n", text_value)
-    text_value = re.sub(r"(?<!^)[ \t]+[*â€¢][ \t]+", "\n", text_value)
-    lines = [line.strip(" \t-â€¢*") for line in text_value.splitlines()]
+    text_value = re.sub(r"(?<!^)[ \t]+[*•][ \t]+", "\n", text_value)
+    lines = [line.strip(" \t-•*") for line in text_value.splitlines()]
     collecting = False
     extracted: list[str] = []
     # Some ATS feeds label their explicit skill list "Competencies" instead
@@ -355,7 +355,7 @@ def _extract_required_skills_from_jd(job_text: str) -> list[str]:
             line,
             flags=re.I,
         )
-        for item in re.split(r"[,;â€¢]|\band\b", line, flags=re.I):
+        for item in re.split(r"[,;•]|\band\b", line, flags=re.I):
             item = re.sub(
                 "^(?:(?:strong|proven|demonstrated)\\s+)?(?:hands[- ]o"
                 "n\\s+)?(?:experience|proficiency|knowledge|expertise|"
@@ -439,9 +439,9 @@ def _job_missing_requirements(
     # Requirement prose is supplied as context for confirmation; it is never added to a profile.
     requirement_text = clean(requirements)
     requirement_lines = [
-        line.strip(" -â€¢\t")
+        line.strip(" -•\t")
         for line in re.split(r"[\r\n]+|(?<=[.!?])\s+", requirement_text)
-        if len(line.strip(" -â€¢\t")) > 3
+        if len(line.strip(" -•\t")) > 3
     ]
     # Lever and other ATS feeds can provide qualification lists only inside
     # the full JD, leaving the legacy ``requirements`` column empty.  When

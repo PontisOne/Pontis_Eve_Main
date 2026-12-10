@@ -1,4 +1,5 @@
 import React from "react";
+import { repairMojibake } from "@/lib/textEncoding";
 import axios from "axios";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { toast } from "sonner";
@@ -633,7 +634,7 @@ function Dashboard() {
     setChats(msgs.map((m, i) => ({
       id: `r-${i}`,
       sender: m.role === "user" ? "user" : "eve",
-      content: m.content,
+      content: repairMojibake(m.content),
     })));
     setChatRestored(true);
     return true;
@@ -660,7 +661,7 @@ function Dashboard() {
           .then((opening) => {
             const reply = opening.data?.reply;
             if (reply) {
-              setChats((prev) => (prev.length <= 1 ? [{ id: "msg-1", sender: "eve", content: reply }] : prev));
+              setChats((prev) => (prev.length <= 1 ? [{ id: "msg-1", sender: "eve", content: repairMojibake(reply) }] : prev));
               setChatRestored(true);
               return undefined;
             }
@@ -928,7 +929,7 @@ function Dashboard() {
       if (reply) {
         setChats((prev) => [
           ...prev,
-          { id: `e-${Date.now()}-${++chatMessageSequenceRef.current}`, sender: "eve", content: reply },
+          { id: `e-${Date.now()}-${++chatMessageSequenceRef.current}`, sender: "eve", content: repairMojibake(reply) },
         ]);
       } else {
         toast.error("Eve didn't respond. Try again?");
