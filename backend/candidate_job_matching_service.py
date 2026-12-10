@@ -3534,11 +3534,48 @@ async def _release_refresh_lease_safely(
         )
 
 
+def _candidate_with_recommendation_resume(
+    candidate: dict[str, Any], recommendation_resume: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Build an in-memory matcher view without mutating the canonical profile."""
+    if not isinstance(recommendation_resume, dict):
+        return candidate
+    merged = dict(candidate)
+    parsed = candidate.get("parsed_resume_json")
+    if isinstance(parsed, str):
+        try:
+            parsed = json.loads(parsed)
+        except json.JSONDecodeError:
+            parsed = {}
+    parsed = dict(parsed) if isinstance(parsed, dict) else {}
+    for field in ("skills", "work_experience", "education", "projects", "certifications"):
+        scoped = recommendation_resume.get(field)
+        if not isinstance(scoped, list) or not scoped:
+            continue
+        baseline = candidate.get(field) if isinstance(candidate.get(field), list) else []
+        combined = list(baseline)
+        seen = {json.dumps(item, sort_keys=True, default=str).casefold() for item in combined}
+        for item in scoped:
+            key = json.dumps(item, sort_keys=True, default=str).casefold()
+            if key not in seen:
+                combined.append(item)
+                seen.add(key)
+        merged[field] = combined
+        parsed[field] = combined
+    for field in ("current_role", "summary", "experience_years"):
+        if recommendation_resume.get(field) not in (None, ""):
+            merged[field] = recommendation_resume[field]
+            parsed[field] = recommendation_resume[field]
+    merged["parsed_resume_json"] = parsed
+    return merged
+
+
 async def refresh_candidate_job_match(
     candidate_id: str,
     recommendation_id: str,
     candidate: dict[str, Any],
     SessionLocal: async_sessionmaker,
+    recommendation_resume: dict[str, Any] | None = None,
 ) -> None:
     """Re-score one existing recommendation without retrieval or insertion.
 
@@ -3578,7 +3615,8 @@ async def refresh_candidate_job_match(
     # as current evidence.
     semantic_score = None
     semantic_role_score = None
-    signals = _build_candidate_signals(candidate)
+    match_candidate = _candidate_with_recommendation_resume(candidate, recommendation_resume)
+    signals = _build_candidate_signals(match_candidate)
     # Use the same normalized job inputs as the full recommendation refresh.
     # Omitting metadata here reset preference/experience components whenever a
     # resume was saved, which could make a genuinely added required skill look
@@ -3622,10 +3660,10 @@ async def refresh_candidate_job_match(
             signals.get("_target_role_query"),
         )
     semantic_score = _semantic_similarity_score(
-        build_candidate_text(candidate),
+        build_candidate_text(match_candidate),
         build_job_text(job_metadata),
     )
-    reconciliation = _candidate_experience_reconciliation(candidate)
+    reconciliation = _candidate_experience_reconciliation(match_candidate)
     experience = experience_eligibility(
         reconciliation["reconciled_experience_years"],
         _job_text(
@@ -3743,7 +3781,7 @@ async def refresh_candidate_job_match(
         job_requirements,
         job_skills,
         semantic_score,
-        intelligence=_get_candidate_intelligence(candidate),
+        intelligence=_get_candidate_intelligence(match_candidate),
         job_metadata=job_metadata,
         candidate_years=reconciliation["reconciled_experience_years"],
         semantic_role_score=semantic_role_score,

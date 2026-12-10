@@ -60,6 +60,9 @@ _EMBEDDING_JOB_COLUMNS = (
     "description",
     "structured_data",
     "job_url",
+    "is_active",
+    "status",
+    "job_status",
 )
 _PLACEHOLDER_VALUES = {
     "",
@@ -197,7 +200,8 @@ async def load_persisted_job_for_embedding(db, job_id: str) -> dict[str, Any]:
                    industry, responsibilities, requirements, skills_required, skills,
                    experience_required, experience_level, employment_type,
                    remote_policy, location, city, state, country, remote,
-                   salary_range, description, structured_data, job_url
+                   salary_range, description, structured_data, job_url,
+                   is_active, status, job_status
             FROM job_descriptions
             WHERE id = CAST(:id AS UUID)
             LIMIT 1
@@ -466,6 +470,7 @@ async def _upsert_ats_job_body(
     _record_description_fingerprint(job)
     if existing:
         job_id = existing["id"]
+        existing_event_snapshot = await load_persisted_job_for_embedding(db, str(job_id))
         # Support legacy test/session rows that predate the requirements column.
         existing_job_url = existing.get("job_url")
         existing_description = existing.get("description") or ""
@@ -536,6 +541,26 @@ async def _upsert_ats_job_body(
             await enqueue_indexing_work(
                 db, str(job_id), operation="upsert", lock_held=True
             )
+        from app.job_ingestion.job_change_events import (
+            event_type_for_change,
+            job_revision,
+            meaningful_changed_fields,
+            record_job_change,
+        )
+        persisted_job = await load_persisted_job_for_embedding(db, str(job_id))
+        changed_fields = meaningful_changed_fields(existing_event_snapshot, persisted_job)
+        event_type = event_type_for_change(
+            existing_event_snapshot, persisted_job, changed_fields
+        )
+        if event_type:
+            event_revision = job_revision(persisted_job)
+            await record_job_change(
+                db,
+                job_id=str(job_id),
+                event_type=event_type,
+                revision=event_revision,
+                changed_fields=changed_fields,
+            )
         await db.commit()
         if (
             not (existing_job_url or "").strip() and incoming_job_url is not None
@@ -557,7 +582,13 @@ async def _upsert_ats_job_body(
                     _valid_http_url(existing_job_url) or incoming_job_url
                 ),
             )
+            if not durable_indexing_enabled() and event_type:
+                from app.job_ingestion.job_change_events import mark_synchronous_indexing_succeeded
+                await mark_synchronous_indexing_succeeded(db, str(job_id), event_revision)
         except Exception as exc:
+            if event_type:
+                from app.job_ingestion.job_change_events import mark_indexing_failed
+                await mark_indexing_failed(db, str(job_id), event_revision, str(exc))
             logger.error(
                 "Qdrant embedding upsert failed for reactivated job_id=%s: %s",
                 job_id,
@@ -712,6 +743,16 @@ async def _upsert_ats_job_body(
 
     if durable_indexing_enabled():
         await enqueue_indexing_work(db, str(new_id), operation="upsert", lock_held=True)
+    from app.job_ingestion.job_change_events import job_revision, record_job_change
+    persisted_job = await load_persisted_job_for_embedding(db, str(new_id))
+    event_revision = job_revision(persisted_job)
+    await record_job_change(
+        db,
+        job_id=str(new_id),
+        event_type="job_created",
+        revision=event_revision,
+        changed_fields=["job_created"],
+    )
     await db.commit()
 
     # A malformed/no-URL ATS job is retained for audit but never indexed.
@@ -719,7 +760,12 @@ async def _upsert_ats_job_body(
         await _sync_final_job_qdrant(
             db, new_id, has_valid_url=bool(_valid_http_url(job.get("job_url")))
         )
+        if not durable_indexing_enabled():
+            from app.job_ingestion.job_change_events import mark_synchronous_indexing_succeeded
+            await mark_synchronous_indexing_succeeded(db, str(new_id), event_revision)
     except Exception as exc:
+        from app.job_ingestion.job_change_events import mark_indexing_failed
+        await mark_indexing_failed(db, str(new_id), event_revision, str(exc))
         logger.error("Qdrant embedding upsert failed for job_id=%s: %s", new_id, exc)
 
     return str(new_id)

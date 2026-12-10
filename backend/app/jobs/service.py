@@ -36,6 +36,24 @@ def configure_dependencies(dependencies: dict[str, Any]) -> None:
     globals().update(dependencies)
 
 
+async def get_recommendation_resume_state(
+    candidate_id: str, recommendation_id: str
+) -> dict[str, Any] | None:
+    """Load only the resume state owned by this candidate/recommendation pair."""
+    async with SessionLocal() as db:
+        result = await db.execute(
+            text("""
+                SELECT *
+                FROM candidate_recommendation_resumes
+                WHERE candidate_id = :cid AND recommendation_id = :rid
+                LIMIT 1
+            """),
+            {"cid": candidate_id, "rid": recommendation_id},
+        )
+        row = result.mappings().first()
+    return dict(row) if row else None
+
+
 def _application_resume_filename(company_name: str, candidate_name: str) -> str:
     """Human-readable, filesystem-safe name for a company-specific resume."""
 
@@ -291,6 +309,324 @@ def _candidate_profile_skills(candidate: dict) -> list[str]:
     collect(parsed)
     collect(raw)
     return _normalize_skills(evidence)
+
+
+def _bounded_context_value(value: Any, limit: int = 12000) -> Any:
+    """Keep LLM context bounded without changing authoritative source data."""
+    if isinstance(value, str):
+        return value[:limit]
+    if isinstance(value, list):
+        return [_bounded_context_value(item, limit) for item in value[:100]]
+    if isinstance(value, dict):
+        return {str(key): _bounded_context_value(item, limit) for key, item in list(value.items())[:100]}
+    return value
+
+
+def _skill_names(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if not isinstance(value, list):
+        return []
+    names = []
+    for item in value:
+        name = item.get("name") or item.get("skill") or item.get("title") if isinstance(item, dict) else item
+        if isinstance(name, str) and name.strip():
+            names.append(name.strip())
+    return names
+
+
+def _skill_tokens(value: Any) -> set[str]:
+    return set(re.findall(r"[a-z0-9][a-z0-9+#.]*", str(value or "").casefold()))
+
+
+def _skill_source_map(candidate: dict, current_resume: dict[str, Any] | None) -> dict[str, list[dict[str, Any]]]:
+    parsed = _parse_raw_data(candidate.get("parsed_resume_json"))
+    raw = _parse_raw_data(candidate.get("raw_data"))
+    sources = [
+        ("canonical_profile", candidate.get("skills")),
+        ("original_parsed_resume", parsed.get("skills")),
+        ("latest_edited_resume", raw.get("edited_resume", {}).get("skills") if isinstance(raw.get("edited_resume"), dict) else None),
+        ("confirmed_candidate_information", raw.get("skills")),
+        ("work_experience", None),
+        ("projects", None),
+    ]
+    if current_resume:
+        sources.append(("current_editable_resume", current_resume.get("skills")))
+    result: dict[str, list[dict[str, Any]]] = {}
+    for source, values in sources:
+        for name in _skill_names(values):
+            key = canonical_skill_key(name)
+            if key:
+                result.setdefault(key, []).append({"source": source, "value": name})
+    # Work and project objects are evidence even when they do not have a
+    # dedicated skills field; only explicit skill-like fields are collected.
+    evidence_collections = {
+        "work_experience": candidate.get("work_experience") or parsed.get("work_experience"),
+        "projects": candidate.get("projects") or parsed.get("projects"),
+    }
+    for source, values in evidence_collections.items():
+        if source not in {"work_experience", "projects"} or not isinstance(values, list):
+            continue
+        for item in values:
+            if not isinstance(item, dict):
+                continue
+            for field in ("skills", "technologies", "tools", "frameworks"):
+                for name in _skill_names(item.get(field)):
+                    key = canonical_skill_key(name)
+                    if key:
+                        result.setdefault(key, []).append({"source": source, "value": name})
+    return result
+
+
+def _preferred_job_skills(job: dict) -> list[str]:
+    structured = job.get("structured_data")
+    if isinstance(structured, str):
+        try:
+            structured = json.loads(structured)
+        except json.JSONDecodeError:
+            structured = {}
+    if not isinstance(structured, dict):
+        return []
+    for key in ("preferred_skills", "nice_to_have_skills", "preferredSkills"):
+        values = _skill_names(structured.get(key))
+        if values:
+            return values
+    return _skill_names(job.get("preferred_skills"))
+
+
+def classify_resume_job_skills(
+    candidate: dict,
+    job: dict,
+    current_resume: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Classify job skills without changing the matcher or inventing evidence."""
+    required = _job_required_skills(
+        job.get("skills"), job.get("skills_required"), job.get("description"),
+        job.get("requirements"), job.get("structured_data"), job,
+    )
+    preferred = _preferred_job_skills(job)
+    required_keys = {canonical_skill_key(name) for name in _skill_names(job.get("skills_required"))}
+    preferred_keys = {canonical_skill_key(name) for name in preferred}
+    skill_sources = _skill_source_map(candidate, current_resume)
+    resume_keys = {
+        canonical_skill_key(name)
+        for name in _skill_names((current_resume or {}).get("skills"))
+    }
+    results = []
+    seen = set()
+    for raw_skill in _skill_names(required) + preferred:
+        key = canonical_skill_key(raw_skill)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        evidence = skill_sources.get(key, [])
+        in_resume = key in resume_keys or any(
+            item["source"] in {"original_parsed_resume", "latest_edited_resume"}
+            for item in evidence
+        )
+        requirement_type = "preferred" if key in preferred_keys and key not in required_keys else "required"
+        classification = "matched" if evidence and in_resume else "underrepresented" if evidence else "missing"
+        related = []
+        if not evidence:
+            target_tokens = _skill_tokens(raw_skill)
+            for evidence_key, items in skill_sources.items():
+                if evidence_key == key:
+                    continue
+                overlap = target_tokens & _skill_tokens(items[0]["value"])
+                related_token = any(
+                    len(left) >= 3 and len(right) >= 3
+                    and (left in right or right in left)
+                    for left in target_tokens
+                    for right in _skill_tokens(items[0]["value"])
+                )
+                if (overlap or related_token) and len(target_tokens) > 0:
+                    related.extend(items[:1])
+            if related:
+                classification = "partially_matched"
+        if classification == "matched":
+            action = "Keep the skill visible and strengthen relevant evidence if useful."
+        elif classification == "underrepresented":
+            action = "Consider adding the confirmed skill to the Skills section and relevant experience."
+        elif classification == "partially_matched":
+            action = "Ask the candidate whether they have practical experience with the exact skill."
+        else:
+            action = "Ask the candidate whether they have practical experience before adding it."
+        results.append({
+            "skill": raw_skill,
+            "classification": classification,
+            "requirement_type": requirement_type,
+            "candidate_evidence": [item["value"] for item in evidence],
+            "evidence_sources": sorted({item["source"] for item in evidence}),
+            "resume_representation": in_resume,
+            "related_experience": related,
+            "explanation": f"{raw_skill} is {classification.replace('_', ' ')} for this job based on available evidence.",
+            "recommended_action": action,
+            "requires_candidate_confirmation": classification in {"missing", "partially_matched"},
+        })
+    return results
+
+
+def validate_resume_document_changes(
+    changes: Any,
+    context: dict[str, Any],
+) -> None:
+    """Reject unsupported or ambiguously targeted LLM document changes."""
+    if not isinstance(changes, list):
+        return
+    resume = context.get("resume") or {}
+    editable = resume.get("current_editable_resume") or {}
+    trusted_text = json.dumps(
+        {
+            "candidate": context.get("candidate"),
+            "original": resume.get("original_parsed_resume"),
+            "latest": resume.get("latest_edited_resume"),
+            "confirmed": context.get("validated_confirmations"),
+            "conversation": context.get("conversation"),
+        },
+        ensure_ascii=False,
+        default=str,
+    ).casefold()
+    allowed_sections = {"summary", "skills", "work_experience", "projects", "education", "certifications"}
+    allowed_actions = {"add_entry", "update_entry", "add_detail", "add_skill"}
+    existing_entries = []
+    for section in ("work_experience", "projects", "education", "certifications"):
+        for item in editable.get(section) or []:
+            if isinstance(item, dict):
+                existing_entries.extend(
+                    str(item.get(field) or "")
+                    for field in ("company", "employer", "title", "role", "name", "institution", "degree")
+                    if str(item.get(field) or "").strip()
+                )
+            elif isinstance(item, str) and item.strip():
+                existing_entries.append(item)
+    for change in changes:
+        if not isinstance(change, dict):
+            raise ValueError("invalid document change")
+        if change.get("section") not in allowed_sections or change.get("action") not in allowed_actions:
+            raise ValueError("unsupported document change target")
+        if change.get("requires_approval") is not True:
+            raise ValueError("document change requires approval")
+        evidence = str(change.get("candidate_evidence") or "").strip()
+        content = str(change.get("content") or "").strip()
+        if not evidence or not content:
+            raise ValueError("document change requires evidence and content")
+        evidence_tokens = _skill_tokens(evidence)
+        if not evidence_tokens or not any(token in trusted_text for token in evidence_tokens if len(token) > 2):
+            raise ValueError("document change evidence is not supported by trusted context")
+        if change.get("action") in {"update_entry", "add_detail"}:
+            target = str(change.get("target_entry_identifier") or "").strip().casefold()
+            if not target or not any(target in entry.casefold() or entry.casefold() in target for entry in existing_entries):
+                raise ValueError("document change target is ambiguous or missing")
+
+
+def build_resume_chat_context(
+    candidate_id: str,
+    recommendation_id: str,
+    candidate: dict,
+    job: dict,
+    current_resume: dict[str, Any] | None = None,
+    recommendation_resume: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build an authoritative, provenance-preserving context for Resume Chat.
+
+    The browser draft is isolated under ``current_editable_resume``. Candidate,
+    job, score, and diagnostics always come from server-loaded records.
+    """
+    from profile_strength_service import (
+        calculate_profile_strength_v2,
+        get_canonical_preferences,
+    )
+
+    parsed = _parse_raw_data(candidate.get("parsed_resume_json"))
+    raw = _parse_raw_data(candidate.get("raw_data"))
+    preferences = get_canonical_preferences(candidate, candidate.get("_prefs_row"))
+    try:
+        strength = calculate_profile_strength_v2(candidate)
+        profile_strength = {
+            "percent": strength.get("percent"),
+            "label": strength.get("label"),
+            "roles_open": strength.get("roles_open"),
+        }
+    except (TypeError, ValueError, KeyError):
+        profile_strength = None
+
+    required_skills = _job_required_skills(
+        job.get("skills"), job.get("skills_required"), job.get("description"),
+        job.get("requirements"), job.get("structured_data"), job,
+    )
+    gaps = _job_missing_requirements(
+        job.get("skills"), job.get("requirements"), candidate,
+        job.get("experience_required"), skills_required=job.get("skills_required"),
+        description=job.get("description"), structured_data=job.get("structured_data"),
+        job_fields=job,
+    )
+    match_reason = job.get("match_reason")
+    if isinstance(match_reason, str):
+        try:
+            match_reason = json.loads(match_reason)
+        except json.JSONDecodeError:
+            match_reason = None
+
+    profile = {
+        "candidate_id": candidate_id,
+        "current_role": candidate.get("current_role"),
+        "summary": candidate.get("summary"),
+        "skills": _candidate_profile_skills(candidate),
+        "work_experience": candidate.get("work_experience") or [],
+        "education": candidate.get("education") or [],
+        "projects": candidate.get("projects") or [],
+        "certifications": candidate.get("certifications") or [],
+        "preferences": preferences,
+        "profile_strength": profile_strength,
+    }
+    resume_sources = {
+        "canonical_candidate_profile": _bounded_context_value(profile),
+        "original_parsed_resume": _bounded_context_value(parsed),
+        "latest_edited_resume": _bounded_context_value(
+            recommendation_resume
+            or raw.get("edited_resume")
+            or raw.get("edited_resume_json")
+        ),
+        "current_editable_resume": _bounded_context_value(current_resume or {}),
+    }
+    selected_job = {
+        "recommendation_id": recommendation_id,
+        "job_id": str(job.get("job_id") or job.get("id") or ""),
+        "title": job.get("title"),
+        "company": job.get("company_name"),
+        "description": job.get("description"),
+        "requirements": job.get("requirements"),
+        "required_skills": required_skills,
+        "preferred_skills": _bounded_context_value(job.get("preferred_skills")),
+        "experience_required": job.get("experience_required"),
+        "experience_level": job.get("experience_level"),
+        "responsibilities": job.get("responsibilities"),
+        "location": job.get("location"),
+        "employment_type": job.get("employment_type"),
+        "remote_policy": job.get("remote_policy"),
+    }
+    matching = {
+        "match_score": job.get("match_score"),
+        "match_reason": _bounded_context_value(match_reason),
+        "missing_required_skills": gaps["missing_skills"],
+        "missing_requirements": gaps["requirements"],
+        "experience_requirement": gaps["experience_requirement"],
+        "skill_gaps": classify_resume_job_skills(candidate, job, current_resume),
+    }
+    if isinstance(match_reason, dict):
+        matching["components"] = _bounded_context_value(match_reason)
+        matching["experience_diagnostics"] = _bounded_context_value(
+            (match_reason.get("match_explanation") or {}).get("experience_reconciliation")
+        )
+        matching["incompatibilities"] = _bounded_context_value(
+            match_reason.get("incompatibilities")
+        )
+    return {
+        "candidate": profile,
+        "resume": resume_sources,
+        "job": selected_job,
+        "matching": matching,
+    }
 
 def _extract_required_skills_from_jd(job_text: str) -> list[str]:
     """Extract items from explicit required/qualification portions of a JD.

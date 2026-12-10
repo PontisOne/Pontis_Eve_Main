@@ -168,6 +168,7 @@ async def _close_confirmed_jobs(
         durable_indexing_enabled,
         session_job_advisory_lock,
     )
+    from app.job_ingestion.job_change_events import record_job_change
 
     for job_id in db_ids:
         if durable_indexing_enabled():
@@ -199,6 +200,13 @@ async def _close_confirmed_jobs(
                 SET hidden_at = COALESCE(hidden_at, NOW())
                 WHERE job_id = CAST(:job_id AS UUID)
             """), {"job_id": job_id})
+        await record_job_change(
+            db,
+            job_id=job_id,
+            event_type="job_deactivated",
+            revision=f"delete:{job_id}",
+            changed_fields=["is_active", "status", "job_status"],
+        )
     return db_ids
 
 
@@ -1061,6 +1069,15 @@ async def _durable_indexing_worker_tick() -> None:
     await run_worker_once(_get_session_local())
 
 
+async def _job_change_event_tick() -> None:
+    from app.job_ingestion.job_change_events import (
+        process_job_change_events,
+        requeue_failed_job_change_events,
+    )
+    await requeue_failed_job_change_events(_get_session_local())
+    await process_job_change_events(_get_session_local())
+
+
 def start_scheduler() -> None:
     """Start the APScheduler. Safe to call from FastAPI startup."""
     global _scheduler, _sync_lock
@@ -1115,6 +1132,15 @@ def start_scheduler() -> None:
             max_instances=1,
             coalesce=True,
         )
+    _scheduler.add_job(
+        _job_change_event_tick,
+        trigger="interval",
+        seconds=10,
+        id="job_change_event_processor",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
     if provider_enabled("fantastic"):
         fantastic_job = _scheduler.add_job(
             _sync_fantastic_guarded,

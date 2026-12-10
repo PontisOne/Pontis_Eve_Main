@@ -189,7 +189,7 @@ async def _claim_resume_fix_credits(
 
         if starter_remaining >= RESUME_FIX_CREDIT_COST:
             updated = await db.execute(
-                text("""
+                text(f"""
                 UPDATE candidate_resume_fix_credit_balances
                 SET starter_credits_remaining = starter_credits_remaining - :cost
                 WHERE candidate_id = :cid

@@ -4595,6 +4595,168 @@ async def _save_resume_editor_updates(candidate_id: str, updates: dict) -> dict:
     }
 
 
+async def _save_recommendation_resume_updates(
+    candidate_id: str, recommendation_id: str, updates: dict
+) -> dict:
+    """Persist Fix My Resume edits without mutating the canonical candidate."""
+    candidate = await _get_candidate_row(candidate_id)
+    job = await _jobs_service._get_job_match_improvement_row(candidate_id, recommendation_id)
+    if not isinstance(updates, dict):
+        raise HTTPException(status_code=422, detail="No resume changes were provided.")
+    editable = _resume_editor_payload(candidate)
+    next_values = dict(editable)
+    for key in (
+        "name", "email", "phone", "location", "headline", "bio",
+        "skills", "work_experience", "education", "certifications", "projects",
+        "experience_years",
+    ):
+        if key in updates and updates[key] is not None:
+            next_values[key] = updates[key]
+    for key in ("skills", "work_experience", "education", "certifications", "projects"):
+        if not isinstance(next_values.get(key), list):
+            raise HTTPException(status_code=422, detail=f"{key} must be a list.")
+    next_values["skills"] = _normalize_skills(next_values["skills"], certifications=next_values["certifications"])
+    next_values["certifications"] = _normalize_certifications(next_values["certifications"])
+    next_values["projects"] = _normalize_projects(next_values["projects"])
+    try:
+        next_values["experience_years"] = float(next_values["experience_years"]) if next_values["experience_years"] not in (None, "") else None
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="experience_years must be numeric.") from None
+
+    async with SessionLocal() as db:
+        result = await db.execute(
+            text("""
+                SELECT * FROM candidate_recommendation_resumes
+                WHERE candidate_id = :cid AND recommendation_id = :rid
+                FOR UPDATE
+            """),
+            {"cid": candidate_id, "rid": recommendation_id},
+        )
+        scoped = result.mappings().first()
+    raw = _parse_raw_data(candidate.get("raw_data"))
+    original_key = raw.get("original_resume_storage_key")
+    original_path = _resolve_candidate_document_path(candidate_id, "resume", original_key) if original_key else None
+    scoped_root = (_candidate_storage_dir(candidate_id) / "recommendations" / recommendation_id / "resume").resolve()
+    scoped_root.mkdir(parents=True, exist_ok=True)
+    latest_key = scoped.get("edited_resume_storage_key") if scoped else None
+    latest_path = (scoped_root / Path(latest_key).name).resolve() if latest_key else None
+    if latest_path and not latest_path.is_file():
+        latest_path = None
+    original_mime = str(raw.get("original_resume_mime_type") or "application/pdf").lower()
+    changes = updates.get("document_changes") or []
+    applied_ids = set(scoped.get("applied_document_change_ids") or []) if scoped else set()
+    pending = []
+    for item in changes:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=422, detail="Each document change must be an object.")
+        change_id = str(item.get("change_id") or "").strip()
+        try:
+            uuid.UUID(change_id)
+        except (ValueError, AttributeError):
+            raise HTTPException(status_code=422, detail="Each document change requires a valid change_id.") from None
+        if item.get("requires_approval") is not True or not str(item.get("candidate_evidence") or "").strip():
+            raise HTTPException(status_code=422, detail="Only approved, evidenced document changes can be saved.")
+        if change_id not in applied_ids:
+            pending.append({**item, "change_id": change_id})
+    version = int(scoped.get("document_edit_version") or 0) if scoped else 0
+    if original_mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        source = latest_path or original_path
+        if not source or not source.is_file():
+            raise HTTPException(status_code=404, detail="The original DOCX resume is unavailable.")
+        if not pending:
+            raise HTTPException(status_code=422, detail="Approve at least one document change before saving a DOCX resume.")
+        destination = scoped_root / f"edited_resume_v{version + 1}.docx"
+        try:
+            apply_docx_changes(source, destination, pending)
+        except (UnsupportedDocxEdit, OSError) as exc:
+            destination.unlink(missing_ok=True)
+            raise HTTPException(status_code=422, detail=f"The DOCX resume could not be updated safely: {exc}") from exc
+        mime = original_mime
+    else:
+        source = latest_path or original_path
+        if pending and source and source.is_file():
+            destination = scoped_root / f"edited_resume_v{version + 1}.pdf"
+            try:
+                generated, _ = apply_continuation_page(source, destination, pending, applied_ids=applied_ids)
+            except PdfEditError as exc:
+                destination.unlink(missing_ok=True)
+                raise HTTPException(status_code=422, detail=f"The PDF continuation could not be generated safely: {exc}") from exc
+            destination = generated
+        elif latest_path and latest_path.is_file():
+            destination = latest_path
+        else:
+            destination = scoped_root / f"edited_resume_v{version + 1}.pdf"
+            destination.write_bytes(_build_candidate_profile_pdf(_resume_editor_pdf_profile(next_values, raw)))
+        mime = "application/pdf"
+    fingerprint = hashlib.sha256(destination.read_bytes()).hexdigest()
+    parsed = {
+        **next_values,
+        "name": str(next_values.get("name") or "").strip(),
+        "email": str(next_values.get("email") or "").strip(),
+        "phone": str(next_values.get("phone") or "").strip(),
+        "location": str(next_values.get("location") or "").strip(),
+        "headline": str(next_values.get("headline") or "").strip(),
+        "bio": str(next_values.get("bio") or "").strip(),
+    }
+    existing_confirmation_state = scoped.get("confirmation_state") or {} if scoped else {}
+    confirmation_state = {
+        **(existing_confirmation_state if isinstance(existing_confirmation_state, dict) else {}),
+        **(updates.get("confirmation_state") or {}),
+        "rejected_change_ids": sorted(set(
+            (existing_confirmation_state.get("rejected_change_ids", []) if isinstance(existing_confirmation_state, dict) else [])
+            + (updates.get("rejected_change_ids") or [])
+        )),
+    }
+    metadata = {
+        "candidate_id": candidate_id,
+        "recommendation_id": recommendation_id,
+        "job_id": str(job.get("job_id") or job.get("id") or "") or None,
+        "original_resume_storage_key": original_key,
+        "original_resume_fingerprint": raw.get("original_resume_fingerprint"),
+        "original_resume_mime_type": raw.get("original_resume_mime_type"),
+        "edited_resume_storage_key": destination.name,
+        "edited_resume_filename": destination.name,
+        "edited_resume_mime_type": mime,
+        "edited_resume_fingerprint": fingerprint,
+        "document_edit_version": version + 1,
+        "parsed_resume_json": json.dumps(parsed),
+        "applied_document_change_ids": json.dumps(sorted(applied_ids | {item["change_id"] for item in pending if item.get("change_id")})),
+        "confirmation_state": json.dumps(confirmation_state),
+    }
+    async with SessionLocal() as db:
+        await db.execute(text("""
+            INSERT INTO candidate_recommendation_resumes
+                (candidate_id, recommendation_id, job_id,
+                 original_resume_storage_key, original_resume_fingerprint,
+                 original_resume_mime_type, edited_resume_storage_key,
+                 edited_resume_filename, edited_resume_mime_type,
+                 edited_resume_fingerprint, document_edit_version,
+                 parsed_resume_json, applied_document_change_ids,
+                 confirmation_state)
+            VALUES (:candidate_id, :recommendation_id, :job_id,
+                    :original_resume_storage_key, :original_resume_fingerprint,
+                    :original_resume_mime_type, :edited_resume_storage_key,
+                    :edited_resume_filename, :edited_resume_mime_type,
+                    :edited_resume_fingerprint, :document_edit_version,
+                    CAST(:parsed_resume_json AS jsonb),
+                    CAST(:applied_document_change_ids AS jsonb),
+                    CAST(:confirmation_state AS jsonb))
+            ON CONFLICT (candidate_id, recommendation_id) DO UPDATE SET
+                job_id = EXCLUDED.job_id,
+                edited_resume_storage_key = EXCLUDED.edited_resume_storage_key,
+                edited_resume_filename = EXCLUDED.edited_resume_filename,
+                edited_resume_mime_type = EXCLUDED.edited_resume_mime_type,
+                edited_resume_fingerprint = EXCLUDED.edited_resume_fingerprint,
+                document_edit_version = EXCLUDED.document_edit_version,
+                parsed_resume_json = EXCLUDED.parsed_resume_json,
+                applied_document_change_ids = EXCLUDED.applied_document_change_ids,
+                confirmation_state = EXCLUDED.confirmation_state,
+                updated_at = now()
+        """), metadata)
+        await db.commit()
+    return {"updated": True, "matching_changed": False, "changed": list(updates.keys()), "artifact": metadata}
+
+
 
 
 
@@ -5716,6 +5878,7 @@ def _configure_jobs_dependencies() -> None:
         "_get_candidate_profile_payload": _get_candidate_profile_payload,
         "_resume_editor_payload": _resume_editor_payload,
         "_save_resume_editor_updates": _save_resume_editor_updates,
+        "_save_recommendation_resume_updates": _save_recommendation_resume_updates,
         "_get_job_match_improvement": globals().get("get_job_match_improvement"),
         "_trigger_matching": _trigger_matching,
         "_validate_resume_fix_credit_claim": _validate_resume_fix_credit_claim,

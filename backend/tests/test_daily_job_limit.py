@@ -435,6 +435,7 @@ def test_schema_uses_product_calendar_date():
 def _get_jobs(monkeypatch, state, day, refresh, candidate=None, response=None):
     completed_candidate = {
         "current_role": "Software Engineer",
+        "parsing_status": "completed",
         "raw_data": {"voice_intake": {"status": "completed"}},
     }
 
@@ -448,6 +449,7 @@ def _get_jobs(monkeypatch, state, day, refresh, candidate=None, response=None):
     monkeypatch.setattr(server, "_effective_profile_strength_percent", strength)
     monkeypatch.setattr(server, "_product_current_date", lambda: day)
     monkeypatch.setattr(server, "SessionLocal", _JobsEndpointSessionFactory(state))
+    monkeypatch.setattr(server, "_trigger_matching", refresh)
     import candidate_job_matching_service as matcher
 
     async def refresh_stale_scores(*_args, **_kwargs):
