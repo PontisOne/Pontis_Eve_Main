@@ -13,6 +13,7 @@
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261207_chat_request_idempotency.sql",
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261208_chat_confirmation_constraints.sql",
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261209_chat_request_leases.sql",
+      "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261209_job_change_events.sql",
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261211_eve_prompt_first_flow.sql"
     ]
   }
