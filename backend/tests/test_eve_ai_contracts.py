@@ -180,7 +180,6 @@ async def test_writer_retries_with_json_object_then_succeeds():
         lambda p: p["display"].update(summary=None),
         lambda p: p["display"]["experience"][0].update(kind="job_ish"),
         lambda p: p.update(to_confirm=[{"kind": "other", "ask": "a", "why": "b"}] * 4),
-        lambda p: p.update(extra="value"),
     ],
 )
 async def test_writer_rejects_incomplete_or_invalid_output(mutate):
@@ -277,3 +276,43 @@ def test_experience_date_analysis_matches_documented_rules():
     notes = eve_ai.resume_notes(result)
     assert "Possible gap: January 2018 to December 2018, about 12 months." in notes
     assert "Overlapping dates: Associate and Freelance, about 6 months." in notes
+
+
+@pytest.mark.asyncio
+async def test_writer_drops_stray_top_level_keys():
+    payload = _valid_writer_payload()
+    payload["counts_toward_experience"] = "yes"
+    client, calls = _client(json.dumps(payload))
+    result = await eve_ai.run_writer(client, "sarvam-105b", {"RESUME": "r"})
+    assert "counts_toward_experience" not in result
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_writer_retries_a_cut_off_answer_with_the_schema_and_more_room():
+    calls: list[dict] = []
+    outputs = iter(
+        [
+            ('{"display": {"headline": "cut', "length"),
+            (json.dumps(_valid_writer_payload()), "stop"),
+        ]
+    )
+
+    class Completions:
+        @staticmethod
+        async def create(**kwargs):
+            calls.append(kwargs)
+            content, finish = next(outputs)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content=content), finish_reason=finish
+                    )
+                ]
+            )
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    await eve_ai.run_writer(client, "sarvam-105b", {"RESUME": "r"})
+    assert calls[1]["response_format"]["type"] == "json_schema"
+    assert calls[1]["max_tokens"] > calls[0]["max_tokens"]
+

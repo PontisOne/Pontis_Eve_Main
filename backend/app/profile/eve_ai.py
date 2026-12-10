@@ -616,6 +616,7 @@ def _writer_schema_diagnostics(payload: dict[str, Any]) -> dict[str, Any]:
         "experience",
         "skills",
         "education",
+        "certifications",
     )
     display = payload.get("display")
     display_keys = list(display) if isinstance(display, dict) else []
@@ -691,6 +692,49 @@ def _enum_list(values: Any, allowed: set[str], label: str) -> list[str]:
     return output
 
 
+def _optional_text(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _repair_certifications(value: Any) -> list[dict[str, Any]]:
+    """Coerce the writer's certifications into the schema shape.
+
+    Accepts a list (or a single item) of names or objects. Entries without a
+    name are dropped, missing issuer/year become null and an unknown source
+    becomes "candidate". Nothing is invented.
+    """
+    if value is None:
+        return []
+    items = value if isinstance(value, list) else [value]
+    repaired: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        if isinstance(item, dict):
+            name = _optional_text(
+                item.get("name") or item.get("title") or item.get("certification")
+            )
+            issuer = _optional_text(item.get("issuer") or item.get("organization"))
+            year = _optional_text(item.get("year") or item.get("date"))
+            source = _enum_token(item.get("source"))
+        else:
+            name, issuer, year, source = _optional_text(item), None, None, ""
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        repaired.append(
+            {
+                "name": name,
+                "issuer": issuer,
+                "year": year,
+                "source": source if source in _SKILL_SOURCES else "candidate",
+            }
+        )
+    return repaired
+
+
 def _validate_writer_shape(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate a writer payload against the documented schema.
 
@@ -723,14 +767,20 @@ def _validate_writer_shape(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"profile writer {label} must be a list of text")
         return value
 
-    if set(payload) != {
+    sections = {
         "display",
         "filters",
         "semantic_documents",
         "to_confirm",
         "change_summary",
-    }:
+    }
+    if not sections <= set(payload):
         raise ValueError("profile writer top-level sections are invalid")
+    # In json_object mode the model sometimes adds stray top-level keys (for
+    # example "counts_toward_experience"). They are not part of the profile;
+    # drop them instead of discarding the whole run.
+    for key in set(payload) - sections:
+        payload.pop(key)
 
     display = required(
         payload["display"],
@@ -790,7 +840,7 @@ def _validate_writer_shape(payload: dict[str, Any]) -> dict[str, Any]:
         string(skill["evidence"], "skill evidence")
         string_list(skill["also_known_as"], "skill synonyms")
         if skill["source"] not in _SKILL_SOURCES:
-            raise ValueError("profile writer skill source is invalid")
+            skill["source"] = "candidate"
     for education in display["education"]:
         education = required(
             education, ("credential", "institution", "year"), "education"
@@ -798,20 +848,11 @@ def _validate_writer_shape(payload: dict[str, Any]) -> dict[str, Any]:
         string(education["credential"], "education credential")
         optional_string(education["institution"], "education institution")
         optional_string(education["year"], "education year")
-    # Results saved before certifications joined the schema have no such key;
-    # treat a missing list as empty rather than rejecting the run.
-    certifications = display.setdefault("certifications", [])
-    if not isinstance(certifications, list):
-        raise ValueError("profile writer certifications must be a list")
-    for certification in certifications:
-        certification = required(
-            certification, ("name", "issuer", "year", "source"), "certification"
-        )
-        string(certification["name"], "certification name")
-        optional_string(certification["issuer"], "certification issuer")
-        optional_string(certification["year"], "certification year")
-        if certification["source"] not in _SKILL_SOURCES:
-            raise ValueError("profile writer certification source is invalid")
+    # Certifications are repaired, never a reason to reject the run: one
+    # oddly shaped entry (a bare string, a missing issuer, a source such as
+    # "chat") used to throw away the whole profile, so the certification the
+    # candidate had just mentioned never reached the profile.
+    display["certifications"] = _repair_certifications(display.get("certifications"))
 
     if not isinstance(payload["semantic_documents"], list):
         raise ValueError("profile writer semantic documents must be a list")
@@ -996,6 +1037,11 @@ async def run_analyst(
     raise ValueError("analyst returned no valid result") from last_error
 
 
+# Sarvam pads strict-schema JSON with a lot of whitespace, so a full profile
+# can pass 4500 tokens; only the tokens actually generated are billed.
+WRITER_MAX_TOKENS = (8000, 12000)
+
+
 async def run_writer(client: Any, model: str, inputs: dict[str, Any]) -> dict[str, Any]:
     """Run the profile writer; raise if the output is not a complete, valid profile.
 
@@ -1018,7 +1064,7 @@ async def run_writer(client: Any, model: str, inputs: dict[str, Any]) -> dict[st
                     {"role": "user", "content": message},
                 ],
                 temperature=0.2,
-                max_tokens=4500 if attempt == 0 else 8000,
+                max_tokens=WRITER_MAX_TOKENS[attempt],
                 reasoning_effort=None,
                 response_format=response_format,
             )
@@ -1043,7 +1089,10 @@ async def run_writer(client: Any, model: str, inputs: dict[str, Any]) -> dict[st
                 if isinstance(payload, dict)
                 else {},
             )
-            response_format = {"type": "json_object"}
+            # A cut-off strict answer only needs more room; any other failure
+            # may be the provider refusing the strict schema.
+            if finish_reason != "length":
+                response_format = {"type": "json_object"}
             continue
         logger.info(
             "[eve-ai] writer_success experience=%d skills=%d documents=%d confirmations=%d changes=%d",
