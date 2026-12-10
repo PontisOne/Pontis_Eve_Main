@@ -189,6 +189,21 @@ describe("ResumeEditor profile refresh", () => {
     global.requestAnimationFrame = raf;
   });
 
+  it("uses refreshed skill_gaps after save instead of legacy missing_skills", async () => {
+    global.IS_REACT_ACT_ENVIRONMENT = true;
+    axios.get.mockResolvedValue({ data: { resume, match_score: 50, skill_gaps: [{ skill: "Python", classification: "missing" }], missing_skills: ["legacy-value"] } });
+    axios.post.mockResolvedValueOnce({ data: { match_score: 60, profile: { candidate_id: "candidate-1" }, skill_gaps: [{ skill: "Java", classification: "matched" }], missing_skills: ["legacy-value-after-save"] } }).mockResolvedValueOnce({ data: { claim_id: "claim-next" } });
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    await act(async () => { root.render(<ResumeEditor />); });
+    await act(async () => { await Promise.resolve(); });
+    expect(container.textContent).toContain("Python");
+    expect(container.textContent).not.toContain("legacy-value");
+    await act(async () => { Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Save Changes").click(); await Promise.resolve(); });
+    expect(container.textContent).not.toContain("legacy-value-after-save");
+    await act(async () => { root.unmount(); });
+  });
+
   it("returns to the previous Align Your Resume step without replacing browser history", async () => {
     global.IS_REACT_ACT_ENVIRONMENT = true;
     axios.get.mockResolvedValue({ data: { resume, match_score: 50, missing_skills: [] } });

@@ -27,6 +27,29 @@ _NON_SKILL_REQUIREMENT = re.compile(
     r"\b(?:responsibilities|responsibility|duties|role|roles|about|company|team|location|salary|benefits|years?|experience|travel|degree|clearance|remote|onsite|on-site|hybrid)\b",
     re.I,
 )
+_INCOMPLETE_REQUIREMENT = re.compile(
+    r"^(?:or|and|when|if|to|with|for|of|that|which)\b|"
+    r"\b(?:can|will|must)\s+(?:guide|own|help|ensure|enable|support|work)\b|"
+    r"\b(?:customers?|partners?)\s+(?:deploy|adopt|identify|engage)\b|"
+    r"\bown\s+problems?\b",
+    re.I,
+)
+_DELIVERABLE_OR_CONTEXT = re.compile(
+    r"\b(?:enablement\s+plan|path\s+to\s+production|customer\s+opportunities|"
+    r"end\s+customer|specialist\s+resources)\b",
+    re.I,
+)
+_PROFESSIONAL_COMPETENCY = re.compile(
+    r"\b(?:communicat(?:e|ion)|leadership|lead|stakeholder|problem[- ]solving|"
+    r"collaborat(?:e|ion)|presentation|negotiat(?:e|ion)|mentoring)\b",
+    re.I,
+)
+_TECHNICAL_REQUIREMENT = re.compile(
+    r"\b(?:python|javascript|typescript|java|go|rust|sql|api|aws|azure|gcp|"
+    r"kubernetes|docker|postgres(?:ql)?|fastapi|django|machine learning|"
+    r"deep learning|terraform|git|redis|spark|kafka)\b",
+    re.I,
+)
 _RECOMMENDATION_RETRY_DELAYS = [30, 60, 120, 300, 900, 1800]
 _RECOMMENDATION_RETRY_MAX_ATTEMPTS = len(_RECOMMENDATION_RETRY_DELAYS)
 _RECOMMENDATION_RETRY_CLAIM_TIMEOUT_SECONDS = 300
@@ -276,7 +299,7 @@ def _job_required_skills(
     except Exception:
         pass
 
-    return _normalize_skills(declared)
+    return [skill for skill in _normalize_skills(declared) if _is_displayable_requirement(skill)]
 
 def _candidate_profile_skills(candidate: dict) -> list[str]:
     """Collect all persisted candidate skill evidence, without mining prose."""
@@ -339,6 +362,31 @@ def _skill_tokens(value: Any) -> set[str]:
     return set(re.findall(r"[a-z0-9][a-z0-9+#.]*", str(value or "").casefold()))
 
 
+def _requirement_category(value: str) -> str:
+    """Classify a requirement for display without affecting match scoring."""
+    text_value = str(value or "").strip()
+    if _TECHNICAL_REQUIREMENT.search(text_value):
+        return "technical_skill"
+    if _PROFESSIONAL_COMPETENCY.search(text_value):
+        return "professional_competency"
+    if _INCOMPLETE_REQUIREMENT.search(text_value):
+        return "responsibility_or_outcome"
+    if len(text_value.split()) >= 4:
+        return "domain_or_context"
+    return "skill_or_domain"
+
+
+def _is_displayable_requirement(value: Any) -> bool:
+    text_value = re.sub(r"\s+", " ", str(value or "")).strip()
+    return bool(
+        1 < len(text_value) <= 60
+        and not _NON_SKILL_REQUIREMENT.search(text_value)
+        and not _INCOMPLETE_REQUIREMENT.search(text_value)
+        and not _DELIVERABLE_OR_CONTEXT.search(text_value)
+        and not text_value.endswith((",", ";", ":"))
+    )
+
+
 def _skill_source_map(candidate: dict, current_resume: dict[str, Any] | None) -> dict[str, list[dict[str, Any]]]:
     parsed = _parse_raw_data(candidate.get("parsed_resume_json"))
     raw = _parse_raw_data(candidate.get("raw_data"))
@@ -363,14 +411,16 @@ def _skill_source_map(candidate: dict, current_resume: dict[str, Any] | None) ->
     evidence_collections = {
         "work_experience": candidate.get("work_experience") or parsed.get("work_experience"),
         "projects": candidate.get("projects") or parsed.get("projects"),
+        "education": candidate.get("education") or parsed.get("education"),
+        "certifications": candidate.get("certifications") or parsed.get("certifications"),
     }
     for source, values in evidence_collections.items():
-        if source not in {"work_experience", "projects"} or not isinstance(values, list):
+        if not isinstance(values, list):
             continue
         for item in values:
             if not isinstance(item, dict):
                 continue
-            for field in ("skills", "technologies", "tools", "frameworks"):
+            for field in ("skills", "technologies", "tools", "frameworks", "technical_skills", "competencies"):
                 for name in _skill_names(item.get(field)):
                     key = canonical_skill_key(name)
                     if key:
@@ -453,8 +503,11 @@ def classify_resume_job_skills(
             action = "Ask the candidate whether they have practical experience before adding it."
         results.append({
             "skill": raw_skill,
+            "requirement_name": raw_skill,
             "classification": classification,
             "requirement_type": requirement_type,
+            "category": _requirement_category(raw_skill),
+            "source": "preferred_skills" if requirement_type == "preferred" else "job_requirements",
             "candidate_evidence": [item["value"] for item in evidence],
             "evidence_sources": sorted({item["source"] for item in evidence}),
             "resume_representation": in_resume,
@@ -711,7 +764,13 @@ def _extract_required_skills_from_jd(job_text: str) -> list[str]:
             item = re.sub(
                 r"\s+(?:framework|technology|platform|tool)s?$", "", item, flags=re.I
             )
-            if 1 < len(item) <= 60 and not _NON_SKILL_REQUIREMENT.search(item):
+            if (
+                1 < len(item) <= 60
+                and not _NON_SKILL_REQUIREMENT.search(item)
+                and not _INCOMPLETE_REQUIREMENT.search(item)
+                and not _DELIVERABLE_OR_CONTEXT.search(item)
+                and not item.endswith((",", ";", ":"))
+            ):
                 # A bullet can contain a short skill list; preserve technical
                 # multi-word names while rejecting sentence-like prose.
                 if len(item.split()) <= 5:

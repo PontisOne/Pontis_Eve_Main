@@ -9,6 +9,10 @@ const list = (value) => Array.isArray(value) ? value : [];
 const skillKey = (value) => plain(value).trim().toLowerCase();
 const parseSkills = (value) => plain(value).split(/[,;|\n\u2022]+/).map((item) => item.trim()).filter(Boolean);
 const score = (value) => value == null || !Number.isFinite(Number(value)) ? null : Math.round(Number(value) * (Number(value) <= 1 ? 100 : 1));
+const visibleGapItems = (gaps, selected) => list(gaps).filter((item) =>
+  ["missing", "partially_matched"].includes(item?.classification)
+  && !list(selected).some((skill) => skillKey(skill) === skillKey(item?.skill))
+);
 const apiMessage = (error, fallback) => {
   const detail = error?.response?.data?.detail;
   if (typeof detail === "string") return detail;
@@ -160,9 +164,7 @@ export default function ResumeEditor() {
         skillsDraftRef.current = mergedSkills;
         setResume(draft);
         const jdSkills = list(data.required_skills);
-        const missingSkills = list(data.missing_skills).length
-          ? list(data.missing_skills)
-          : jdSkills.filter((skill) => !mergedSkills.some((item) => plain(item).trim().toLowerCase() === plain(skill).trim().toLowerCase()));
+        const missingSkills = visibleGapItems(data.skill_gaps, selectedSkills).map((item) => item.skill).filter(Boolean);
         setMissingSkills(missingSkills);
         setGuidance({ ...data, required_skills: jdSkills, skill_gaps: list(data.skill_gaps), missing_skills: missingSkills.filter((skill) => !selectedSkills.some((selected) => skillKey(selected) === skillKey(skill))) });
         setSkillConfirmations(data.recommendation_resume?.confirmation_state || {});
@@ -264,7 +266,7 @@ export default function ResumeEditor() {
         skillsDraftRef.current = canonicalSkills;
         setResume((old) => ({ ...old, skills: canonicalSkills }));
       }
-      const nextMissingSkills = Array.isArray(data?.missing_skills) ? data.missing_skills : data?.remaining_missing_skills;
+      const nextMissingSkills = visibleGapItems(data?.skill_gaps, confirmedSkills).map((item) => item.skill).filter(Boolean);
       const nextRequirements = Array.isArray(data?.missing_requirements) ? data.missing_requirements : data?.remaining_requirements;
       if (Array.isArray(nextMissingSkills)) {
         setMissingSkills(nextMissingSkills);

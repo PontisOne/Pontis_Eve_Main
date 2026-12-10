@@ -273,7 +273,9 @@ export function ImproveMatchModal({ job, data, onClose, onApplyCurrent, onFixRes
   React.useEffect(() => { setSelectedSkills([]); }, [job?.id]);
   if (!job) return null;
   const score = data?.match_score ?? job.match_score;
-  const missing = data?.missing_skills || [];
+  const skillGaps = Array.isArray(data?.skill_gaps) ? data.skill_gaps : [];
+  const missing = skillGaps.filter((item) => item?.classification === "missing").map((item) => item.skill).filter(Boolean);
+  const partiallyMatched = skillGaps.filter((item) => item?.classification === "partially_matched").map((item) => item.skill).filter(Boolean);
   const missingRequirements = data?.missing_requirements || data?.requirements || [];
   const match = scorePercent(score);
   const company = job.company_name || job.company || "Selected company";
@@ -283,6 +285,7 @@ export function ImproveMatchModal({ job, data, onClose, onApplyCurrent, onFixRes
 }
 
 /* The full resume editor lives on /resume-editor so it can be opened in its own tab. */
+// Retained for source compatibility; no active workflow renders this legacy editor.
 function LegacyResumeImprovementEditor({ job, data, busy, onClose, onSave }) {
   const [resume, setResume] = React.useState({});
   const [error, setError] = React.useState("");

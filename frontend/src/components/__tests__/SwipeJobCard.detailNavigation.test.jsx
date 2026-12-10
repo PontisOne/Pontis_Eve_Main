@@ -193,7 +193,10 @@ describe("SwipeJobDeck job details navigation", () => {
     renderResult = renderDeck();
     openDetail();
 
-    axios.get.mockResolvedValueOnce({ data: { match_score: 0.92, missing_skills: ["Leadership"] } });
+    axios.get.mockResolvedValueOnce({ data: {
+      match_score: 0.92,
+      skill_gaps: [{ skill: "Leadership", classification: "missing" }],
+    } });
     await act(async () => {
       const applyButton = Array.from(renderResult.container.querySelectorAll("button")).find((button) =>
         button.textContent?.includes("Apply Now")
