@@ -50,6 +50,97 @@ async def test_semantic_review_moves_off_answered_project(monkeypatch) -> None:
         latest_message="Around 700.", candidate_id="candidate", session_id="session",
     )
     assert reply == "What roles would you like to explore next?"
+
+
+@pytest.mark.asyncio
+async def test_explicit_chat_edits_target_saved_profile_sections(monkeypatch) -> None:
+    class Service:
+        @staticmethod
+        async def _get_candidate_row(_candidate_id):
+            return {"raw_data": {
+                "profile_writer": {"display": {"certifications": [
+                    {"name": "AWS DevOps intern"},
+                    {"name": "AWS Solutions Architect"},
+                ]}}
+            }}
+
+        @staticmethod
+        def _parse_raw_data(value):
+            return value
+
+    replies = iter([
+        '{"certification_to_remove":"AWS DevOps intern","availability":null}',
+        '{"certification_to_remove":null,"availability":"immediately"}',
+    ])
+
+    async def fake_complete(_messages, **_kwargs):
+        return next(replies)
+
+    monkeypatch.setattr(eve_v3, "_service", lambda: Service)
+    monkeypatch.setattr(eve_v3, "_complete", fake_complete)
+    removal = await eve_v3._explicit_profile_changes(
+        "please remove aws devops intern from certifications", "candidate", "session"
+    )
+    availability = await eve_v3._explicit_profile_changes(
+        "I can join immediately", "candidate", "session"
+    )
+    assert removal == {"profile_deletions": {"certifications": ["AWS DevOps intern"]}}
+    assert availability == {"availability": "immediately"}
+
+
+@pytest.mark.asyncio
+async def test_chat_turn_applies_edit_before_claiming_saved(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    applied = []
+
+    class Service:
+        ChatResponse = SimpleNamespace
+
+        @staticmethod
+        async def _persist_chat_profile_update_background(_candidate_id, updates):
+            applied.append(updates)
+            return {
+                "updated": True,
+                "deleted": {"certifications": ["AWS DevOps intern"]},
+            }
+
+        @staticmethod
+        async def _load_chat_window(_candidate_id, _session_id):
+            return []
+
+        @staticmethod
+        async def _save_chat_window(_candidate_id, _session_id, _messages):
+            return None
+
+    async def fake_changes(_message, _candidate_id, _session_id):
+        return {"profile_deletions": {"certifications": ["AWS DevOps intern"]}}
+
+    async def fake_context(_candidate_id):
+        return eve_v3.ChatContext(
+            system_prompt="system", history=[], voice_transcript="",
+            known=eve_v3.KnownFacts(),
+        )
+
+    async def fake_generate(context, _conversation, **_kwargs):
+        assert applied
+        assert "has been saved" in context.system_prompt
+        return "I've removed that certification from your profile."
+
+    async def fake_queue(_candidate_id, **_kwargs):
+        return 3
+
+    monkeypatch.setattr(eve_v3, "_service", lambda: Service)
+    monkeypatch.setattr(eve_v3, "_explicit_profile_changes", fake_changes)
+    monkeypatch.setattr(eve_v3, "build_context", fake_context)
+    monkeypatch.setattr(eve_v3, "_generate", fake_generate)
+    monkeypatch.setattr(eve_runner, "request_profile_ai", fake_queue)
+    result = await eve_v3.chat_turn(SimpleNamespace(
+        candidate_id="candidate", session_id="session", request_id="request",
+        messages=[SimpleNamespace(role="user", content="Remove AWS DevOps intern")],
+    ))
+    assert result.profile_updates == applied[0]
+    assert result.profile_refresh_seq == 3
 WRITER = {
     "filters": {
         "base_location": {"city": "Pune", "region": "Maharashtra", "country": "India"},

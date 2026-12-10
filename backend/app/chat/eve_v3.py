@@ -429,6 +429,75 @@ def clean_reply(content: str) -> str:
     return value.strip()
 
 
+async def _explicit_profile_changes(
+    message: str, candidate_id: str, session_id: str,
+) -> dict[str, Any]:
+    """Interpret explicit edits, then resolve deletions against saved identities."""
+    if not re.search(
+        r"\b(remove|delete|take off|drop|join|start|available|notice)\b",
+        message, re.I,
+    ):
+        return {}
+    service = _service()
+    candidate = await service._get_candidate_row(candidate_id)
+    raw = service._parse_raw_data(candidate.get("raw_data"))
+    writer = eve_context._as_dict(raw.get("profile_writer"))
+    display = eve_context._as_dict(writer.get("display"))
+    names = [
+        str(item.get("name") or "").strip()
+        for item in display.get("certifications") or []
+        if isinstance(item, dict)
+    ]
+    names.extend(
+        str(item.get("name") if isinstance(item, dict) else item).strip()
+        for item in raw.get("certifications") or []
+    )
+    from app.profile.service import certification_key
+
+    names = list({certification_key(name): name for name in names if name}.values())
+    try:
+        decision = await _complete(
+            [
+                {"role": "system", "content": (
+                    "Extract only explicit candidate requests from the latest message. "
+                    "Return JSON with certification_to_remove (a name or null) and "
+                    "availability (a string or null). Never infer a deletion from "
+                    "discussion. Availability must be the candidate's own stated "
+                    "start time, such as 'immediately'. No other keys."
+                )},
+                {"role": "user", "content": json.dumps({
+                    "message": message, "saved_certifications": names,
+                }, ensure_ascii=False)},
+            ], candidate_id=candidate_id, session_id=session_id,
+        )
+        extracted = json.loads(decision)
+    except (HTTPException, ValueError, TypeError):
+        return {}
+    if not isinstance(extracted, dict):
+        return {}
+    updates: dict[str, Any] = {}
+    target = extracted.get("certification_to_remove")
+    if (
+        isinstance(target, str) and target.strip()
+        and re.search(r"\b(remove|delete|take off|drop)\b", message, re.I)
+    ):
+        target_key = certification_key(target)
+        matches = [name for name in names if certification_key(name) == target_key]
+        if len(matches) == 1 and target_key in certification_key(message):
+            updates["profile_deletions"] = {"certifications": matches}
+    availability = extracted.get("availability")
+    if (
+        isinstance(availability, str) and availability.strip()
+        and availability.casefold().strip() in message.casefold()
+        and not re.search(
+            r"\b(?:cannot|can't|not)\s+(?:join|start|be available)\s+immediately\b",
+            message, re.I,
+        )
+    ):
+        updates["availability"] = availability.strip()[:200]
+    return updates
+
+
 async def _complete(
     messages: list[dict[str, str]], *, candidate_id: str, session_id: str
 ) -> str:
@@ -828,7 +897,35 @@ async def chat_turn(request: Any) -> Any:
         raise HTTPException(status_code=400, detail="Please type a message for Eve.")
     message = latest.content.strip()[:MAX_CANDIDATE_MESSAGE_CHARS]
 
+    updates = await _explicit_profile_changes(message, candidate_id, request.session_id)
+    applied_updates: dict[str, Any] = {}
+    if updates:
+        result = await service._persist_chat_profile_update_background(
+            candidate_id, updates
+        )
+        if result.get("deleted", {}).get("certifications"):
+            applied_updates["profile_deletions"] = {
+                "certifications": result["deleted"]["certifications"]
+            }
+        if "availability" in updates and result.get("updated"):
+            applied_updates["availability"] = updates["availability"]
+
     context = await build_context(candidate_id)
+    if applied_updates:
+        context.system_prompt += (
+            "\nThe candidate's explicit profile edit has been saved: "
+            + json.dumps(applied_updates, ensure_ascii=False)
+            + ". Acknowledge it as saved."
+        )
+    elif re.search(
+        r"\b(remove|delete|take off|drop|join|start|available|notice)\b",
+        message, re.I,
+    ):
+        context.system_prompt += (
+            "\nNo profile edit was confirmed for this message. Do not claim "
+            "that the requested change was saved or will certainly be saved. "
+            "Ask for the exact detail if the request is ambiguous."
+        )
     conversation = context.history[-eve_context.CHAT_HISTORY_MESSAGES :]
     session_messages = await service._load_chat_window(candidate_id, request.session_id)
     already_saved = bool(
@@ -857,6 +954,7 @@ async def chat_turn(request: Any) -> Any:
         session_id=request.session_id,
         request_id=request.request_id,
         profile_refresh_seq=seq,
+        profile_updates=applied_updates,
     )
 
 

@@ -6,6 +6,7 @@ import copy
 from typing import Any
 
 import pytest
+
 from app.chat import eve_v3
 from app.profile import eve_context, eve_runner, profile_meter
 from app.profile.service import certification_key, certification_tombstones
@@ -333,6 +334,16 @@ def test_runner_merge_removes_when_candidate_asks_in_chat() -> None:
     )
     assert saved == ["CKA"]
     assert removed == ["AWS Certification"]
+
+
+def test_runner_does_not_restore_removed_certification_from_stale_writer() -> None:
+    saved, removed = eve_runner.merge_certifications(
+        saved=[], removed=["AWS DevOps intern"],
+        previous_writer=["AWS DevOps intern"], writer=["AWS DevOps intern"],
+        new_text="Please remove AWS DevOps intern from certifications",
+    )
+    assert saved == []
+    assert removed == ["AWS DevOps intern"]
 
 
 def test_runner_merge_respects_editor_removal_until_mentioned_again() -> None:

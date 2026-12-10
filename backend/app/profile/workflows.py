@@ -968,10 +968,25 @@ async def _apply_profile_updates_in_transaction(
                     # Certifications may have originated from either raw_data or the
                     # parsed-resume snapshot.  Remove from both; otherwise the stale
                     # snapshot is merged back into the profile on refresh.
-                    if found or raw_found or parsed_found:
+                    writer_display = (existing_raw.get("profile_writer") or {}).get("display") or {}
+                    writer_names = [
+                        cert.get("name") for cert in writer_display.get("certifications") or []
+                        if isinstance(cert, dict)
+                    ]
+                    _, writer_found = _remove_item_from_list(writer_names, item)
+                    if found or raw_found or parsed_found or writer_found:
                         existing_raw["certifications"] = (
                             raw_new if raw_found else new_list
                         )
+                        from app.profile.service import certification_key
+
+                        tombstones = list(existing_raw.get("certifications_removed") or [])
+                        if not any(
+                            certification_key(name) == certification_key(item)
+                            for name in tombstones
+                        ):
+                            tombstones.append(item)
+                        existing_raw["certifications_removed"] = tombstones
                         raw_data_changed = True
                         if parsed_found:
                             parsed_resume["certifications"] = parsed_new

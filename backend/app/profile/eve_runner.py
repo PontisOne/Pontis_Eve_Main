@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -319,9 +320,10 @@ def merge_certifications(
         key = certification_key(name)
         if key and key not in writer_keys and mentioned(name):
             tombstones.setdefault(key, name)
+    removing = bool(re.search(r"\b(?:remove|delete|take off|drop)\b", new_text, re.I))
     for name in writer:
         key = certification_key(name)
-        if key in tombstones and mentioned(name):
+        if key in tombstones and mentioned(name) and not removing:
             tombstones.pop(key)
 
     output: list[str] = []
