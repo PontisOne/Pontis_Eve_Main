@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import text
 
 from app.storage.documents import (
@@ -284,9 +284,36 @@ async def view_resume(
             deps.docs_dir, candidate_id, "resume", candidate.get("resume_file_path")
         )
     if not file_path or not file_path.exists():
-        raise HTTPException(
-            status_code=404,
-            detail="Resume file is referenced in your profile but is unavailable in document storage.",
+        # Document storage can be unavailable after an ephemeral deployment
+        # restart even though the candidate/profile row remains intact. Keep
+        # preview usable by rendering the persisted profile as a PDF rather
+        # than returning a blank preview to the candidate.
+        from app.pdf.profile import _build_candidate_profile_pdf
+
+        parsed = deps.parse_raw_data(candidate.get("parsed_resume_json"))
+        raw_data = deps.parse_raw_data(candidate.get("raw_data"))
+        if not any(
+            candidate.get(field) or parsed.get(field) or raw_data.get(field)
+            for field in ("name", "headline", "summary", "bio", "skills", "work_experience", "education")
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail="Resume file is referenced in your profile but is unavailable in document storage.",
+            )
+        profile = {
+            **parsed,
+            "name": candidate.get("name") or parsed.get("name"),
+            "headline": candidate.get("headline") or parsed.get("headline"),
+            "bio": candidate.get("bio") or candidate.get("summary") or parsed.get("summary"),
+            "skills": candidate.get("skills") or parsed.get("skills") or [],
+            "work_experience": candidate.get("work_experience") or parsed.get("work_experience") or [],
+            "education": candidate.get("education") or parsed.get("education") or [],
+            "certifications": candidate.get("certifications") or parsed.get("certifications") or raw_data.get("certifications") or [],
+        }
+        return Response(
+            content=_build_candidate_profile_pdf(profile),
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'inline; filename="{filename}"'},
         )
     disposition = "attachment" if download else "inline"
     return FileResponse(
