@@ -3243,7 +3243,7 @@ async def refresh_candidate_job_matches(
             len(candidate_job_ids),
         )
         logger.warning(
-            "[matching] Incomplete refresh for candidate %s: Qdrant returned %d "
+            "[matching]  Incomplete refresh for candidate %s: Qdrant returned %d "
             "job IDs but no usable database jobs were found",
             candidate_id,
             len(candidate_job_ids),
