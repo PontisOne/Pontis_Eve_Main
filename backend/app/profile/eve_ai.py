@@ -239,6 +239,7 @@ _WRITER_FILTERS = _strict_object(
             }
         ),
         "availability_text": {"type": ["string", "null"]},
+        "willing_to_relocate": {"type": ["boolean", "null"]},
         "available_in_weeks": {"type": ["integer", "null"]},
         "employment_types": {
             "type": "array",
@@ -895,6 +896,10 @@ def _validate_writer_shape(payload: dict[str, Any]) -> dict[str, Any]:
         ),
         "filters",
     )
+    relocation = filters.get("willing_to_relocate")
+    if relocation is not None and not isinstance(relocation, bool):
+        raise ValueError("profile writer relocation must be boolean or null")
+    filters["willing_to_relocate"] = relocation
     base = required(
         filters["base_location"], ("city", "region", "country"), "base location"
     )

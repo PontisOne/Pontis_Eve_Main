@@ -102,7 +102,7 @@ function mockRequests(profileResponses) {
 
 // Routes chat replies in order; Eve's opening request gets its own answer so
 // it never consumes a reply meant for a candidate message.
-function mockChatReplies(replies, opening = { reply: null, created: false }) {
+function mockChatReplies(replies, opening = { reply: "What roles interest you next?", created: true }) {
   const queue = [...replies];
   axios.post.mockImplementation((url) => {
     if (url.includes("/chat/opening")) return Promise.resolve({ data: opening });
@@ -413,5 +413,31 @@ describe("Dashboard chat flow regressions", () => {
     expect(url).toContain("/candidate/cand-123/chat/opening");
     expect(body).toBeNull();
     expect(config.__eveSilentError).toBe(true);
+  });
+
+  it("restores the persisted opening after a dashboard refresh", async () => {
+    const opening = "What kind of role would feel new to you?";
+    let saved = false;
+    mockRequests([makeProfile()]);
+    axios.get.mockImplementation((url) => {
+      if (url.includes("/chat")) return Promise.resolve({ data: {
+        messages: saved ? [{ role: "assistant", content: opening }] : [],
+      } });
+      if (url.includes("/profile")) return Promise.resolve({ data: makeProfile() });
+      return Promise.resolve({ data: {} });
+    });
+    axios.post.mockImplementation((url) => {
+      if (url.includes("/chat/opening")) {
+        saved = true;
+        return Promise.resolve({ data: { reply: opening, created: true } });
+      }
+      return Promise.resolve({ data: {} });
+    });
+    renderResult = renderDashboard();
+    await waitForCondition(() => renderResult.container.textContent.includes(opening));
+    renderResult.unmount();
+    renderResult = renderDashboard();
+    await waitForCondition(() => renderResult.container.textContent.includes(opening));
+    expect(axios.post.mock.calls.filter(([url]) => url.includes("/chat/opening"))).toHaveLength(1);
   });
 });

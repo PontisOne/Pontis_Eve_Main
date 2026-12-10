@@ -15,7 +15,6 @@ import {
   saveOnboardingState,
   clearOnboardingState,
 } from "../lib/onboardingStorage";
-import { buildDashboardEveGreetingFromProfile } from "../lib/dashboardMessaging";
 import { hydrateProfileStrength } from "../lib/profileStrength";
 import { mergeProfilesForDisplay, normalizeProfileForDisplay } from "../lib/profileNormalization";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -334,7 +333,6 @@ function Dashboard() {
   const footerIdentityRef = React.useRef({ name: "", email: "" });
   const [footerIdentity, setFooterIdentity] = React.useState({ name: "", email: "" });
   const voiceIntakeResume = userProfile.voice_intake_resume;
-  const voiceIntakeResumeQuestion = voiceIntakeResume?.current_question || voiceIntakeResume?.next_question || "";
   const voiceIntakeCurrentQuestion = voiceIntakeResume?.current_question || "";
   const voiceIntakeInProgress =
     voiceIntakeResume?.status === "in_progress" &&
@@ -344,9 +342,7 @@ function Dashboard() {
   const voiceIntakeCenterView = getVoiceIntakeCenterView(voiceIntakeResume);
 
   // All state declarations up front so effects can reference them
-  const [chats, setChats] = React.useState([
-    { id: "msg-1", sender: "eve", content: "Hi there — I'm Eve, your career partner on Pontis. How can I help you today?" },
-  ]);
+  const [chats, setChats] = React.useState([]);
   const [chatRestored, setChatRestored] = React.useState(false);
   const [openingFailed, setOpeningFailed] = React.useState(false);
   const [inputValue, setInputValue] = React.useState("");
@@ -661,7 +657,7 @@ function Dashboard() {
           .then((opening) => {
             const reply = opening.data?.reply;
             if (reply) {
-              setChats((prev) => (prev.length <= 1 ? [{ id: "msg-1", sender: "eve", content: repairMojibake(reply) }] : prev));
+              setChats((prev) => (prev.length === 0 ? [{ id: "msg-1", sender: "eve", content: repairMojibake(reply) }] : prev));
               setChatRestored(true);
               return undefined;
             }
@@ -684,28 +680,6 @@ function Dashboard() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [candidateId, getChatSessionId]);
 
-  // Update greeting once real profile loads - personalise with name, never ask for already-known info
-  React.useEffect(() => {
-    // Fallback only: used when Eve's generated opening is unavailable.
-    if (chatRestored || !openingFailed) return;
-    const firstName = userProfile.name?.split(" ")[0];
-    const hasResume = documents?.resume != null;
-    const profileComplete = userProfile.headline && userProfile.keySkills?.length > 0;
-    const greeting = buildDashboardEveGreetingFromProfile({
-      firstName,
-      profileComplete,
-      hasResume,
-      voiceIntakeResume,
-      missingQuestions: userProfile.missing_questions,
-    });
-    if (!greeting) return;
-    setChats((prev) =>
-      prev[0]?.id === "msg-1"
-        ? [{ ...prev[0], content: greeting }, ...prev.slice(1)]
-        : prev
-    );
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatRestored, openingFailed, voiceIntakeInProgress, voiceIntakeResumeQuestion, userProfile.name, userProfile.headline, userProfile.keySkills?.length, userProfile.missing_questions, documents?.resume]);
   // Opportunities count
   React.useEffect(() => {
     if (!candidateId || !hasJobsAccess) {
@@ -1025,7 +999,7 @@ function Dashboard() {
   const handleSendMessage = async (e) => {
     e.preventDefault();
     const text = inputValue.trim();
-    if (!text || sending) return;
+    if (!text || sending || !chatRestored) return;
 
     const userMsg = { id: `u-${Date.now()}-${++chatMessageSequenceRef.current}`, sender: "user", content: text };
     const nextChats = [...chats, userMsg];
@@ -1375,13 +1349,14 @@ function Dashboard() {
                 setInputValue={setInputValue}
                 onSend={handleSendMessage}
                 sending={sending}
+                chatReady={chatRestored}
                 onPause={pauseChat}
                 composerFocusToken={composerFocusToken}
                 pendingConfirmation={pendingConfirmation}
                 confirmationState={confirmationState}
                 onConfirm={() => resolveConfirmation("confirm")}
                 onReject={() => resolveConfirmation("reject")}
-                chatError={chatError}
+                chatError={chatError || (openingFailed ? "Eve couldn't load the conversation. Refresh to try again." : null)}
                 onRetryChat={retryLastChat}
                 onMicClick={async () => {
                   userChoseCenterViewRef.current = true;
@@ -1572,8 +1547,10 @@ function Dashboard() {
                 setInputValue={setInputValue}
                 onSend={handleSendMessage}
                 sending={sending}
+                chatReady={chatRestored}
                 onPause={pauseChat}
                 composerFocusToken={composerFocusToken}
+                chatError={chatError || (openingFailed ? "Eve couldn't load the conversation. Refresh to try again." : null)}
                 onMicClick={async () => {
                   userChoseCenterViewRef.current = true;
                   const fresh = await refreshProfile();

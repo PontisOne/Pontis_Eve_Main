@@ -76,6 +76,7 @@ export default function ChatHub({
   setInputValue,
   onSend,
   sending,
+  chatReady = true,
   onPause,
   onMicClick,
   composerFocusToken,
@@ -202,7 +203,7 @@ export default function ChatHub({
             className="w-7 h-7 rounded-full flex items-center justify-center text-[#9A9A98] hover:bg-black/[0.04]"
             data-testid="chat-attach-btn"
             aria-label="Attach"
-            disabled={sending}
+            disabled={sending || !chatReady}
           >
             <Plus className="w-4 h-4" strokeWidth={1.75} />
           </button>
@@ -226,7 +227,7 @@ export default function ChatHub({
             }}
             placeholder="Ask Eve anything…"
             className="flex-1 min-w-0 max-h-40 resize-none bg-transparent border-none text-[13.5px] leading-5 text-[#1F1F1F] placeholder:text-[#B5B5B3] focus:outline-none py-1 font-normal"
-            disabled={sending}
+            disabled={sending || !chatReady}
           />
           {onMicClick && (
             <button
@@ -255,7 +256,7 @@ export default function ChatHub({
             <button
               type="submit"
               data-testid="chat-send-btn"
-              disabled={!inputValue.trim()}
+              disabled={!inputValue.trim() || !chatReady}
               className="w-8 h-8 rounded-full bg-[#1F1F1F] text-white flex items-center justify-center disabled:opacity-40 hover:bg-black transition-colors"
               aria-label="Send"
             >

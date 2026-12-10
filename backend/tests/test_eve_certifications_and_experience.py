@@ -26,6 +26,10 @@ def _writer_with(**display_changes) -> dict:
 
 def test_writer_schema_requires_certifications() -> None:
     schema: Any = eve_ai.WRITER_SCHEMA
+    filters = schema["json_schema"]["schema"]["properties"]["filters"]
+    assert filters["properties"]["willing_to_relocate"] == {
+        "type": ["boolean", "null"]
+    }
     display = schema["json_schema"]["schema"]["properties"]["display"]
     assert "certifications" in display["required"]
     item = display["properties"]["certifications"]["items"]

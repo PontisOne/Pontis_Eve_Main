@@ -47,6 +47,26 @@ OPENING_INSTRUCTION = (
     "written anything yet. Write your first message."
 )
 
+SEARCH_PLAN = (
+    "Before writing, privately compare the candidate's latest answer with the "
+    "resume, voice transcript, saved facts and every answered exchange. Treat "
+    "each specific detail as known if stated in any of those sources, even if "
+    "the profile writer has not saved it yet. Treat 'I don't know', refusal, "
+    "deflection and a changed subject as closed for this visit. Never ask the "
+    "same information again through a paraphrase or another angle. A missing "
+    "detail hint is stale if the conversation already answered or declined it. "
+    "Choose a question only if its answer would add a useful unknown job-search "
+    "fact. Prioritize next roles or concrete directions, locations and work "
+    "mode, work authorization where relevant, compensation, employment type, "
+    "availability and deal-breakers. Do not turn one achievement into a chain "
+    "of implementation, tuning and metric questions. After one useful follow-up, "
+    "move to another unknown search detail. If the candidate wants something "
+    "new, explore their next direction. If they are unsure, offer grounded "
+    "directions once, then move on. If nothing useful remains unknown, respond "
+    "naturally without a question. Answer the candidate's own question first. "
+    "Write only the conversational reply, never your analysis."
+)
+
 
 def prompt_first_chat_enabled() -> bool:
     """The prompt-first chat is on unless EVE_CHAT_PROMPT_FIRST is set to false."""
@@ -298,6 +318,25 @@ def previous_questions(
     return asked
 
 
+def conversation_evidence(messages: list[dict[str, str]]) -> str:
+    """Give the model recent answers and declined questions as conversation evidence."""
+    pairs: list[str] = []
+    for index, item in enumerate(messages[:-1]):
+        if item.get("role") != "assistant":
+            continue
+        question = _questions(str(item.get("content") or ""))
+        if not question:
+            continue
+        answer = next(
+            (str(later.get("content") or "").strip() for later in messages[index + 1 :]
+             if later.get("role") == "user"),
+            "",
+        )
+        if answer:
+            pairs.append(f"Asked: {question[-1]} Answered: {answer[:300]}")
+    return "\n".join(pairs[-12:])
+
+
 def find_repeats(
     reply: str,
     *,
@@ -340,6 +379,36 @@ def remove_questions(reply: str, questions: list[str]) -> str:
         if sentence not in questions
     ]
     return " ".join(remaining).strip()
+
+
+async def _revisits_answered_topic(
+    question: str, answered: str, latest_message: str,
+    *, candidate_id: str, session_id: str,
+) -> bool:
+    """Use the LLM to catch paraphrased follow-ups the lexical check misses."""
+    if not answered or not question:
+        return False
+    try:
+        verdict = await _complete(
+            [
+                {"role": "system", "content": (
+                    "You review a career chat question. Reply only YES or NO. "
+                    "YES if the proposed question asks for another detail about "
+                    "a subject already explored in the answered exchanges, or "
+                    "reasks a declined question. NO if it seeks a genuinely new "
+                    "job-search fact or the candidate explicitly invited this "
+                    "follow-up in their latest message."
+                )},
+                {"role": "user", "content": json.dumps({
+                    "answered_exchanges": answered,
+                    "latest_message": latest_message,
+                    "proposed_question": question,
+                }, ensure_ascii=False)},
+            ], candidate_id=candidate_id, session_id=session_id,
+        )
+    except HTTPException:
+        return False
+    return verdict.strip().upper() == "YES"
 
 
 # ---------------------------------------------------------------------------
@@ -548,12 +617,26 @@ async def build_context(candidate_id: str) -> ChatContext:
         strength=str(percent),
         label=label,
         system_notes=notes,
+    ) + "\n\n# Current conversation plan\n" + SEARCH_PLAN
+    known = KnownFacts.build(writer, preferences)
+    system_prompt += (
+        "\n\n# Saved candidate facts\n"
+        + (
+            json.dumps(known.facts, ensure_ascii=False)
+            if known.facts else "No structured search facts saved yet."
+        )
+        + "\nThese are saved facts, not a checklist. An absent field may still "
+        "be answered "
+        "in the resume, voice call, or conversation. Read those before asking. "
+        "A refusal, uncertainty, or change of subject is a reason to move on, "
+        "not to repeat the question.\n# Questions already discussed\n"
+        + (conversation_evidence(history) or "None yet.")
     )
     return ChatContext(
         system_prompt=system_prompt,
         history=history,
         voice_transcript=voice,
-        known=KnownFacts.build(writer, preferences),
+        known=known,
     )
 
 
@@ -683,6 +766,12 @@ async def _generate_checked(
     repeats = find_repeats(
         reply, known=context.known, asked_before=asked, latest_message=latest_message
     )
+    if not repeats and _questions(reply) and len(asked) >= 2:
+        if await _revisits_answered_topic(
+            _questions(reply)[0], conversation_evidence(answered_history),
+            latest_message, candidate_id=candidate_id, session_id=session_id,
+        ):
+            repeats = [(_questions(reply)[0], "an already explored topic")]
     if not repeats:
         return reply
     logger.info(
@@ -708,6 +797,12 @@ async def _generate_checked(
     still = find_repeats(
         second, known=context.known, asked_before=asked, latest_message=latest_message
     )
+    if not still and _questions(second) and len(asked) >= 2:
+        if await _revisits_answered_topic(
+            _questions(second)[0], conversation_evidence(answered_history),
+            latest_message, candidate_id=candidate_id, session_id=session_id,
+        ):
+            still = [(_questions(second)[0], "an already explored topic")]
     if not still:
         return second
     trimmed = remove_questions(second, [question for question, _ in still])

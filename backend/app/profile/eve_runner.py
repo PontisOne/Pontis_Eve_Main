@@ -519,6 +519,8 @@ def preferences_from_filters(filters: dict[str, Any]) -> dict[str, Any]:
     availability = str(filters.get("availability_text") or "").strip()
     if availability:
         values["notice_period"] = availability
+    if isinstance(filters.get("willing_to_relocate"), bool):
+        values["willing_to_relocate"] = filters["willing_to_relocate"]
     return values
 
 
@@ -537,7 +539,8 @@ async def _sync_preferences(
     result = await db.execute(
         text("""
             SELECT preferred_roles, preferred_locations, preferred_industries,
-                   employment_types, remote_preference, expected_salary, notice_period
+                   employment_types, remote_preference, expected_salary, notice_period,
+                   willing_to_relocate
             FROM candidate_preferences WHERE candidate_id = :cid LIMIT 1
         """),
         {"cid": candidate_id},

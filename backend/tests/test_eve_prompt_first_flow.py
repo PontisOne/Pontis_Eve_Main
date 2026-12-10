@@ -11,6 +11,45 @@ from app.chat import eve_v3
 from app.profile import eve_context, eve_runner
 from app.profile.service import _manual_edit_changes
 
+
+def test_conversation_evidence_keeps_answered_and_declined_topics():
+    history = [
+        {"role": "assistant", "content": "How many candidates used the interviewer?"},
+        {"role": "user", "content": "Around 700 candidates."},
+        {"role": "assistant", "content": "How did you tune its scoring?"},
+        {"role": "user", "content": "I would rather discuss something new."},
+    ]
+    evidence = eve_v3.conversation_evidence(history)
+    assert "Around 700 candidates" in evidence
+    assert "I would rather discuss something new" in evidence
+    assert evidence.count("Asked:") == 2
+
+
+@pytest.mark.asyncio
+async def test_semantic_review_moves_off_answered_project(monkeypatch) -> None:
+    history = [
+        {"role": "assistant", "content": "What did you build?"},
+        {"role": "user", "content": "An AI interviewer."},
+        {"role": "assistant", "content": "How many people used it?"},
+    ]
+    calls = iter([
+        "Did that volume change how you tuned the model?", "YES",
+        "What roles would you like to explore next?", "NO",
+    ])
+
+    async def fake_complete(_messages, **_kwargs):
+        return next(calls)
+
+    monkeypatch.setattr(eve_v3, "_complete", fake_complete)
+    context = eve_v3.ChatContext(
+        system_prompt="system", history=history, voice_transcript="",
+        known=eve_v3.KnownFacts(),
+    )
+    reply = await eve_v3._generate_checked(
+        context, [*history, {"role": "user", "content": "Around 700."}],
+        latest_message="Around 700.", candidate_id="candidate", session_id="session",
+    )
+    assert reply == "What roles would you like to explore next?"
 WRITER = {
     "filters": {
         "base_location": {"city": "Pune", "region": "Maharashtra", "country": "India"},
@@ -271,6 +310,12 @@ def test_preferences_ignore_unknown_values() -> None:
     assert eve_runner.preferences_from_filters(
         {"work_modes": ["remote", "hybrid"]}
     ) == {"remote_preference": "Flexible"}
+
+
+def test_relocation_answer_maps_to_its_preference() -> None:
+    assert eve_runner.preferences_from_filters(
+        {"willing_to_relocate": False}
+    ) == {"willing_to_relocate": False}
 
 
 class _Result:
