@@ -270,6 +270,71 @@ def _edit_message(edit: dict[str, Any]) -> str:
     )
 
 
+def _writer_certification_names(writer: dict[str, Any] | None) -> list[str]:
+    display = _as_dict(_as_dict(writer).get("display"))
+    return [
+        str(item.get("name")).strip()
+        for item in display.get("certifications") or []
+        if isinstance(item, dict) and str(item.get("name") or "").strip()
+    ]
+
+
+def merge_certifications(
+    *,
+    saved: list[Any],
+    removed: list[Any],
+    previous_writer: list[str],
+    writer: list[str],
+    new_text: str,
+) -> tuple[list[str], list[str]]:
+    """Fold one writer run's certifications into the saved list.
+
+    Returns ``(certifications, certifications_removed)``. New writer
+    certifications are added unless the candidate removed them earlier. A
+    certification the previous run had and this run dropped is removed only
+    when the candidate's new messages mention it (an explicit request); a
+    silent omission by the model never deletes anything. A removed
+    certification comes back when the candidate mentions it again.
+    """
+    from app.profile.service import certification_key
+
+    mentioned_text = certification_key(new_text)
+
+    def mentioned(name: str) -> bool:
+        key = certification_key(name)
+        return bool(key) and f" {key} " in f" {mentioned_text} "
+
+    def name_of(item: Any) -> str:
+        value = item.get("name") if isinstance(item, dict) else item
+        return str(value or "").strip()
+
+    saved_names = [name for name in map(name_of, saved) if name]
+    tombstones = {
+        certification_key(name): name
+        for name in map(name_of, removed)
+        if certification_key(name)
+    }
+    writer_keys = {certification_key(name) for name in writer}
+    for name in previous_writer:
+        key = certification_key(name)
+        if key and key not in writer_keys and mentioned(name):
+            tombstones.setdefault(key, name)
+    for name in writer:
+        key = certification_key(name)
+        if key in tombstones and mentioned(name):
+            tombstones.pop(key)
+
+    output: list[str] = []
+    seen: set[str] = set()
+    for name in [*saved_names, *writer]:
+        key = certification_key(name)
+        if not key or key in seen or key in tombstones:
+            continue
+        seen.add(key)
+        output.append(name)
+    return output, list(tombstones.values())
+
+
 async def run_latest(candidate_id: str) -> None:
     """Run the analyst and writer for the candidate's newest requested sequence."""
     deps = _deps()
@@ -363,6 +428,8 @@ async def run_latest(candidate_id: str) -> None:
         else [],
         error="; ".join(errors) or None,
         previous_documents=previous_writer.get("semantic_documents"),
+        previous_certifications=_writer_certification_names(previous_writer),
+        new_messages_text="\n".join(item["content"] for item in new_messages),
     )
     if not saved:
         return
@@ -528,6 +595,53 @@ async def _sync_preferences(
     return True
 
 
+async def _sync_certifications(
+    db: Any,
+    candidate_id: str,
+    *,
+    previous: list[str],
+    writer: list[str],
+    new_text: str,
+) -> None:
+    """Persist the writer's certifications into raw_data.certifications."""
+    row = await db.execute(
+        text("""
+            SELECT raw_data->'certifications' AS certifications,
+                   raw_data->'certifications_removed' AS removed
+            FROM candidates WHERE id = :cid
+        """),
+        {"cid": candidate_id},
+    )
+    current = row.mappings().fetchone() or {}
+    saved = _as_list(current.get("certifications"))
+    removed = _as_list(current.get("removed"))
+    certifications, tombstones = merge_certifications(
+        saved=saved,
+        removed=removed,
+        previous_writer=previous,
+        writer=writer,
+        new_text=new_text,
+    )
+    if certifications == saved and tombstones == removed:
+        return
+    await db.execute(
+        text("""
+            UPDATE candidates
+            SET raw_data = jsonb_set(
+                    jsonb_set(COALESCE(raw_data, '{}'::jsonb), '{certifications}',
+                              CAST(:certifications AS jsonb), true),
+                    '{certifications_removed}', CAST(:removed AS jsonb), true),
+                updated_at = now()
+            WHERE id = :cid
+        """),
+        {
+            "cid": candidate_id,
+            "certifications": json.dumps(certifications),
+            "removed": json.dumps(tombstones),
+        },
+    )
+
+
 async def _save(
     candidate_id: str,
     seq: int,
@@ -538,6 +652,8 @@ async def _save(
     consumed_edit_seqs: list[int],
     error: str | None,
     previous_documents: Any = None,
+    previous_certifications: list[str] | None = None,
+    new_messages_text: str = "",
 ) -> bool:
     deps = _deps()
     async with deps.session_factory() as db:
@@ -559,8 +675,9 @@ async def _save(
                 return False
             eve_ai_patch: dict[str, Any] = {"input_seq": seq}
             if analyst is not None:
+                # The analyst guides Eve's questions only. Profile strength is
+                # computed from the saved profile (app.profile.profile_meter).
                 eve_ai_patch["analyst"] = analyst["analyst"]
-                eve_ai_patch["meter"] = analyst["meter"]
             if writer is not None:
                 dates = eve_ai.analyse_experience_dates(writer["display"]["experience"])
                 eve_ai_patch["resume_notes"] = eve_ai.resume_notes(dates)
@@ -619,6 +736,14 @@ async def _save(
                     "consumed": consumed_edit_seqs,
                 },
             )
+            if writer is not None:
+                await _sync_certifications(
+                    db,
+                    candidate_id,
+                    previous=previous_certifications or [],
+                    writer=_writer_certification_names(writer),
+                    new_text=new_messages_text,
+                )
             matching_changed = False
             if writer is not None:
                 preferences_changed = await _sync_preferences(

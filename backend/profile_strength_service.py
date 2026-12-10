@@ -14,8 +14,9 @@ Architecture:
 
 from __future__ import annotations
 
-import logging
 import json
+import logging
+import os
 import re
 from datetime import UTC, datetime
 from typing import Any
@@ -196,7 +197,7 @@ def _read_project_evidence(
             elif _has_text(item):
                 # Legacy profile storage allowed a candidate-supplied project
                 # title as a string; retain that genuine project evidence.
-                title = _clean(item)
+                title: Any = _clean(item)
                 records.append({"title": title, "description": title})
 
     # Self-Projects have historically lived in the work-experience payload,
@@ -587,7 +588,7 @@ def _backfill_demonstrated_skill_evidence(candidate: dict, raw: dict) -> dict:
         for s in (candidate.get("skills") or [])
         if str(s).strip()
     }
-    texts = []
+    texts: list[Any] = []
     for item in _normalize_json_list(candidate.get("work_experience")):
         if isinstance(item, dict):
             texts.extend(
@@ -1718,7 +1719,7 @@ def _build_ninety_percent_guidance(
             "What salary range are you targeting?",
         ),
     }
-    items = []
+    items: list[Any] = []
     seen_actions = set()
 
     def add(action: str, title: str, section: str, question: str) -> None:
@@ -2113,6 +2114,20 @@ def build_profile_strength_diagnostic(
 # ---------------------------------------------------------------------------
 
 
+def uses_profile_meter(raw: Any) -> bool:
+    """True for prompt-first candidates, who are scored by the profile rubric.
+
+    ``EVE_PROFILE_METER=legacy`` switches back to the legacy calculator.
+    """
+    if os.environ.get("EVE_PROFILE_METER", "").strip().lower() == "legacy":
+        return False
+    if not isinstance(raw, dict):
+        return False
+    return isinstance(raw.get("eve_ai"), dict) or isinstance(
+        raw.get("profile_writer"), dict
+    )
+
+
 def calculate_profile_strength_v2(
     candidate: dict,
     raw_data: dict | None = None,
@@ -2133,46 +2148,25 @@ def calculate_profile_strength_v2(
         else _parse_raw(candidate.get("raw_data"))
     )
 
-    # Prompt-first V3 analyst results are authoritative when present. The
-    # legacy deterministic calculator remains the compatibility fallback for
-    # candidates who have not yet received an analyst run.
-    eve_ai = raw.get("eve_ai") if isinstance(raw, dict) else None
-    stored_analyst = eve_ai.get("analyst") if isinstance(eve_ai, dict) else None
-    if isinstance(stored_analyst, dict):
-        try:
-            from app.profile.eve_ai import AnalystResult, meter_from_analyst
+    # Prompt-first candidates (anyone with Eve analyst/writer state) are
+    # scored by the deterministic profile rubric: the same saved profile
+    # always gives the same score, and it only rises as information is added.
+    # The LLM analyst no longer sets the number; it only guides questions.
+    # The legacy calculator below remains for candidates without that state.
+    if uses_profile_meter(raw):
+        from app.profile.profile_meter import calculate_profile_meter
 
-            analyst = AnalystResult.model_validate(stored_analyst)
-            meter = meter_from_analyst(analyst)
-            dimensions = {
-                item["id"]: {
-                    "resume_level": item["resume_level"],
-                    "conversation_level": item["conversation_level"],
-                    "evidence": item["evidence"],
-                    "gap": item["gap"],
-                }
-                for item in meter["dimensions"]
-            }
-            return {
-                "profile_strength": {"percent": meter["percent"], "label": meter["label"]},
-                "percent": meter["percent"],
-                "label": meter["label"],
-                "dimensions": dimensions,
-                "eve_ai": eve_ai,
-                "roles_open": meter["roles_open"],
-                "visible_to_adam": meter["visible_to_adam"],
-                "ninety_percent_guidance": {
-                    "current_percent": meter["percent"],
-                    "remaining_percent_to_90": max(0, 90 - meter["percent"]),
-                    "items": [
-                        {"question": item["gap"], "topic_id": item["id"]}
-                        for item in meter["dimensions"]
-                        if item["gap"]
-                    ],
-                },
-            }
-        except (TypeError, ValueError, ValidationError, KeyError) as exc:
-            logger.warning("[profile_strength] invalid stored Eve analyst result: %s", exc)
+        result = calculate_profile_meter(candidate, raw, prefs_row)
+        logger.info(
+            "[profile_strength] candidate=%s scoring=profile_rubric percent=%d %s",
+            candidate.get("id") or candidate.get("candidate_id") or "unknown",
+            result["percent"],
+            ",".join(
+                f"{key}:{value['earned_points']}/{value['weight']}"
+                for key, value in result["dimensions"].items()
+            ),
+        )
+        return result
 
     # Resolve parsed_resume fallback for fields not yet in DB columns
     parsed_resume = _parse_raw(candidate.get("parsed_resume_json"))

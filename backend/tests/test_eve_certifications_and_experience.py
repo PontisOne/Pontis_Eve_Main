@@ -55,17 +55,41 @@ def test_writer_without_certifications_key_is_still_valid() -> None:
 
 
 @pytest.mark.parametrize(
-    "bad",
+    ("bad", "expected"),
     [
-        "AWS",
-        [{"name": "AWS", "issuer": None, "year": None, "source": "guess"}],
-        [{"name": "AWS", "issuer": None, "source": "candidate"}],
-        [{"name": None, "issuer": None, "year": None, "source": "candidate"}],
+        ("AWS", [{"name": "AWS", "issuer": None, "year": None, "source": "candidate"}]),
+        (
+            [{"name": "AWS", "issuer": None, "year": None, "source": "guess"}],
+            [{"name": "AWS", "issuer": None, "year": None, "source": "candidate"}],
+        ),
+        (
+            [{"name": "AWS", "issuer": None, "source": "candidate"}],
+            [{"name": "AWS", "issuer": None, "year": None, "source": "candidate"}],
+        ),
+        ([{"name": None, "issuer": None, "year": None, "source": "candidate"}], []),
+        (
+            [
+                "Google Data Analytics",
+                {"title": "CKA", "issuer": "CNCF", "source": "both"},
+            ],
+            [
+                {
+                    "name": "Google Data Analytics",
+                    "issuer": None,
+                    "year": None,
+                    "source": "candidate",
+                },
+                {"name": "CKA", "issuer": "CNCF", "year": None, "source": "both"},
+            ],
+        ),
     ],
 )
-def test_writer_rejects_malformed_certifications(bad) -> None:
-    with pytest.raises(ValueError):
-        eve_ai._validate_writer_shape(_writer_with(certifications=copy.deepcopy(bad)))
+def test_writer_repairs_malformed_certifications(bad, expected) -> None:
+    """A malformed certification must never throw away the whole writer run."""
+    result = eve_ai._validate_writer_shape(
+        _writer_with(certifications=copy.deepcopy(bad))
+    )
+    assert result["display"]["certifications"] == expected
 
 
 def test_prompts_cover_certifications_and_not_reasking() -> None:

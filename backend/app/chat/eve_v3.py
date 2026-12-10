@@ -32,7 +32,15 @@ logger = logging.getLogger(__name__)
 
 CHAT_TEMPERATURE = 0.7
 CHAT_MAX_TOKENS = 2500
-CHAT_REASONING_EFFORT = "low"
+# Sarvam's reasoning shares the max_tokens budget with the reply. With
+# reasoning on, about half of chat turns spent the whole budget thinking and
+# returned an empty reply (a 503 for the candidate) after ~15 seconds. With it
+# off, replies take about a second. EVE_CHAT_REASONING_EFFORT=low restores it.
+CHAT_REASONING_EFFORT: str | None = (
+    os.environ.get("EVE_CHAT_REASONING_EFFORT", "").strip().lower() or None
+)
+if CHAT_REASONING_EFFORT in {"none", "off", "false", "0"}:
+    CHAT_REASONING_EFFORT = None
 MAX_CANDIDATE_MESSAGE_CHARS = 4000
 OPENING_INSTRUCTION = (
     "The candidate has just opened the chat on their dashboard and has not "
@@ -355,6 +363,35 @@ def clean_reply(content: str) -> str:
 async def _complete(
     messages: list[dict[str, str]], *, candidate_id: str, session_id: str
 ) -> str:
+    reply = await _complete_once(
+        messages,
+        candidate_id=candidate_id,
+        session_id=session_id,
+        reasoning_effort=CHAT_REASONING_EFFORT,
+    )
+    if not reply and CHAT_REASONING_EFFORT is not None:
+        # Reasoning used up the token budget; answer once more without it.
+        logger.info("[eve-chat] empty reply, retrying without reasoning")
+        reply = await _complete_once(
+            messages,
+            candidate_id=candidate_id,
+            session_id=session_id,
+            reasoning_effort=None,
+        )
+    if not reply:
+        raise HTTPException(
+            status_code=503, detail="Eve couldn't reply just now. Please try again."
+        )
+    return reply
+
+
+async def _complete_once(
+    messages: list[dict[str, str]],
+    *,
+    candidate_id: str,
+    session_id: str,
+    reasoning_effort: str | None,
+) -> str:
     service = _service()
     try:
         response = await service.openai_client.chat.completions.create(
@@ -362,7 +399,7 @@ async def _complete(
             messages=messages,
             temperature=CHAT_TEMPERATURE,
             max_tokens=CHAT_MAX_TOKENS,
-            reasoning_effort=CHAT_REASONING_EFFORT,
+            reasoning_effort=reasoning_effort,
             _telemetry={
                 "workflow": "chat_generation",
                 "function_name": "eve_v3_chat_turn",
@@ -382,12 +419,7 @@ async def _complete(
             status_code=503,
             detail="Eve couldn't reply just now. Please try again.",
         ) from error
-    reply = clean_reply(content)
-    if not reply:
-        raise HTTPException(
-            status_code=503, detail="Eve couldn't reply just now. Please try again."
-        )
-    return reply
+    return clean_reply(content)
 
 
 # ---------------------------------------------------------------------------
@@ -416,23 +448,50 @@ async def _load_preferences(candidate_id: str) -> dict[str, Any]:
     return dict(row) if row else {}
 
 
-def _strength(candidate: dict[str, Any], raw: dict[str, Any]) -> tuple[int, str]:
-    eve_ai_state = eve_context._as_dict(raw.get("eve_ai"))
-    meter = (
-        eve_ai_state.get("meter")
-        if isinstance(eve_ai_state.get("meter"), dict)
-        else None
-    )
-    if meter and meter.get("percent") is not None:
-        return int(meter["percent"]), str(meter.get("label") or "")
+async def _load_certificates(candidate_id: str) -> list[dict[str, Any]]:
+    """Uploaded certificate files, which count toward the profile meter."""
+    service = _service()
+    try:
+        async with service.SessionLocal() as db:
+            result = await db.execute(
+                text(
+                    "SELECT id, file_name FROM candidate_certificates "
+                    "WHERE candidate_id = :cid"
+                ),
+                {"cid": candidate_id},
+            )
+            rows = result.fetchall()
+    except Exception:
+        return []
+    return [{"id": str(row[0]), "file_name": row[1]} for row in rows]
+
+
+def _meter(
+    candidate: dict[str, Any], raw: dict[str, Any], preferences: dict[str, Any]
+) -> dict[str, Any]:
+    """The same profile-strength detail the dashboard shows."""
     try:
         from profile_strength_service import calculate_profile_strength_v2
 
-        detail = calculate_profile_strength_v2(candidate)
-        percent = int(detail.get("percent") or 0)
+        return calculate_profile_strength_v2(candidate, raw, preferences or None)
     except Exception:
-        percent = 0
-    label = "Weak" if percent < 70 else "Developing" if percent < 90 else "Strong"
+        logger.warning("[eve-chat] profile strength failed", exc_info=True)
+        return {}
+
+
+def _strength(
+    candidate: dict[str, Any],
+    raw: dict[str, Any],
+    preferences: dict[str, Any] | None = None,
+    meter: dict[str, Any] | None = None,
+) -> tuple[int, str]:
+    detail = meter if meter is not None else _meter(candidate, raw, preferences or {})
+    percent = int(detail.get("percent") or 0)
+    label = str(detail.get("label") or "")
+    if not label:
+        from app.profile.profile_meter import label_for
+
+        label = label_for(percent)
     return percent, label
 
 
@@ -463,10 +522,16 @@ async def build_context(candidate_id: str) -> ChatContext:
         if part
     )
     titles = filters.get("target_titles") or preferences.get("preferred_roles") or []
-    percent, label = _strength(candidate, raw)
+    scoring_candidate = {
+        **candidate,
+        "candidate_certificates": await _load_certificates(candidate_id),
+    }
+    meter = _meter(scoring_candidate, raw, preferences)
+    percent, label = _strength(candidate, raw, preferences, meter)
     notes = eve_context.build_system_notes(
         writer=writer,
         analyst=analyst,
+        meter=meter,
         preferences=preferences,
         not_suitable_in_a_row=not_suitable,
         returning_after_break=eve_context.is_returning_after_break(last_chat_at),
@@ -492,7 +557,113 @@ async def build_context(candidate_id: str) -> ChatContext:
     )
 
 
+# ---------------------------------------------------------------------------
+# Brevity: every message fits in two lines of the chat panel
+# ---------------------------------------------------------------------------
+
+# The chat panel shows roughly 80 characters per line. A message may be at
+# most two lines; the question in it must fit on one.
+MAX_REPLY_CHARS = 180
+MAX_QUESTION_CHARS = 110
+MAX_REPLY_SENTENCES = 2
+BREVITY_CORRECTION = (
+    "Your draft is too long. Rewrite it in at most two short lines (under "
+    f"{MAX_REPLY_CHARS} characters in total): at most one short reaction, then "
+    "one simple, clear question of one line (under 15 words) with no lists, "
+    "options or sub-questions. Keep the same meaning and the same question topic."
+)
+
+
+def _sentences(reply: str) -> list[str]:
+    return [part for part in re.split(r"(?<=[.!?])\s+", reply.strip()) if part]
+
+
+def is_too_long(reply: str) -> bool:
+    questions = _questions(reply)
+    return (
+        len(reply) > MAX_REPLY_CHARS
+        or len(_sentences(reply)) > MAX_REPLY_SENTENCES
+        or len(questions) > 1
+        or any(len(question) > MAX_QUESTION_CHARS for question in questions)
+    )
+
+
+def shorten_reply(reply: str) -> str:
+    """Last-resort trim: one short lead sentence and one question, in order."""
+    sentences = _sentences(reply)
+    if not sentences:
+        return reply
+    questions = [s for s in sentences if s.rstrip().endswith("?")]
+    question = min(questions, key=len) if len(questions) > 1 else (
+        questions[0] if questions else ""
+    )
+    leads = [s for s in sentences if not s.rstrip().endswith("?")]
+    if question:
+        lead = next(
+            (s for s in leads if len(s) + 1 + len(question) <= MAX_REPLY_CHARS),
+            "",
+        )
+        return f"{lead} {question}".strip()
+    kept: list[str] = []
+    for sentence in sentences[:MAX_REPLY_SENTENCES]:
+        if len(" ".join([*kept, sentence])) <= MAX_REPLY_CHARS:
+            kept.append(sentence)
+    return " ".join(kept) or sentences[0]
+
+
 async def _generate(
+    context: ChatContext,
+    conversation: list[dict[str, str]],
+    *,
+    latest_message: str,
+    candidate_id: str,
+    session_id: str,
+) -> str:
+    """Generate a reply, then make sure it is at most two short lines."""
+    reply = await _generate_checked(
+        context,
+        conversation,
+        latest_message=latest_message,
+        candidate_id=candidate_id,
+        session_id=session_id,
+    )
+    if not is_too_long(reply):
+        return reply
+    logger.info(
+        "[eve-chat] brevity_check fired candidate=%s chars=%d", candidate_id, len(reply)
+    )
+    try:
+        rewritten = await _complete(
+            [
+                {"role": "system", "content": context.system_prompt},
+                *conversation,
+                {"role": "assistant", "content": reply},
+                {"role": "system", "content": BREVITY_CORRECTION},
+            ],
+            candidate_id=candidate_id,
+            session_id=session_id,
+        )
+    except HTTPException:
+        # The draft is already a valid reply; never fail the turn over length.
+        return shorten_reply(reply)
+    # The draft passed the repeat check; the rewrite must not undo that.
+    asked = previous_questions(
+        [*context.history, {"role": "user", "content": latest_message}],
+        context.voice_transcript,
+    )
+    if find_repeats(
+        rewritten,
+        known=context.known,
+        asked_before=asked,
+        latest_message=latest_message,
+    ):
+        return shorten_reply(reply)
+    if not is_too_long(rewritten):
+        return rewritten
+    return shorten_reply(rewritten)
+
+
+async def _generate_checked(
     context: ChatContext,
     conversation: list[dict[str, str]],
     *,

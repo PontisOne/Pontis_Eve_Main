@@ -1,0 +1,726 @@
+"""Deterministic Profile Meter computed from the candidate's saved profile.
+
+The meter answers one question: could a recruiter (or Adam, the matcher) find
+and place this candidate without guessing? It reads only the persisted
+profile: the profile writer's display and filters, the legacy profile
+columns, the candidate_preferences row, saved certifications and uploaded
+certificate files. It never calls a model, so:
+
+* the same profile always gives the same score;
+* adding information can only keep or raise the score;
+* the score goes down only when information is actually removed.
+
+Each dimension is a list of checks worth fixed points. A check passes if
+*any* source holds the fact, so a manual edit counts as soon as it is saved,
+before the profile writer has absorbed it. Dimension ids match the ids the
+chat agent already uses for its "Missing detail" hint.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+STRONG_THRESHOLD = 90
+DEVELOPING_THRESHOLD = 60
+VISIBLE_TO_ADAM_THRESHOLD = 80
+
+# Order is the order gaps are suggested in when points are equal.
+DIMENSION_WEIGHTS: dict[str, int] = {
+    "target_direction": 15,
+    "recent_impact": 15,
+    "skills_depth": 15,
+    "location_auth": 12,
+    "comp_logistics": 12,
+    "domain_scope": 10,
+    "education_credentials": 10,
+    "story_motivation": 11,
+}
+
+DIMENSION_TITLES: dict[str, str] = {
+    "target_direction": "Roles you want",
+    "recent_impact": "Recent work and results",
+    "skills_depth": "Skills",
+    "location_auth": "Location and work authorization",
+    "comp_logistics": "Pay, job type and start date",
+    "domain_scope": "Industry and level",
+    "education_credentials": "Education and certifications",
+    "story_motivation": "Summary and what you want next",
+}
+
+_RESULT_WORDS = re.compile(
+    r"\b(?:built|launched|shipped|deployed|delivered|won|award|published|"
+    r"users?|customers?|clients?|patients?|revenue|saved|improv\w*|"
+    r"increas\w*|reduc\w*|grew|grow\w*|cut|automat\w*|achiev\w*)\b",
+    re.IGNORECASE,
+)
+_HAS_NUMBER = re.compile(r"\d")
+
+
+# ---------------------------------------------------------------------------
+# Small value helpers
+# ---------------------------------------------------------------------------
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return []
+        try:
+            parsed = json.loads(stripped)
+        except (TypeError, ValueError):
+            return [stripped]
+        return parsed if isinstance(parsed, list) else [parsed]
+    return list(value) if isinstance(value, list) else []
+
+
+def _text(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        return " ".join(value.split())
+    return ""
+
+
+def _key(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", _text(value).lower()).strip()
+
+
+def _names(values: Any, *keys: str) -> list[str]:
+    """Return the non-empty names in a list of strings or dicts, de-duplicated."""
+    seen: set[str] = set()
+    output: list[str] = []
+    for item in _as_list(values):
+        if isinstance(item, dict):
+            name = next((_text(item.get(k)) for k in keys if _text(item.get(k))), "")
+        else:
+            name = _text(item)
+        if name and _key(name) not in seen:
+            seen.add(_key(name))
+            output.append(name)
+    return output
+
+
+def _first_text(*values: Any) -> str:
+    return next((_text(v) for v in values if _text(v)), "")
+
+
+def _any_list(*values: Any) -> list[str]:
+    for value in values:
+        names = _names(value, "name", "title", "value")
+        if names:
+            return names
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Canonical view
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Role:
+    title: str
+    company: str
+    start: str
+    description: str
+    bullets: list[str] = field(default_factory=list)
+    numbered_bullets: int = 0
+    industry: str = ""
+    skills_used: list[str] = field(default_factory=list)
+    kind: str = "job"
+
+    @property
+    def body(self) -> str:
+        return " ".join([self.description, *self.bullets]).strip()
+
+
+@dataclass
+class MeterView:
+    roles: list[_Role]
+    projects: list[dict[str, Any]]
+    skills: list[str]
+    skills_with_evidence: int
+    writer_skill_count: int
+    education: list[dict[str, Any]]
+    certifications: list[str]
+    target_roles: list[str]
+    target_levels: list[str]
+    current_level: str
+    industries: list[str]
+    base_location: str
+    base_country: str
+    work_modes: list[str]
+    target_locations: list[str]
+    target_countries: list[str]
+    authorizations: dict[str, str]
+    open_to_any_location: bool
+    salary: str
+    availability: str
+    employment_types: list[str]
+    summary: str
+    highlights: list[str]
+    motivation: str
+    experience_years: float | None
+    is_fresher: bool
+
+
+def _writer_roles(display: dict[str, Any]) -> list[_Role]:
+    roles: list[_Role] = []
+    for item in _as_list(display.get("experience")):
+        if not isinstance(item, dict):
+            continue
+        bullets: list[str] = []
+        numbered = 0
+        for bullet in _as_list(item.get("bullets")):
+            text = _text(bullet.get("text") if isinstance(bullet, dict) else bullet)
+            if not text:
+                continue
+            bullets.append(text)
+            status = bullet.get("number_status") if isinstance(bullet, dict) else None
+            if status in {"stated", "approximate"} or _HAS_NUMBER.search(text):
+                numbered += 1
+        role = _Role(
+            title=_text(item.get("title")),
+            company=_text(item.get("company")),
+            start=_text(item.get("start")),
+            description=_text(item.get("scope")),
+            bullets=bullets,
+            numbered_bullets=numbered,
+            industry=_text(item.get("industry")),
+            skills_used=_names(item.get("skills_used")),
+            kind=_text(item.get("kind")) or "job",
+        )
+        if role.title or role.company:
+            roles.append(role)
+    return roles
+
+
+def _legacy_roles(candidate: dict[str, Any], parsed: dict[str, Any]) -> list[_Role]:
+    records = _as_list(candidate.get("work_experience")) or _as_list(
+        parsed.get("work_experience")
+    )
+    roles: list[_Role] = []
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        description = _first_text(item.get("description"), item.get("summary"))
+        role = _Role(
+            title=_first_text(item.get("title"), item.get("role")),
+            company=_text(item.get("company")),
+            start=_first_text(
+                item.get("start_date"), item.get("startDate"), item.get("dates")
+            ),
+            description=description,
+            numbered_bullets=1 if _HAS_NUMBER.search(description) else 0,
+        )
+        if role.title or role.company:
+            roles.append(role)
+    return roles
+
+
+def _base_location(
+    filters: dict[str, Any], candidate: dict[str, Any], parsed: dict[str, Any]
+) -> tuple[str, str]:
+    base = _as_dict(filters.get("base_location"))
+    country = _text(base.get("country"))
+    parts = [_text(base.get(k)) for k in ("city", "region", "country")]
+    text = ", ".join(p for p in parts if p)
+    if not text:
+        text = _first_text(candidate.get("location"), parsed.get("location"))
+    return text, country
+
+
+def _authorizations(filters: dict[str, Any]) -> dict[str, str]:
+    output: dict[str, str] = {}
+    for item in _as_list(filters.get("work_authorization")):
+        if not isinstance(item, dict):
+            continue
+        country = _key(item.get("country"))
+        status = _text(item.get("status"))
+        if country and status and status != "unknown":
+            output[country] = status
+    return output
+
+
+def _uploaded_certificate_count(candidate: dict[str, Any]) -> int:
+    return sum(
+        1
+        for item in _as_list(candidate.get("candidate_certificates"))
+        if isinstance(item, dict) and (item.get("id") or item.get("file_name"))
+    )
+
+
+def certification_names(candidate: dict[str, Any], raw: dict[str, Any]) -> list[str]:
+    """Every certification the profile holds, minus ones the candidate removed."""
+    writer = _as_dict(raw.get("profile_writer"))
+    display = _as_dict(writer.get("display"))
+    parsed = _as_dict(candidate.get("parsed_resume_json"))
+    from app.profile.service import certification_key
+
+    removed = {
+        certification_key(name) for name in _names(raw.get("certifications_removed"))
+    }
+    names = _names(
+        [
+            *_as_list(raw.get("certifications")),
+            *_as_list(display.get("certifications")),
+            *_as_list(parsed.get("certifications")),
+        ],
+        "name",
+        "title",
+    )
+    return [name for name in names if certification_key(name) not in removed]
+
+
+def build_view(
+    candidate: dict[str, Any],
+    raw: dict[str, Any] | None = None,
+    prefs_row: dict[str, Any] | None = None,
+) -> MeterView:
+    raw = raw if isinstance(raw, dict) else _as_dict(candidate.get("raw_data"))
+    prefs = prefs_row or {}
+    parsed = _as_dict(candidate.get("parsed_resume_json"))
+    writer = _as_dict(raw.get("profile_writer"))
+    display = _as_dict(writer.get("display"))
+    filters = _as_dict(writer.get("filters"))
+
+    writer_roles = _writer_roles(display)
+    roles = writer_roles or _legacy_roles(candidate, parsed)
+
+    writer_skills = [s for s in _as_list(display.get("skills")) if isinstance(s, dict)]
+    skills = _names(
+        [
+            *writer_skills,
+            *_as_list(candidate.get("skills")),
+            *_as_list(parsed.get("skills")),
+        ],
+        "name",
+        "skill",
+    )
+    skills_with_evidence = sum(1 for s in writer_skills if _text(s.get("evidence")))
+
+    education = [
+        {
+            "credential": _text(item.get("credential")),
+            "institution": _text(item.get("institution")),
+        }
+        for item in _as_list(display.get("education"))
+        if isinstance(item, dict)
+    ] + [
+        {
+            "credential": _first_text(item.get("degree"), item.get("field")),
+            "institution": _first_text(item.get("institution"), item.get("school")),
+        }
+        for item in _as_list(candidate.get("education"))
+        or _as_list(parsed.get("education"))
+        if isinstance(item, dict)
+    ]
+    education = [e for e in education if e["credential"] or e["institution"]]
+
+    certifications = certification_names(candidate, raw)
+    certifications += [
+        _text(item.get("name"))
+        for item in _as_list(filters.get("licences"))
+        if isinstance(item, dict)
+        and _text(item.get("name"))
+        and item.get("status") in {"held", "in_progress"}
+    ]
+    certifications += ["uploaded certificate"] * _uploaded_certificate_count(candidate)
+
+    base_location, base_country = _base_location(filters, candidate, parsed)
+
+    remote_pref = _first_text(
+        prefs.get("remote_preference"),
+        raw.get("work_type_preference"),
+        raw.get("remote_preference"),
+    )
+    work_modes = _names(filters.get("work_modes")) or (
+        [remote_pref] if remote_pref else []
+    )
+
+    salary_filter = _as_dict(filters.get("salary"))
+    salary = _first_text(
+        salary_filter.get("stated_as"),
+        salary_filter.get("min"),
+        salary_filter.get("max"),
+        prefs.get("expected_salary"),
+        raw.get("expected_salary"),
+        raw.get("salary_expectation"),
+    )
+    availability = _first_text(
+        filters.get("availability_text"),
+        filters.get("available_in_weeks"),
+        prefs.get("notice_period"),
+        raw.get("availability"),
+        raw.get("notice_period"),
+    )
+
+    years: float | None
+    try:
+        raw_years = candidate.get("experience_years")
+        if raw_years is None:
+            raw_years = parsed.get("experience_years")
+        years = float(raw_years) if raw_years not in (None, "") else None
+    except (TypeError, ValueError):
+        years = None
+
+    job_roles = [r for r in roles if r.kind in {"job", "contract_or_freelance"}]
+    current_level = _text(filters.get("current_level"))
+    is_fresher = not job_roles and (years is None or years < 1)
+    if current_level and current_level != "entry" and job_roles:
+        is_fresher = False
+
+    return MeterView(
+        roles=roles,
+        projects=[p for p in _as_list(raw.get("projects")) if isinstance(p, dict)],
+        skills=skills,
+        skills_with_evidence=skills_with_evidence,
+        writer_skill_count=len(writer_skills),
+        education=education,
+        certifications=certifications,
+        target_roles=_any_list(
+            filters.get("target_titles"),
+            prefs.get("preferred_roles"),
+            raw.get("preferred_roles"),
+        ),
+        target_levels=_names(filters.get("target_levels")),
+        current_level=current_level,
+        industries=_any_list(
+            filters.get("industries"),
+            prefs.get("preferred_industries"),
+            raw.get("target_industries"),
+        ),
+        base_location=base_location,
+        base_country=base_country,
+        work_modes=work_modes,
+        target_locations=_any_list(
+            prefs.get("preferred_locations"),
+            raw.get("location_preferences"),
+            raw.get("preferred_locations"),
+        ),
+        target_countries=_names(filters.get("target_countries")),
+        authorizations=_authorizations(filters),
+        open_to_any_location=bool(raw.get("open_to_any_location")),
+        salary=salary,
+        availability=availability,
+        employment_types=_any_list(
+            filters.get("employment_types"),
+            prefs.get("employment_types"),
+            raw.get("employment_types"),
+        ),
+        summary=_first_text(
+            display.get("summary"),
+            candidate.get("summary"),
+            candidate.get("bio"),
+            parsed.get("summary"),
+        ),
+        highlights=_names(display.get("highlights")),
+        motivation=_first_text(
+            filters.get("search_context"),
+            raw.get("career_goals"),
+            raw.get("motivation"),
+            raw.get("job_search_reason"),
+        ),
+        experience_years=years,
+        is_fresher=is_fresher,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rubric
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Check:
+    points: float
+    passed: bool
+    gap: str
+
+
+def _dimension(checks: list[_Check], weight: int) -> dict[str, Any]:
+    total = sum(c.points for c in checks)
+    earned = sum(c.points for c in checks if c.passed)
+    scale = weight / total if total else 0.0
+    gaps = [
+        {"gap": c.gap, "points": round(c.points * scale, 1)}
+        for c in checks
+        if not c.passed
+    ]
+    return {
+        "earned": round(earned * scale, 2),
+        "weight": weight,
+        "score": round(100 * earned / total) if total else 0,
+        "gaps": gaps,
+        "gap": gaps[0]["gap"] if gaps else "",
+    }
+
+
+def _target_direction(v: MeterView) -> list[_Check]:
+    return [
+        _Check(
+            9, bool(v.target_roles), "the job titles or kinds of role they want next"
+        ),
+        _Check(
+            3,
+            bool(v.target_levels or v.current_level),
+            "the level they are aiming for, such as entry, mid or senior",
+        ),
+        _Check(3, bool(v.industries), "the industries or domains they want to work in"),
+    ]
+
+
+def _recent_impact(v: MeterView) -> list[_Check]:
+    if v.is_fresher:
+        work = [r for r in v.roles if r.kind == "internship"] or v.roles
+        project_text = " ".join(
+            _first_text(p.get("description"), p.get("summary"), p.get("details"))
+            for p in v.projects
+        )
+        body = " ".join([*(r.body for r in work), project_text]).strip()
+        has_item = bool(work or v.projects)
+        return [
+            _Check(
+                5,
+                has_item,
+                "their strongest project, internship or coursework and what it was",
+            ),
+            _Check(
+                5,
+                len(body) >= 40,
+                "what they built or did in that project or internship",
+            ),
+            _Check(
+                5,
+                bool(_HAS_NUMBER.search(body) or _RESULT_WORDS.search(body)),
+                "what came of that project, such as a result, users, a grade or prize",
+            ),
+        ]
+    recent = v.roles[0] if v.roles else None
+    body = recent.body if recent else ""
+    detail_count = len(recent.bullets) if recent else 0
+    return [
+        _Check(4, recent is not None, "their most recent role, with title and company"),
+        _Check(4, len(body) >= 40, "what they own in their most recent role"),
+        _Check(
+            3,
+            detail_count >= 2 or len(body) >= 160,
+            "two or three things they did in their most recent role",
+        ),
+        _Check(
+            4,
+            bool(recent and (recent.numbered_bullets or _HAS_NUMBER.search(body))),
+            "one result from their most recent role, with a rough number",
+        ),
+    ]
+
+
+def _skills_depth(v: MeterView) -> list[_Check]:
+    count = len(v.skills)
+    evidenced = (
+        v.writer_skill_count > 0 and v.skills_with_evidence * 2 >= v.writer_skill_count
+    )
+    applied = any(r.skills_used for r in v.roles) or (
+        count > 0 and any(_key(s) in _key(r.body) for s in v.skills for r in v.roles)
+    )
+    return [
+        _Check(4, count >= 3, "their main skills and tools"),
+        _Check(3, count >= 6, "a few more of the skills and tools they use"),
+        _Check(2, count >= 10, "the rest of their skills and tools"),
+        _Check(4, evidenced, "how and where they used their key skills"),
+        _Check(2, applied, "which skills they used in their recent work"),
+    ]
+
+
+def _location_auth(v: MeterView) -> list[_Check]:
+    has_targets = bool(
+        v.target_locations or v.target_countries or v.open_to_any_location
+    )
+    base_key = _key(v.base_country) or _key(v.base_location)
+    foreign = [
+        _key(c)
+        for c in v.target_countries
+        if _key(c) and not (base_key and _key(c) in base_key)
+    ]
+    authorized = all(country in v.authorizations for country in foreign) and bool(
+        v.base_location or v.authorizations
+    )
+    return [
+        _Check(4, bool(v.base_location), "the city and country they are based in"),
+        _Check(
+            3, bool(v.work_modes), "whether they want remote, hybrid or on-site work"
+        ),
+        _Check(2, has_targets, "the cities or countries they want to work in"),
+        _Check(
+            3,
+            authorized,
+            "whether they can work in each target country or need sponsorship",
+        ),
+    ]
+
+
+def _comp_logistics(v: MeterView) -> list[_Check]:
+    return [
+        _Check(4, bool(v.salary), "the pay they are looking for"),
+        _Check(4, bool(v.availability), "when they can start or their notice period"),
+        _Check(
+            4,
+            bool(v.employment_types),
+            "the employment type they want, such as full-time or contract",
+        ),
+    ]
+
+
+def _domain_scope(v: MeterView) -> list[_Check]:
+    industry = bool(v.industries or any(r.industry for r in v.roles))
+    level = bool(v.current_level or v.experience_years is not None or v.is_fresher)
+    dated = any(r.start for r in v.roles) or (v.is_fresher and bool(v.education))
+    return [
+        _Check(4, industry, "the industry or domain they work in"),
+        _Check(3, level, "their current level and years of experience"),
+        _Check(3, dated, "the dates of their roles"),
+    ]
+
+
+def _education_credentials(v: MeterView) -> list[_Check]:
+    return [
+        _Check(
+            5,
+            any(e["credential"] for e in v.education),
+            "their highest degree or qualification",
+        ),
+        _Check(2, any(e["institution"] for e in v.education), "where they studied"),
+        _Check(3, bool(v.certifications), "any certifications or licences they hold"),
+    ]
+
+
+def _story_motivation(v: MeterView) -> list[_Check]:
+    return [
+        _Check(4, len(v.summary) >= 60, "a short summary of their background"),
+        _Check(
+            3,
+            bool(v.highlights) or len(v.summary) >= 200,
+            "the achievement they are proudest of",
+        ),
+        _Check(
+            4, bool(v.motivation), "why they are looking now and what they want next"
+        ),
+    ]
+
+
+_RUBRIC = {
+    "target_direction": _target_direction,
+    "recent_impact": _recent_impact,
+    "skills_depth": _skills_depth,
+    "location_auth": _location_auth,
+    "comp_logistics": _comp_logistics,
+    "domain_scope": _domain_scope,
+    "education_credentials": _education_credentials,
+    "story_motivation": _story_motivation,
+}
+
+
+def label_for(percent: int) -> str:
+    if percent >= STRONG_THRESHOLD:
+        return "Strong"
+    if percent >= DEVELOPING_THRESHOLD:
+        return "Developing"
+    return "Building"
+
+
+def calculate_profile_meter(
+    candidate: dict[str, Any],
+    raw_data: dict[str, Any] | None = None,
+    prefs_row: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Score the saved profile; the result is the API's profile strength detail."""
+    view = build_view(candidate, raw_data, prefs_row)
+    dimensions = {
+        dim_id: _dimension(_RUBRIC[dim_id](view), weight)
+        for dim_id, weight in DIMENSION_WEIGHTS.items()
+    }
+    percent = int(round(sum(d["earned"] for d in dimensions.values())))
+    percent = max(0, min(100, percent))
+    label = label_for(percent)
+
+    gaps = sorted(
+        (
+            {"topic_id": dim_id, "title": DIMENSION_TITLES[dim_id], **gap}
+            for dim_id, dim in dimensions.items()
+            for gap in dim["gaps"]
+        ),
+        key=lambda item: -item["points"],
+    )
+    roles_open = bool(view.target_roles) and bool(
+        view.base_location
+        or view.target_locations
+        or view.target_countries
+        or view.open_to_any_location
+    )
+    return {
+        "profile_strength": {"percent": percent, "label": label},
+        "percent": percent,
+        "label": label,
+        "scoring": "profile_rubric_v1",
+        "is_fresher": view.is_fresher,
+        "dimensions": {
+            dim_id: {
+                "title": DIMENSION_TITLES[dim_id],
+                "score": dim["score"],
+                "weight": dim["weight"],
+                "earned_points": dim["earned"],
+                "gap": dim["gap"],
+            }
+            for dim_id, dim in dimensions.items()
+        },
+        "roles_open": roles_open,
+        "visible_to_adam": percent >= VISIBLE_TO_ADAM_THRESHOLD,
+        "ninety_percent_guidance": {
+            "current_percent": percent,
+            "remaining_percent_to_90": max(0, STRONG_THRESHOLD - percent),
+            "items": [
+                {
+                    "question": item["gap"],
+                    "topic_id": item["topic_id"],
+                    "title": item["title"],
+                    "points": item["points"],
+                }
+                for item in gaps
+            ],
+        },
+    }
+
+
+def missing_detail(meter: dict[str, Any] | None, order: tuple[str, ...] = ()) -> str:
+    """The single most valuable missing detail, for the chat agent's hint.
+
+    The highest-value gap wins; ``order`` breaks ties (the chat setup's
+    priority order), so Eve asks first about what lifts the profile most.
+    """
+    items = ((meter or {}).get("ninety_percent_guidance") or {}).get("items") or []
+    if not items:
+        return ""
+    rank = {dim: index for index, dim in enumerate(order)}
+    best = min(
+        items,
+        key=lambda item: (
+            -float(item.get("points") or 0),
+            rank.get(item.get("topic_id"), len(rank)),
+        ),
+    )
+    return str(best.get("question") or "")

@@ -409,6 +409,25 @@ def _legacy_role_description(role: dict, legacy_experience: list[dict]) -> str:
     return _profile_text(chosen[0]["description"]) if chosen else ""
 
 
+def _visible_certifications(
+    names: list, raw_data: dict, dependencies: ProfileProjectionDependencies
+) -> list:
+    """Drop certifications the candidate removed from their profile."""
+    from app.profile.service import certification_key
+
+    removed = {
+        certification_key(name)
+        for name in [
+            *(raw_data.get("certifications_removed") or []),
+            *dependencies.normalize_certifications(
+                raw_data.get("certifications_removed") or []
+            ),
+        ]
+    }
+    removed.discard("")
+    return [name for name in names if certification_key(name) not in removed]
+
+
 def normalize_for_frontend(
     candidate: dict, dependencies: ProfileProjectionDependencies
 ) -> dict:
@@ -506,7 +525,11 @@ def normalize_for_frontend(
             return fallback
         return value
 
-    certifications = dependencies.normalize_certifications(raw_data.get("certifications") or [])
+    certifications = _visible_certifications(
+        dependencies.normalize_certifications(raw_data.get("certifications") or []),
+        raw_data,
+        dependencies,
+    )
     key_skills = dependencies.normalize_skills(
         candidate.get("skills") or [], certifications=certifications
     )
@@ -625,15 +648,23 @@ def normalize_for_frontend(
                 for item in writer_experience
                 if isinstance(item, dict)
             ]
-        writer_certifications = dependencies.normalize_certifications(
-            [
-                item.get("name")
-                for item in writer_display.get("certifications") or []
-                if isinstance(item, dict) and item.get("name")
-            ]
+        # Union, not replacement: a certification saved by a manual edit, the
+        # resume or an earlier run stays visible even if one writer run
+        # leaves it out. Certifications the candidate deleted stay hidden.
+        profile["certifications"] = _visible_certifications(
+            dependencies.normalize_certifications(
+                [
+                    *(
+                        item.get("name")
+                        for item in writer_display.get("certifications") or []
+                        if isinstance(item, dict) and item.get("name")
+                    ),
+                    *(raw_data.get("certifications") or []),
+                ]
+            ),
+            raw_data,
+            dependencies,
         )
-        if writer_certifications:
-            profile["certifications"] = writer_certifications
         writer_education = writer_display.get("education") or []
         if writer_education:
             profile["education"] = [

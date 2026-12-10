@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -36,6 +37,51 @@ class ProfileStrengthDependencies:
     apply_test_override: Callable[[dict, dict], dict]
 
 
+_CERTIFICATION_FILLER = re.compile(
+    r"\b(?:cert|certs|certificate|certificates|certification|certifications|"
+    r"certified|course|courses|credential|credentials)\b"
+)
+
+
+def certification_key(value: Any) -> str:
+    """Loose identity for a certification name, ignoring filler words."""
+    text = re.sub(r"[^a-z0-9+#]+", " ", str(value or "").lower())
+    return " ".join(_CERTIFICATION_FILLER.sub(" ", text).split()) or text.strip()
+
+
+def _certification_names(values: Any) -> list[str]:
+    names: list[str] = []
+    for item in values if isinstance(values, list) else []:
+        name = item.get("name") if isinstance(item, dict) else item
+        name = str(name or "").strip()
+        if name:
+            names.append(name)
+    return names
+
+
+def certification_tombstones(raw: dict, new_certifications: list[str]) -> list[str]:
+    """Remember certifications the candidate deleted in the profile editor.
+
+    The profile shows the union of saved and profile-writer certifications, so
+    deleting one from the saved list alone would let the writer's copy bring
+    it back. A removed name is hidden until the candidate adds it again.
+    """
+    writer_value = raw.get("profile_writer")
+    writer: dict = writer_value if isinstance(writer_value, dict) else {}
+    display_value = writer.get("display")
+    display: dict = display_value if isinstance(display_value, dict) else {}
+    shown = _certification_names(raw.get("certifications")) + _certification_names(
+        display.get("certifications")
+    )
+    kept = {certification_key(name) for name in new_certifications}
+    tombstones: dict[str, str] = {}
+    for name in _certification_names(raw.get("certifications_removed")) + shown:
+        key = certification_key(name)
+        if key and key not in kept:
+            tombstones.setdefault(key, name)
+    return list(tombstones.values())
+
+
 async def update_profile(
     candidate_id: str, body: Any, dependencies: ProfileUpdateDependencies
 ) -> dict:
@@ -62,7 +108,7 @@ async def update_profile(
     fields_set = getattr(body, "model_fields_set", None)
     if fields_set is None:
         fields_set = getattr(body, "__fields_set__", set())
-    fields_set = set(fields_set)
+    fields_set = set(fields_set or ())
 
     def supplied(field: str, value: Any, fallback: Any) -> Any:
         return value if field in fields_set else fallback
@@ -151,6 +197,8 @@ async def update_profile(
     if experience_input is None:
         experience_input = existing.get("experience_years")
     previous_preferred_roles = raw.get("preferred_roles") or []
+    if "certifications" in fields_set:
+        raw["certifications_removed"] = certification_tombstones(raw, certifications)
     raw.update(
         {
             "availability": availability,

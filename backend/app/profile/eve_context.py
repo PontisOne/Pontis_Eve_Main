@@ -381,10 +381,20 @@ def build_system_notes(
     preferences: dict[str, Any] | None = None,
     not_suitable_in_a_row: int = 0,
     returning_after_break: bool = False,
+    meter: dict[str, Any] | None = None,
 ) -> str:
-    """Build the chat agent's optional system notes (chat setup, section 1)."""
+    """Build the chat agent's optional system notes (chat setup, section 1).
+
+    The missing detail comes from the profile meter first, so Eve asks about
+    what will actually raise the profile strength; the analyst's gap is the
+    fallback when the meter has nothing left to ask.
+    """
+    from app.profile.profile_meter import missing_detail as meter_missing_detail
+
     lines: list[str] = []
-    detail = missing_detail(analyst)
+    detail = meter_missing_detail(meter, MISSING_DETAIL_ORDER) or missing_detail(
+        analyst
+    )
     if detail:
         lines.append(f"Missing detail: {detail}")
     asks = open_questions(writer)
