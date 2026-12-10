@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import re
+import logging
 from datetime import date
 from typing import Any
 
@@ -793,6 +793,7 @@ def _validate_writer_shape(payload: dict[str, Any]) -> dict[str, Any]:
     string_list(display["highlights"], "highlights")
     if not isinstance(display["experience"], list):
         raise ValueError("profile writer experience must be a list")
+    _sanitize_experience_writing(display["experience"])
     for role in display["experience"]:
         role = required(
             role,
@@ -964,6 +965,36 @@ def _validate_writer_shape(payload: dict[str, Any]) -> dict[str, Any]:
         if licence["status"] not in _LICENCE_STATUS:
             licence["status"] = "unknown"
     return payload
+
+
+def _writing_key(value: Any) -> str:
+    """Create a conservative key for duplicate prose detection."""
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+
+
+def _sanitize_experience_writing(experience: list[dict[str, Any]]) -> None:
+    """Remove repeated scope/bullet prose before the profile is persisted.
+
+    The LLM is instructed to avoid repetition, but this boundary is also
+    deterministic so duplicated resume text cannot leak into the profile when
+    the model echoes its input.
+    """
+    for role in experience:
+        if not isinstance(role, dict):
+            continue
+        scope_key = _writing_key(role.get("scope"))
+        seen: set[str] = set()
+        clean_bullets: list[dict[str, Any]] = []
+        for bullet in role.get("bullets") or []:
+            if not isinstance(bullet, dict):
+                continue
+            text = str(bullet.get("text") or "").strip()
+            key = _writing_key(text)
+            if not key or key == scope_key or key in seen:
+                continue
+            seen.add(key)
+            clean_bullets.append({**bullet, "text": text})
+        role["bullets"] = clean_bullets
 
 
 def _fingerprint(text: str) -> str:

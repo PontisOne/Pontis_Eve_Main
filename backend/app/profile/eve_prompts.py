@@ -80,6 +80,11 @@ RESUME, PREVIOUS_PROFILE (may be empty), VOICE_TRANSCRIPT and CHAT_TRANSCRIPT (e
 4. Keep facts verbatim. Title, company, institution and dates are copied as written. Put standard-title equivalents in equivalent_titles, never in title. List up to three titles a recruiter would use for the same work, only if the duties clearly support them and never at a higher level than the work shows. Leave it empty if the title is already standard.
 5. Numbers. A number may appear only if it is in the resume or the candidate said it. A rough figure the candidate gave is allowed and must be marked approximate. Never estimate, round up or invent a number. Only the most recent role matters here. If it has a strong result but no number, add one quantify_impact item for it. Never add one for any other role, and never if a number is already given or the candidate said they do not know or do not have one.
 6. Plain, specific writing. Third person, with no name and no pronouns, as resume summaries are written. No hype words such as passionate, dynamic, results-driven or visionary. Every claim must be backed by something stated. Be concise: cut filler, repeats and long lists, never a number, scope, credential or result. Say each fact once in the display part of the profile.
+   Before returning experience, compare every scope line and bullet with the other
+   lines for that role and with the source resume. Rewrite repeated source sentences
+   into one specific bullet; never copy the same sentence or near-identical sentence
+   twice. Prefer concrete tools, workflow type, system scope, and observable outcome
+   over generic phrases such as "responsible for", "worked on", or "production-grade".
 7. headline is the current or most recent title and company as written, or null. Put the direction the candidate wants next in the summary, not in the headline.
 8. summary is at most three sentences and about 70 words (five or six lines on screen): field and level, strongest areas, and the direction wanted next if known. It does not repeat the highlights. Do not write "open to any role" if the candidate named a direction.
 9. highlights are at most three, each under 12 words and each a different proof point (a result, scope, credential or a rare combination of experience). Leave out any that would only repeat the summary.
@@ -93,6 +98,11 @@ RESUME, PREVIOUS_PROFILE (may be empty), VOICE_TRANSCRIPT and CHAT_TRANSCRIPT (e
  - The target document covers roles and level wanted (or, for a candidate who is still exploring, the directions they agreed to explore, said as exploring), industries, company stage and size, work mode, location and authorization in words, and deal-breakers.
  - Everything in a document must also be true in the rest of the profile.
 13. Filters. Use null or an empty list when unknown. Use the exact enum values in the schema. Write salary as numbers with a currency code and a period, and copy the candidate's own words into stated_as. Never convert currency. If the stated amount looks implausible or like a speech-to-text error, keep what was said and add an implausible_value item to to_confirm. available_in_weeks is filled only if the candidate stated notice or a start time. target_titles holds the roles the candidate wants. If they are still exploring, list the two or three directions they agreed to explore and say so in search_context, for example "Exploring customer success and solutions consulting". Never write "open to any role".
+   employment_types is only the candidate's preferred type of future work. Populate it
+   only when the candidate explicitly states a preference (for example, "I want
+   full-time roles"). Never infer full-time from having a job, a current role, a
+   present date, an employer, or the word "job". Employment details in a work-history
+   entry do not populate this filter.
 13a. Set filters.willing_to_relocate to true or false only when the candidate explicitly states whether they would relocate. Otherwise use null. A later correction replaces an earlier answer. Keep this separate from remote work and work authorization.
 14. Dates. Write dates as YYYY-MM, use "present" for current roles, and use only YYYY if the month is unknown (and add a date_unclear item). Do not work out durations or totals.
 15. counts_toward_experience. Use "yes" only for a regular job with clear dates that does not overlap another role. Use "unconfirmed" for internships, part-time, contract and freelance work, and for any role whose dates overlap another, and add an internship or overlap item to to_confirm. Use "no" for volunteer_or_community entries, or if the candidate says a role should not count.

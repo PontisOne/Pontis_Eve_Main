@@ -649,6 +649,7 @@ def calculate_profile_meter(
     prefs_row: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Score the saved profile; the result is the API's profile strength detail."""
+    raw = raw_data if isinstance(raw_data, dict) else _as_dict(candidate.get("raw_data"))
     view = build_view(candidate, raw_data, prefs_row)
     dimensions = {
         dim_id: _dimension(_RUBRIC[dim_id](view), weight)
@@ -656,6 +657,22 @@ def calculate_profile_meter(
     }
     percent = int(round(sum(d["earned"] for d in dimensions.values())))
     percent = max(0, min(100, percent))
+
+    # A complete-looking resume is not the same as a complete search profile.
+    # Keep 100% reserved for explicitly confirmed search and impact details;
+    # otherwise one LLM pass or a stale preference must not jump the meter to
+    # complete.
+    recent_role = view.roles[0] if view.roles else None
+    recent_body = recent_role.body if recent_role else ""
+    if not view.employment_types:
+        percent = min(percent, 95)
+    if not recent_role or not (
+        recent_role.numbered_bullets or _HAS_NUMBER.search(recent_body)
+    ):
+        percent = min(percent, 95)
+    writer = _as_dict(raw.get("profile_writer"))
+    if _as_list(writer.get("to_confirm")):
+        percent = min(percent, 95)
     label = label_for(percent)
 
     gaps = sorted(
