@@ -3146,6 +3146,37 @@ async def _persist_narrative_facts(
                 ),
                 {"raw": json.dumps(raw), "cid": candidate_id},
             )
+            for fact in added:
+                topic = str(fact.get("category") or "other")
+                await db.execute(
+                    text("""
+                        UPDATE candidate_profile_facts
+                        SET status = 'superseded', updated_at = now()
+                        WHERE candidate_id = :cid
+                          AND field_name = :field_name
+                          AND topic = :topic
+                          AND status = 'active'
+                    """),
+                    {"cid": candidate_id, "field_name": topic, "topic": topic},
+                )
+                await db.execute(
+                    text("""
+                        INSERT INTO candidate_profile_facts
+                            (id, candidate_id, topic, field_name, value,
+                             source, evidence, status)
+                        VALUES
+                            (:id, :cid, :topic, :field_name, CAST(:value AS jsonb),
+                             'chat', :evidence, 'active')
+                    """),
+                    {
+                        "id": str(uuid.uuid4()),
+                        "cid": candidate_id,
+                        "topic": topic,
+                        "field_name": topic,
+                        "value": json.dumps(fact.get("value")),
+                        "evidence": fact.get("evidence") or "Candidate chat answer",
+                    },
+                )
     await profile_cache.invalidate(candidate_id)
     return added
 
@@ -3278,6 +3309,69 @@ def _build_candidate_conversation_context(
         pending_questions=pending,
         pending_confirmations=[pending_confirmation] if pending_confirmation else [],
     )
+
+
+async def _load_canonical_candidate_context(candidate_id: str) -> dict[str, Any]:
+    """Load normalized profile facts used by chat before question planning."""
+    if not candidate_id:
+        return {"certifications": [], "facts": []}
+
+
+async def _sync_canonical_certifications(candidate_id: str, values: Any) -> None:
+    """Mirror validated chat certifications into the normalized table."""
+    names = [
+        str(item.get("name") if isinstance(item, dict) else item).strip()
+        for item in (values or [])
+        if str(item.get("name") if isinstance(item, dict) else item).strip()
+    ]
+    if not names:
+        return
+    async with SessionLocal() as db:
+        for name in names:
+            await db.execute(
+                text("""
+                    INSERT INTO candidate_certifications
+                        (id, candidate_id, name, issuer, issued_year, source, status)
+                    SELECT :id, :cid, :name, :issuer, :issued_year, 'chat', 'active'
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM candidate_certifications
+                        WHERE candidate_id = :cid AND status = 'active'
+                          AND lower(regexp_replace(name, '[^a-zA-Z0-9]+', '', 'g'))
+                              = lower(regexp_replace(:name, '[^a-zA-Z0-9]+', '', 'g'))
+                    )
+                """),
+                {"id": str(uuid.uuid4()), "cid": candidate_id, "name": name,
+                 "issuer": None, "issued_year": None},
+            )
+        await db.commit()
+    try:
+        async with SessionLocal() as db:
+            cert_rows = await db.execute(
+                text("""
+                    SELECT name, issuer, issued_year, source
+                    FROM candidate_certifications
+                    WHERE candidate_id = :cid AND status = 'active'
+                    ORDER BY updated_at DESC
+                """),
+                {"cid": candidate_id},
+            )
+            fact_rows = await db.execute(
+                text("""
+                    SELECT topic, field_name, value, source, evidence
+                    FROM candidate_profile_facts
+                    WHERE candidate_id = :cid AND status = 'active'
+                    ORDER BY updated_at DESC
+                """),
+                {"cid": candidate_id},
+            )
+        return {
+            "certifications": [dict(row) for row in cert_rows.mappings().all()],
+            "facts": [dict(row) for row in fact_rows.mappings().all()],
+        }
+    except Exception as exc:
+        # Keep older environments usable until the migration is deployed.
+        logger.warning("[chat-context] canonical facts unavailable: %s", type(exc).__name__)
+        return {"certifications": [], "facts": []}
 
 
 def _format_reply_context(
@@ -5271,7 +5365,7 @@ def _infer_profile_updates_from_message(message: str) -> dict:
         )
     if industries:
         updates["preferred_industries"] = _split_update_list(industries)
-    if re.search(r"\b(?:willing|happy|open)\s+to\s+relocate\b", text, re.IGNORECASE):
+    if re.search(r"\b(?:willing|happy|open|ready)\s+to\s+relocate\b", text, re.IGNORECASE):
         updates["willing_to_relocate"] = True
     elif re.search(
         r"\b(?:not|not willing|unwilling)\s+to\s+relocate\b", text, re.IGNORECASE
@@ -7882,6 +7976,10 @@ async def _persist_chat_profile_update_background(
                         await _mark_chat_profile_committed(db, request, updates)
         else:
             result = await _apply_profile_updates(candidate_id, updates)
+        if updates.get("certifications"):
+            await _sync_canonical_certifications(
+                candidate_id, updates.get("certifications")
+            )
         if not result.get("updated") and not result.get("deleted"):
             logger.info(
                 "[chat-update] no database change for candidate=%s", candidate_id
@@ -8325,6 +8423,37 @@ async def _llm_driven_chat_turn(
                     {"cid": request.candidate_id},
                 )
                 prefs_row = prefs_result.mappings().fetchone()
+            canonical_context = await _load_canonical_candidate_context(
+                request.candidate_id
+            )
+            canonical_certs = [
+                item.get("name")
+                for item in canonical_context["certifications"]
+                if item.get("name")
+            ]
+            if canonical_certs:
+                raw_data["certifications"] = list(dict.fromkeys(
+                    [*(raw_data.get("certifications") or []), *canonical_certs]
+                ))
+            canonical_facts = canonical_context["facts"]
+            if canonical_facts:
+                existing_facts = raw_data.get("narrative_facts") or []
+                raw_data["narrative_facts"] = [
+                    *existing_facts,
+                    *[
+                        {
+                            "category": item.get("topic") or item.get("field_name"),
+                            "value": item.get("value"),
+                            "source_channel": item.get("source"),
+                            "evidence": item.get("evidence") or "Canonical candidate fact",
+                            "verification_status": "candidate_confirmed",
+                        }
+                        for item in canonical_facts
+                    ],
+                ]
+            frontend_profile["raw_data"] = raw_data
+            candidate_row_for_edit["raw_data"] = raw_data
+            row["raw_data"] = raw_data
             after["_prefs_row"] = dict(prefs_row) if prefs_row else None
         except Exception as refresh_error:
             logger.warning("[chat-extract] profile refresh failed: %s", refresh_error)
@@ -9541,6 +9670,16 @@ async def _chat_impl(
         "ask the same target-role question after the candidate has answered it. "
         "The same rule applies to explicit answers about location, work mode, "
         "availability, salary, industries, or employment type."
+    )
+    system_prompt += (
+        "\n\nCANONICAL PROFILE RULE: The CANDIDATE PROFILE, CANONICAL PREFERENCES, "
+        "CANONICAL CERTIFICATIONS, CANONICAL FACTS, VOICE INTAKE, and INTAKE "
+        "LEDGER blocks are database-backed authoritative context. Read them before "
+        "asking any question. If the candidate provides information already present, "
+        "do not silently add a duplicate or overwrite it. State that the information "
+        "is already on file and ask whether they want it updated/replaced or kept. "
+        "Only a clear confirmation may mutate an existing value. A new missing value "
+        "may be saved immediately. Never claim an update was saved before persistence."
     )
 
     # The persisted session is the source of truth for the complete conversation.

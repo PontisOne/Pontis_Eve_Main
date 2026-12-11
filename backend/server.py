@@ -3268,6 +3268,24 @@ async def _build_authoritative_missing_questions(
         ),
     }
 
+    # Narrative facts are durable candidate answers, even when they have not
+    # yet been rewritten into a structured profile field by the AI writer.
+    # Treat an active fact as evidence for the corresponding intake topic so
+    # the planner cannot ask the same question during the writer's async run.
+    active_narrative_categories = {
+        str(item.get("category") or "").casefold()
+        for item in raw.get("narrative_facts") or []
+        if isinstance(item, dict)
+        and item.get("verification_status") != "superseded"
+        and str(item.get("value") or "").strip()
+    }
+    narrative_topic_categories = {
+        "work_experience": {"professional_experience", "achievement", "impact"},
+        "skills": {"skills", "technical_skills", "professional_experience"},
+        "projects": {"projects", "achievement", "impact"},
+        "bio": {"career_motivation", "professional_background", "summary"},
+    }
+
     questions: list[dict] = []
     for topic in INTAKE_TOPIC_PRIORITY:
         if topic == "current_company":
@@ -3284,6 +3302,9 @@ async def _build_authoritative_missing_questions(
             saved not in (None, "", [])
             or status == "ANSWERED"
             or topic in evidence_topics
+            or active_narrative_categories.intersection(
+                narrative_topic_categories.get(topic, set())
+            )
         ):
             continue
         question = _INTAKE_TOPIC_QUESTIONS.get(topic)

@@ -298,6 +298,17 @@ def build_view(
     writer = _as_dict(raw.get("profile_writer"))
     display = _as_dict(writer.get("display"))
     filters = _as_dict(writer.get("filters"))
+    narrative_facts = [
+        item for item in _as_list(raw.get("narrative_facts"))
+        if isinstance(item, dict)
+        and item.get("verification_status") != "superseded"
+        and _text(item.get("value"))
+    ]
+    narrative_by_category: dict[str, list[str]] = {}
+    for item in narrative_facts:
+        narrative_by_category.setdefault(
+            _key(item.get("category")), []
+        ).append(_text(item.get("value")))
 
     writer_roles = _writer_roles(display)
     roles = writer_roles or _legacy_roles(candidate, parsed)
@@ -428,6 +439,8 @@ def build_view(
             candidate.get("summary"),
             candidate.get("bio"),
             parsed.get("summary"),
+            *narrative_by_category.get("professional_background", []),
+            *narrative_by_category.get("career_motivation", []),
         ),
         highlights=_names(display.get("highlights")),
         motivation=_first_text(
@@ -435,6 +448,7 @@ def build_view(
             raw.get("career_goals"),
             raw.get("motivation"),
             raw.get("job_search_reason"),
+            *narrative_by_category.get("career_motivation", []),
         ),
         experience_years=years,
         is_fresher=is_fresher,
