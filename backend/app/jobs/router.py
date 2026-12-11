@@ -208,7 +208,7 @@ async def download_application_resume(
     scoped_state = await get_recommendation_resume_state(candidate_id, rec_id)
     source_path = _scoped_resume_path(candidate_id, rec_id, scoped_state)
     if not source_path:
-        original_key = raw_data.get("original_resume_storage_key")
+        original_key = raw_data.get("original_resume_storage_key") or candidate.get("resume_file_path")
         source_path = _resolve_candidate_document_path(candidate_id, "resume", original_key) if original_key else None
     if (
         not source_path
@@ -296,12 +296,14 @@ async def preview_application_resume(
         raise HTTPException(status_code=404, detail="The saved recommendation resume artifact was not found.")
     raw_data = _parse_raw_data(candidate.get("raw_data"))
     mime = str((scoped_state or {}).get("edited_resume_mime_type") or raw_data.get("original_resume_mime_type") or "").lower()
-    source = scoped_path or _resolve_candidate_document_path(candidate_id, "resume", raw_data.get("original_resume_storage_key"))
+    original_key = raw_data.get("original_resume_storage_key") or candidate.get("resume_file_path")
+    source = scoped_path or _resolve_candidate_document_path(candidate_id, "resume", original_key)
     if not source or not source.is_file():
         raise HTTPException(status_code=404, detail="The uploaded resume artifact was not found.")
-    if mime == "application/pdf":
+    actual_suffix = source.suffix.casefold()
+    if actual_suffix == ".pdf":
         return FileResponse(str(source), media_type="application/pdf", headers={"Cache-Control": "private, max-age=300"})
-    if mime != "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+    if actual_suffix != ".docx":
         raise HTTPException(status_code=415, detail="Preview is not available for this uploaded resume format.")
     fingerprint = str((scoped_state or {}).get("edited_resume_fingerprint") or raw_data.get("original_resume_fingerprint") or "")
     if not fingerprint:
