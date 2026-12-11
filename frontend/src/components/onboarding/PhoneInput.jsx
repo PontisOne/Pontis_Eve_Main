@@ -1,12 +1,37 @@
 import React from "react";
-import { AsYouType, isValidPhoneNumber } from "libphonenumber-js";
+import {
+  AsYouType,
+  isValidPhoneNumber,
+  parsePhoneNumberFromString,
+} from "libphonenumber-js";
 import { ChevronDown, Search, Check } from "lucide-react";
 
 import { COUNTRIES, DEFAULT_COUNTRY, findCountry } from "../../data/countries";
 
+export function detectNorthAmericanCountry(digits) {
+  const normalized = String(digits || "").replace(/\D/g, "");
+  if (normalized.length !== 10) return null;
+
+  try {
+    const parsed = parsePhoneNumberFromString(`+1${normalized}`);
+    const region = parsed?.country;
+    return region === "US" || region === "CA" ? region : null;
+  } catch {
+    return null;
+  }
+}
+
 export function useCountryPhone({ initialCountry = "US", initialDigits = "" } = {}) {
   const [country, setCountry] = React.useState(findCountry(initialCountry));
   const [digits, setDigits] = React.useState(initialDigits);
+
+  React.useEffect(() => {
+    if (country.code !== "US" && country.code !== "CA") return;
+    const detectedCountry = detectNorthAmericanCountry(digits);
+    if (detectedCountry && detectedCountry !== country.code) {
+      setCountry(findCountry(detectedCountry));
+    }
+  }, [country.code, digits]);
 
   const formatted = React.useMemo(() => {
     if (!digits) return "";

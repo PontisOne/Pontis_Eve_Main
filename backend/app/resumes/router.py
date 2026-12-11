@@ -68,7 +68,7 @@ async def parse_resume(
         candidate = await db.execute(text("SELECT id FROM candidates WHERE id = :cid LIMIT 1"), {"cid": existing_id})
         if not candidate.fetchone():
             raise HTTPException(status_code=404, detail="Candidate was not found.")
-        await db.execute(text("UPDATE candidates SET parsing_status = 'pending', updated_at = now() WHERE id = :cid"), {"cid": existing_id})
+        await db.execute(text("UPDATE candidates SET parsing_status = 'pending', last_error = NULL, updated_at = now() WHERE id = :cid"), {"cid": existing_id})
         await db.commit()
     background_tasks.add_task(
         run_resume_parse_in_background,

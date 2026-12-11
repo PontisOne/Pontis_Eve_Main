@@ -9,6 +9,8 @@ import { Mic, MicOff, Radio, PhoneOff, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 import useVapi, { VAPI_STATES, buildTranscriptText } from "../../hooks/useVapi";
 import { loadOnboardingState, saveOnboardingState, isVoiceIntakeCompleteStatus } from "../../lib/onboardingStorage";
+
+export const VOICE_MINIMUM_DURATION_MS = 60_000;
 import { API } from "../../lib/apiConfig";
 
 const PUBLIC_KEY = import.meta.env.VITE_VAPI_PUBLIC_KEY;
@@ -209,6 +211,8 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
   const progressRequestRef = React.useRef({ active: false, pending: null, controller: null });
   const progressFlushRef = React.useRef(null);
   const unmountedRef = React.useRef(false);
+  const voiceCallStartedAtRef = React.useRef(null);
+  const [voiceElapsedMs, setVoiceElapsedMs] = React.useState(0);
   const resolvedCandidateId = resolveVoiceIntakeCandidateId(candidateId, candidateProfile);
 
   // Vapi can deliver the final transcript message just after call-end. Keep
@@ -365,6 +369,17 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
   React.useEffect(() => {
     if (callState !== VAPI_STATES.PROCESSING && callState !== VAPI_STATES.ERROR) return;
     if (submitting || finalSubmissionStartedRef.current) return;
+
+    const elapsed = voiceCallStartedAtRef.current
+      ? Date.now() - voiceCallStartedAtRef.current
+      : 0;
+    if (elapsed < VOICE_MINIMUM_DURATION_MS) {
+      toast.info("Please continue the voice intake for at least one minute.");
+      resetCall?.();
+      voiceCallStartedAtRef.current = null;
+      setVoiceElapsedMs(0);
+      return;
+    }
 
     console.info("[voice-intake] terminal state observed", {
       callState,
@@ -558,6 +573,8 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
     terminalRequestIdRef.current = null;
     finalSubmissionStartedRef.current = false;
     progressGenerationRef.current += 1;
+    voiceCallStartedAtRef.current = Date.now();
+    setVoiceElapsedMs(0);
     startWithFreshProfile();
   };
 
@@ -567,6 +584,8 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
     terminalRequestIdRef.current = null;
     finalSubmissionStartedRef.current = false;
     progressGenerationRef.current += 1;
+    voiceCallStartedAtRef.current = Date.now();
+    setVoiceElapsedMs(0);
     startWithFreshProfile();
   };
 
@@ -576,6 +595,16 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
   const isError = callState === VAPI_STATES.ERROR;
   const isProcessing =
     callState === VAPI_STATES.PROCESSING || submitting;
+
+  React.useEffect(() => {
+    if (!voiceCallStartedAtRef.current || (!isActive && !isProcessing)) return undefined;
+    const updateElapsed = () => setVoiceElapsedMs(Date.now() - voiceCallStartedAtRef.current);
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 250);
+    return () => window.clearInterval(timer);
+  }, [isActive, isProcessing]);
+
+  const canEndCall = voiceElapsedMs >= VOICE_MINIMUM_DURATION_MS;
 
   return (
     <div className="flex flex-col items-center gap-8 text-center">
@@ -622,9 +651,14 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
 
         {isActive && (
           <button
-            onClick={stopCall}
+            onClick={canEndCall ? stopCall : undefined}
+            disabled={!canEndCall}
             data-testid="voice-end-call"
-            className="inline-flex items-center gap-2 text-[13px] font-medium px-5 py-2.5 rounded-full bg-[#E11D48] text-white hover:bg-red-700 transition-colors"
+            className={`inline-flex items-center gap-2 text-[13px] font-medium px-5 py-2.5 rounded-full transition-colors ${
+              canEndCall
+                ? "bg-[#E11D48] text-white hover:bg-red-700"
+                : "bg-black/[0.08] text-[#9A9A98] cursor-not-allowed"
+            }`}
           >
             <PhoneOff className="w-4 h-4" strokeWidth={1.75} />
             End call

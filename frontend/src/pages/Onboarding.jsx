@@ -916,6 +916,12 @@ export default function Onboarding() {
     if (resumeVoiceParam && persisted.parsedProfile && !persisted.voiceIntakeCompleted) return 4;
     return base;
   });
+
+  // Persist the exact visible onboarding step so a refresh resumes the same
+  // point instead of inferring a later step from partial backend state.
+  React.useEffect(() => {
+    saveOnboardingState({ ...loadOnboardingState(), step });
+  }, [step]);
   const [showWelcome, setShowWelcome] = React.useState(
     () => persisted.isFirstTime === true && persisted.welcomeSeen !== true
   );
@@ -1218,9 +1224,21 @@ export default function Onboarding() {
           setParsingReady(true);
           saveOnboardingState({ ...loadOnboardingState(), parsedProfile: profile, resumeProcessingStatus: status, step: 3 });
         } else if (status === "failed") {
-          setParsingError(response.data?.last_error || "We couldn't process that resume. Please retry.");
+          const lastError = response.data?.last_error || "We couldn't process that resume. Please retry.";
+          if (lastError.toLowerCase().includes("email") && lastError.toLowerCase().includes("login")) {
+            setVerificationErrors(["email"]);
+            setParsingError(null);
+            setStep(2);
+          } else {
+            setParsingError(lastError);
+          }
         }
-        saveOnboardingState({ ...loadOnboardingState(), resumeProcessingStatus: status, step: 3 });
+        const resumeStep = status === "failed"
+          && String(response.data?.last_error || "").toLowerCase().includes("email")
+          && String(response.data?.last_error || "").toLowerCase().includes("login")
+          ? 2
+          : 3;
+        saveOnboardingState({ ...loadOnboardingState(), resumeProcessingStatus: status, step: resumeStep });
       } catch {
         if (!stopped) setParsingError("We couldn't check resume processing. Please try again.");
       }
@@ -1306,7 +1324,7 @@ export default function Onboarding() {
       className="flex items-center gap-1 text-[13px] font-bold text-[#1F1F1F] hover:opacity-70 transition-opacity"
     >
       <ArrowLeft className="w-4 h-4" strokeWidth={2.5} />
-      Back
+      Back to mobile number
     </button>
   ) : null;
 

@@ -23,6 +23,15 @@ from app.storage.documents import extract_pdf_text, extract_word_text
 
 logger = logging.getLogger(__name__)
 
+RESUME_EMAIL_MISMATCH_ERROR = (
+    "The email address on your resume does not match your login email. "
+    "Please upload a resume with the matching email or sign in with the correct account."
+)
+
+
+def _normalized_email(value: Any) -> str:
+    return str(value or "").strip().casefold()
+
 @dataclass(frozen=True)
 class ResumeProcessingDependencies:
     session_local: Any
@@ -71,7 +80,7 @@ def extract_resume_text(
         return pdf_extractor(file_bytes)
     try:
         return word_extractor(file_bytes, extension), False
-    except Exception as exc:
+    except Exception:
         logger.warning("Word resume extraction failed: %s", exc)
         return "", False
 
@@ -182,6 +191,27 @@ async def run_resume_parse_in_background(
             candidate_id=candidate_id,
             endpoint="/api/onboarding/parse-resume/background",
         )
+        async with dependencies.session_local() as db:
+            identity = await db.execute(
+                text("SELECT email FROM candidates WHERE id = :cid LIMIT 1"),
+                {"cid": candidate_id},
+            )
+            identity_row = identity.fetchone()
+        login_email = identity_row[0] if identity_row else ""
+        resume_email = parsed.get("email") if isinstance(parsed, dict) else ""
+        if _normalized_email(login_email) and _normalized_email(resume_email):
+            if _normalized_email(login_email) != _normalized_email(resume_email):
+                async with dependencies.session_local() as db:
+                    await db.execute(
+                        text(
+                            "UPDATE candidates SET parsing_status = 'failed', "
+                            "last_error = :error, updated_at = now() WHERE id = :cid"
+                        ),
+                        {"cid": candidate_id, "error": RESUME_EMAIL_MISMATCH_ERROR},
+                    )
+                    await db.commit()
+                logger.info("[resume-background] email mismatch candidate_id=%s", candidate_id)
+                return
         await dependencies.upsert_candidate(
             parsed,
             hashlib.sha256(file_bytes).hexdigest(),
@@ -197,12 +227,12 @@ async def run_resume_parse_in_background(
         asyncio.ensure_future(dependencies.trigger_matching(candidate_id))
         if dependencies.seed_employment_gaps:
             asyncio.ensure_future(dependencies.seed_employment_gaps(candidate_id, parsed))
-    except Exception:
+    except Exception as exc:
         logger.exception("[resume-background] failed candidate_id=%s", candidate_id)
         async with dependencies.session_local() as db:
             await db.execute(
-                text("UPDATE candidates SET parsing_status = 'failed', updated_at = now() WHERE id = :cid"),
-                {"cid": candidate_id},
+                text("UPDATE candidates SET parsing_status = 'failed', last_error = :error, updated_at = now() WHERE id = :cid"),
+                {"cid": candidate_id, "error": "We couldn't process that resume. Please check the file and try again."},
             )
             await db.commit()
     finally:
