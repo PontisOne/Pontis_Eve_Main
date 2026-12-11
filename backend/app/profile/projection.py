@@ -605,6 +605,7 @@ def normalize_for_frontend(
         "additional_information": raw_data.get("additional_information", ""),
         "hobbies": raw_data.get("hobbies") or raw_data.get("interests") or [],
         "parsing_status": candidate.get("parsing_status", ""),
+        "last_error": candidate.get("last_error", ""),
         "photo_url": dependencies.candidate_photo_url(candidate, raw_data),
         "profile_strength_percent": strength["percent"],
         "profile_strength_label": strength["label"],

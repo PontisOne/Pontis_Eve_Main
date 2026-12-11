@@ -3981,6 +3981,9 @@ ALTER TABLE candidate_voice_provider_events
     ADD COLUMN IF NOT EXISTS last_error TEXT,
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 """
+ALTER_CANDIDATES_ADD_RESUME_ERROR = """
+ALTER TABLE candidates ADD COLUMN IF NOT EXISTS last_error TEXT
+"""
 CREATE_EVE_AI_STATE_TABLE = """
 CREATE TABLE IF NOT EXISTS candidate_eve_ai_state (
     candidate_id UUID PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE,
@@ -4050,6 +4053,7 @@ async def _ensure_voice_intake_table():
         await db.execute(text(ALTER_VOICE_INTAKES_ADD_CALL_ID))
         await db.execute(text(CREATE_VOICE_INTAKES_CALL_INDEX))
         await db.execute(text(ALTER_VAPI_EVENTS_ADD_RETRY))
+        await db.execute(text(ALTER_CANDIDATES_ADD_RESUME_ERROR))
         await db.execute(text(CREATE_EVE_AI_STATE_TABLE))
         await db.execute(text(CREATE_EVE_AI_STATE_INDEX))
         await db.commit()
@@ -5707,6 +5711,7 @@ async def _ensure_schema() -> None:
             ALTER_VOICE_INTAKES_ADD_CALL_ID,
             CREATE_VOICE_INTAKES_CALL_INDEX,
             ALTER_VAPI_EVENTS_ADD_RETRY,
+            ALTER_CANDIDATES_ADD_RESUME_ERROR,
             CREATE_EVE_AI_STATE_TABLE,
             CREATE_EVE_AI_STATE_INDEX,
             ALTER_CANDIDATE_JOB_RECS_ADD_REASON,

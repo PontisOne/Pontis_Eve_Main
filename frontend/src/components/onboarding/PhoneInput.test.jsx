@@ -18,4 +18,5 @@ describe("detectNorthAmericanCountry", () => {
   it("returns null for an unassigned or unsupported area code", () => {
     expect(detectNorthAmericanCountry("2005552671")).toBeNull();
   });
+
 });

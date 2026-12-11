@@ -26,6 +26,9 @@ export function useCountryPhone({ initialCountry = "US", initialDigits = "" } = 
   const [digits, setDigits] = React.useState(initialDigits);
 
   React.useEffect(() => {
+    // A manually selected non-NANP country owns interpretation of the digits.
+    // For example, +91 4165550142 must remain an Indian number and be
+    // validated as such; its leading digits must not trigger CA detection.
     if (country.code !== "US" && country.code !== "CA") return;
     const detectedCountry = detectNorthAmericanCountry(digits);
     if (detectedCountry && detectedCountry !== country.code) {
