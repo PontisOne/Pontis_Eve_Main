@@ -115,6 +115,53 @@ class ResumeChatRequest(BaseModel):
     confirmation_state: dict[str, Any] = Field(default_factory=dict)
     interaction_state: dict[str, Any] = Field(default_factory=dict)
 
+
+def _experience_years(value: Any) -> float | None:
+    """Read a conservative numeric experience value from profile/JD data."""
+    if value is None:
+        return None
+    match = re.search(r"\d+(?:\.\d+)?", str(value))
+    return float(match.group()) if match else None
+
+
+def _resume_gap_report(context: dict[str, Any], resume: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build job-specific gaps from authoritative server context."""
+    matching = context.get("matching") or {}
+    candidate = context.get("candidate") or {}
+    job = context.get("job") or {}
+    gaps: list[dict[str, Any]] = []
+    for item in matching.get("skill_gaps") or []:
+        if item.get("classification") in {"missing", "partially_matched", "underrepresented"}:
+            gaps.append({"section": "skills", "label": item.get("skill"), "detail": item.get("explanation")})
+    required = _experience_years(job.get("experience_required") or matching.get("experience_requirement"))
+    candidate_years = _experience_years(
+        resume.get("experience_years")
+        or candidate.get("experience_years")
+        or candidate.get("total_experience_years")
+    )
+    if required is not None and (candidate_years is None or candidate_years < required):
+        actual = "not specified" if candidate_years is None else f"{candidate_years:g} years"
+        gaps.append({
+            "section": "experience",
+            "label": "Required experience",
+            "detail": f"This role requires {required:g} years; your profile shows {actual}.",
+        })
+    for requirement in matching.get("missing_requirements") or []:
+        gaps.append({"section": "requirements", "label": "Job requirement", "detail": str(requirement)})
+    return [item for item in gaps if item.get("label") or item.get("detail")]
+
+
+def _experience_entry_label(entry: Any) -> str:
+    if not isinstance(entry, dict):
+        return str(entry or "").strip()
+    return str(
+        entry.get("company")
+        or entry.get("employer")
+        or entry.get("title")
+        or entry.get("role")
+        or ""
+    ).strip()
+
 @router.put("/candidate/{candidate_id}/job-search-status")
 async def update_job_search_status(
     candidate_id: str,
@@ -971,6 +1018,106 @@ async def resume_chat(
         "conversation": [item.model_dump() for item in request.messages],
         "latest_message": request.message,
     }
+    gap_report = _resume_gap_report(authoritative_context, allowed_resume)
+    experience_answer = bool(re.search(
+        r"\b(?:have|worked|experience|years?|role|job|company|employed)\b.*\d+(?:\.\d+)?\s*years?\b|\b\d+(?:\.\d+)?\s*years?\b",
+        request.message,
+        re.IGNORECASE,
+    ))
+    prior_experience_question = any(
+        item.role == "assistant"
+        and re.search(r"experience|role|company|work history", item.content, re.IGNORECASE)
+        for item in request.messages
+    )
+    if experience_answer and prior_experience_question:
+        entries = [item for item in allowed_resume.get("work_experience") or [] if item]
+        labeled_entries = [(entry, _experience_entry_label(entry)) for entry in entries]
+        labeled_entries = [(entry, label) for entry, label in labeled_entries if label]
+        if len(labeled_entries) != 1:
+            return {
+                "message": "I can add that experience, but I need to know which role or company it belongs to. Please name the work-experience entry to update.",
+                "question": "Which role or company should I update?",
+                "affected_sections": ["work_experience"],
+                "resume_changes": None,
+                "document_changes": [],
+                "approval_required": False,
+            }
+        entry, label = labeled_entries[0]
+        change_id = str(uuid.uuid4())
+        existing_details = []
+        if isinstance(entry, dict):
+            existing_details = entry.get("description") or entry.get("bullets") or entry.get("responsibilities") or []
+        if isinstance(existing_details, str):
+            existing_details = [existing_details]
+        if not isinstance(existing_details, list):
+            existing_details = []
+        updated_entry = dict(entry) if isinstance(entry, dict) else {"title": label}
+        updated_entry["description"] = [*existing_details, request.message.strip()]
+        updated_experience = [
+            updated_entry if current is entry else current
+            for current in entries
+        ]
+        return {
+            "message": f"I found one work-experience entry, {label}. I can add this evidence there without changing your skills or other roles. Would you like me to apply it?",
+            "question": "Would you like me to apply it?",
+            "affected_sections": ["work_experience"],
+            "resume_changes": {"work_experience": updated_experience},
+            "document_changes": [{
+                "change_id": change_id,
+                "section": "work_experience",
+                "action": "add_detail",
+                "target_entry": 0,
+                "target_entry_identifier": label,
+                "content": request.message.strip(),
+                "candidate_evidence": request.message.strip(),
+                "requires_approval": True,
+            }],
+            "approval_required": True,
+        }
+    asks_for_gap_review = bool(re.search(
+        r"\b(?:fix|improve|align|compare|review|match|missing|gaps?)\b",
+        request.message,
+        re.IGNORECASE,
+    ))
+    broad_gap_request = bool(re.search(
+        r"\b(?:add|include|put)\s+(?:the\s+)?(?:missing|relevant)\s+(?:skills?|requirements?|experience|details?)\b",
+        request.message,
+        re.IGNORECASE,
+    ))
+    explicit_change_request = bool(re.search(
+        r"\b(?:add|include|put)\b.+\b(?:skills?|experience|work|project|certification|education)\b",
+        request.message,
+        re.IGNORECASE,
+    ))
+    if asks_for_gap_review and (broad_gap_request or not explicit_change_request):
+        if not gap_report:
+            return {
+                "message": "I compared your profile with this job. I could not find a clear gap that can be safely updated from the available evidence.",
+                "question": None,
+                "affected_sections": [],
+                "resume_changes": None,
+                "document_changes": [],
+                "approval_required": False,
+                "comparison": {"gaps": [], "job_title": context["job"].get("title")},
+            }
+        lines = [f"For {context['job'].get('title') or 'this role'}, I found:"]
+        for gap in gap_report[:8]:
+            lines.append(f"- {gap['label']}: {gap['detail']}")
+        lines.append("Would you like to add or clarify any of these with evidence from your actual experience?")
+        return {
+            "message": "\n".join(lines),
+            "question": "Would you like to add or clarify any of these with evidence from your actual experience?",
+            "affected_sections": sorted({item["section"] for item in gap_report}),
+            "resume_changes": None,
+            "document_changes": [],
+            "approval_required": False,
+            "comparison": {
+                "job_title": context["job"].get("title"),
+                "required_experience": context["job"].get("experience_required"),
+                "candidate_experience": allowed_resume.get("experience_years") or context["candidate"].get("experience_years"),
+                "gaps": gap_report,
+            },
+        }
     def requested_skills(message: str, conversation: list[ResumeChatMessage]) -> list[str]:
         """Extract only skills explicitly named by the candidate."""
         text = re.sub(r"\s+", " ", str(message or "")).strip()

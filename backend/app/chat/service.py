@@ -9615,6 +9615,36 @@ async def _chat_impl(
             )
             job_context = "\n\nJob search attempted but no results could be retrieved at this time."
 
+    # Deterministic first pass for explicit job requests. This guarantees that
+    # "show me jobs/matches" consults PostgreSQL even if the LLM elects not to
+    # call a tool; the model then summarizes only these returned records.
+    if request.candidate_id and _is_job_search_request(last_user.content):
+        try:
+            from job_search_schemas import JobSearchFilters, JobSearchContext
+            from job_search_service import search_jobs
+
+            async with SessionLocal() as db:
+                result, _ = await search_jobs(
+                    db,
+                    request.candidate_id,
+                    JobSearchFilters(),
+                    JobSearchContext(),
+                )
+            jobs = result.get("jobs") if isinstance(result, dict) else []
+            if jobs:
+                job_context = "\n\nREAL JOB MATCHES FROM DATABASE:\n" + json.dumps(
+                    jobs, ensure_ascii=False, default=str
+                )
+            else:
+                job_context = "\n\nDATABASE JOB SEARCH RESULT: No matching jobs found."
+        except Exception as exc:
+            logger.warning(
+                "[chat-job-search] database search failed candidate=%s error=%s",
+                request.candidate_id,
+                type(exc).__name__,
+            )
+            job_context = "\n\nDATABASE JOB SEARCH RESULT: unavailable."
+
     system_prompt = EVE_SYSTEM_TEMPLATE.format(
         profile_context=profile_context + job_context,
         missing_fields=", ".join(missing_fields) if missing_fields else "None",

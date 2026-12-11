@@ -20,7 +20,12 @@ def isolated_chat(monkeypatch):
         "parsed_resume_json": {"skills": ["Python"]},
         "raw_data": {"original_resume": "immutable"},
     }
-    job = {"id": "job-a", "skills_required": ["Python", "Kubernetes", "Kafka"]}
+    job = {
+        "id": "job-a",
+        "title": "Backend Engineer",
+        "skills_required": ["Python", "Kubernetes", "Kafka"],
+        "experience_required": "5 years",
+    }
 
     monkeypatch.setattr(router, "_authorize_candidate", lambda *_: None)
     async def get_candidate(*_):
@@ -41,8 +46,15 @@ def isolated_chat(monkeypatch):
         router,
         "build_resume_chat_context",
         lambda **kwargs: {
-            "matching": {"skill_gaps": []},
-            "candidate": {"skills": ["Python"]},
+            "matching": {
+                "skill_gaps": [
+                    {"skill": "Kubernetes", "classification": "missing", "explanation": "Kubernetes is missing."}
+                ],
+                "missing_requirements": [],
+                "experience_requirement": "5 years",
+            },
+            "candidate": {"skills": ["Python"], "experience_years": 2},
+            "job": {"title": "Backend Engineer", "experience_required": "5 years"},
             "resume": {},
         },
     )
@@ -69,13 +81,15 @@ async def test_extracts_single_skill(isolated_chat):
 async def test_missing_skill_names_prompts_only_for_names(isolated_chat):
     result = await router.resume_chat("candidate", "rec-a", _request("I want to add missing skills"))
 
-    assert result["message"] == "Sure! Which skills would you like me to add?"
-    assert result["question"] == result["message"]
+    assert "Kubernetes" in result["message"]
+    assert "requires 5 years" in result["message"]
+    assert "shows 2 years" in result["message"]
+    assert result["affected_sections"] == ["experience", "skills"]
     assert result["document_changes"] == []
 
 
 @pytest.mark.asyncio
-async def test_follow_up_skill_names_after_fallback_are_processed(isolated_chat):
+async def test_follow_up_without_job_evidence_is_not_saved_as_skills(isolated_chat):
     first = await router.resume_chat("candidate", "rec-a", _request("I want to add missing skills"))
     second_request = router.ResumeChatRequest(
         message="Java and Docker",
@@ -88,10 +102,8 @@ async def test_follow_up_skill_names_after_fallback_are_processed(isolated_chat)
 
     second = await router.resume_chat("candidate", "rec-a", second_request)
 
-    assert [item["content"] for item in second["document_changes"]] == ["Java", "Docker"]
-    assert "Which skills would you like me to add?" not in second["message"]
-    assert "- Java" in second["message"]
-    assert "- Docker" in second["message"]
+    assert second["document_changes"] == []
+    assert second["resume_changes"] is None
 
 
 @pytest.mark.asyncio

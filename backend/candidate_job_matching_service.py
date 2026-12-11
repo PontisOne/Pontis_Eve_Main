@@ -3626,7 +3626,7 @@ async def refresh_candidate_job_match(
     async with SessionLocal() as db:
         row = await db.execute(
             text("""
-            SELECT cjr.match_reason, jd.title, jd.description, jd.requirements,
+            SELECT cjr.match_reason, cjr.match_score, jd.title, jd.description, jd.requirements,
                    jd.skills, jd.skills_required, jd.experience_required,
                    jd.location, jd.employment_type, jd.remote, jd.remote_policy,
                    jd.industry, jd.salary_range, jd.city, jd.state, jd.country,
@@ -3642,6 +3642,7 @@ async def refresh_candidate_job_match(
     if not selected:
         return
     reason = selected["match_reason"] or {}
+    previous_match_score = selected.get("match_score") if hasattr(selected, "get") else None
     if isinstance(reason, str):
         try:
             reason = _json.loads(reason)
@@ -3824,6 +3825,13 @@ async def refresh_candidate_job_match(
         candidate_years=reconciliation["reconciled_experience_years"],
         semantic_role_score=semantic_role_score,
     )
+    # A recommendation's displayed score is a best-achieved score for this
+    # selected job. Resume editing may improve evidence while causing small
+    # semantic-score variance; never make an improvement look like a
+    # regression by replacing a higher score with a lower recalculation.
+    persisted_score = max(
+        float(previous_match_score), float(score)
+    ) if previous_match_score is not None else score
     async with SessionLocal() as db:
         await db.execute(
             text("""
@@ -3834,7 +3842,7 @@ async def refresh_candidate_job_match(
             WHERE id = :rid AND candidate_id = :cid
         """),
             {
-                "score": score,
+                "score": persisted_score,
                 "reason": _json.dumps({"type": "hybrid_match", **components}),
                 "rid": recommendation_id,
                 "cid": candidate_id,

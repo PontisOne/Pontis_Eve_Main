@@ -114,6 +114,7 @@ export default function ResumeEditor() {
   const [chatBusy, setChatBusy] = React.useState(false);
   const [chatError, setChatError] = React.useState("");
   const [pendingSuggestion, setPendingSuggestion] = React.useState(null);
+  const [applyingSuggestion, setApplyingSuggestion] = React.useState(false);
   const [appliedChangeIds, setAppliedChangeIds] = React.useState(() => {
     try { return new Set(JSON.parse(window.localStorage.getItem(`${chatStorageKey}:interaction`) || "{}").applied || []); } catch { return new Set(); }
   });
@@ -283,6 +284,8 @@ export default function ResumeEditor() {
     if (Array.isArray(changes.skills)) skillsDraftRef.current = changes.skills;
     setNewlyAddedSkills([]);
     setPendingSuggestion(null);
+    setApplyingSuggestion(true);
+    window.setTimeout(() => setApplyingSuggestion(false), 900);
   };
   const rejectSuggestion = () => {
     const ids = (pendingSuggestion?.document_changes || []).map((change) => change.change_id).filter(Boolean);
@@ -400,7 +403,8 @@ export default function ResumeEditor() {
   return <main className="min-h-screen bg-slate-100 p-4 text-slate-900 md:p-8" data-testid="resume-editor-page">
     <header className="mx-auto mb-5 flex max-w-[1500px] items-center justify-between"><div><p className="text-lg font-semibold">Review Your New Resume</p><p className="text-xs text-slate-500">ATS-friendly draft for this job. Review every detail before saving.</p>{remainingCredits != null && <p data-testid="resume-fix-credit-balance" className="mt-1 text-xs font-medium text-slate-700">{remainingCredits} {initialCreditPhase === "starter" ? "starter" : "daily"} credits remaining</p>}</div><div className="flex items-center gap-3"><button onClick={save} disabled={saving} className="rounded-lg bg-[#70659A] px-5 py-2.5 text-sm font-medium text-white disabled:opacity-50">{saving ? "Saving…" : "Save Changes"}</button><button type="button" data-testid="resume-editor-back" onClick={() => window.history?.back?.()} className="rounded-lg bg-black/[.05] px-5 py-2.5 text-sm font-medium text-slate-700">Back</button></div></header>
     <div className="mx-auto grid max-w-[1500px] gap-6 lg:grid-cols-[minmax(320px,40%)_minmax(0,60%)]">
-      <article className="order-2 min-h-[1056px] bg-white px-8 py-12 shadow-lg md:px-16" data-testid="resume-document">
+      <article className={`order-2 min-h-[1056px] bg-white px-8 py-12 shadow-lg transition-shadow md:px-16 ${applyingSuggestion ? "ring-2 ring-[#70659A] shadow-xl" : ""}`} data-testid="resume-document">
+        {applyingSuggestion && <div className="mb-4 flex items-center gap-2 rounded-lg bg-violet-50 px-3 py-2 text-xs text-violet-800" role="status"><span className="inline-block h-2 w-2 animate-pulse rounded-full bg-violet-600" /> Eve is placing the approved update in the correct section…</div>}
         <div className="mb-6" data-testid="actual-document-preview"><p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Document preview</p>{previewBusy && <p className="rounded bg-slate-100 p-3 text-sm text-slate-600">Rendering latest document…</p>}{previewError && <p className="rounded bg-amber-50 p-3 text-sm text-amber-800">{previewError}</p>}{previewUrl && <iframe title="Updated resume document preview" src={previewUrl} className="h-[900px] w-full rounded border" />}</div>
         <header className="border-b-2 border-slate-800 pb-5 text-center"><Editable value={resume.name} onChange={(v) => update("name", v)} className="text-3xl font-bold tracking-wide" testId="resume-name" /><Editable value={resume.headline} onChange={(v) => update("headline", v)} className="mt-1 text-lg text-slate-600" testId="resume-headline" /><Editable value={[resume.location, resume.email, resume.phone].filter(Boolean).join(" | ")} onChange={(v) => { const [location, email, phone] = v.split("|").map((x) => x.trim()); setResume((old) => ({ ...old, location, email, phone })); }} className="mt-2 text-sm text-slate-600" testId="resume-contact" /></header>
         <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">PROFESSIONAL SUMMARY</h2><Editable value={resume.bio} onChange={(v) => update("bio", v)} className={`mt-3 whitespace-pre-wrap leading-6 ${appliedDocumentChanges.some((change) => change.section === "summary") ? "rounded bg-green-100" : ""}`} multiline testId="resume-summary" /></section>
