@@ -579,6 +579,15 @@ async def get_candidate_jobs(
     refreshed_revision = candidate.get("last_full_recommendation_revision")
 
     async def eligible_recommendation_ids(db):
+        total_rows_result = await db.execute(
+            text("""
+                SELECT COUNT(*)
+                FROM candidate_job_recommendations
+                WHERE candidate_id = :cid
+            """),
+            {"cid": candidate_id},
+        )
+        total_candidate_rows = int(total_rows_result.scalar() or 0)
         rows = await db.execute(
             text("""
             SELECT cjr.id, jd.title, jd.description, jd.requirements,
@@ -594,6 +603,8 @@ async def get_candidate_jobs(
         """),
             {"cid": candidate_id, "opportunity_type": opportunity_type},
         )
+        stored_rows = rows.mappings().fetchall()
+        revalidation_counts: dict[str, int] = {}
         eligible = []
         # ``fetchall`` is supported by SQLAlchemy's MappingResult and keeps
         # this boundary compatible with lightweight async-session test doubles.
@@ -618,14 +629,50 @@ async def get_candidate_jobs(
             "industry",
             "salary_range",
         )
-        for row in rows.mappings().fetchall():
+        for row in stored_rows:
             job = (
                 dict(row)
                 if hasattr(row, "keys")
                 else dict(zip(selected_job_fields, row))
             )
-            if stored_recommendation_relevance(candidate, job)["eligible"]:
+            relevance = stored_recommendation_relevance(candidate, job)
+            if relevance["eligible"]:
                 eligible.append(str(job["id"]))
+            else:
+                reason = str(relevance.get("reason") or "unknown_rejection")
+                revalidation_counts[reason] = revalidation_counts.get(reason, 0) + 1
+
+        logger.info(
+            "[jobs-recommendation-diagnostics] opportunity_type=%s "
+            "stored_recommendations_found=%d initial_sql_excluded=%d",
+            opportunity_type,
+            len(stored_rows),
+            max(total_candidate_rows - len(stored_rows), 0),
+        )
+        logger.info(
+            "[jobs-recommendation-diagnostics] recommendations_evaluated=%d "
+            "revalidation_passed=%d revalidation_rejected=%d",
+            len(stored_rows),
+            len(eligible),
+            sum(revalidation_counts.values()),
+        )
+        for reason, count in sorted(revalidation_counts.items()):
+            category = (
+                "experience_eligibility"
+                if reason == "experience_outside_required_range"
+                else "preference_eligibility"
+                if reason.startswith(("job_", "workplace_", "salary_"))
+                else "role_or_skill_relevance"
+                if reason == "insufficient_relevance_evidence"
+                else "other"
+            )
+            logger.info(
+                "[jobs-recommendation-diagnostics] rejection_category=%s "
+                "rejection_reason=%s count=%d",
+                category,
+                reason,
+                count,
+            )
         return eligible
 
     async with SessionLocal() as db:
@@ -823,6 +870,13 @@ async def get_candidate_jobs(
         )
     if response is not None:
         response.headers["X-Total-Matching-Jobs"] = str(total_matching_jobs)
+    logger.info(
+        "[jobs-recommendation-diagnostics] eligible_ids_count=%d "
+        "stored_recommendation_count=%d final_returned_recommendation_count=%d",
+        len(eligible_ids),
+        stored_recommendation_count,
+        len(results),
+    )
     accessible_ids = set()
     if limited:
         async with SessionLocal() as db:
