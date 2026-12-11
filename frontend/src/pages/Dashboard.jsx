@@ -1212,7 +1212,8 @@ function Dashboard() {
             }}
           />
         </div>
-        {userProfile.strengthPercent < 90 && (
+        {/* Temporarily hidden per product request; profile-strength logic remains active. */}
+        {/* {userProfile.strengthPercent < 90 && (
           <button
             type="button"
             data-testid="profile-90-navbar-guidance"
@@ -1231,7 +1232,7 @@ function Dashboard() {
               </span>
             </span>
           </button>
-        )}
+        )} */}
         {profileLoadError && (
           <p
             data-testid="profile-load-error"

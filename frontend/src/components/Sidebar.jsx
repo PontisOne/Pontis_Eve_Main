@@ -30,6 +30,9 @@ export default function Sidebar({
   const displayName = (footerIdentity ?? userProfile).name;
   const displayEmail = (footerIdentity ?? userProfile).email;
   const profileGuidance = userProfile?.profile_strength_detail?.ninety_percent_guidance;
+  const profilePercent = Number(
+    profileGuidance?.current_percent ?? userProfile?.strengthPercent ?? userProfile?.profile_strength_percent ?? 0
+  );
   const authoritativeMissing = userProfile?.missing_questions || [];
   const guidanceItems = authoritativeMissing.map((item) => ({
     ...item,
@@ -137,15 +140,13 @@ export default function Sidebar({
           */}
         </nav>
 
-        {!collapsed && guidanceItems.length > 0 && (
+        {!collapsed && guidanceItems.length > 0 && profilePercent < 90 && (
           <section
             data-testid="profile-90-guidance"
             className="mx-2 mt-3 min-w-0 rounded-2xl border border-[#DDD8EF] bg-[#F7F5FC] p-4"
           >
             <p className="text-[14px] font-semibold text-[#1F1F1F]">
-              {profileGuidance && profileGuidance.current_percent < 90
-                ? "Reach 90% Profile"
-                : "Complete your profile"}
+              Improve your profile for better matches
             </p>
             <p className="mt-1 text-[12.5px] text-[#4A4A48]">
               {profileGuidance ? (
@@ -159,7 +160,7 @@ export default function Sidebar({
               )}
             </p>
             <p className="mt-3 text-[12.5px] leading-5 text-[#62578F]">
-              Eve will ask for each missing detail one at a time as you chat.
+              Add the remaining details to help Eve understand your experience and recommend more relevant opportunities.
             </p>
           </section>
         )}
