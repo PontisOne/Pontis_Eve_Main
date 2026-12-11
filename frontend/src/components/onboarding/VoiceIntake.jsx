@@ -212,6 +212,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
   const progressFlushRef = React.useRef(null);
   const unmountedRef = React.useRef(false);
   const voiceCallStartedAtRef = React.useRef(null);
+  const manualEndRequestedRef = React.useRef(false);
   const [voiceElapsedMs, setVoiceElapsedMs] = React.useState(0);
   const resolvedCandidateId = resolveVoiceIntakeCandidateId(candidateId, candidateProfile);
 
@@ -453,7 +454,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
           transcriptLength: settledTranscript.length,
           hasCandidateSpeech,
         });
-        if (!hasCandidateSpeech) {
+        if (!manualEndRequestedRef.current || !hasCandidateSpeech) {
           finalizeCall();
           return;
         }
@@ -573,6 +574,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
     terminalRequestIdRef.current = null;
     finalSubmissionStartedRef.current = false;
     progressGenerationRef.current += 1;
+    manualEndRequestedRef.current = false;
     voiceCallStartedAtRef.current = Date.now();
     setVoiceElapsedMs(0);
     startWithFreshProfile();
@@ -584,6 +586,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
     terminalRequestIdRef.current = null;
     finalSubmissionStartedRef.current = false;
     progressGenerationRef.current += 1;
+    manualEndRequestedRef.current = false;
     voiceCallStartedAtRef.current = Date.now();
     setVoiceElapsedMs(0);
     startWithFreshProfile();
@@ -605,6 +608,11 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
   }, [isActive, isProcessing]);
 
   const canEndCall = voiceElapsedMs >= VOICE_MINIMUM_DURATION_MS;
+  const handleEndCall = () => {
+    if (!canEndCall) return;
+    manualEndRequestedRef.current = true;
+    stopCall();
+  };
 
   return (
     <div className="flex flex-col items-center gap-8 text-center">
@@ -651,7 +659,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
 
         {isActive && (
           <button
-            onClick={canEndCall ? stopCall : undefined}
+            onClick={handleEndCall}
             disabled={!canEndCall}
             data-testid="voice-end-call"
             className={`inline-flex items-center gap-2 text-[13px] font-medium px-5 py-2.5 rounded-full transition-colors ${
