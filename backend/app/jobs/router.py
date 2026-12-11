@@ -537,6 +537,20 @@ async def get_candidate_jobs(
     _authorize_candidate(candidate_id, authorization)
     """Return semantic job recommendations for this candidate, joined with job_descriptions."""
     candidate = await _get_candidate_row(candidate_id)
+    # Profile-cache payloads intentionally do not include candidate_preferences.
+    # Load the authoritative row once for this request so stored-recommendation
+    # revalidation cannot fall back to stale raw_data preference values.
+    if not isinstance(candidate.get("_prefs_row"), dict):
+        async with SessionLocal() as db:
+            prefs_result = await db.execute(
+                text(
+                    "SELECT * FROM candidate_preferences "
+                    "WHERE candidate_id = :cid LIMIT 1"
+                ),
+                {"cid": candidate_id},
+            )
+            prefs = prefs_result.mappings().fetchone()
+        candidate["_prefs_row"] = dict(prefs) if prefs else None
     from profile_strength_service import get_canonical_preferences
 
     # The stored candidate preference is authoritative; clients cannot switch

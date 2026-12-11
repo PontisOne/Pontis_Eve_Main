@@ -149,9 +149,10 @@ def _validation_tuple(job):
 
 
 class _RecommendationSession:
-    def __init__(self, jobs, session_holder=None):
+    def __init__(self, jobs, session_holder=None, preferences=None):
         self.jobs = jobs
         self.session_holder = session_holder
+        self.preferences = preferences
         self.final_eligible_ids = None
 
     async def __aenter__(self):
@@ -163,6 +164,8 @@ class _RecommendationSession:
     async def execute(self, statement, params=None):
         sql = str(statement)
         params = params or {}
+        if "FROM candidate_preferences" in sql:
+            return _Result(mapping_rows=[self.preferences] if self.preferences else [])
         if "eligible_ids" in params:
             self.final_eligible_ids = set(params["eligible_ids"])
         if "last_full_recommendation_refresh_at" in sql:
@@ -240,12 +243,12 @@ class _RecommendationSession:
         return None
 
 
-def _patch_common(monkeypatch, jobs, session_holder=None):
+def _patch_common(monkeypatch, jobs, session_holder=None, preferences=None, candidate=None):
     async def candidate_row(_cid):
-        return _candidate()
+        return candidate or _candidate()
 
     def session_factory():
-        session = _RecommendationSession(jobs, session_holder)
+        session = _RecommendationSession(jobs, session_holder, preferences)
         if session_holder is not None:
             session_holder.append(session)
         return session
@@ -255,6 +258,7 @@ def _patch_common(monkeypatch, jobs, session_holder=None):
     monkeypatch.setattr(server, "_authorize_candidate", lambda *_args: None)
     monkeypatch.setattr(server, "_voice_intake_completed_for_matching", lambda _row: True)
     monkeypatch.setattr(server, "_effective_profile_strength_percent", _strength)
+    monkeypatch.setattr(server._jobs_router_module, "_roles_are_open", lambda _candidate: True)
     monkeypatch.setattr(server, "_claim_daily_job_access", _no_access_claim)
 
 
@@ -284,6 +288,38 @@ async def test_candidate_jobs_route_uses_real_relevance_and_filters_stored_rows(
     assert [item["title"] for item in result] == ["Python Backend Engineer"]
     assert result[0]["job_id"] == "job-relevant"
     assert "job-invalid-url" not in {item["job_id"] for item in result}
+
+
+@pytest.mark.asyncio
+async def test_candidate_jobs_route_loads_authoritative_preferences_for_cached_candidate(
+    monkeypatch,
+):
+    candidate = _candidate()
+    candidate["raw_data"]["willing_to_relocate"] = False
+    candidate["raw_data"]["preferred_locations"] = ["Hyderabad"]
+    job = _job("relocation", "Python Backend Engineer", "Build Python and FastAPI APIs.")
+    job["location"] = "Bengaluru"
+    job["city"] = "Bengaluru"
+    job["state"] = "Karnataka"
+    job["country"] = "India"
+    job["remote_policy"] = "Onsite"
+    _patch_common(
+        monkeypatch,
+        [job],
+        preferences={
+            "candidate_id": "candidate-1",
+            "preferred_locations": ["Hyderabad"],
+            "willing_to_relocate": True,
+        },
+        candidate=candidate,
+    )
+
+    result = await server.get_candidate_jobs(
+        "candidate-1",
+        authorization=f"Bearer {server._issue_candidate_session_token('candidate-1')}",
+    )
+
+    assert [item["job_id"] for item in result] == ["job-relocation"]
 
 
 @pytest.mark.asyncio
