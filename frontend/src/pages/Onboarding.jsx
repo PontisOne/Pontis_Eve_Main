@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 
 import PhoneInput, { useCountryPhone } from "../components/onboarding/PhoneInput";
-import VoiceIntake from "../components/onboarding/VoiceIntake";
+import VoiceIntake, { VOICE_MINIMUM_DURATION_MS } from "../components/onboarding/VoiceIntake";
 import {
   loadOnboardingState,
   saveOnboardingState,
@@ -1018,8 +1018,12 @@ export default function Onboarding() {
 
   const finishVoiceIntake = React.useCallback((intakeResult) => {
     const startedAt = voiceStartRef.current;
+    const elapsed = startedAt ? Date.now() - startedAt : 0;
+    if (elapsed < VOICE_MINIMUM_DURATION_MS) {
+      toast.info("Please continue the voice intake for at least one minute.");
+      return;
+    }
     if (startedAt) {
-      const elapsed = Date.now() - startedAt;
       setVoiceElapsedMs(elapsed);
     }
     const completed = isVoiceIntakeCompleteStatus(intakeResult?.status);
@@ -1225,17 +1229,25 @@ export default function Onboarding() {
           saveOnboardingState({ ...loadOnboardingState(), parsedProfile: profile, resumeProcessingStatus: status, step: 3 });
         } else if (status === "failed") {
           const lastError = response.data?.last_error || "We couldn't process that resume. Please retry.";
-          if (lastError.toLowerCase().includes("email") && lastError.toLowerCase().includes("login")) {
-            setVerificationErrors(["email"]);
+          const lowerError = lastError.toLowerCase();
+          const identityError = lowerError.includes("email") && lowerError.includes("login")
+            ? "email"
+            : lowerError.includes("mobile number") || lowerError.includes("phone")
+              ? "phone"
+              : null;
+          if (identityError) {
+            setVerificationErrors([identityError]);
             setParsingError(null);
             setStep(2);
           } else {
             setParsingError(lastError);
           }
         }
+        const statusError = String(response.data?.last_error || "").toLowerCase();
         const resumeStep = status === "failed"
-          && String(response.data?.last_error || "").toLowerCase().includes("email")
-          && String(response.data?.last_error || "").toLowerCase().includes("login")
+          && ((statusError.includes("email") && statusError.includes("login"))
+            || statusError.includes("mobile number")
+            || statusError.includes("phone"))
           ? 2
           : 3;
         saveOnboardingState({ ...loadOnboardingState(), resumeProcessingStatus: status, step: resumeStep });

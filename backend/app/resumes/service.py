@@ -27,10 +27,27 @@ RESUME_EMAIL_MISMATCH_ERROR = (
     "The email address on your resume does not match your login email. "
     "Please upload a resume with the matching email or sign in with the correct account."
 )
+RESUME_PHONE_MISMATCH_ERROR = (
+    "The mobile number on your resume does not match the mobile number on your account. "
+    "Please upload a resume with the matching number or update your account details."
+)
 
 
 def _normalized_email(value: Any) -> str:
     return str(value or "").strip().casefold()
+
+
+def _normalized_phone(value: Any) -> str:
+    return re.sub(r"\D", "", str(value or ""))
+
+
+def _phones_match(left: Any, right: Any) -> bool:
+    left_digits = _normalized_phone(left)
+    right_digits = _normalized_phone(right)
+    if not left_digits or not right_digits:
+        return True
+    comparable_digits = min(len(left_digits), len(right_digits), 10)
+    return left_digits[-comparable_digits:] == right_digits[-comparable_digits:]
 
 @dataclass(frozen=True)
 class ResumeProcessingDependencies:
@@ -193,11 +210,12 @@ async def run_resume_parse_in_background(
         )
         async with dependencies.session_local() as db:
             identity = await db.execute(
-                text("SELECT email FROM candidates WHERE id = :cid LIMIT 1"),
+                text("SELECT email, phone FROM candidates WHERE id = :cid LIMIT 1"),
                 {"cid": candidate_id},
             )
             identity_row = identity.fetchone()
         login_email = identity_row[0] if identity_row else ""
+        login_phone = identity_row[1] if identity_row else ""
         resume_email = parsed.get("email") if isinstance(parsed, dict) else ""
         if _normalized_email(login_email) and _normalized_email(resume_email):
             if _normalized_email(login_email) != _normalized_email(resume_email):
@@ -212,6 +230,19 @@ async def run_resume_parse_in_background(
                     await db.commit()
                 logger.info("[resume-background] email mismatch candidate_id=%s", candidate_id)
                 return
+        resume_phone = parsed.get("phone") if isinstance(parsed, dict) else ""
+        if login_phone and resume_phone and not _phones_match(login_phone, resume_phone):
+            async with dependencies.session_local() as db:
+                await db.execute(
+                    text(
+                        "UPDATE candidates SET parsing_status = 'failed', "
+                        "last_error = :error, updated_at = now() WHERE id = :cid"
+                    ),
+                    {"cid": candidate_id, "error": RESUME_PHONE_MISMATCH_ERROR},
+                )
+                await db.commit()
+            logger.info("[resume-background] phone mismatch candidate_id=%s", candidate_id)
+            return
         await dependencies.upsert_candidate(
             parsed,
             hashlib.sha256(file_bytes).hexdigest(),

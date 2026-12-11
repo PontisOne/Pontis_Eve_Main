@@ -46,7 +46,10 @@ export default function GoogleAuth() {
         state.jobSearchStatus = state.profile?.job_search_status || null;
         if (session.needs_onboarding || !session.candidate_id) {
           clearOnboardingState(); saveOnboardingState(state); navigate("/onboarding", { replace: true });
-        } else { saveOnboardingState(state); navigate("/dashboard", { replace: true }); }
+        } else {
+          saveOnboardingState(state);
+          navigate(state.voiceIntakeCompleted ? "/dashboard" : "/onboarding", { replace: true });
+        }
       }).catch((requestError) => setError(
         requestError?.message === "google_registration_blocked"
             ? "Google did not provide a verified email. Use a verified Google account or contact support."
@@ -55,7 +58,9 @@ export default function GoogleAuth() {
       return;
     }
     const stored = loadOnboardingState();
-    if (stored.authenticated && stored.candidateId) navigate("/dashboard", { replace: true });
+    if (stored.authenticated && stored.candidateId) {
+      navigate(stored.voiceIntakeCompleted ? "/dashboard" : "/onboarding", { replace: true });
+    }
     else if (stored.authenticated) navigate("/onboarding", { replace: true });
     else setResolvingSession(false);
   }, [navigate, searchParams]);
