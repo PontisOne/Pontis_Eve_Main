@@ -43,14 +43,13 @@ _effective_profile_strength_percent = None
 
 
 def _roles_are_open(candidate: dict) -> bool:
-    """Honor the V3 soft gate; retain the legacy 90% fallback pre-analyst."""
+    """Allow job discovery once the candidate reaches 70% strength."""
+    minimum_percent = 70
     try:
         from profile_strength_service import calculate_profile_strength_v2
 
         detail = calculate_profile_strength_v2(candidate)
-        if "roles_open" in detail:
-            return bool(detail["roles_open"])
-        return float(detail.get("percent") or 0) >= 90
+        return float(detail.get("percent") or 0) >= minimum_percent
     except (TypeError, ValueError, KeyError):
         logger.exception("[jobs] failed to evaluate V3 role gate")
     return False
@@ -281,7 +280,7 @@ async def get_opportunities(
             status_code=403,
             detail={
                 "code": "profile_strength_required",
-                "message": "Profile Strength must be at least 90% to view opport"
+                "message": "Profile Strength must be at least 70% to view opport"
                 "unities.",
             },
         )
@@ -463,7 +462,7 @@ async def get_candidate_jobs(
     profile_strength = await _effective_profile_strength_percent(candidate_id, candidate)
     if not _roles_are_open(candidate):
         logger.warning(
-            "[jobs-zero-diagnostics] candidate=%s blocked=profile_strength_below_90 "
+            "[jobs-zero-diagnostics] candidate=%s blocked=profile_strength_below_70 "
             "profile_strength=%s opportunity_type=%s",
             candidate_id,
             profile_strength,
@@ -473,7 +472,7 @@ async def get_candidate_jobs(
             status_code=403,
             detail={
                 "code": "profile_strength_required",
-                "message": "Profile Strength must be at least 90% to view jobs.",
+                "message": "Profile Strength must be at least 70% to view jobs.",
             },
         )
 

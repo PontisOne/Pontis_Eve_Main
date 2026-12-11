@@ -68,6 +68,13 @@ class TestProfileStrengthGuidanceAnswers:
 
         assert result["updates"] == {"remote_preference": "Remote"}
 
+    def test_interested_in_full_time_roles_is_saved_as_employment_preference(self):
+        result = server._infer_profile_updates_from_message(
+            "I am interested in full time roles."
+        )
+
+        assert result["employment_types"] == ["Full-time"]
+
 
 class TestImmediateExplicitProfileUpdates:
     def test_prose_plus_fenced_profile_updates_is_hidden(self):

@@ -948,6 +948,9 @@ async def chat_turn(request: Any) -> Any:
         updated.append({"role": "user", "content": message})
     updated.append({"role": "assistant", "content": reply})
     await service._save_chat_window(candidate_id, request.session_id, updated)
+    # The canonical profile update has already been committed above. Queue the
+    # richer resume/voice/chat projection without making the chat response wait
+    # for another model call; the client uses this sequence to refresh later.
     seq = await eve_runner.request_profile_ai(candidate_id, source="chat")
     return service.ChatResponse(
         reply=reply,

@@ -126,6 +126,7 @@ async def request_profile_ai(
     *,
     source: str,
     edit: dict[str, Any] | None = None,
+    wait: bool = False,
 ) -> int:
     """Queue an analyst + writer run for the candidate and return its sequence.
 
@@ -141,6 +142,10 @@ async def request_profile_ai(
         source,
     )
     _schedule(candidate_id)
+    if wait:
+        task = _active.get(candidate_id)
+        if task is not None:
+            await task
     return seq
 
 

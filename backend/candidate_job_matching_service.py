@@ -3117,6 +3117,37 @@ async def refresh_candidate_job_matches(
         merged_retrieval_diagnostics.final_merged_unique_job_ids,
     )
     if not job_scores:
+        # Qdrant is an accelerator, not the source of truth. A missing or
+        # stale vector index must not make an otherwise populated job database
+        # appear empty. Seed a bounded lexical/database candidate pool and let
+        # the normal eligibility and hybrid ranking stages decide what shows.
+        fallback_opportunity_types = (
+            [opportunity_type, "job"]
+            if opportunity_type == "jobs"
+            else [opportunity_type]
+        )
+        async with SessionLocal() as fallback_db:
+            fallback_rows = await fallback_db.execute(
+                text("""
+                    SELECT id
+                    FROM job_descriptions
+                    WHERE {visible_where}
+                      AND COALESCE(opportunity_type, 'jobs') = ANY(:opportunity_types)
+                    ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST
+                    LIMIT 500
+                """.format(visible_where=candidate_visible_where("job_descriptions"))),
+                {"opportunity_types": fallback_opportunity_types},
+            )
+            fallback_ids = [str(row[0]) for row in fallback_rows.fetchall()]
+        if fallback_ids:
+            job_scores = [(job_id, 0.0) for job_id in fallback_ids]
+            logger.warning(
+                "[matching] candidate=%s using database fallback jobs=%d",
+                candidate_id,
+                len(fallback_ids),
+            )
+
+    if not job_scores:
         logger.info(
             "[matching] candidate=%s refresh_diagnostics "
             "qdrant_broad_hits=%d qdrant_target_role_hits=%d "
@@ -3211,9 +3242,16 @@ async def refresh_candidate_job_matches(
                 WHERE id::text IN ({placeholders})
                   AND {candidate_visible_where("job_descriptions")}
                   AND COALESCE(job_descriptions.opportunity_type, 'jobs')
-                      = :opportunity_type
+                      = ANY(:opportunity_types)
             """),
-            {**params, "opportunity_type": opportunity_type},
+            {
+                **params,
+                "opportunity_types": (
+                    [opportunity_type, "job"]
+                    if opportunity_type == "jobs"
+                    else [opportunity_type]
+                ),
+            },
         )
         job_details = {
             str(row[0]): _refresh_job_details_from_row(row)

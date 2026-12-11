@@ -3235,6 +3235,18 @@ def _build_candidate_conversation_context(
         for item in ledger
         if isinstance(item, dict) and item.get("status") == "ANSWERED"
     ]
+    # Voice intake is a separate conversation, so its completed answers are
+    # not necessarily present in the chat intake ledger. Promote those topics
+    # into the same answered set before chat planning; otherwise chat can ask
+    # the exact same question again after the voice-to-chat handoff.
+    voice_intake = raw_data.get("voice_intake")
+    if isinstance(voice_intake, dict):
+        for turn in voice_intake.get("completed_turns") or []:
+            if not isinstance(turn, dict) or not str(turn.get("answer") or "").strip():
+                continue
+            topic = _stable_intake_topic(str(turn.get("question") or ""))
+            if topic and topic not in answered:
+                answered.append(topic)
     lifecycle = [item for item in ledger if isinstance(item, dict)]
     pending = list(pending_questions or profile.get("missing_questions") or [])
     bounded_turns = unified_memory["recent_turns"]
@@ -5202,6 +5214,7 @@ def _infer_profile_updates_from_message(message: str) -> dict:
                 "looking for",
                 "want",
                 "open to",
+                "interested in",
                 "employment type",
                 "work type",
             )
@@ -5212,7 +5225,9 @@ def _infer_profile_updates_from_message(message: str) -> dict:
             _normalize_profile_text(employment_match.group(1))
             .title()
             .replace("Full-Time", "Full-time")
+            .replace("Full Time", "Full-time")
             .replace("Part-Time", "Part-time")
+            .replace("Part Time", "Part-time")
         ]
 
     locations = _extract_first_match(
