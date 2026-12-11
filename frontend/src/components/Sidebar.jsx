@@ -148,7 +148,7 @@ export default function Sidebar({
             <p className="text-[14px] font-semibold text-[#1F1F1F]">
               Improve your profile for better matches
             </p>
-            <p className="mt-1 text-[12.5px] text-[#4A4A48]">
+            <p className="hidden">
               {profileGuidance ? (
                 `${profileGuidance.current_percent}% complete${
                   profileGuidance.current_percent < 90
@@ -160,7 +160,7 @@ export default function Sidebar({
               )}
             </p>
             <p className="mt-3 text-[12.5px] leading-5 text-[#62578F]">
-              Add the remaining details to help Eve understand your experience and recommend more relevant opportunities.
+              Add a few more details so Eve can recommend better opportunities.
             </p>
           </section>
         )}
