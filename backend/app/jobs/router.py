@@ -971,7 +971,7 @@ async def resume_chat(
         "conversation": [item.model_dump() for item in request.messages],
         "latest_message": request.message,
     }
-    def requested_skills(message: str) -> list[str]:
+    def requested_skills(message: str, conversation: list[ResumeChatMessage]) -> list[str]:
         """Extract only skills explicitly named by the candidate."""
         text = re.sub(r"\s+", " ", str(message or "")).strip()
         if re.search(r"\badd\s+(?:the\s+)?missing\s+skills?\b", text, re.I) and not re.search(r"\b(add|include|put)\s+(?:the\s+)?missing\s+skills?\s*[:\-]\s*\S", text, re.I):
@@ -981,6 +981,14 @@ async def resume_chat(
             match = re.search(r"(?:i know|i have|skills? are)\s*:?[\s]*(.*?)(?:\s+and\s+add(?: them)?|\s+add them|$)", text, re.I)
         if not match:
             match = re.search(r"(?:add|include|put)\s+(.+)$", text, re.I)
+        if not match and any(
+            item.role == "assistant"
+            and "which skills would you like me to add" in item.content.casefold()
+            for item in conversation
+        ):
+            # A direct answer to Eve's skill-name question is itself an
+            # explicit skill request, even without an "add" verb.
+            match = re.match(r"(.+)$", text)
         if not match:
             return []
         raw = re.sub(r"\b(to|on|in)\s+my\s+resume\b.*$", "", match.group(1), flags=re.I)
@@ -1000,7 +1008,7 @@ async def resume_chat(
                 result.append(skill)
         return result
 
-    skills = requested_skills(request.message)
+    skills = requested_skills(request.message, request.messages)
     if not skills:
         return {
             "message": "Sure! Which skills would you like me to add?",
