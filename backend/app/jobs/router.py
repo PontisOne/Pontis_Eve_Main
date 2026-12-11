@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -971,6 +972,64 @@ async def resume_chat(
         "conversation": [item.model_dump() for item in request.messages],
         "latest_message": request.message,
     }
+    def requested_skills(message: str) -> list[str]:
+        """Extract only skills explicitly named by the candidate."""
+        text = re.sub(r"\s+", " ", str(message or "")).strip()
+        if re.search(r"\badd\s+(?:the\s+)?missing\s+skills?\b", text, re.I) and not re.search(r"\b(add|include|put)\s+(?:the\s+)?missing\s+skills?\s*[:\-]\s*\S", text, re.I):
+            return []
+        match = re.search(r"(?:add|include|put)\s+(?:these\s+)?skills?\s*(?:to|on|in)?\s*(?:my resume)?\s*:?[\s]*(.*)$", text, re.I)
+        if not match:
+            match = re.search(r"(?:i know|i have|skills? are)\s*:?[\s]*(.*?)(?:\s+and\s+add(?: them)?|\s+add them|$)", text, re.I)
+        if not match:
+            match = re.search(r"(?:add|include|put)\s+(.+)$", text, re.I)
+        if not match:
+            return []
+        raw = re.sub(r"\b(to|on|in)\s+my\s+resume\b.*$", "", match.group(1), flags=re.I)
+        raw = re.sub(r"\b(them|please|to my resume)\b", "", raw, flags=re.I)
+        parts = re.split(r",|\s+and\s+|\s*&\s*|\s*\|\s*|\n|;", raw, flags=re.I)
+        seen = set()
+        result = []
+        existing = {canonical_skill_key(skill) for skill in _candidate_profile_skills(candidate)}
+        if scoped_resume:
+            existing.update(canonical_skill_key(skill) for skill in scoped_resume.get("skills", []) or [])
+        for part in parts:
+            skill = re.sub(r"^[\s.\-:]+|[\s.]+$", "", part)
+            skill = re.sub(r"^(?:skills?|these)\s*", "", skill, flags=re.I).strip()
+            key = canonical_skill_key(skill)
+            if skill and key not in seen and key not in existing and len(skill) <= 80:
+                seen.add(key)
+                result.append(skill)
+        return result
+
+    skills = requested_skills(request.message)
+    if not skills:
+        return {
+            "message": "Sure! Which skills would you like me to add?",
+            "question": "Sure! Which skills would you like me to add?",
+            "affected_sections": [],
+            "resume_changes": None,
+            "document_changes": [],
+            "approval_required": False,
+        }
+    changes = [{
+        "change_id": str(uuid.uuid4()),
+        "section": "skills",
+        "action": "add_skill",
+        "target_entry": None,
+        "target_entry_identifier": None,
+        "content": skill,
+        "candidate_evidence": request.message,
+        "requires_approval": True,
+    } for skill in skills]
+    return {
+        "message": "I'll add these skills to your resume:\n\n" + "\n".join(f"- {skill}" for skill in skills) + "\n\nWould you like me to apply these changes?",
+        "question": "Would you like me to apply these changes?",
+        "affected_sections": ["skills"],
+        "resume_changes": {"skills": list(allowed_resume.get("skills") or (scoped_resume or {}).get("skills", []) or []) + skills},
+        "document_changes": changes,
+        "approval_required": True,
+    }
+
     schema = {"type": "json_schema", "json_schema": {"name": "eve_resume_chat", "strict": True, "schema": {"type": "object", "properties": {
         "message": {"type": "string"}, "question": {"type": ["string", "null"]}, "affected_sections": {"type": "array", "items": {"type": "string"}}, "resume_changes": {"type": ["object", "null"]}, "document_changes": {"type": "array", "items": {"type": "object", "properties": {"change_id": {"type": ["string", "null"]}, "section": {"type": "string", "enum": ["summary", "skills", "work_experience", "projects", "education", "certifications"]}, "action": {"type": "string", "enum": ["add_entry", "update_entry", "add_detail", "add_skill"]}, "target_entry": {"type": ["integer", "null"]}, "target_entry_identifier": {"type": ["string", "null"]}, "content": {"type": "string"}, "candidate_evidence": {"type": "string"}, "requires_approval": {"type": "boolean"}}, "required": ["change_id", "section", "action", "target_entry", "target_entry_identifier", "content", "candidate_evidence", "requires_approval"], "additionalProperties": False}}, "approval_required": {"type": "boolean"}
     }, "required": ["message", "question", "affected_sections", "resume_changes", "document_changes", "approval_required"], "additionalProperties": False}}}
