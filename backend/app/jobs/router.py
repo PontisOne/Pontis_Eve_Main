@@ -974,6 +974,10 @@ async def resume_chat(
     def requested_skills(message: str, conversation: list[ResumeChatMessage]) -> list[str]:
         """Extract only skills explicitly named by the candidate."""
         text = re.sub(r"\s+", " ", str(message or "")).strip()
+        if re.fullmatch(r"(?:yes|yes please|approve|approved|confirm|confirmed|apply|no|cancel|reject|rejected)", text, re.I):
+            return []
+        if re.match(r"^(?:remove|delete|drop)\b", text, re.I):
+            return []
         if re.search(r"\badd\s+(?:the\s+)?missing\s+skills?\b", text, re.I) and not re.search(r"\b(add|include|put)\s+(?:the\s+)?missing\s+skills?\s*[:\-]\s*\S", text, re.I):
             return []
         match = re.search(r"(?:add|include|put)\s+(?:these\s+)?skills?\s*(?:to|on|in)?\s*(?:my resume)?\s*:?[\s]*(.*)$", text, re.I)
