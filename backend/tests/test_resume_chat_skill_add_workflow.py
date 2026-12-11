@@ -75,6 +75,26 @@ async def test_missing_skill_names_prompts_only_for_names(isolated_chat):
 
 
 @pytest.mark.asyncio
+async def test_follow_up_skill_names_after_fallback_are_processed(isolated_chat):
+    first = await router.resume_chat("candidate", "rec-a", _request("I want to add missing skills"))
+    second_request = router.ResumeChatRequest(
+        message="Java and Docker",
+        resume={"skills": ["Python"]},
+        messages=[
+            {"role": "user", "content": "I want to add missing skills"},
+            {"role": "assistant", "content": first["message"]},
+        ],
+    )
+
+    second = await router.resume_chat("candidate", "rec-a", second_request)
+
+    assert [item["content"] for item in second["document_changes"]] == ["Java", "Docker"]
+    assert "Which skills would you like me to add?" not in second["message"]
+    assert "- Java" in second["message"]
+    assert "- Docker" in second["message"]
+
+
+@pytest.mark.asyncio
 async def test_existing_and_unrequested_skills_are_not_added(isolated_chat):
     result = await router.resume_chat(
         "candidate",
