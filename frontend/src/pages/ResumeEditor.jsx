@@ -307,13 +307,26 @@ export default function ResumeEditor() {
       const validConfirmedSkills = confirmedSkills.filter((skill) => currentMissingKeys.has(skillKey(skill)));
       setConfirmedSkills(validConfirmedSkills);
       const { data } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/match-improvement`, { profile_updates: { ...resume, skills: skillsDraftRef.current, document_changes: resume.document_changes || [] }, fix_credit_claim_id: claimId, confirmed_skills: validConfirmedSkills, confirmation_state: skillConfirmations, rejected_change_ids: [...rejectedChangeIds] });
-      // The API re-reads candidates.skills after saving and returns that
-      // canonical profile. Keep the document in sync with it so a combined
-      // value entered here is immediately rendered as individual skills.
-      const canonicalSkills = data?.profile?.keySkills ?? data?.profile?.skills;
-      if (Array.isArray(canonicalSkills)) {
-        skillsDraftRef.current = canonicalSkills;
-        setResume((old) => ({ ...old, skills: canonicalSkills }));
+      // Resume edits are recommendation-scoped. The canonical profile in the
+      // response is intentionally unchanged, so never replace the edited
+      // document with profile skills here. The returned scoped metadata is the
+      // authoritative post-save editor state.
+      const savedChanges = list(data?.recommendation_resume?.applied_document_changes);
+      setAppliedDocumentChanges(savedChanges);
+      setAppliedChangeIds(new Set(data?.recommendation_resume?.applied_document_change_ids || []));
+      const savedResume = data?.recommendation_resume?.parsed_resume;
+      if (savedResume && typeof savedResume === "object") {
+        const savedSkills = list(savedResume.skills);
+        skillsDraftRef.current = savedSkills;
+        setResume((old) => ({ ...old, ...savedResume, skills: savedSkills }));
+      } else {
+        // Compatibility with older save responses. New responses always
+        // include the scoped parsed resume above.
+        const canonicalSkills = data?.profile?.keySkills ?? data?.profile?.skills;
+        if (Array.isArray(canonicalSkills)) {
+          skillsDraftRef.current = canonicalSkills;
+          setResume((old) => ({ ...old, skills: canonicalSkills }));
+        }
       }
       const nextMissingSkills = visibleGapItems(data?.skill_gaps, confirmedSkills).map((item) => item.skill).filter(Boolean);
       const nextRequirements = Array.isArray(data?.missing_requirements) ? data.missing_requirements : data?.remaining_requirements;
@@ -326,8 +339,6 @@ export default function ResumeEditor() {
       // it available for a later attempt if rotation cannot issue a new one.
       setFixCreditClaimId(null);
       setResult(data);
-      setAppliedChangeIds(new Set(data?.recommendation_resume?.applied_document_change_ids || []));
-      setAppliedDocumentChanges(list(data?.recommendation_resume?.applied_document_changes));
       setNewlyAddedSkills(list(data?.newly_added_skills ?? data?.changes?.skills_added ?? data?.changed_skills));
       // The editor is opened in its own tab. Notify the dashboard tab to
       // discard its cached profile and load the persisted canonical payload.

@@ -4624,7 +4624,12 @@ async def _save_recommendation_resume_updates(
     job = await _jobs_service._get_job_match_improvement_row(candidate_id, recommendation_id)
     if not isinstance(updates, dict):
         raise HTTPException(status_code=422, detail="No resume changes were provided.")
-    editable = _resume_editor_payload(candidate)
+    # Continue from this recommendation's latest approved snapshot when one
+    # exists. The canonical candidate profile and original upload are shared
+    # sources and must not erase recommendation-scoped edits on later saves.
+    scoped = await _jobs_service.get_recommendation_resume_state(candidate_id, recommendation_id)
+    scoped_resume = _parse_raw_data(scoped.get("parsed_resume_json")) if scoped else None
+    editable = scoped_resume if isinstance(scoped_resume, dict) else _resume_editor_payload(candidate)
     next_values = dict(editable)
     for key in (
         "name", "email", "phone", "location", "headline", "bio",

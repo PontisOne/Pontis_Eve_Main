@@ -1292,6 +1292,10 @@ async def improve_job_match(
                 (_parse_raw_data(scoped_after_state.get("parsed_resume_json")) or {}).get("_applied_document_changes", [])
                 if scoped_after_state else []
             ),
+            "parsed_resume": (
+                _parse_raw_data(scoped_after_state.get("parsed_resume_json"))
+                if scoped_after_state else None
+            ),
         },
         # API is already included by the frontend client base URL.  Returning
         # an API-prefixed path here produced /api/api/... and a 404.
