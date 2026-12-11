@@ -198,7 +198,7 @@ def voice_intake_completed(candidate: dict[str, Any]) -> bool:
 
 
 def candidate_ready_for_matching(candidate: dict[str, Any]) -> tuple[bool, str]:
-    """Require usable profile text and wait for an in-progress intake."""
+    """Require usable persisted profile text; Voice Intake is optional."""
     candidate_text = build_candidate_text(candidate)
     if not candidate_text.strip():
         return False, "empty_candidate_profile_text"
@@ -211,8 +211,6 @@ def candidate_ready_for_matching(candidate: dict[str, Any]) -> tuple[bool, str]:
     intake = raw.get("voice_intake") if isinstance(raw, dict) else {}
     status = intake.get("status") if isinstance(intake, dict) else "profile_data"
     status = status or "profile_data"
-    if str(status).lower() in {"in_progress", "in-progress", "started", "active"}:
-        return False, "voice_intake_in_progress"
     return True, f"profile_text_available_voice_intake_{status or 'unknown'}"
 
 

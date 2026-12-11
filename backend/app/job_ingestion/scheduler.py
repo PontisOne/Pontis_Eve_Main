@@ -103,6 +103,7 @@ async def reconcile_missing_ats_jobs(
         durable_indexing_enabled,
         session_job_advisory_lock,
     )
+    from app.job_ingestion.job_change_events import record_job_change
 
     for job_id in missing:
         if durable_indexing_enabled():
@@ -124,6 +125,13 @@ async def reconcile_missing_ats_jobs(
             "updated_at = NOW()\n"
             """                WHERE id = CAST(:job_id AS UUID)
             """), {"job_id": job_id})
+        await record_job_change(
+            db,
+            job_id=job_id,
+            event_type="job_deactivated",
+            revision=f"delete:{job_id}",
+            changed_fields=["is_active", "status", "job_status"],
+        )
     logger.info(
         "[job-lifecycle] provider=%s snapshot_status=complete pages_fetched=1 "
         "jobs_seen=%d jobs_closed=%d jobs_reactivated=0 jobs_skipped=0 "
@@ -233,6 +241,13 @@ async def cleanup_fantastic_expired_jobs() -> dict[str, int]:
                     from app.job_ingestion.qdrant_service import delete_job_embedding
 
                     delete_job_embedding(job_id)
+                    from app.job_ingestion.job_change_events import (
+                        mark_synchronous_indexing_succeeded,
+                    )
+
+                    await mark_synchronous_indexing_succeeded(
+                        db, job_id, f"delete:{job_id}"
+                    )
                 except Exception as exc:
                     logger.warning(
                         "[job-lifecycle] provider=fantastic qdrant_cleanup_failed job_id=%s error=%s",
@@ -314,6 +329,13 @@ async def cleanup_theirstack_closed_jobs() -> dict[str, int]:
                             )
 
                             delete_job_embedding(job_id)
+                            from app.job_ingestion.job_change_events import (
+                                mark_synchronous_indexing_succeeded,
+                            )
+
+                            await mark_synchronous_indexing_succeeded(
+                                db, job_id, f"delete:{job_id}"
+                            )
                         except Exception as exc:
                             logger.warning(
                                 "[job-lifecycle] provider=theirstack qdrant_cleanup_failed job_id=%s error=%s",
