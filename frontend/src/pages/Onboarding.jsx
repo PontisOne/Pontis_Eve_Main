@@ -1316,12 +1316,15 @@ export default function Onboarding() {
         <PrimaryButton
           onClick={() => {
             const s = loadOnboardingState();
-            saveOnboardingState({ ...s, newlyOnboarded: true });
+            // Reaching the summary is the successful voice-intake handoff.
+            // Persist completion before navigation so the dashboard guard
+            // accepts this intentional transition.
+            saveOnboardingState({ ...s, newlyOnboarded: true, voiceIntakeCompleted: true });
             navigate("/dashboard");
           }}
           testId="onboarding-enter-dashboard"
         >
-          Enter Dashboard
+          Continue to home
           <ArrowRight className="w-4 h-4" strokeWidth={2} />
         </PrimaryButton>
       );
