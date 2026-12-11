@@ -184,7 +184,12 @@ export default function ResumeEditor() {
     setPreviewBusy(true); setPreviewError("");
     axios.get(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume/preview`, { responseType: "blob" })
       .then(({ data }) => { if (active) setPreviewUrl((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(data); }); })
-      .catch(() => { if (active) setPreviewError("Unable to render the uploaded resume preview."); })
+      .catch((error) => {
+        if (!active) return;
+        const status = error?.response?.status;
+        const detail = error?.response?.data?.detail;
+        setPreviewError(status ? `Uploaded resume preview failed (${status})${typeof detail === "string" ? `: ${detail}` : "."}` : "Unable to reach the uploaded resume preview endpoint.");
+      })
       .finally(() => { if (active) setPreviewBusy(false); });
     return () => { active = false; };
   }, [candidateId, recommendationId, guidance, result]);
