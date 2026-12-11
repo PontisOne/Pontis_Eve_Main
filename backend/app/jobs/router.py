@@ -300,6 +300,21 @@ async def preview_application_resume(
     original_key = raw_data.get("original_resume_storage_key") or candidate.get("resume_file_path")
     source = scoped_path or _resolve_candidate_document_path(candidate_id, "resume", original_key)
     if not source or not source.is_file():
+        async with SessionLocal() as db:
+            stored = await db.execute(
+                text("""
+                    SELECT source_path
+                    FROM internal_candidate_resumes
+                    WHERE candidate_id = :cid
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                """),
+                {"cid": candidate_id},
+            )
+            row = stored.mappings().first()
+        if row:
+            source = _resolve_candidate_document_path(candidate_id, "resume", row.get("source_path"))
+    if not source or not source.is_file():
         raise HTTPException(status_code=404, detail="The uploaded resume artifact was not found.")
     actual_suffix = source.suffix.casefold()
     if actual_suffix == ".pdf":

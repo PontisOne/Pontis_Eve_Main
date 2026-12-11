@@ -4718,6 +4718,25 @@ def _finalize_chat_reply(
     return normalized
 
 
+def _suppress_repeated_strength_prompt(reply: str, history: list[dict[str, Any]]) -> str:
+    """Prevent the profile-strength encouragement from becoming a loop."""
+    text = str(reply or "").strip()
+    prior = " ".join(
+        str(item.get("content") or "")
+        for item in history
+        if isinstance(item, dict) and item.get("role") == "assistant"
+    )
+    marker = re.compile(r"(?:profile strength|ninety percent|90%).{0,120}(?:role|surface|match|search)", re.I | re.S)
+    if not marker.search(prior) or not marker.search(text):
+        return text
+    kept = [
+        segment.strip()
+        for segment in re.split(r"(?<=[.!?])\s+", text)
+        if segment.strip() and not marker.search(segment)
+    ]
+    return " ".join(kept).strip() or "I have enough context to continue with the next relevant step."
+
+
 def _replace_generic_profile_update_reply(reply: str, updates: dict | None) -> str:
     """Replace an empty LLM profile heading with a conversational save notice."""
     if not updates or not re.fullmatch(
@@ -9711,6 +9730,20 @@ async def _chat_impl(
         "Only a clear confirmation may mutate an existing value. A new missing value "
         "may be saved immediately. Never claim an update was saved before persistence."
     )
+    system_prompt += (
+        "\n\nPROACTIVE INTAKE RULE: Eve owns the interview flow. When the candidate asks "
+        "what is next, do not ask them what they want to discuss and do not wait for "
+        "them to request questions. Select the highest-value unanswered topic from "
+        "the authoritative missing questions, selected job requirements, and profile "
+        "gaps, then ask one focused question. Treat VOICE INTAKE, INTAKE LEDGER, "
+        "CANONICAL PROFILE, and prior chat answers as one combined evidence set. "
+        "Never repeat an already answered topic or a semantically equivalent question "
+        "with different wording. Do not ask generic team-setup, collaboration-style, "
+        "or personality questions unless that exact information is required by the "
+        "selected job or is explicitly missing from the candidate's requested profile. "
+        "After the required job-relevant evidence is complete, stop asking questions "
+        "and say that the profile has enough information for the next step."
+    )
 
     # The persisted session is the source of truth for the complete conversation.
     # The frontend sends only the new turn; `combined` therefore contains all
@@ -10333,6 +10366,7 @@ async def _chat_impl(
         next_question=eve_decision.next_question if eve_decision else None,
         response_path=response_path,
     )
+    clean_reply = _suppress_repeated_strength_prompt(clean_reply, combined)
     clean_reply = sanitize_llm_text(clean_reply)
     previous_assistant = next(
         (
