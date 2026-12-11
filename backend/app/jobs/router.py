@@ -20,6 +20,7 @@ from app.job_ingestion.normalize import normalize_opportunity_type as _normalize
 from location_matching import country_eligible
 from skill_normalization import canonical_skill_key
 from app.documents.renderer import DocxRenderError, render_docx_to_pdf
+from app.documents.pdf_extractor import extract_pdf
 from .service import (
     _application_resume_filename,
     _application_resume_path,
@@ -316,6 +317,28 @@ async def preview_application_resume(
         except DocxRenderError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
     return FileResponse(str(preview_path), media_type="application/pdf", headers={"Cache-Control": "private, max-age=300"})
+
+
+@router.get("/candidate/{candidate_id}/jobs/{rec_id}/resume/layout")
+async def get_application_resume_layout(
+    candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
+):
+    """Return the uploaded PDF's editable text/style layout for Fix My Resume."""
+    _authorize_candidate(candidate_id, authorization)
+    candidate = await _get_candidate_row(candidate_id)
+    await _get_job_match_improvement_row(candidate_id, rec_id)
+    scoped = await get_recommendation_resume_state(candidate_id, rec_id)
+    raw = _parse_raw_data(candidate.get("raw_data"))
+    source = _scoped_resume_path(candidate_id, rec_id, scoped)
+    if not source:
+        key = raw.get("original_resume_storage_key") or candidate.get("resume_file_path")
+        source = _resolve_candidate_document_path(candidate_id, "resume", key) if key else None
+    if not source or source.suffix.casefold() != ".pdf" or not source.is_file():
+        raise HTTPException(status_code=415, detail="Editable layout extraction is currently available for PDF resumes.")
+    try:
+        return extract_pdf(source.read_bytes())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="The uploaded PDF could not be extracted into editable text.") from exc
 
 @router.get("/candidate/{candidate_id}/opportunities")
 async def get_opportunities(

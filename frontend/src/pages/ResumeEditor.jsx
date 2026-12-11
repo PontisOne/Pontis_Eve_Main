@@ -369,6 +369,10 @@ export default function ResumeEditor() {
   const oldScore = score(guidance?.match_score) ?? previous;
   const newScore = score(result?.match_score);
   const change = oldScore != null && newScore != null ? newScore - oldScore : null;
+  const profileJobGaps = [
+    guidance?.experience_requirement && { section: "Experience", detail: `Required: ${guidance.experience_requirement}. Your profile: ${resume.experience_years ? `${resume.experience_years} years` : "Not specified"}.` },
+    ...list(guidance?.requirements).map((requirement) => ({ section: "Job requirement", detail: plain(requirement) })),
+  ].filter(Boolean);
   const renderEntries = (key) => list(resume[key]).map((item, index) => {
     const text = sectionText(item); const titleField = typeof item === "string" ? "value" : (item.title != null ? "title" : item.role != null ? "role" : item.degree != null ? "degree" : item.name != null ? "name" : "company");
     const detailField = item?.description != null ? "description" : item?.responsibilities != null ? "responsibilities" : item?.details != null ? "details" : item?.institution != null ? "institution" : "description";
