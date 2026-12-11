@@ -4698,6 +4698,13 @@ async def _save_recommendation_resume_updates(
         "headline": str(next_values.get("headline") or "").strip(),
         "bio": str(next_values.get("bio") or "").strip(),
     }
+    existing_parsed = _parse_raw_data(scoped.get("parsed_resume_json")) if scoped else {}
+    existing_document_changes = existing_parsed.get("_applied_document_changes") if isinstance(existing_parsed, dict) else []
+    if not isinstance(existing_document_changes, list):
+        existing_document_changes = []
+    parsed["_applied_document_changes"] = existing_document_changes + [
+        item for item in pending if item.get("change_id")
+    ]
     existing_confirmation_state = scoped.get("confirmation_state") or {} if scoped else {}
     confirmation_state = {
         **(existing_confirmation_state if isinstance(existing_confirmation_state, dict) else {}),

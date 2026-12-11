@@ -845,6 +845,10 @@ async def get_job_match_improvement(
             "artifact_mime_type": scoped_state.get("edited_resume_mime_type") if scoped_state else None,
             "confirmation_state": scoped_state.get("confirmation_state") if scoped_state else {},
             "applied_document_change_ids": scoped_state.get("applied_document_change_ids") if scoped_state else [],
+            "applied_document_changes": (
+                (_parse_raw_data(scoped_state.get("parsed_resume_json")) or {}).get("_applied_document_changes", [])
+                if scoped_state else []
+            ),
         },
         "job_url": row.get("job_url") or None,
         "job_title": row.get("title") or "the selected role",
@@ -1210,6 +1214,15 @@ async def improve_job_match(
             job_context,
         ),
         "profile": profile,
+        "recommendation_resume": {
+            "applied_document_change_ids": (
+                scoped_after_state.get("applied_document_change_ids") or []
+            ) if scoped_after_state else [],
+            "applied_document_changes": (
+                (_parse_raw_data(scoped_after_state.get("parsed_resume_json")) or {}).get("_applied_document_changes", [])
+                if scoped_after_state else []
+            ),
+        },
         # API is already included by the frontend client base URL.  Returning
         # an API-prefixed path here produced /api/api/... and a 404.
         "resume_download_url": f"/candidate/{candidate_id}/jobs/{rec_id}/resume/download",
