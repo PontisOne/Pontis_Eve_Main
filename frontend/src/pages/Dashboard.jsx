@@ -24,6 +24,9 @@ import { getVoiceIntakeCenterView } from "../lib/voiceIntakeRouting";
 import { API, BACKEND_URL } from "../lib/apiConfig";
 import { profileRolesOpen, waitForProfileRefresh } from "../lib/eveAi";
 
+const JOBS_VISIBILITY_DEBUG =
+  import.meta.env.DEV || import.meta.env.VITE_DEBUG_JOBS_VISIBILITY === "true";
+
 export { getVoiceIntakeCenterView };
 
 // Keep PDF.js out of Dashboard's initial dependency graph. The shared promise
@@ -379,6 +382,26 @@ function Dashboard() {
   const [voiceIntakeProfile, setVoiceIntakeProfile] = React.useState(null);
   const [opportunitiesCount, setOpportunitiesCount] = React.useState(0);
   const hasJobsAccess = profileRolesOpen(userProfile);
+
+  React.useEffect(() => {
+    if (!JOBS_VISIBILITY_DEBUG) return;
+    console.debug("[jobs-visibility] Dashboard profile loaded", {
+      profile_strength_percent: userProfile.profile_strength_percent ?? userProfile.strengthPercent ?? null,
+      eve_ai_roles_open: typeof userProfile.eve_ai?.roles_open === "boolean" ? userProfile.eve_ai.roles_open : null,
+      profile_strength_detail_roles_open: typeof userProfile.profile_strength_detail?.roles_open === "boolean"
+        ? userProfile.profile_strength_detail.roles_open
+        : null,
+      profile_roles_open: hasJobsAccess,
+      voice_intake_status: voiceIntakeResume?.status || null,
+      voice_intake_center_view: voiceIntakeCenterView,
+      available_jobs_length: availableJobs.length,
+      rendered_panel: centerView === "voice"
+        ? "VoiceIntake"
+        : hasJobsAccess && centerView === "swipe"
+          ? "JobsTab"
+          : "ChatHub",
+    });
+  }, [availableJobs.length, centerView, hasJobsAccess, userProfile, voiceIntakeCenterView, voiceIntakeResume?.status]);
   const handleSidebarTabChange = React.useCallback((tab) => {
     setActiveTabPersisted(tab);
     setRightPanelTab(tab);
@@ -725,10 +748,17 @@ function Dashboard() {
     const profileForRequest = profileOverride || userProfileRef.current;
     const canAccessJobs = profileRolesOpen(profileForRequest);
     if (!candidateId || !canAccessJobs) {
+      if (JOBS_VISIBILITY_DEBUG) {
+        console.debug("[jobs-visibility] fetchJobs returned early", {
+          fetch_jobs_returned_early: true,
+          profile_roles_open: canAccessJobs,
+        });
+      }
       setJobsLoading(false);
       return;
     }
     setJobsError(false);
+    if (JOBS_VISIBILITY_DEBUG) console.debug("[jobs-visibility] GET jobs request dispatched");
     axios
       .get(`${API}/candidate/${candidateId}/jobs`, { params: {
         ...(requestMore ? { request_more: true } : {}),
@@ -737,6 +767,12 @@ function Dashboard() {
       .then((res) => {
         if (requestSequence !== jobsRequestSequenceRef.current) return;
         const nextJobs = Array.isArray(res.data) ? res.data : [];
+        if (JOBS_VISIBILITY_DEBUG) {
+          console.debug("[jobs-visibility] GET jobs response", {
+            response_count: nextJobs.length,
+            available_jobs_length: nextJobs.length,
+          });
+        }
         setAvailableJobs(nextJobs);
         const total = Number(res.headers?.["x-total-matching-jobs"]);
         setMatchingJobsTotal(Number.isFinite(total) ? total : nextJobs.length);

@@ -6,12 +6,28 @@
  */
 
 /** Jobs open once Eve knows the target direction and location/authorisation. */
+const JOBS_VISIBILITY_DEBUG =
+  import.meta.env.DEV || import.meta.env.VITE_DEBUG_JOBS_VISIBILITY === "true";
+
 export function profileRolesOpen(profile) {
-  if (!profile) return false;
-  if (typeof profile.eve_ai?.roles_open === "boolean") return profile.eve_ai.roles_open;
+  if (!profile) {
+    if (JOBS_VISIBILITY_DEBUG) console.debug("[jobs-visibility] profileRolesOpen", { result: false });
+    return false;
+  }
+  let result;
   const detail = profile.profile_strength_detail;
-  if (detail && typeof detail.roles_open === "boolean") return detail.roles_open;
-  return Number(profile.strengthPercent ?? profile.profile_strength_percent) >= 90;
+  if (typeof profile.eve_ai?.roles_open === "boolean") result = profile.eve_ai.roles_open;
+  else if (detail && typeof detail.roles_open === "boolean") result = detail.roles_open;
+  else result = Number(profile.strengthPercent ?? profile.profile_strength_percent) >= 90;
+  if (JOBS_VISIBILITY_DEBUG) {
+    console.debug("[jobs-visibility] profileRolesOpen", {
+      profile_strength_percent: profile.profile_strength_percent ?? profile.strengthPercent ?? null,
+      eve_ai_roles_open: typeof profile.eve_ai?.roles_open === "boolean" ? profile.eve_ai.roles_open : null,
+      profile_strength_detail_roles_open: typeof detail?.roles_open === "boolean" ? detail.roles_open : null,
+      result,
+    });
+  }
+  return result;
 }
 
 /** True once the run for `seq` (or a newer one) has finished or failed. */
