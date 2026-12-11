@@ -293,8 +293,9 @@ async def preview_application_resume(
     await _get_job_match_improvement_row(candidate_id, rec_id)
     scoped_state = await get_recommendation_resume_state(candidate_id, rec_id)
     scoped_path = _scoped_resume_path(candidate_id, rec_id, scoped_state)
-    if scoped_state and not scoped_path:
-        raise HTTPException(status_code=404, detail="The saved recommendation resume artifact was not found.")
+    # A stale scoped row must not hide the immutable original upload. If the
+    # edited artifact was removed or the storage volume changed, recover from
+    # the original resume below and let the next save recreate the scoped copy.
     raw_data = _parse_raw_data(candidate.get("raw_data"))
     mime = str((scoped_state or {}).get("edited_resume_mime_type") or raw_data.get("original_resume_mime_type") or "").lower()
     original_key = raw_data.get("original_resume_storage_key") or candidate.get("resume_file_path")
