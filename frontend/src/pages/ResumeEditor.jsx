@@ -179,12 +179,12 @@ export default function ResumeEditor() {
   }, [candidateId, recommendationId, selectedSkills, params]);
 
   React.useEffect(() => {
-    if (!candidateId || !recommendationId || !resume || guidance?.original_resume_mime_type !== "application/vnd.openxmlformats-officedocument.wordprocessingml.document") return undefined;
+    if (!candidateId || !recommendationId || !resume || !guidance?.original_resume_mime_type) return undefined;
     let active = true;
     setPreviewBusy(true); setPreviewError("");
     axios.get(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume/preview`, { responseType: "blob" })
       .then(({ data }) => { if (active) setPreviewUrl((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(data); }); })
-      .catch((e) => { if (active) setPreviewError(e?.response?.status === 415 ? "Preview is available after saving a DOCX resume." : "Unable to render the document preview."); })
+      .catch(() => { if (active) setPreviewError("Unable to render the uploaded resume preview."); })
       .finally(() => { if (active) setPreviewBusy(false); });
     return () => { active = false; };
   }, [candidateId, recommendationId, guidance, result]);

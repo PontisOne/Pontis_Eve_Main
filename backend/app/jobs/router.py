@@ -286,7 +286,7 @@ async def download_application_resume(
 async def preview_application_resume(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
-    """Render the immutable/latest DOCX artifact as an authenticated PDF preview."""
+    """Return the immutable/latest uploaded resume as an authenticated preview."""
     _authorize_candidate(candidate_id, authorization)
     candidate = await _get_candidate_row(candidate_id)
     await _get_job_match_improvement_row(candidate_id, rec_id)
@@ -296,11 +296,13 @@ async def preview_application_resume(
         raise HTTPException(status_code=404, detail="The saved recommendation resume artifact was not found.")
     raw_data = _parse_raw_data(candidate.get("raw_data"))
     mime = str((scoped_state or {}).get("edited_resume_mime_type") or raw_data.get("original_resume_mime_type") or "").lower()
-    if mime != "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-        raise HTTPException(status_code=415, detail="A DOCX resume preview is not available for this document.")
     source = scoped_path or _resolve_candidate_document_path(candidate_id, "resume", raw_data.get("original_resume_storage_key"))
     if not source or not source.is_file():
-        raise HTTPException(status_code=404, detail="The DOCX resume artifact was not found.")
+        raise HTTPException(status_code=404, detail="The uploaded resume artifact was not found.")
+    if mime == "application/pdf":
+        return FileResponse(str(source), media_type="application/pdf", headers={"Cache-Control": "private, max-age=300"})
+    if mime != "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        raise HTTPException(status_code=415, detail="Preview is not available for this uploaded resume format.")
     fingerprint = str((scoped_state or {}).get("edited_resume_fingerprint") or raw_data.get("original_resume_fingerprint") or "")
     if not fingerprint:
         fingerprint = __import__("hashlib").sha256(source.read_bytes()).hexdigest()
