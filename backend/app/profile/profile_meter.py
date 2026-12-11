@@ -299,16 +299,17 @@ def build_view(
     display = _as_dict(writer.get("display"))
     filters = _as_dict(writer.get("filters"))
     narrative_facts = [
-        item for item in _as_list(raw.get("narrative_facts"))
+        item
+        for item in _as_list(raw.get("narrative_facts"))
         if isinstance(item, dict)
         and item.get("verification_status") != "superseded"
         and _text(item.get("value"))
     ]
     narrative_by_category: dict[str, list[str]] = {}
     for item in narrative_facts:
-        narrative_by_category.setdefault(
-            _key(item.get("category")), []
-        ).append(_text(item.get("value")))
+        narrative_by_category.setdefault(_key(item.get("category")), []).append(
+            _text(item.get("value"))
+        )
 
     writer_roles = _writer_roles(display)
     roles = writer_roles or _legacy_roles(candidate, parsed)
@@ -663,12 +664,62 @@ def calculate_profile_meter(
     prefs_row: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Score the saved profile; the result is the API's profile strength detail."""
-    raw = raw_data if isinstance(raw_data, dict) else _as_dict(candidate.get("raw_data"))
+    raw = (
+        raw_data if isinstance(raw_data, dict) else _as_dict(candidate.get("raw_data"))
+    )
     view = build_view(candidate, raw_data, prefs_row)
+    role_evaluation = None
+    if view.target_roles:
+        from app.profile.role_evaluation import (
+            evidence_fingerprint,
+            resolve_primary_role,
+            validate_snapshot,
+        )
+
+        role = resolve_primary_role(raw, prefs_row)
+        if not role:
+            role = view.target_roles[0]
+        role_evaluation = validate_snapshot(
+            _as_dict(raw.get("eve_ai")).get("role_evaluation")
+            or raw.get("role_evaluation"),
+            role=role,
+            fingerprint=evidence_fingerprint(candidate, role),
+        )
     dimensions = {
         dim_id: _dimension(_RUBRIC[dim_id](view), weight)
         for dim_id, weight in DIMENSION_WEIGHTS.items()
     }
+    if role_evaluation:
+        # Role evaluation is advisory input, never an independent score. It
+        # only tightens existing role-dependent checks when validated evidence
+        # is available; unsupported roles retain the generic meter behavior.
+        demonstrated = {
+            re.sub(r"[^a-z0-9]+", " ", str(item).casefold()).strip()
+            for item in role_evaluation["demonstrated"]
+        }
+        relevant = {
+            re.sub(r"[^a-z0-9]+", " ", str(item["name"]).casefold()).strip()
+            for item in role_evaluation["competencies"]
+            if item["importance"] == "required"
+        }
+        if relevant:
+            relevant_coverage = len(demonstrated & relevant) / len(relevant)
+            dimensions["skills_depth"]["role_relevance"] = round(
+                relevant_coverage * 100
+            )
+            dimensions["skills_depth"]["score"] = min(
+                dimensions["skills_depth"]["score"], round(relevant_coverage * 100)
+            )
+            dimensions["skills_depth"]["earned"] = round(
+                dimensions["skills_depth"]["weight"]
+                * dimensions["skills_depth"]["score"]
+                / 100,
+                2,
+            )
+            if relevant_coverage == 0 and dimensions["skills_depth"]["score"] > 0:
+                dimensions["skills_depth"]["gap"] = (
+                    "evidence of skills relevant to the selected target role"
+                )
     percent = int(round(sum(d["earned"] for d in dimensions.values())))
     percent = max(0, min(100, percent))
 
@@ -708,6 +759,7 @@ def calculate_profile_meter(
         "percent": percent,
         "label": label,
         "scoring": "profile_rubric_v1",
+        "role_evaluation": role_evaluation,
         "is_fresher": view.is_fresher,
         "dimensions": {
             dim_id: {

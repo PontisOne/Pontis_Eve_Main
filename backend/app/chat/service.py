@@ -1057,6 +1057,7 @@ ProfileField = Literal[
     "work_experience",
     "education",
     "preferred_roles",
+    "primary_target_role",
     "preferred_locations",
     "preferred_industries",
     "employment_types",

@@ -27,6 +27,11 @@ from fastapi import HTTPException
 from sqlalchemy import text
 
 from app.profile import eve_context, eve_prompts, eve_runner
+from app.profile.role_evaluation import (
+    evidence_fingerprint,
+    resolve_primary_role,
+    validate_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -328,8 +333,11 @@ def conversation_evidence(messages: list[dict[str, str]]) -> str:
         if not question:
             continue
         answer = next(
-            (str(later.get("content") or "").strip() for later in messages[index + 1 :]
-             if later.get("role") == "user"),
+            (
+                str(later.get("content") or "").strip()
+                for later in messages[index + 1 :]
+                if later.get("role") == "user"
+            ),
             "",
         )
         if answer:
@@ -382,8 +390,12 @@ def remove_questions(reply: str, questions: list[str]) -> str:
 
 
 async def _revisits_answered_topic(
-    question: str, answered: str, latest_message: str,
-    *, candidate_id: str, session_id: str,
+    question: str,
+    answered: str,
+    latest_message: str,
+    *,
+    candidate_id: str,
+    session_id: str,
 ) -> bool:
     """Use the LLM to catch paraphrased follow-ups the lexical check misses."""
     if not answered or not question:
@@ -391,20 +403,31 @@ async def _revisits_answered_topic(
     try:
         verdict = await _complete(
             [
-                {"role": "system", "content": (
-                    "You review a career chat question. Reply only YES or NO. "
-                    "YES if the proposed question asks for another detail about "
-                    "a subject already explored in the answered exchanges, or "
-                    "reasks a declined question. NO if it seeks a genuinely new "
-                    "job-search fact or the candidate explicitly invited this "
-                    "follow-up in their latest message."
-                )},
-                {"role": "user", "content": json.dumps({
-                    "answered_exchanges": answered,
-                    "latest_message": latest_message,
-                    "proposed_question": question,
-                }, ensure_ascii=False)},
-            ], candidate_id=candidate_id, session_id=session_id,
+                {
+                    "role": "system",
+                    "content": (
+                        "You review a career chat question. Reply only YES or NO. "
+                        "YES if the proposed question asks for another detail about "
+                        "a subject already explored in the answered exchanges, or "
+                        "reasks a declined question. NO if it seeks a genuinely new "
+                        "job-search fact or the candidate explicitly invited this "
+                        "follow-up in their latest message."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "answered_exchanges": answered,
+                            "latest_message": latest_message,
+                            "proposed_question": question,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+            candidate_id=candidate_id,
+            session_id=session_id,
         )
     except HTTPException:
         return False
@@ -430,12 +453,15 @@ def clean_reply(content: str) -> str:
 
 
 async def _explicit_profile_changes(
-    message: str, candidate_id: str, session_id: str,
+    message: str,
+    candidate_id: str,
+    session_id: str,
 ) -> dict[str, Any]:
     """Interpret explicit edits, then resolve deletions against saved identities."""
     if not re.search(
         r"\b(remove|delete|take off|drop|join|start|available|notice)\b",
-        message, re.I,
+        message,
+        re.I,
     ):
         return {}
     service = _service()
@@ -458,17 +484,29 @@ async def _explicit_profile_changes(
     try:
         decision = await _complete(
             [
-                {"role": "system", "content": (
-                    "Extract only explicit candidate requests from the latest message. "
-                    "Return JSON with certification_to_remove (a name or null) and "
-                    "availability (a string or null). Never infer a deletion from "
-                    "discussion. Availability must be the candidate's own stated "
-                    "start time, such as 'immediately'. No other keys."
-                )},
-                {"role": "user", "content": json.dumps({
-                    "message": message, "saved_certifications": names,
-                }, ensure_ascii=False)},
-            ], candidate_id=candidate_id, session_id=session_id,
+                {
+                    "role": "system",
+                    "content": (
+                        "Extract only explicit candidate requests from the latest message. "
+                        "Return JSON with certification_to_remove (a name or null) and "
+                        "availability (a string or null). Never infer a deletion from "
+                        "discussion. Availability must be the candidate's own stated "
+                        "start time, such as 'immediately'. No other keys."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "message": message,
+                            "saved_certifications": names,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+            candidate_id=candidate_id,
+            session_id=session_id,
         )
         extracted = json.loads(decision)
     except (HTTPException, ValueError, TypeError):
@@ -478,7 +516,8 @@ async def _explicit_profile_changes(
     updates: dict[str, Any] = {}
     target = extracted.get("certification_to_remove")
     if (
-        isinstance(target, str) and target.strip()
+        isinstance(target, str)
+        and target.strip()
         and re.search(r"\b(remove|delete|take off|drop)\b", message, re.I)
     ):
         target_key = certification_key(target)
@@ -487,11 +526,13 @@ async def _explicit_profile_changes(
             updates["profile_deletions"] = {"certifications": matches}
     availability = extracted.get("availability")
     if (
-        isinstance(availability, str) and availability.strip()
+        isinstance(availability, str)
+        and availability.strip()
         and availability.casefold().strip() in message.casefold()
         and not re.search(
             r"\b(?:cannot|can't|not)\s+(?:join|start|be available)\s+immediately\b",
-            message, re.I,
+            message,
+            re.I,
         )
     ):
         updates["availability"] = availability.strip()[:200]
@@ -659,7 +700,10 @@ async def build_context(candidate_id: str) -> ChatContext:
         )
         if part
     )
-    titles = filters.get("target_titles") or preferences.get("preferred_roles") or []
+    primary_role = resolve_primary_role(raw, preferences)
+    titles = [primary_role] if primary_role else (
+        filters.get("target_titles") or preferences.get("preferred_roles") or []
+    )
     scoring_candidate = {
         **candidate,
         "candidate_certificates": await _load_certificates(candidate_id),
@@ -674,25 +718,53 @@ async def build_context(candidate_id: str) -> ChatContext:
         not_suitable_in_a_row=not_suitable,
         returning_after_break=eve_context.is_returning_after_break(last_chat_at),
     )
-    system_prompt = eve_prompts.render_chat_prompt(
-        current_date=datetime.now(UTC).strftime("%A, %B %d, %Y"),
-        candidate_name=str(candidate.get("name") or ""),
-        resume_text=eve_context.resume_text(candidate),
-        voice_transcript=eve_context.keep_newest(
-            voice, eve_context.VOICE_TRANSCRIPT_BUDGET
-        ),
-        profile_summary=summary,
-        target_titles=", ".join(map(str, titles)),
-        strength=str(percent),
-        label=label,
-        system_notes=notes,
-    ) + "\n\n# Current conversation plan\n" + SEARCH_PLAN
+    role_evaluation = validate_snapshot(
+        eve_context._as_dict(eve_ai_state.get("role_evaluation")),
+        role=primary_role,
+        fingerprint=evidence_fingerprint(candidate, primary_role)
+        if primary_role
+        else "",
+    )
+    if role_evaluation:
+        notes += (
+            "\nRole-specific gaps from the latest validated evaluation:\n"
+            + json.dumps(
+                {
+                    "role": role_evaluation.get("role"),
+                    "missing": role_evaluation.get("missing", []),
+                    "partially_demonstrated": role_evaluation.get(
+                        "partially_demonstrated", []
+                    ),
+                    "underrepresented": role_evaluation.get("underrepresented", []),
+                    "questions": role_evaluation.get("questions", []),
+                },
+                ensure_ascii=False,
+            )
+        )
+    system_prompt = (
+        eve_prompts.render_chat_prompt(
+            current_date=datetime.now(UTC).strftime("%A, %B %d, %Y"),
+            candidate_name=str(candidate.get("name") or ""),
+            resume_text=eve_context.resume_text(candidate),
+            voice_transcript=eve_context.keep_newest(
+                voice, eve_context.VOICE_TRANSCRIPT_BUDGET
+            ),
+            profile_summary=summary,
+            target_titles=", ".join(map(str, titles)),
+            strength=str(percent),
+            label=label,
+            system_notes=notes,
+        )
+        + "\n\n# Current conversation plan\n"
+        + SEARCH_PLAN
+    )
     known = KnownFacts.build(writer, preferences)
     system_prompt += (
         "\n\n# Saved candidate facts\n"
         + (
             json.dumps(known.facts, ensure_ascii=False)
-            if known.facts else "No structured search facts saved yet."
+            if known.facts
+            else "No structured search facts saved yet."
         )
         + "\nThese are saved facts, not a checklist. An absent field may still "
         "be answered "
@@ -746,8 +818,10 @@ def shorten_reply(reply: str) -> str:
     if not sentences:
         return reply
     questions = [s for s in sentences if s.rstrip().endswith("?")]
-    question = min(questions, key=len) if len(questions) > 1 else (
-        questions[0] if questions else ""
+    question = (
+        min(questions, key=len)
+        if len(questions) > 1
+        else (questions[0] if questions else "")
     )
     leads = [s for s in sentences if not s.rstrip().endswith("?")]
     if question:
@@ -837,8 +911,11 @@ async def _generate_checked(
     )
     if not repeats and _questions(reply) and len(asked) >= 2:
         if await _revisits_answered_topic(
-            _questions(reply)[0], conversation_evidence(answered_history),
-            latest_message, candidate_id=candidate_id, session_id=session_id,
+            _questions(reply)[0],
+            conversation_evidence(answered_history),
+            latest_message,
+            candidate_id=candidate_id,
+            session_id=session_id,
         ):
             repeats = [(_questions(reply)[0], "an already explored topic")]
     if not repeats:
@@ -868,8 +945,11 @@ async def _generate_checked(
     )
     if not still and _questions(second) and len(asked) >= 2:
         if await _revisits_answered_topic(
-            _questions(second)[0], conversation_evidence(answered_history),
-            latest_message, candidate_id=candidate_id, session_id=session_id,
+            _questions(second)[0],
+            conversation_evidence(answered_history),
+            latest_message,
+            candidate_id=candidate_id,
+            session_id=session_id,
         ):
             still = [(_questions(second)[0], "an already explored topic")]
     if not still:
@@ -919,7 +999,8 @@ async def chat_turn(request: Any) -> Any:
         )
     elif re.search(
         r"\b(remove|delete|take off|drop|join|start|available|notice)\b",
-        message, re.I,
+        message,
+        re.I,
     ):
         context.system_prompt += (
             "\nNo profile edit was confirmed for this message. Do not claim "

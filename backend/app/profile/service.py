@@ -168,6 +168,18 @@ async def update_profile(
     preferred_roles = clean_list(
         supplied("preferred_roles", body.preferred_roles, raw.get("preferred_roles") or [])
     )
+    primary_target_role = clean_text(
+        supplied(
+            "primary_target_role",
+            getattr(body, "primary_target_role", None),
+            raw.get("primary_target_role") or "",
+        ),
+        300,
+    )
+    if primary_target_role and primary_target_role.casefold() not in {
+        role.casefold() for role in preferred_roles
+    }:
+        preferred_roles = [primary_target_role, *preferred_roles]
     hobbies = clean_list(
         supplied("hobbies", body.hobbies, raw.get("hobbies") or raw.get("interests") or [])
     )
@@ -211,6 +223,8 @@ async def update_profile(
             "interests": hobbies,
         }
     )
+    if "primary_target_role" in fields_set or raw.get("primary_target_role"):
+        raw["primary_target_role"] = primary_target_role
     parsed.update(
         {
             "work_experience": work_experience,
@@ -233,7 +247,9 @@ async def update_profile(
             else work_experience != (existing.get("work_experience") or [])
         )
         for field in ("current_role", "location", "experience_years", "skills", "work_experience")
-    ) or preferred_roles != previous_preferred_roles
+    ) or preferred_roles != previous_preferred_roles or primary_target_role != (
+        previous_raw.get("primary_target_role") or ""
+    )
 
     async with dependencies.persistence.session_local() as db:
         await db.execute(

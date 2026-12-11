@@ -746,18 +746,37 @@ async def _apply_profile_updates_in_transaction(
                     params["experience_years"] = new_years
             except (TypeError, ValueError):
                 pass
+        elif field == "primary_target_role":
+            if not isinstance(value, str) or not value.strip():
+                continue
+            primary_role = _normalize_preferred_roles([value])
+            if not primary_role:
+                continue
+            primary_role = primary_role[0]
+            if existing_raw.get("primary_target_role") != primary_role:
+                existing_raw["primary_target_role"] = primary_role
+                raw_data_changed = True
+            existing_roles = _normalize_preferred_roles(
+                existing_raw.get("preferred_roles") or []
+            )
+            if primary_role.casefold() not in {role.casefold() for role in existing_roles}:
+                existing_raw["preferred_roles"] = [primary_role, *existing_roles]
+                raw_data_changed = True
         elif field == "preferred_roles":
             if not isinstance(value, list):
                 continue
             has_preference_payload = True
-            merged_roles = _normalize_preferred_roles(
-                (existing_raw.get("preferred_roles") or []) + value
-            )
-            existing_roles = _normalize_preferred_roles(
+            preferred_roles = _normalize_preferred_roles(value)
+            primary_role = existing_raw.get("primary_target_role")
+            if isinstance(primary_role, str) and primary_role.strip():
+                if primary_role.casefold() not in {
+                    role.casefold() for role in preferred_roles
+                }:
+                    preferred_roles = [primary_role.strip(), *preferred_roles]
+            if preferred_roles != _normalize_preferred_roles(
                 existing_raw.get("preferred_roles") or []
-            )
-            if merged_roles != existing_roles:
-                existing_raw["preferred_roles"] = merged_roles
+            ):
+                existing_raw["preferred_roles"] = preferred_roles
                 raw_data_changed = True
         elif field in (
             "preferred_locations",

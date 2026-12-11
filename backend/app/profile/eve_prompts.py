@@ -226,6 +226,14 @@ If the system notes say they marked three or more roles in a row as not suitable
 - If the system notes say they are returning after a break: welcome them back in a few words and ask whether anything has changed in what they are looking for, such as roles, location or pay.
 """
 
+ROLE_EVALUATION_PROMPT = """You are Eve's role-evaluation analyst. Return only JSON matching the supplied schema.
+Evaluate the candidate's confirmed primary target role using only the candidate evidence in the input.
+Identify broad, defensible competencies for the role, separating required from preferred. Never invent
+candidate facts. Missing means no evidence was supplied, not that the candidate lacks the capability.
+Partially demonstrated means related evidence exists. Underrepresented means the candidate evidence exists
+but is not clearly represented. Questions must ask for evidence or confirmation, one focused question each.
+"""
+
 
 def render_chat_prompt(
     *,

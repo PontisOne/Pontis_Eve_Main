@@ -25,6 +25,11 @@ from typing import Any
 from sqlalchemy import text
 
 from app.profile import eve_ai, eve_context
+from app.profile.role_evaluation import (
+    evidence_fingerprint,
+    resolve_primary_role,
+    validate_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -391,6 +396,34 @@ async def run_latest(candidate_id: str) -> None:
         ),
         "NEW_MESSAGES": new_messages,
     }
+    candidate_evidence = {
+        key: candidate.get(key) or _as_dict(candidate.get("raw_data")).get(key) or []
+        for key in (
+            "skills",
+            "work_experience",
+            "projects",
+            "education",
+            "certifications",
+        )
+    }
+    candidate_evidence["summary"] = (
+        candidate.get("summary") or candidate.get("bio") or ""
+    )
+    primary_role = resolve_primary_role(raw)
+    inputs["PRIMARY_TARGET_ROLE"] = primary_role
+    inputs["ROLE_CANDIDATE_EVIDENCE"] = candidate_evidence
+    inputs["ROLE_EVIDENCE_FINGERPRINT"] = (
+        evidence_fingerprint(candidate, primary_role) if primary_role else ""
+    )
+    cached_role_evaluation = (
+        validate_snapshot(
+            _as_dict(raw.get("eve_ai")).get("role_evaluation"),
+            role=primary_role,
+            fingerprint=inputs["ROLE_EVIDENCE_FINGERPRINT"],
+        )
+        if primary_role
+        else None
+    )
 
     analyst: dict[str, Any] | None = None
     writer: dict[str, Any] | None = None
@@ -398,9 +431,14 @@ async def run_latest(candidate_id: str) -> None:
     results: list[dict[str, Any] | BaseException] = await asyncio.gather(
         eve_ai.run_analyst(deps.client, deps.model, inputs),
         eve_ai.run_writer(deps.client, deps.model, inputs),
+        asyncio.sleep(0, result=cached_role_evaluation)
+        if cached_role_evaluation
+        else eve_ai.run_role_evaluation(deps.client, deps.model, inputs)
+        if primary_role
+        else asyncio.sleep(0, result=None),
         return_exceptions=True,
     )
-    analyst_result, writer_result = results
+    analyst_result, writer_result, role_evaluation = results
     if isinstance(analyst_result, BaseException):
         errors.append(f"analyst: {type(analyst_result).__name__}")
         logger.warning(
@@ -419,6 +457,8 @@ async def run_latest(candidate_id: str) -> None:
         )
     else:
         writer = writer_result
+    if isinstance(role_evaluation, BaseException):
+        role_evaluation = None
 
     if analyst is None and writer is None:
         await _mark_failed(candidate_id, seq, "; ".join(errors))
@@ -429,6 +469,7 @@ async def run_latest(candidate_id: str) -> None:
         seq,
         analyst=analyst,
         writer=writer,
+        role_evaluation=role_evaluation,
         seen_candidate_messages=len(candidate_messages) if writer is not None else seen,
         consumed_edit_seqs=[int(edit.get("seq") or 0) for edit in edits]
         if writer is not None
@@ -664,6 +705,7 @@ async def _save(
     previous_documents: Any = None,
     previous_certifications: list[str] | None = None,
     new_messages_text: str = "",
+    role_evaluation: dict[str, Any] | None = None,
 ) -> bool:
     deps = _deps()
     async with deps.session_factory() as db:
@@ -684,6 +726,8 @@ async def _save(
                 )
                 return False
             eve_ai_patch: dict[str, Any] = {"input_seq": seq}
+            if role_evaluation is not None:
+                eve_ai_patch["role_evaluation"] = role_evaluation
             if analyst is not None:
                 # The analyst guides Eve's questions only. Profile strength is
                 # computed from the saved profile (app.profile.profile_meter).

@@ -26,6 +26,7 @@ class ManualProfileUpdateRequest(BaseModel):
     skills: list[str] = Field(default_factory=list)
     certifications: list[str] = Field(default_factory=list)
     preferred_roles: list[str] = Field(default_factory=list)
+    primary_target_role: str | None = None
     additional_information: str = ""
     hobbies: list[str] = Field(default_factory=list)
 

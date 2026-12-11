@@ -1077,6 +1077,97 @@ async def run_analyst(
 # can pass 4500 tokens; only the tokens actually generated are billed.
 WRITER_MAX_TOKENS = (8000, 12000)
 
+ROLE_EVALUATION_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "eve_role_evaluation",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "role": {"type": "string"},
+                "competencies": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "importance": {
+                                "type": "string",
+                                "enum": ["required", "preferred"],
+                            },
+                            "evidence_expected": {"type": "string"},
+                        },
+                        "required": ["name", "importance", "evidence_expected"],
+                        "additionalProperties": False,
+                    },
+                },
+                "demonstrated": {"type": "array", "items": {"type": "string"}},
+                "missing": {"type": "array", "items": {"type": "string"}},
+                "partially_demonstrated": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "underrepresented": {"type": "array", "items": {"type": "string"}},
+                "questions": {"type": "array", "items": {"type": "string"}},
+                "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                "evidence_fingerprint": {"type": "string"},
+            },
+            "required": [
+                "role",
+                "competencies",
+                "demonstrated",
+                "missing",
+                "partially_demonstrated",
+                "underrepresented",
+                "questions",
+                "confidence",
+                "evidence_fingerprint",
+            ],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+async def run_role_evaluation(
+    client: Any, model: str, inputs: dict[str, Any]
+) -> dict[str, Any]:
+    """Generate one validated role snapshot; callers retain the prior snapshot on failure."""
+    from app.profile.role_evaluation import RoleEvaluation
+
+    role = str(inputs.get("PRIMARY_TARGET_ROLE") or "").strip()
+    fingerprint = str(inputs.get("ROLE_EVIDENCE_FINGERPRINT") or "").strip()
+    if not role or not fingerprint:
+        raise ValueError("primary target role is unavailable")
+    message = json.dumps(
+        {
+            "primary_target_role": role,
+            "evidence_fingerprint": fingerprint,
+            "candidate_evidence": inputs.get("ROLE_CANDIDATE_EVIDENCE") or {},
+        },
+        ensure_ascii=False,
+        default=str,
+    )
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": _prompts.ROLE_EVALUATION_PROMPT},
+            {"role": "user", "content": message},
+        ],
+        temperature=0.1,
+        max_tokens=1800,
+        reasoning_effort=None,
+        response_format=ROLE_EVALUATION_SCHEMA,
+    )
+    payload = RoleEvaluation.model_validate(_json_content(response))
+    if (
+        payload.role.casefold() != role.casefold()
+        or payload.evidence_fingerprint != fingerprint
+    ):
+        raise ValueError("role evaluation identity mismatch")
+    return payload.model_dump(mode="json")
+
 
 async def run_writer(client: Any, model: str, inputs: dict[str, Any]) -> dict[str, Any]:
     """Run the profile writer; raise if the output is not a complete, valid profile.
