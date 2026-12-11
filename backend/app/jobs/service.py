@@ -535,6 +535,7 @@ def validate_resume_document_changes(
             "latest": resume.get("latest_edited_resume"),
             "confirmed": context.get("validated_confirmations"),
             "conversation": context.get("conversation"),
+            "latest_message": context.get("latest_message"),
         },
         ensure_ascii=False,
         default=str,

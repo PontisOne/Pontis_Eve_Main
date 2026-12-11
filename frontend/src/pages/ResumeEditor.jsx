@@ -117,6 +117,7 @@ export default function ResumeEditor() {
   const [appliedChangeIds, setAppliedChangeIds] = React.useState(() => {
     try { return new Set(JSON.parse(window.localStorage.getItem(`${chatStorageKey}:interaction`) || "{}").applied || []); } catch { return new Set(); }
   });
+  const [appliedDocumentChanges, setAppliedDocumentChanges] = React.useState([]);
   const [previewUrl, setPreviewUrl] = React.useState("");
   const [previewBusy, setPreviewBusy] = React.useState(false);
   const [previewError, setPreviewError] = React.useState("");
@@ -169,6 +170,7 @@ export default function ResumeEditor() {
         setGuidance({ ...data, required_skills: jdSkills, skill_gaps: list(data.skill_gaps), missing_skills: missingSkills.filter((skill) => !selectedSkills.some((selected) => skillKey(selected) === skillKey(skill))) });
         setSkillConfirmations(data.recommendation_resume?.confirmation_state || {});
         setAppliedChangeIds(new Set(data.recommendation_resume?.applied_document_change_ids || []));
+        setAppliedDocumentChanges(list(data.recommendation_resume?.applied_document_changes));
         setRejectedChangeIds(new Set(data.recommendation_resume?.confirmation_state?.rejected_change_ids || []));
       })
       .catch((e) => setError(apiMessage(e, "Unable to load your resume.")));
@@ -225,14 +227,13 @@ export default function ResumeEditor() {
       ...change,
       change_id: change.change_id || (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `change-${Date.now()}-${Math.random().toString(36).slice(2)}`),
     }));
-    setAppliedChangeIds((old) => new Set([...old, ...approved.map((change) => change.change_id)]));
     setResume((old) => ({
       ...old,
       ...changes,
       document_changes: [...(Array.isArray(old.document_changes) ? old.document_changes : []), ...approved],
     }));
     if (Array.isArray(changes.skills)) skillsDraftRef.current = changes.skills;
-    setNewlyAddedSkills(Array.isArray(changes.skills) ? changes.skills.filter((skill) => !list(resume.skills).some((oldSkill) => skillKey(oldSkill) === skillKey(skill))) : []);
+    setNewlyAddedSkills([]);
     setPendingSuggestion(null);
   };
   const rejectSuggestion = () => {
@@ -277,6 +278,8 @@ export default function ResumeEditor() {
       // it available for a later attempt if rotation cannot issue a new one.
       setFixCreditClaimId(null);
       setResult(data);
+      setAppliedChangeIds(new Set(data?.recommendation_resume?.applied_document_change_ids || []));
+      setAppliedDocumentChanges(list(data?.recommendation_resume?.applied_document_changes));
       setNewlyAddedSkills(list(data?.newly_added_skills ?? data?.changes?.skills_added ?? data?.changed_skills));
       // The editor is opened in its own tab. Notify the dashboard tab to
       // discard its cached profile and load the persisted canonical payload.
@@ -307,7 +310,8 @@ export default function ResumeEditor() {
   const renderEntries = (key) => list(resume[key]).map((item, index) => {
     const text = sectionText(item); const titleField = typeof item === "string" ? "value" : (item.title != null ? "title" : item.role != null ? "role" : item.degree != null ? "degree" : item.name != null ? "name" : "company");
     const detailField = item?.description != null ? "description" : item?.responsibilities != null ? "responsibilities" : item?.details != null ? "details" : item?.institution != null ? "institution" : "description";
-    return <div className="mb-4" key={`${key}-${index}`}><Editable value={text.title} onChange={(v) => updateItem(key, index, titleField, v)} className="font-semibold" multiline testId={`${key}-${index}-title`} />
+    const changed = appliedDocumentChanges.some((change) => change.section === key && plain(change.content).trim() && `${text.title}\n${text.detail}`.toLowerCase().includes(plain(change.content).trim().toLowerCase()));
+    return <div className={`mb-4 ${changed ? "rounded bg-green-100" : ""}`} key={`${key}-${index}`}><Editable value={text.title} onChange={(v) => updateItem(key, index, titleField, v)} className="font-semibold" multiline testId={`${key}-${index}-title`} />
       {typeof item !== "string" && <Editable value={text.detail} onChange={(v) => updateItem(key, index, detailField, v)} className="mt-1 whitespace-pre-wrap text-slate-700" multiline testId={`${key}-${index}-detail`} />}</div>;
   });
   const download = async () => {
@@ -323,8 +327,8 @@ export default function ResumeEditor() {
       <article className="order-2 min-h-[1056px] bg-white px-8 py-12 shadow-lg md:px-16" data-testid="resume-document">
         <div className="mb-6" data-testid="actual-document-preview"><p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Document preview</p>{previewBusy && <p className="rounded bg-slate-100 p-3 text-sm text-slate-600">Rendering latest document…</p>}{previewError && <p className="rounded bg-amber-50 p-3 text-sm text-amber-800">{previewError}</p>}{previewUrl && <iframe title="Updated resume document preview" src={previewUrl} className="h-[900px] w-full rounded border" />}</div>
         <header className="border-b-2 border-slate-800 pb-5 text-center"><Editable value={resume.name} onChange={(v) => update("name", v)} className="text-3xl font-bold tracking-wide" testId="resume-name" /><Editable value={resume.headline} onChange={(v) => update("headline", v)} className="mt-1 text-lg text-slate-600" testId="resume-headline" /><Editable value={[resume.location, resume.email, resume.phone].filter(Boolean).join(" | ")} onChange={(v) => { const [location, email, phone] = v.split("|").map((x) => x.trim()); setResume((old) => ({ ...old, location, email, phone })); }} className="mt-2 text-sm text-slate-600" testId="resume-contact" /></header>
-        <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">PROFESSIONAL SUMMARY</h2><Editable value={resume.bio} onChange={(v) => update("bio", v)} className="mt-3 whitespace-pre-wrap leading-6" multiline testId="resume-summary" /></section>
-        <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">SKILLS</h2><div className="mt-3 flex flex-wrap gap-2" data-testid="new-skills-highlights">{newlyAddedSkills.map((skill) => <span key={skill} className="rounded bg-amber-100 px-2 py-1 text-sm ring-1 ring-amber-300">{skill} <small className="font-semibold text-amber-800">NEW</small></span>)}</div><Editable value={list(resume.skills).join(" \u2022 ")} onChange={(v) => { const skills = parseSkills(v); skillsDraftRef.current = skills; update("skills", skills); }} className="mt-2 leading-6" multiline testId="resume-skills" /></section>
+        <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">PROFESSIONAL SUMMARY</h2><Editable value={resume.bio} onChange={(v) => update("bio", v)} className={`mt-3 whitespace-pre-wrap leading-6 ${appliedDocumentChanges.some((change) => change.section === "summary") ? "rounded bg-green-100" : ""}`} multiline testId="resume-summary" /></section>
+        <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">SKILLS</h2><Editable value={list(resume.skills).join(" \u2022 ")} onChange={(v) => { const skills = parseSkills(v); skillsDraftRef.current = skills; update("skills", skills); }} className={`mt-2 leading-6 ${appliedDocumentChanges.some((change) => change.section === "skills") ? "rounded bg-green-100" : ""}`} multiline testId="resume-skills" /></section>
         <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">PROFESSIONAL EXPERIENCE</h2><div className="mt-3">{renderEntries("work_experience")}</div></section>
         {list(resume.projects).length > 0 && <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">PROJECTS</h2><div className="mt-3">{renderEntries("projects")}</div></section>}
         <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">EDUCATION</h2><div className="mt-3">{renderEntries("education")}</div></section>
