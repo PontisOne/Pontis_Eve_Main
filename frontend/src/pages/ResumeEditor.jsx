@@ -121,6 +121,7 @@ export default function ResumeEditor() {
   const [previewUrl, setPreviewUrl] = React.useState("");
   const [previewBusy, setPreviewBusy] = React.useState(false);
   const [previewError, setPreviewError] = React.useState("");
+  const skillsPreviewRef = React.useRef(null);
   const [remainingCredits] = React.useState(initialRemainingCredits === null ? null : Number(initialRemainingCredits));
   const [confirmedSkills, setConfirmedSkills] = React.useState(selectedSkills);
   const [skillConfirmations, setSkillConfirmations] = React.useState({});
@@ -186,6 +187,21 @@ export default function ResumeEditor() {
       .finally(() => { if (active) setPreviewBusy(false); });
     return () => { active = false; };
   }, [candidateId, recommendationId, guidance, result]);
+  React.useEffect(() => {
+    const element = skillsPreviewRef.current;
+    if (!element || !resume) return;
+    const appliedSkillKeys = new Set(appliedDocumentChanges
+      .filter((change) => change.section === "skills" && change.action === "add_skill")
+      .map((change) => skillKey(change.content)));
+    element.replaceChildren();
+    list(resume.skills).forEach((skill, index) => {
+      if (index > 0) element.append(" • ");
+      const span = document.createElement("span");
+      span.textContent = plain(skill);
+      if (appliedSkillKeys.has(skillKey(skill))) span.className = "rounded bg-green-100 px-1";
+      element.append(span);
+    });
+  }, [resume, appliedDocumentChanges]);
 
   const update = (key, value) => setResume((old) => ({ ...old, [key]: value }));
   const addSuggestedSkill = (skill) => {
@@ -209,6 +225,38 @@ export default function ResumeEditor() {
     event?.preventDefault();
     const message = chatInput.trim();
     if (!message || chatBusy) return;
+    const approval = /^(yes|yes please|approve|approved|confirm|confirmed|apply)$/i.test(message);
+    const rejection = /^(no|cancel|reject|rejected)$/i.test(message);
+    if (pendingSuggestion && (approval || rejection)) {
+      setChatMessages((old) => [...old, { role: "user", content: message }]);
+      setChatInput("");
+      if (rejection) {
+        rejectSuggestion();
+        setChatMessages((old) => [...old, { role: "assistant", content: "Okay, I won't apply those changes." }]);
+      } else {
+        applySuggestion();
+        setChatMessages((old) => [...old, { role: "assistant", content: "I'll apply those approved changes now." }]);
+        window.setTimeout(() => save(), 0);
+      }
+      return;
+    }
+    const removal = message.match(/^(?:remove|delete|drop)\s+(.+?)(?:\s+from\s+(?:the\s+)?skills?(?:\s+section)?)?\.?$/i);
+    if (removal) {
+      const target = removal[1].trim();
+      const current = list(skillsDraftRef.current || resume?.skills);
+      const matches = current.filter((skill) => skillKey(skill) === skillKey(target));
+      if (matches.length === 1) {
+        const next = current.filter((skill) => skillKey(skill) !== skillKey(target));
+        skillsDraftRef.current = next;
+        update("skills", next);
+        setChatMessages((old) => [...old, { role: "user", content: message }, { role: "assistant", content: `Done! I've removed ${matches[0]} from your skills section.` }]);
+        window.setTimeout(() => save(), 0);
+      } else {
+        setChatMessages((old) => [...old, { role: "user", content: message }, { role: "assistant", content: `Which skill should I remove?` }]);
+      }
+      setChatInput("");
+      return;
+    }
     setChatMessages((old) => [...old, { role: "user", content: message }]); setChatInput(""); setChatBusy(true); setChatError("");
     try {
       const { data } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-chat`, { resume, messages: chatMessages, message, confirmation_state: skillConfirmations, interaction_state: { applied_change_ids: [...appliedChangeIds], rejected_change_ids: [...rejectedChangeIds] } });
@@ -314,6 +362,23 @@ export default function ResumeEditor() {
     return <div className={`mb-4 ${changed ? "rounded bg-green-100" : ""}`} key={`${key}-${index}`}><Editable value={text.title} onChange={(v) => updateItem(key, index, titleField, v)} className="font-semibold" multiline testId={`${key}-${index}-title`} />
       {typeof item !== "string" && <Editable value={text.detail} onChange={(v) => updateItem(key, index, detailField, v)} className="mt-1 whitespace-pre-wrap text-slate-700" multiline testId={`${key}-${index}-detail`} />}</div>;
   });
+  const appliedSkillKeys = new Set(appliedDocumentChanges
+    .filter((change) => change.section === "skills" && change.action === "add_skill")
+    .map((change) => skillKey(change.content)));
+  const renderSkills = () => <div
+    ref={skillsPreviewRef}
+    data-testid="resume-skills"
+    contentEditable
+    suppressContentEditableWarning
+    role="textbox"
+    aria-multiline="true"
+    onBlur={(event) => {
+      const skills = parseSkills(event.currentTarget.innerText);
+      skillsDraftRef.current = skills;
+      update("skills", skills);
+    }}
+    className="mt-2 leading-6 outline-none rounded hover:bg-slate-50 focus:bg-amber-50 focus:ring-1 focus:ring-amber-300"
+  />;
   const download = async () => {
     if (!result?.resume_download_url) return;
     const response = await axios.get(`${API}${result.resume_download_url}`, { responseType: "blob" });
@@ -328,7 +393,7 @@ export default function ResumeEditor() {
         <div className="mb-6" data-testid="actual-document-preview"><p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Document preview</p>{previewBusy && <p className="rounded bg-slate-100 p-3 text-sm text-slate-600">Rendering latest document…</p>}{previewError && <p className="rounded bg-amber-50 p-3 text-sm text-amber-800">{previewError}</p>}{previewUrl && <iframe title="Updated resume document preview" src={previewUrl} className="h-[900px] w-full rounded border" />}</div>
         <header className="border-b-2 border-slate-800 pb-5 text-center"><Editable value={resume.name} onChange={(v) => update("name", v)} className="text-3xl font-bold tracking-wide" testId="resume-name" /><Editable value={resume.headline} onChange={(v) => update("headline", v)} className="mt-1 text-lg text-slate-600" testId="resume-headline" /><Editable value={[resume.location, resume.email, resume.phone].filter(Boolean).join(" | ")} onChange={(v) => { const [location, email, phone] = v.split("|").map((x) => x.trim()); setResume((old) => ({ ...old, location, email, phone })); }} className="mt-2 text-sm text-slate-600" testId="resume-contact" /></header>
         <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">PROFESSIONAL SUMMARY</h2><Editable value={resume.bio} onChange={(v) => update("bio", v)} className={`mt-3 whitespace-pre-wrap leading-6 ${appliedDocumentChanges.some((change) => change.section === "summary") ? "rounded bg-green-100" : ""}`} multiline testId="resume-summary" /></section>
-        <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">SKILLS</h2><Editable value={list(resume.skills).join(" \u2022 ")} onChange={(v) => { const skills = parseSkills(v); skillsDraftRef.current = skills; update("skills", skills); }} className={`mt-2 leading-6 ${appliedDocumentChanges.some((change) => change.section === "skills") ? "rounded bg-green-100" : ""}`} multiline testId="resume-skills" /></section>
+        <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">SKILLS</h2>{renderSkills()}</section>
         <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">PROFESSIONAL EXPERIENCE</h2><div className="mt-3">{renderEntries("work_experience")}</div></section>
         {list(resume.projects).length > 0 && <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">PROJECTS</h2><div className="mt-3">{renderEntries("projects")}</div></section>}
         <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">EDUCATION</h2><div className="mt-3">{renderEntries("education")}</div></section>
