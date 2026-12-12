@@ -4,6 +4,42 @@ import { Toaster } from "sonner";
 import RouteErrorBoundary from "./components/RouteErrorBoundary";
 import { loadOnboardingState } from "./lib/onboardingStorage";
 
+function tooltipText(element) {
+  const explicit = element.getAttribute("aria-label") || element.getAttribute("data-tooltip");
+  if (explicit) return explicit.trim();
+
+  const testId = element.getAttribute("data-testid") || "";
+  if (testId.startsWith("nav-tab-")) {
+    return testId.slice("nav-tab-".length).replace(/-/g, " ");
+  }
+  if (testId === "sidebar-eve-btn") return "Eve";
+  if (testId === "chat-voice-btn") return "Talk Eve";
+  if (testId === "chat-send-btn") return "Send";
+  if (testId === "chat-pause-btn") return "Pause";
+
+  const text = (element.textContent || "").replace(/\s+/g, " ").trim();
+  return text || "Button";
+}
+
+function useInteractiveTooltips() {
+  React.useEffect(() => {
+    const applyTooltips = () => {
+      document
+        .querySelectorAll("button, a[href], [role='button'], [data-clickable='true']")
+        .forEach((element) => {
+          if (element.hasAttribute("title")) return;
+          const label = tooltipText(element).split(" ").slice(0, 2).join(" ");
+          if (label) element.setAttribute("title", label);
+        });
+    };
+
+    applyTooltips();
+    const observer = new MutationObserver(applyTooltips);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, []);
+}
+
 const GoogleAuth = React.lazy(() => import("./pages/GoogleAuth"));
 const Onboarding = React.lazy(() => import("./pages/Onboarding"));
 const Dashboard = React.lazy(() => import("./pages/Dashboard"));
@@ -31,6 +67,8 @@ function RouteLoadingFallback() {
 }
 
 export default function App() {
+  useInteractiveTooltips();
+
   return (
     <BrowserRouter>
       <Toaster position="top-right" richColors closeButton />
