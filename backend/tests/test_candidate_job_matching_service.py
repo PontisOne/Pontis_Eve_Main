@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 import json
 import os
 import sys
@@ -1093,7 +1094,15 @@ class FakeSession:
             rows = self.state.get("existing", [])
             return FakeResult(rows)
 
+        if "INSERT INTO candidate_recommendation_batches" in query:
+            self.state["batch_id"] = params["batch_id"]
+            self.state["batch_revision"] = params["revision"]
+            self.state["batch_snapshot_hash"] = params["snapshot_hash"]
+            self.state["batch_correlation_id"] = params.get("correlation_id")
+            return FakeResult([])
+
         if "SET hidden_at" in query:
+            self.state["hidden_write_count"] = self.state.get("hidden_write_count", 0) + 1
             if "job_ids" in params:
                 self.state.setdefault("hidden_updates", []).append(
                     list(params.get("job_ids") or [])
@@ -1113,6 +1122,8 @@ class FakeSession:
             and "last_full_recommendation_revision" in query
         ):
             self.state["last_full_recommendation_revision"] = params["revision"]
+            if "last_full_recommendation_refresh_at" in query:
+                self.state["last_full_recommendation_refresh_at"] = "updated"
             return FakeResult([])
 
         if "INSERT INTO candidate_job_recommendations" in query:
@@ -1153,6 +1164,49 @@ class FakeSessionFactory:
 
     def __call__(self):
         return FakeSession(self.state)
+
+
+class EmptyBatchFailureSession(FakeSession):
+    """Transactional fake used to exercise empty-batch rollback points."""
+
+    def __init__(self, state, failure_point):
+        super().__init__(state)
+        self._before = deepcopy(state)
+        self.failure_point = failure_point
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if exc_type is not None:
+            self.state.clear()
+            self.state.update(deepcopy(self._before))
+            if self.failure_point == "commit":
+                self.state["commit_failure_raised"] = True
+            self.state["rollbacks"] = self.state.get("rollbacks", 0) + 1
+        return False
+
+    async def execute(self, statement, params=None):
+        query = str(statement)
+        if self.failure_point == "batch_insert" and "INSERT INTO candidate_recommendation_batches" in query:
+            raise RuntimeError("batch insert failed")
+        if self.failure_point == "hide" and "SET hidden_at" in query:
+            raise RuntimeError("hide failed")
+        if self.failure_point == "freshness" and (
+            "last_full_recommendation_refresh_at" in query
+        ):
+            raise RuntimeError("freshness update failed")
+        return await super().execute(statement, params)
+
+    async def commit(self):
+        if (
+            self.failure_point == "commit"
+            and self.state.get("batch_id") is not None
+            and not self.state.get("commit_failure_raised")
+        ):
+            self.state["commit_failure_raised"] = True
+            raise RuntimeError("commit failed")
+        await super().commit()
 
 
 def _typed_session_factory(state: dict[str, Any]) -> async_sessionmaker[Any]:
@@ -1196,6 +1250,57 @@ def _patch_telemetry_refresh(monkeypatch, events):
         "_emit_refresh_diagnostics",
         lambda _candidate_id, _correlation_id, fields: events.append(fields),
     )
+
+
+@pytest.mark.asyncio
+async def test_empty_ranked_jobs_create_fresh_empty_batch_and_hide_existing_rows():
+    state = _telemetry_refresh_state()
+    db = FakeSession(state)
+
+    persisted = await matcher._persist_candidate_recommendations(
+        db,
+        candidate_id="candidate-1",
+        owner_token="owner",
+        lease_generation=1,
+        snapshot_revision=7,
+        ranked_jobs=[],
+        experience_ineligible_job_ids=set(),
+        snapshot_hash="a" * 64,
+        refresh_correlation_id="refresh-empty-1",
+    )
+
+    assert persisted is True
+    assert state["batch_revision"] == 7
+    assert state["batch_snapshot_hash"] == "a" * 64
+    assert state["batch_correlation_id"] == "refresh-empty-1"
+    assert state["hidden_write_count"] == 1
+    assert "inserted" not in state
+    assert state["last_full_recommendation_revision"] == 7
+    assert state["last_full_recommendation_refresh_at"] == "updated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_point", ["batch_insert", "hide", "freshness", "commit"])
+async def test_empty_batch_failure_rolls_back_all_persistence(failure_point, monkeypatch):
+    state = _telemetry_refresh_state()
+    state["jobs"]["job-1"]["experience_required"] = "10+ years"
+    initial_existing = list(state["existing"])
+    events: list[dict[str, Any]] = []
+    _patch_telemetry_refresh(monkeypatch, events)
+
+    result = await matcher.refresh_candidate_job_matches(
+        "candidate-1",
+        state["candidate"],
+        lambda: EmptyBatchFailureSession(state, failure_point),
+    )
+
+    assert result.status == "persistence_failed"
+    assert "batch_id" not in state
+    assert "last_full_recommendation_revision" not in state
+    assert "last_full_recommendation_refresh_at" not in state
+    assert "hidden_write_count" not in state
+    assert state["existing"] == initial_existing
+    assert state["rollbacks"] >= 1
 
 
 @pytest.mark.asyncio
@@ -1507,7 +1612,7 @@ async def _unexpected_async_call():
     raise AssertionError("unexpected retry scheduling")
 
 
-def test_all_retrieved_jobs_rejected_preserves_existing_recommendations(
+def test_all_retrieved_jobs_rejected_commits_empty_batch_and_hides_existing_recommendations(
     monkeypatch, caplog
 ):
     state: dict[str, Any] = {
@@ -1519,7 +1624,7 @@ def test_all_retrieved_jobs_rejected_preserves_existing_recommendations(
                 "experience_required": "10+ years",
             }
         },
-        "existing": [{"job_id": "existing-job", "id": "recommendation-1"}],
+        "existing": [("existing-job", "recommendation-1", None, None)],
         "candidate": {
             "current_role": "Java Backend Engineer",
             "skills": ["Java"],
@@ -1543,9 +1648,11 @@ def test_all_retrieved_jobs_rejected_preserves_existing_recommendations(
             )
         )
 
-    assert completed.status == "eligibility_rejected"
-    assert "last_full_recommendation_refresh_at" not in state
-    assert "hidden_updates" not in state
+    assert completed.status == "completed"
+    assert state["batch_revision"] == 0
+    assert state["last_full_recommendation_refresh_at"] == "updated"
+    assert state["last_full_recommendation_revision"] == 0
+    assert state["hidden_write_count"] == 2
     assert "final_recommendations=0" in caplog.text
     assert "rejected_experience=1" in caplog.text
 

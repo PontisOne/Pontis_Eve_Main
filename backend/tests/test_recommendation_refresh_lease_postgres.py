@@ -380,6 +380,95 @@ def test_profile_revision_change_blocks_persistence_fence(postgres):
     assert _run(scenario()) is False
 
 
+def test_update_during_refresh_rejects_old_snapshot_and_preserves_rows(postgres):
+    """A committed candidate revision invalidates an in-flight old snapshot."""
+
+    async def scenario():
+        candidate_id = await _candidate(postgres)
+        owner = str(uuid.uuid4())
+        lease = await _acquire(postgres, candidate_id, owner)
+        recommendation_id = str(uuid.uuid4())
+        async with postgres.begin() as conn:
+            await conn.execute(
+                text("""
+                    INSERT INTO candidate_job_recommendations
+                        (id, candidate_id, job_id, match_score, recommendation_rank)
+                    VALUES (:rid, :cid, :jid, 0.8, 1)
+                """),
+                {
+                    "rid": recommendation_id,
+                    "cid": candidate_id,
+                    "jid": str(uuid.uuid4()),
+                },
+            )
+            await conn.execute(
+                text("""
+                    UPDATE candidates
+                    SET matching_profile_revision = 1,
+                        last_full_recommendation_refresh_at = NULL,
+                        last_full_recommendation_revision = NULL
+                    WHERE id = :cid
+                """),
+                {"cid": candidate_id},
+            )
+            old_allowed = await _refresh_persistence_is_current(
+                conn, candidate_id, owner, lease.generation, 0
+            )
+        async with postgres.connect() as conn:
+            row = (
+                await conn.execute(
+                    text("""
+                        SELECT COUNT(*) AS recommendation_count,
+                               last_full_recommendation_revision
+                        FROM candidates
+                        LEFT JOIN candidate_job_recommendations
+                          ON candidate_job_recommendations.candidate_id = candidates.id
+                        WHERE candidates.id = :cid
+                        GROUP BY candidates.id, last_full_recommendation_revision
+                    """),
+                    {"cid": candidate_id},
+                )
+            ).mappings().one()
+        return old_allowed, row
+
+    old_allowed, row = _run(scenario())
+    assert old_allowed is False
+    assert row["recommendation_count"] == 1
+    assert row["last_full_recommendation_revision"] is None
+
+
+def test_newer_refresh_lease_rejects_older_refresh_after_ownership_change(postgres):
+    """An older refresh cannot pass the fence after a newer lease generation wins."""
+
+    async def scenario():
+        candidate_id = await _candidate(postgres)
+        old_owner = str(uuid.uuid4())
+        old_lease = await _acquire(postgres, candidate_id, old_owner, duration=1)
+        async with postgres.begin() as conn:
+            await conn.execute(
+                text("""
+                    UPDATE candidate_recommendation_refresh_leases
+                    SET lease_expires_at = now() - interval '1 second'
+                    WHERE candidate_id = :cid
+                """),
+                {"cid": candidate_id},
+            )
+        new_owner = str(uuid.uuid4())
+        new_lease = await _acquire(postgres, candidate_id, new_owner)
+        async with postgres.begin() as conn:
+            old_allowed = await _refresh_persistence_is_current(
+                conn, candidate_id, old_owner, old_lease.generation, 0
+            )
+            new_allowed = await _refresh_persistence_is_current(
+                conn, candidate_id, new_owner, new_lease.generation, 0
+            )
+        return old_allowed, new_allowed
+
+    old_allowed, new_allowed = _run(scenario())
+    assert old_allowed is False
+    assert new_allowed is True
+
+
 def test_postgresql_transaction_rollback_semantics_only(postgres):
     """Generic PostgreSQL rollback semantics; not production persistence coverage."""
     async def scenario():

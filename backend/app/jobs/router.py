@@ -38,6 +38,7 @@ from .service import (
     build_resume_chat_context,
     classify_resume_job_skills,
     get_recommendation_resume_state,
+    get_current_recommendation_batch_state,
     validate_resume_document_changes,
     _resolve_application_resume_path,
 )
@@ -632,6 +633,21 @@ async def get_candidate_jobs(
     current_revision = int(candidate.get("matching_profile_revision") or 0)
     refreshed_revision = candidate.get("last_full_recommendation_revision")
 
+    async with SessionLocal() as db:
+        batch_state = await get_current_recommendation_batch_state(
+            db, candidate_id, current_revision
+        )
+    get_diagnostics["batch_state"] = batch_state["state"]
+    get_diagnostics["batch_id"] = batch_state["batch_id"]
+    if batch_state["state"] != "fresh":
+        get_diagnostics["get_success"] = True
+        get_diagnostics["stale_recommendation_rows"] = batch_state["legacy_row_count"]
+        if response is not None:
+            response.headers["X-Recommendation-Freshness"] = batch_state["state"]
+        _emit_get_diagnostics(candidate_id, request_correlation_id, get_diagnostics)
+        return []
+    current_batch_id = batch_state["batch_id"]
+
     async def eligible_recommendation_ids(db):
         total_rows_result = await db.execute(
             text("""
@@ -653,9 +669,14 @@ async def get_candidate_jobs(
             FROM candidate_job_recommendations cjr
             JOIN job_descriptions jd ON jd.id = cjr.job_id
             WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
+              AND cjr.batch_id = CAST(:batch_id AS uuid)
               AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
         """),
-            {"cid": candidate_id, "opportunity_type": opportunity_type},
+            {
+                "cid": candidate_id,
+                "batch_id": current_batch_id,
+                "opportunity_type": opportunity_type,
+            },
         )
         stored_rows = rows.mappings().fetchall()
         get_diagnostics["sql_excluded_count"] = max(
@@ -749,9 +770,14 @@ async def get_candidate_jobs(
                 JOIN job_descriptions jd ON jd.id = cjr.job_id
                 WHERE cjr.candidate_id = :cid
                   AND cjr.hidden_at IS NULL
+                  AND cjr.batch_id = CAST(:batch_id AS uuid)
                   AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
             """),
-            {"cid": candidate_id, "opportunity_type": opportunity_type},
+            {
+                "cid": candidate_id,
+                "batch_id": current_batch_id,
+                "opportunity_type": opportunity_type,
+            },
         )
         stored_recommendation_count = stored_count_row.scalar() or 0
     get_diagnostics["stored_recommendations_count"] = int(stored_recommendation_count)
@@ -767,6 +793,7 @@ async def get_candidate_jobs(
                 FROM candidate_job_recommendations cjr JOIN job_descriptions jd ON jd.id = cjr.job_id
                 WHERE cjr.candidate_id = :cid
                   AND cjr.hidden_at IS NULL
+                  AND cjr.batch_id = CAST(:batch_id AS uuid)
                   AND {eligible_clause}
                   AND {candidate_visible_where("jd")}
               AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
@@ -779,6 +806,7 @@ async def get_candidate_jobs(
             """),
             {
                 "cid": candidate_id,
+                "batch_id": current_batch_id,
                 "opportunity_type": opportunity_type,
                 **eligible_params,
             },
@@ -831,12 +859,14 @@ async def get_candidate_jobs(
                 SELECT COUNT(*)
                 FROM candidate_job_recommendations cjr JOIN job_descriptions jd ON jd.id = cjr.job_id
                 WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
+                  AND cjr.batch_id = CAST(:batch_id AS uuid)
                   AND {eligible_clause}
                   AND {candidate_visible_where("jd")}
               AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
             """),
             {
                 "cid": candidate_id,
+                "batch_id": current_batch_id,
                 "opportunity_type": opportunity_type,
                 **eligible_params,
             },
@@ -891,6 +921,7 @@ async def get_candidate_jobs(
                 LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
                 WHERE cjr.candidate_id = :cid
                   AND cjr.hidden_at IS NULL
+                  AND cjr.batch_id = CAST(:batch_id AS uuid)
                   AND {eligible_clause}
                   AND {candidate_visible_where("jd")}
                   AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
@@ -902,6 +933,7 @@ async def get_candidate_jobs(
             """),
             {
                 "cid": candidate_id,
+                "batch_id": current_batch_id,
                 "opportunity_type": opportunity_type,
                 **eligible_params,
             },

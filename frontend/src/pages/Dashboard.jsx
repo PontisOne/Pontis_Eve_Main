@@ -359,6 +359,7 @@ function Dashboard() {
   const [composerFocusToken, setComposerFocusToken] = React.useState(0);
   const [availableJobs, setAvailableJobs] = React.useState([]);
   const [matchingJobsTotal, setMatchingJobsTotal] = React.useState(0);
+  const [recommendationFreshness, setRecommendationFreshness] = React.useState(null);
   const [documents, setDocuments] = React.useState({ resume: null, certificates: [], application_resumes: [] });
   const [docsLoading, setDocsLoading] = React.useState(false);
   const [selectedJob, setSelectedJob] = React.useState(null);
@@ -740,6 +741,7 @@ function Dashboard() {
     const requestSequence = ++jobsRequestSequenceRef.current;
     setAvailableJobs([]);
     setMatchingJobsTotal(0);
+    setRecommendationFreshness(null);
     setSelectedJob(null);
     setJobsLoading(true);
     const profileForRequest = profileOverride || userProfileRef.current;
@@ -764,6 +766,19 @@ function Dashboard() {
       .then((res) => {
         if (requestSequence !== jobsRequestSequenceRef.current) return;
         const nextJobs = Array.isArray(res.data) ? res.data : [];
+        const freshnessHeader = Object.entries(res.headers || {}).find(
+          ([name]) => name.toLowerCase() === "x-recommendation-freshness",
+        );
+        const freshness = typeof freshnessHeader?.[1] === "string"
+          ? freshnessHeader[1].trim().toLowerCase()
+          : null;
+        const supportedFreshness = [
+          "fresh",
+          "stale_refresh_pending",
+          "stale_refresh_in_progress",
+          "refresh_failed",
+          "legacy_unverified",
+        ];
         if (JOBS_VISIBILITY_DEBUG) {
           console.debug("[jobs-visibility] GET jobs response", {
             response_count: nextJobs.length,
@@ -771,6 +786,7 @@ function Dashboard() {
           });
         }
         setAvailableJobs(nextJobs);
+        setRecommendationFreshness(supportedFreshness.includes(freshness) ? freshness : "unavailable");
         const total = Number(res.headers?.["x-total-matching-jobs"]);
         setMatchingJobsTotal(Number.isFinite(total) ? total : nextJobs.length);
         setSelectedJob((prev) => {
@@ -1559,6 +1575,7 @@ function Dashboard() {
                 <JobsTab
                   jobs={availableJobs}
                   matchingJobsTotal={matchingJobsTotal}
+                  recommendationFreshness={recommendationFreshness}
                   onTrack={handleTrackJob}
                   onDismiss={handleDismissJob}
                   selectedJob={selectedJob}
@@ -1599,6 +1616,7 @@ function Dashboard() {
             userProfile={userProfile}
             jobs={availableJobs}
             matchingJobsTotal={matchingJobsTotal}
+            recommendationFreshness={recommendationFreshness}
             documents={documents}
             docsLoading={docsLoading}
             candidateId={candidateId}

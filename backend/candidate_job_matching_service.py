@@ -1,4 +1,5 @@
 import html
+import hashlib
 import json
 import logging
 import re
@@ -91,6 +92,71 @@ REFRESH_LEASE_SECONDS = 120
 _refresh_lease_context: ContextVar[tuple[Any, str, str, int] | None] = ContextVar(
     "refresh_lease_context", default=None
 )
+
+
+def _matching_snapshot_hash(candidate: dict[str, Any]) -> str:
+    """Return a deterministic hash of non-sensitive matching inputs.
+
+    The hash deliberately excludes resume prose, names, contact data, employer
+    names, and provider metadata.  Lists whose meaning is set-like are sorted;
+    work-history entries retain chronological ordering while including only
+    fields used as matching evidence.
+    """
+    prefs = candidate.get("_prefs_row") or {}
+    if not isinstance(prefs, dict):
+        prefs = {}
+
+    def values(value: Any) -> list[str]:
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+        return sorted({str(item).strip().casefold() for item in value if str(item).strip()})
+
+    work_history = []
+    for item in candidate.get("work_experience") or []:
+        if not isinstance(item, dict):
+            continue
+        work_history.append(
+            {
+                "title": str(item.get("title") or "").strip().casefold(),
+                "start_date": str(item.get("start_date") or "").strip(),
+                "end_date": str(item.get("end_date") or "").strip(),
+                "skills": values(
+                    item.get("skills")
+                    or item.get("technologies")
+                    or item.get("tools")
+                    or item.get("tech_stack")
+                ),
+            }
+        )
+
+    raw_data = candidate.get("raw_data") or {}
+    if isinstance(raw_data, str):
+        try:
+            raw_data = json.loads(raw_data)
+        except (TypeError, ValueError):
+            raw_data = {}
+    if not isinstance(raw_data, dict):
+        raw_data = {}
+
+    payload = {
+        "preferred_roles": values(prefs.get("preferred_roles")),
+        "primary_target_role": str(
+            raw_data.get("primary_target_role") or ""
+        ).strip().casefold(),
+        "preferred_locations": values(prefs.get("preferred_locations")),
+        "remote_preference": str(prefs.get("remote_preference") or "").strip().casefold(),
+        "willing_to_relocate": prefs.get("willing_to_relocate"),
+        "employment_types": values(prefs.get("employment_types")),
+        "skills": values(candidate.get("skills")),
+        "experience_years": candidate.get("experience_years"),
+        "total_experience_years": candidate.get("total_experience_years"),
+        "work_experience": work_history,
+        "opportunity_type": str(candidate.get("opportunity_type") or "jobs").strip().casefold(),
+    }
+    serialized = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 def _lease_safe_refresh(func):
@@ -2862,13 +2928,12 @@ async def _persist_candidate_recommendations(
     snapshot_revision: int,
     ranked_jobs: list[tuple[str, float, dict]],
     experience_ineligible_job_ids: set[str],
+    snapshot_hash: str,
+    refresh_correlation_id: str | None = None,
     persistence_telemetry: dict[str, Any] | None = None,
     chat_request: dict[str, str] | None = None,
 ) -> bool:
     """Persist one fenced refresh using the caller-owned transaction."""
-    if not ranked_jobs:
-        return False
-
     candidate_result = await db.execute(
         text("SELECT id FROM candidates WHERE id = :cid FOR UPDATE"),
         {"cid": candidate_id},
@@ -2899,6 +2964,25 @@ async def _persist_candidate_recommendations(
         or int(current_revision or 0) != int(snapshot_revision)
     ):
         return False
+
+    batch_id = str(uuid.uuid4())
+    await db.execute(
+        text("""
+            INSERT INTO candidate_recommendation_batches
+                (id, candidate_id, snapshot_revision, snapshot_hash,
+                 refresh_correlation_id, status, generated_at)
+            VALUES
+                (:batch_id, :cid, :revision, :snapshot_hash,
+                 :correlation_id, 'committed', now())
+        """),
+        {
+            "batch_id": batch_id,
+            "cid": candidate_id,
+            "revision": snapshot_revision,
+            "snapshot_hash": snapshot_hash,
+            "correlation_id": refresh_correlation_id,
+        },
+    )
 
     existing_rows = await db.execute(
         text("""
@@ -2976,6 +3060,7 @@ async def _persist_candidate_recommendations(
                     SET match_score = :score,
                         recommendation_rank = :rank,
                         match_reason = CAST(:match_reason AS jsonb),
+                        batch_id = :batch_id,
                         generated_at = now(),
                         hidden_at = CASE WHEN hidden_reason IS NULL
                             THEN NULL ELSE hidden_at END
@@ -2986,6 +3071,7 @@ async def _persist_candidate_recommendations(
                     "rank": rank,
                     "rid": existing_row["id"],
                     "match_reason": match_reason,
+                    "batch_id": batch_id,
                 },
             )
             updated_count = record_write_count(updated_count, result)
@@ -2994,10 +3080,10 @@ async def _persist_candidate_recommendations(
                 text("""
                     INSERT INTO candidate_job_recommendations
                         (id, candidate_id, job_id, match_score, recommendation_rank,
-                         match_reason, created_at, generated_at)
+                         match_reason, batch_id, created_at, generated_at)
                     VALUES
                         (:id, :cid, :jid, :score, :rank,
-                         CAST(:match_reason AS jsonb), now(), now())
+                        CAST(:match_reason AS jsonb), :batch_id, now(), now())
                 """),
                 {
                     "id": str(uuid.uuid4()),
@@ -3006,6 +3092,7 @@ async def _persist_candidate_recommendations(
                     "score": score,
                     "rank": rank,
                     "match_reason": match_reason,
+                    "batch_id": batch_id,
                 },
             )
             inserted_count = record_write_count(inserted_count, result)
@@ -3236,6 +3323,7 @@ async def refresh_candidate_job_matches(
         prefs = prefs_result.mappings().fetchone()
         candidate["_prefs_row"] = dict(prefs) if prefs else None
         snapshot_revision = int(candidate.get("matching_profile_revision") or 0)
+        snapshot_hash = _matching_snapshot_hash(candidate)
         lease = await acquire_refresh_lease(
             db, candidate_id, owner_token, REFRESH_LEASE_SECONDS
         )
@@ -3925,33 +4013,6 @@ async def refresh_candidate_job_matches(
         len(ranked_jobs),
     )
 
-    if not ranked_jobs:
-        telemetry["refresh_status"] = "eligibility_rejected"
-        _emit_refresh_diagnostics(candidate_id, refresh_correlation_id, telemetry)
-        logger.warning(
-            "[matching] Incomplete refresh for candidate %s: no eligible "
-            "recommendations were produced; preserving existing recommendations",
-            candidate_id,
-        )
-        await _release_refresh_lease_safely(
-            SessionLocal, candidate_id, owner_token, lease_generation
-        )
-        return MatchingRefreshResult(
-            "eligibility_rejected",
-            candidate_id,
-            snapshot_revision=snapshot_revision,
-            lease_generation=lease_generation,
-            failure_stage="eligibility",
-            retryable=False,
-            diagnostics={
-                "total_jobs_evaluated": len(job_details),
-                "rejected_experience": rejected_experience,
-                "rejected_preferences": rejected_preferences,
-                "rejected_skills_or_role": rejected_skills_role,
-                "final_ranked_jobs": 0,
-            },
-        )
-
     commit_attempted = False
     try:
         async with SessionLocal() as db:
@@ -3963,6 +4024,8 @@ async def refresh_candidate_job_matches(
                 snapshot_revision=int(snapshot_revision or 0),
                 ranked_jobs=ranked_jobs,
                 experience_ineligible_job_ids=experience_ineligible_job_ids,
+                snapshot_hash=snapshot_hash,
+                refresh_correlation_id=refresh_correlation_id,
                 persistence_telemetry=telemetry["persistence"],
                 chat_request=chat_request,
             )

@@ -21,6 +21,9 @@ class _Result:
     def fetchone(self):
         return self.rows[0] if self.rows else None
 
+    def first(self):
+        return self.rows[0] if self.rows else None
+
 
 class _Session:
     def __init__(self, state):
@@ -34,6 +37,22 @@ class _Session:
 
     async def execute(self, statement, params=None):
         query = str(statement)
+        if "FROM candidate_recommendation_batches" in query:
+            return _Result(
+                [
+                    {
+                        "id": "batch-1",
+                        "candidate_id": "candidate",
+                        "snapshot_revision": 0,
+                        "snapshot_hash": "a" * 64,
+                        "refresh_correlation_id": "rfr-test",
+                        "status": "committed",
+                        "generated_at": datetime.now(UTC),
+                    }
+                ]
+            )
+        if "FROM candidate_recommendation_refresh_retries" in query:
+            return _Result()
         if "FROM candidates" in query and "last_full_recommendation_refresh_at" in query:
             return _Result([{"last_full_recommendation_refresh_at": datetime.now(UTC), "matching_profile_revision": 0, "last_full_recommendation_revision": 0}])
         if "SELECT COUNT(*)" in query:
@@ -88,6 +107,7 @@ def test_jobs_router_uses_trigger_matching_for_required_refresh(monkeypatch):
 
     monkeypatch.setattr(server, "_get_candidate_row", lambda _id: _candidate())
     monkeypatch.setattr(server, "_effective_profile_strength_percent", lambda *_args: _strength())
+    monkeypatch.setattr(server._jobs_router_module, "_roles_are_open", lambda _candidate: True)
     monkeypatch.setattr(server, "_product_current_date", lambda: date(2026, 9, 17))
     monkeypatch.setattr(server, "SessionLocal", _SessionFactory(state))
     monkeypatch.setattr(server, "_voice_intake_completed_for_matching", lambda *_args: True)

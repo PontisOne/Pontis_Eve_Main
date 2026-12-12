@@ -1332,6 +1332,30 @@ async def _execute_chat_search_tool(
             page = max(1, min(int(parsed.get("page", 1)), 1000))
             page_size = max(1, min(int(parsed.get("page_size", 10)), 20))
             async with SessionLocal() as db:
+                from app.jobs.service import get_current_recommendation_batch_state
+
+                candidate_result = await db.execute(
+                    text(
+                        "SELECT matching_profile_revision FROM candidates "
+                        "WHERE id = :cid LIMIT 1"
+                    ),
+                    {"cid": candidate_id},
+                )
+                candidate_row = candidate_result.mappings().first()
+                if not candidate_row:
+                    return {"page": page, "page_size": page_size, "jobs": [], "freshness": "missing"}, search_context
+                batch_state = await get_current_recommendation_batch_state(
+                    db,
+                    candidate_id,
+                    int(candidate_row["matching_profile_revision"] or 0),
+                )
+                if batch_state["state"] != "fresh":
+                    return {
+                        "page": page,
+                        "page_size": page_size,
+                        "jobs": [],
+                        "freshness": batch_state["state"],
+                    }, search_context
                 result = await db.execute(text(f"""
                     SELECT cjr.job_id, cjr.match_score, cjr.recommendation_rank,
                            jd.title, jd.company_name, jd.location, jd.remote,
@@ -1340,11 +1364,17 @@ async def _execute_chat_search_tool(
                     FROM candidate_job_recommendations AS cjr
                     JOIN job_descriptions AS jd ON jd.id = cjr.job_id
                     WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
+                      AND cjr.batch_id = CAST(:batch_id AS uuid)
                       AND {candidate_visible_where('jd')}
                     ORDER BY cjr.recommendation_rank ASC NULLS LAST,
                              cjr.match_score DESC NULLS LAST, cjr.job_id ASC
                     LIMIT :limit OFFSET :offset
-                """), {"cid": candidate_id, "limit": page_size, "offset": (page - 1) * page_size})
+                """), {
+                    "cid": candidate_id,
+                    "batch_id": batch_state["batch_id"],
+                    "limit": page_size,
+                    "offset": (page - 1) * page_size,
+                })
             return {"page": page, "page_size": page_size, "jobs": [dict(row) for row in result.mappings().all()]}, search_context
         return {"error": "Unknown tool."}, search_context
     except (ValueError, TypeError, json.JSONDecodeError) as exc:

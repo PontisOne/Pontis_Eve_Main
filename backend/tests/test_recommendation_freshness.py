@@ -9,6 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 import server
+from app.jobs.service import get_current_recommendation_batch_state
 
 
 def test_recent_recommendation_timestamp_is_not_stale():
@@ -33,6 +34,121 @@ def test_naive_recommendation_timestamp_is_interpreted_as_utc():
     naive_recent = (now - timedelta(hours=1)).replace(tzinfo=None)
 
     assert not server._recommendation_timestamp_is_stale(naive_recent, now=now)
+
+
+class _BatchStateDatabase:
+    def __init__(self, batches, *, legacy_count=0, retry=None):
+        self.batches = batches
+        self.legacy_count = legacy_count
+        self.retry = retry
+        self.batch_query = ""
+
+    async def execute(self, statement, params=None):
+        sql = str(statement)
+        if "FROM candidate_recommendation_batches" in sql:
+            self.batch_query = sql
+            committed = [b for b in self.batches if b["status"] == "committed"]
+            ordered = sorted(
+                committed,
+                key=lambda b: (b["generated_at"], b["id"]),
+                reverse=True,
+            )
+            return _BatchResult(ordered[0] if ordered else None)
+        if "COUNT(*)" in sql:
+            return _ScalarResult(self.legacy_count)
+        if "FROM candidate_recommendation_refresh_retries" in sql:
+            return _BatchResult(self.retry)
+        raise AssertionError(f"Unexpected SQL: {sql}")
+
+
+class _BatchResult:
+    def __init__(self, row):
+        self.row = row
+
+    def mappings(self):
+        return self
+
+    def first(self):
+        return self.row
+
+
+class _ScalarResult:
+    def __init__(self, value):
+        self.value = value
+
+    def scalar(self):
+        return self.value
+
+
+def _batch(batch_id, generated_at, revision, status="committed"):
+    return {
+        "id": batch_id,
+        "snapshot_revision": revision,
+        "snapshot_hash": "a" * 64,
+        "refresh_correlation_id": "refresh-1",
+        "status": status,
+        "generated_at": generated_at,
+    }
+
+
+@pytest.mark.asyncio
+async def test_latest_batch_prefers_newer_timestamp_and_uses_id_tie_breaker():
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    db = _BatchStateDatabase(
+        [
+            _batch("00000000-0000-0000-0000-000000000001", timestamp, 4),
+            _batch("00000000-0000-0000-0000-000000000002", timestamp, 4),
+            _batch("00000000-0000-0000-0000-000000000003", timestamp + timedelta(seconds=1), 4),
+        ]
+    )
+
+    state = await get_current_recommendation_batch_state(db, "candidate-1", 4)
+
+    assert state["state"] == "fresh"
+    assert state["batch_id"] == "00000000-0000-0000-0000-000000000003"
+    assert "ORDER BY generated_at DESC, id DESC" in db.batch_query
+
+
+@pytest.mark.asyncio
+async def test_identical_timestamp_selects_deterministic_largest_batch_id():
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    db = _BatchStateDatabase(
+        [
+            _batch("00000000-0000-0000-0000-000000000001", timestamp, 4),
+            _batch("00000000-0000-0000-0000-000000000002", timestamp, 4),
+        ]
+    )
+
+    state = await get_current_recommendation_batch_state(db, "candidate-1", 4)
+
+    assert state["batch_id"] == "00000000-0000-0000-0000-000000000002"
+
+
+@pytest.mark.asyncio
+async def test_uncommitted_or_old_revision_batch_is_not_fresh():
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    db = _BatchStateDatabase(
+        [_batch("00000000-0000-0000-0000-000000000009", timestamp, 3, status="pending")]
+    )
+
+    state = await get_current_recommendation_batch_state(db, "candidate-1", 4)
+    assert state["state"] == "stale_refresh_pending"
+
+    db = _BatchStateDatabase([_batch("00000000-0000-0000-0000-000000000010", timestamp, 3)])
+    state = await get_current_recommendation_batch_state(db, "candidate-1", 4)
+    assert state["state"] == "stale_refresh_pending"
+
+
+@pytest.mark.asyncio
+async def test_empty_committed_batch_is_fresh():
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    db = _BatchStateDatabase(
+        [_batch("00000000-0000-0000-0000-000000000011", timestamp, 4)]
+    )
+
+    state = await get_current_recommendation_batch_state(db, "candidate-1", 4)
+    assert state["state"] == "fresh"
+    assert state["batch_id"] == "00000000-0000-0000-0000-000000000011"
 
 
 def test_revision_migration_is_idempotent_and_registered_once():

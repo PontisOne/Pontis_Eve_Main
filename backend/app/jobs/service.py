@@ -55,6 +55,85 @@ _RECOMMENDATION_RETRY_MAX_ATTEMPTS = len(_RECOMMENDATION_RETRY_DELAYS)
 _RECOMMENDATION_RETRY_CLAIM_TIMEOUT_SECONDS = 300
 
 
+async def get_current_recommendation_batch_state(
+    db: Any, candidate_id: str, current_revision: int
+) -> dict[str, Any]:
+    """Classify the candidate's persisted recommendation batch.
+
+    Legacy rows remain queryable, but a NULL batch_id is never considered
+    current.  This helper is read-only; refresh scheduling remains owned by
+    the existing retry/refresh orchestration.
+    """
+    batch_result = await db.execute(
+        text("""
+            SELECT id, candidate_id, snapshot_revision, snapshot_hash,
+                   refresh_correlation_id, status, generated_at
+            FROM candidate_recommendation_batches
+            WHERE candidate_id = :cid
+            ORDER BY generated_at DESC, id DESC
+            LIMIT 1
+        """),
+        {"cid": candidate_id},
+    )
+    batch = batch_result.mappings().first()
+    legacy_result = await db.execute(
+        text("""
+            SELECT COUNT(*)
+            FROM candidate_job_recommendations
+            WHERE candidate_id = :cid AND batch_id IS NULL
+        """),
+        {"cid": candidate_id},
+    )
+    legacy_count = int(legacy_result.scalar() or 0)
+    retry_result = await db.execute(
+        text("""
+            SELECT target_revision, status, last_error
+            FROM candidate_recommendation_refresh_retries
+            WHERE candidate_id = :cid
+            LIMIT 1
+        """),
+        {"cid": candidate_id},
+    )
+    retry = retry_result.mappings().first()
+
+    if batch and str(batch["status"]) == "committed":
+        batch_revision = int(batch["snapshot_revision"])
+        if batch_revision == int(current_revision):
+            state = "fresh"
+        else:
+            state = None
+    else:
+        batch_revision = None
+        state = None
+
+    if state is None:
+        if retry and int(retry["target_revision"]) == int(current_revision):
+            retry_status = str(retry["status"])
+            if retry_status == "running":
+                state = "stale_refresh_in_progress"
+            elif retry_status == "failed":
+                state = "refresh_failed"
+            else:
+                state = "stale_refresh_pending"
+        elif legacy_count:
+            state = "legacy_unverified"
+        else:
+            state = "stale_refresh_pending"
+
+    return {
+        "state": state,
+        "candidate_revision": int(current_revision),
+        "batch_id": str(batch["id"]) if batch else None,
+        "batch_revision": batch_revision,
+        "snapshot_hash": batch["snapshot_hash"] if batch else None,
+        "refresh_correlation_id": batch["refresh_correlation_id"] if batch else None,
+        "generated_at": batch["generated_at"] if batch else None,
+        "legacy_row_count": legacy_count,
+        "retry_status": retry["status"] if retry else None,
+        "retry_error": retry["last_error"] if retry else None,
+    }
+
+
 def configure_dependencies(dependencies: dict[str, Any]) -> None:
     globals().update(dependencies)
 

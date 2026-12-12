@@ -1213,6 +1213,7 @@ export function ProfileTab({
 export function JobsTab({
   jobs,
   matchingJobsTotal,
+  recommendationFreshness,
   onTrack,
   onDismiss,
   selectedJob,
@@ -1396,7 +1397,53 @@ export function JobsTab({
           {matchingJobsTotal} matches ranked by fit
         </p>
 
-        {orderedJobs.length === 0 && (
+        {orderedJobs.length === 0 && recommendationFreshness === "stale_refresh_pending" && (
+          <div className="py-10 text-center" data-testid="jobs-stale-refresh-pending">
+            <p className="text-[13px] text-[#5D5D5A] font-normal">
+              Your profile changed. We&apos;re preparing updated job recommendations.
+            </p>
+          </div>
+        )}
+
+        {orderedJobs.length === 0 && recommendationFreshness === "stale_refresh_in_progress" && (
+          <div className="py-10 text-center" data-testid="jobs-stale-refresh-in-progress">
+            <p className="text-[13px] text-[#5D5D5A] font-normal">
+              We&apos;re refreshing your job recommendations now.
+            </p>
+          </div>
+        )}
+
+        {orderedJobs.length === 0 && recommendationFreshness === "refresh_failed" && (
+          <div className="py-10 text-center" data-testid="jobs-refresh-failed">
+            <p className="text-[13px] text-[#5D5D5A] font-normal">
+              We couldn&apos;t refresh your job recommendations. Please check back soon.
+            </p>
+          </div>
+        )}
+
+        {orderedJobs.length === 0 && recommendationFreshness === "legacy_unverified" && (
+          <div className="py-10 text-center" data-testid="jobs-legacy-unverified">
+            <p className="text-[13px] text-[#5D5D5A] font-normal">
+              Older recommendations need to be verified against your current profile.
+            </p>
+          </div>
+        )}
+
+        {orderedJobs.length === 0 && recommendationFreshness === "unavailable" && (
+          <div className="py-10 text-center" data-testid="jobs-freshness-unavailable">
+            <p className="text-[13px] text-[#5D5D5A] font-normal">
+              Recommendation freshness is unavailable. We can&apos;t verify these results yet.
+            </p>
+          </div>
+        )}
+
+        {orderedJobs.length === 0 && ![
+          "stale_refresh_pending",
+          "stale_refresh_in_progress",
+          "refresh_failed",
+          "legacy_unverified",
+          "unavailable",
+        ].includes(recommendationFreshness) && (
           <div className="py-10 text-center">
             <p className="text-[13px] text-[#9A9A98] font-normal">
               No job recommendations yet. Check back soon.
@@ -2699,6 +2746,7 @@ export default function LivingProfile({
   onProfileUpdated,
   profileNavigationRequest,
   matchingJobsTotal = jobs.length,
+  recommendationFreshness,
 }) {
   const profileContentRef = React.useRef(null);
   const [highlightedSections, setHighlightedSections] = React.useState([]);
@@ -2829,6 +2877,7 @@ export default function LivingProfile({
             <JobsTab
               jobs={jobs}
               matchingJobsTotal={matchingJobsTotal}
+              recommendationFreshness={recommendationFreshness}
               onTrack={onTrackJob}
               onDismiss={onDismissJob}
               selectedJob={selectedJob}

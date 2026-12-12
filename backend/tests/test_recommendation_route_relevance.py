@@ -31,6 +31,9 @@ class _Result:
     def fetchone(self):
         return self.mapping_rows[0] if self.mapping_rows else None
 
+    def first(self):
+        return self.mapping_rows[0] if self.mapping_rows else None
+
 
 def _candidate():
     return {
@@ -164,6 +167,22 @@ class _RecommendationSession:
     async def execute(self, statement, params=None):
         sql = str(statement)
         params = params or {}
+        if "FROM candidate_recommendation_batches" in sql:
+            return _Result(
+                mapping_rows=[
+                    {
+                        "id": "batch-1",
+                        "candidate_id": "candidate-1",
+                        "snapshot_revision": 0,
+                        "snapshot_hash": "a" * 64,
+                        "refresh_correlation_id": "rfr-test",
+                        "status": "committed",
+                        "generated_at": datetime.now(UTC),
+                    }
+                ]
+            )
+        if "FROM candidate_recommendation_refresh_retries" in sql:
+            return _Result()
         if "FROM candidate_preferences" in sql:
             return _Result(mapping_rows=[self.preferences] if self.preferences else [])
         if "eligible_ids" in params:
