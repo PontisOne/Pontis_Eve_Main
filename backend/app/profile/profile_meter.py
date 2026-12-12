@@ -789,21 +789,29 @@ def calculate_profile_meter(
     }
 
 
-def missing_detail(meter: dict[str, Any] | None, order: tuple[str, ...] = ()) -> str:
-    """The single most valuable missing detail, for the chat agent's hint.
+def ranked_missing_details(
+    meter: dict[str, Any] | None, order: tuple[str, ...] = ()
+) -> list[str]:
+    """Every missing detail, most valuable first, for the chat agent's hint.
 
     The highest-value gap wins; ``order`` breaks ties (the chat setup's
     priority order), so Eve asks first about what lifts the profile most.
     """
     items = ((meter or {}).get("ninety_percent_guidance") or {}).get("items") or []
-    if not items:
-        return ""
     rank = {dim: index for index, dim in enumerate(order)}
-    best = min(
+    ranked = sorted(
         items,
         key=lambda item: (
             -float(item.get("points") or 0),
             rank.get(item.get("topic_id"), len(rank)),
         ),
     )
-    return str(best.get("question") or "")
+    return [
+        str(item.get("question")) for item in ranked if str(item.get("question") or "")
+    ]
+
+
+def missing_detail(meter: dict[str, Any] | None, order: tuple[str, ...] = ()) -> str:
+    """The single most valuable missing detail, for the chat agent's hint."""
+    ranked = ranked_missing_details(meter, order)
+    return ranked[0] if ranked else ""

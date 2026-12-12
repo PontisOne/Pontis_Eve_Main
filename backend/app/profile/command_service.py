@@ -1,0 +1,498 @@
+"""Persist explicit profile commands and keep them in force.
+
+``execute_chat_commands`` interprets one chat message, applies the resulting
+operations to every profile store in one transaction and records them as
+candidate overrides. ``reapply_overrides`` runs inside every profile-writer
+save so a model run can never undo an explicit edit, and
+``apply_overrides_to_payload`` enforces them on every profile read.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from sqlalchemy import text
+
+from app.profile import command_planner, commands
+
+logger = logging.getLogger(__name__)
+
+# Edits that change what matching uses; others skip the matching refresh.
+_NON_MATCHING_FIELDS = {"name", "hobbies", "additional_information"}
+
+_CANDIDATE_COLUMNS = (
+    "name",
+    "current_role",
+    "summary",
+    "location",
+    "skills",
+    "work_experience",
+    "education",
+)
+_JSON_COLUMNS = {"skills", "work_experience", "education"}
+_PREFERENCE_JSON_COLUMNS = {
+    "preferred_roles",
+    "preferred_locations",
+    "employment_types",
+}
+_APPLY_ORDER = {
+    "set_role_field": 1,
+    "set_education_field": 1,
+    "remove_role": 2,
+    "remove_education": 2,
+    "replace_text": 3,
+}
+# Payload keys the verification compares (generated record ids are ignored).
+_VERIFY_KEYS = (
+    *commands.PAYLOAD_REPLACE_KEYS,
+    "availability",
+    "salary_expectation",
+    "remote_preference",
+    "willing_to_relocate",
+    "preferred_locations",
+    "employment_types",
+    "notice_period",
+)
+
+
+def _comparable(payload: dict[str, Any]) -> str:
+    def strip_ids(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: strip_ids(v) for k, v in value.items() if k != "id"}
+        if isinstance(value, list):
+            return [strip_ids(item) for item in value]
+        return value
+
+    return json.dumps(
+        {name: strip_ids(payload.get(name)) for name in _VERIFY_KEYS},
+        sort_keys=True,
+        default=str,
+    )
+
+
+@dataclass
+class CommandOutcome:
+    """What happened to one chat message, in candidate-safe terms."""
+
+    status: str = "none"  # none | applied | partial | clarify | refused | failed
+    changes: list[dict[str, Any]] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+    clarification: str | None = None
+    refusal: str | None = None
+
+    @property
+    def applied(self) -> bool:
+        return bool(self.changes)
+
+    def public(self) -> dict[str, Any]:
+        sections = [
+            change["section"] for change in self.changes if change.get("section")
+        ]
+        if any(change.get("section") is None for change in self.changes):
+            sections.extend(
+                [
+                    commands.EXPERIENCE_SECTION,
+                    "profile-summary",
+                    commands.EDUCATION_SECTION,
+                ]
+            )
+        return {
+            "status": self.status,
+            "changes": self.changes,
+            "sections": list(dict.fromkeys(sections)),
+            "problems": self.problems,
+        }
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    return value if isinstance(value, list) else []
+
+
+def _for_update(db: Any) -> str:
+    bind = getattr(db, "bind", None)
+    dialect = getattr(getattr(bind, "dialect", None), "name", "")
+    return " FOR UPDATE" if dialect == "postgresql" else ""
+
+
+@dataclass
+class _Loaded:
+    legacy: commands.LegacyState
+    preferences: dict[str, Any] | None
+
+
+async def _load(db: Any, candidate_id: str) -> _Loaded | None:
+    result = await db.execute(
+        text(
+            'SELECT name, "current_role", summary, location, skills, work_experience, '
+            "education, raw_data, parsed_resume_json FROM candidates WHERE id = :cid"
+            + _for_update(db)
+        ),
+        {"cid": candidate_id},
+    )
+    row = result.mappings().fetchone()
+    if not row:
+        return None
+    row = dict(row)
+    columns = {name: copy.deepcopy(row.get(name)) for name in _CANDIDATE_COLUMNS}
+    for name in _JSON_COLUMNS:
+        columns[name] = _as_list(columns.get(name))
+    prefs_result = await db.execute(
+        text(
+            "SELECT "
+            + ", ".join(commands.PREFERENCE_COLUMNS)
+            + " FROM candidate_preferences WHERE candidate_id = :cid LIMIT 1"
+        ),
+        {"cid": candidate_id},
+    )
+    prefs_row = prefs_result.mappings().fetchone()
+    preferences = None
+    if prefs_row is not None:
+        preferences = dict(prefs_row)
+        for name in _PREFERENCE_JSON_COLUMNS:
+            preferences[name] = _as_list(preferences.get(name))
+    return _Loaded(
+        legacy=commands.LegacyState(
+            columns=columns,
+            raw=_as_dict(row.get("raw_data")),
+            parsed=_as_dict(row.get("parsed_resume_json")),
+        ),
+        preferences=preferences,
+    )
+
+
+def _apply(loaded: _Loaded, op: dict[str, Any]) -> None:
+    commands.apply_to_legacy(loaded.legacy, op)
+    writer = loaded.legacy.raw.get("profile_writer")
+    if isinstance(writer, dict):
+        commands.apply_to_writer(writer, op)
+    if loaded.preferences is not None:
+        commands.apply_to_preferences(loaded.preferences, op)
+
+
+async def _write(db: Any, candidate_id: str, loaded: _Loaded, before: _Loaded) -> bool:
+    legacy, previous = loaded.legacy, before.legacy
+    changed_columns = {
+        name: legacy.columns.get(name)
+        for name in _CANDIDATE_COLUMNS
+        if legacy.columns.get(name) != previous.columns.get(name)
+    }
+    raw_changed = legacy.raw != previous.raw
+    parsed_changed = legacy.parsed != previous.parsed
+    wrote = False
+    if changed_columns or raw_changed or parsed_changed:
+        assignments = []
+        params: dict[str, Any] = {"cid": candidate_id}
+        for name, value in changed_columns.items():
+            column = '"current_role"' if name == "current_role" else name
+            if name in _JSON_COLUMNS:
+                assignments.append(f"{column} = CAST(:{name} AS json)")
+                params[name] = json.dumps(value)
+            else:
+                assignments.append(f"{column} = :{name}")
+                params[name] = value
+        if raw_changed:
+            assignments.append("raw_data = CAST(:raw_data AS jsonb)")
+            params["raw_data"] = json.dumps(legacy.raw)
+        if parsed_changed:
+            assignments.append("parsed_resume_json = CAST(:parsed AS jsonb)")
+            params["parsed"] = json.dumps(legacy.parsed)
+        await db.execute(
+            text(
+                f"UPDATE candidates SET {', '.join(assignments)}, updated_at = now() "
+                "WHERE id = :cid"
+            ),
+            params,
+        )
+        wrote = True
+    if loaded.preferences is not None and loaded.preferences != before.preferences:
+        changes = {
+            name: value
+            for name, value in loaded.preferences.items()
+            if value != (before.preferences or {}).get(name)
+        }
+        assignments = ", ".join(
+            f"{name} = CAST(:{name} AS jsonb)"
+            if name in _PREFERENCE_JSON_COLUMNS
+            else f"{name} = :{name}"
+            for name in changes
+        )
+        params = {
+            name: json.dumps(value) if name in _PREFERENCE_JSON_COLUMNS else value
+            for name, value in changes.items()
+        }
+        await db.execute(
+            text(
+                f"UPDATE candidate_preferences SET {assignments}, updated_at = now() "
+                "WHERE candidate_id = :cid"
+            ),
+            {"cid": candidate_id, **params},
+        )
+        wrote = True
+    return wrote
+
+
+def _copy(loaded: _Loaded) -> _Loaded:
+    return copy.deepcopy(loaded)
+
+
+def _matching_relevant(op: dict[str, Any]) -> bool:
+    return op.get("field") not in _NON_MATCHING_FIELDS
+
+
+async def apply_operations(
+    candidate_id: str,
+    operations: list[dict[str, Any]],
+    *,
+    session_factory: Callable[[], Any],
+    increment_matching_profile_revision: Callable[[Any, str], Awaitable[None]],
+) -> dict[str, dict[str, Any]]:
+    """Apply resolved operations to every store and save them as overrides.
+
+    Returns the saved form of each new operation by id (rebased onto any
+    rename in the same batch), which is what later replays will apply.
+    """
+    async with session_factory() as db:
+        async with db.begin():
+            loaded = await _load(db, candidate_id)
+            if loaded is None:
+                raise commands.CommandError("Your profile could not be found.")
+            before = _copy(loaded)
+            for op in operations:
+                _apply(loaded, op)
+            merged = commands.merge_overrides(
+                _as_list(loaded.legacy.raw.get("candidate_overrides")), operations
+            )
+            loaded.legacy.raw["candidate_overrides"] = merged
+            await _write(db, candidate_id, loaded, before)
+            if any(_matching_relevant(op) for op in operations):
+                await increment_matching_profile_revision(db, candidate_id)
+    new_ids = {op["id"] for op in operations}
+    return {op["id"]: op for op in merged if op.get("id") in new_ids}
+
+
+async def reapply_overrides(db: Any, candidate_id: str) -> bool:
+    """Re-apply saved overrides inside the caller's transaction.
+
+    Called after the profile writer saves, so its output can never undo an
+    explicit candidate edit. Returns True when anything had to be restored.
+    """
+    result = await db.execute(
+        text(
+            "SELECT raw_data->'candidate_overrides' FROM candidates WHERE id = :cid"
+            + _for_update(db)
+        ),
+        {"cid": candidate_id},
+    )
+    row = result.fetchone()
+    overrides = _as_list(row[0]) if row else []
+    if not overrides:
+        return False
+    loaded = await _load(db, candidate_id)
+    if loaded is None:
+        return False
+    before = _copy(loaded)
+    commands.replay(loaded, overrides, _apply)
+    restored = await _write(db, candidate_id, loaded, before)
+    if restored:
+        logger.info(
+            "[profile-commands] restored candidate overrides candidate=%s count=%d",
+            candidate_id,
+            len(overrides),
+        )
+    return restored
+
+
+def apply_overrides_to_payload(
+    payload: dict[str, Any], candidate: dict[str, Any]
+) -> dict[str, Any]:
+    """Enforce saved overrides on the profile payload the frontend renders."""
+    raw = _as_dict(candidate.get("raw_data"))
+    overrides = _as_list(raw.get("candidate_overrides"))
+    if overrides:
+        commands.replay(payload, overrides, commands.apply_to_payload)
+    return payload
+
+
+def drop_overrides_for_manual_edit(
+    raw: dict[str, Any], changed_fields: set[str]
+) -> None:
+    """A later manual profile-editor save wins over earlier chat overrides."""
+    overrides = _as_list(raw.get("candidate_overrides"))
+    if not overrides or not changed_fields:
+        return
+    scalar_fields = {"bio": "summary"}
+    scalars = {scalar_fields.get(name, name) for name in changed_fields}
+
+    def superseded(op: dict[str, Any]) -> bool:
+        op_type = op.get("type")
+        if op_type == "set_field":
+            return op.get("field") in scalars
+        if op_type in {"add_item", "remove_item"}:
+            return op.get("field") in changed_fields
+        if op_type in {
+            "set_role_field",
+            "set_line",
+            "add_line",
+            "remove_line",
+            "add_role",
+            "remove_role",
+        }:
+            return "work_experience" in changed_fields
+        if op_type in {"set_education_field", "add_education", "remove_education"}:
+            return "education" in changed_fields
+        return False
+
+    raw["candidate_overrides"] = [
+        op for op in overrides if isinstance(op, dict) and not superseded(op)
+    ]
+
+
+async def execute_chat_commands(
+    candidate_id: str,
+    message: str,
+    recent: list[dict[str, str]],
+    *,
+    complete_json: command_planner.CompleteJson,
+    get_profile_payload: Callable[[str], Awaitable[dict[str, Any]]],
+    session_factory: Callable[[], Any],
+    increment_matching_profile_revision: Callable[[Any, str], Awaitable[None]],
+    invalidate_profile_cache: Callable[[str], Awaitable[Any]] | None = None,
+) -> CommandOutcome:
+    """Interpret one message and apply any explicit profile edit it asks for."""
+    try:
+        payload = await get_profile_payload(candidate_id)
+        view = commands.build_view(payload)
+        planned = await command_planner.plan(message, view, recent, complete_json)
+    except command_planner.PlannerUnavailable:
+        return CommandOutcome(status="failed")
+    except Exception:
+        logger.exception(
+            "[profile-commands] planning failed candidate=%s", candidate_id
+        )
+        return CommandOutcome(status="failed")
+
+    if planned["intent"] != "edit":
+        return CommandOutcome(status="none")
+    if planned["refusal"] and not planned["operations"]:
+        return CommandOutcome(status="refused", refusal=planned["refusal"])
+
+    resolved: list[commands.ResolvedCommand] = []
+    problems: list[str] = []
+    for item in planned["operations"]:
+        try:
+            command = commands.resolve(item, view)
+            commands.check_allowed(command.op)
+        except commands.CommandError as error:
+            problems.append(str(error))
+            continue
+        resolved.append(command)
+    if planned["invalid_operations"]:
+        problems.append("Part of the request wasn't clear enough to apply.")
+
+    # Records are referenced by identity as the candidate saw them, so edits
+    # inside a record go before edits that rename it, and renames run last.
+    resolved.sort(key=lambda command: _APPLY_ORDER.get(command.op["type"], 0))
+
+    if not resolved:
+        if problems and any("never include" in problem for problem in problems):
+            return CommandOutcome(status="refused", refusal=problems[0])
+        clarification = planned["clarification"] or (problems[0] if problems else None)
+        return CommandOutcome(
+            status="clarify",
+            clarification=clarification
+            or "What exactly should I change on your profile, and what should it say?",
+            problems=problems,
+        )
+
+    try:
+        stored = await apply_operations(
+            candidate_id,
+            [command.op for command in resolved],
+            session_factory=session_factory,
+            increment_matching_profile_revision=increment_matching_profile_revision,
+        )
+    except commands.CommandError as error:
+        return CommandOutcome(status="failed", problems=[str(error)])
+    except Exception:
+        logger.exception("[profile-commands] apply failed candidate=%s", candidate_id)
+        return CommandOutcome(status="failed")
+    if invalidate_profile_cache is not None:
+        try:
+            await invalidate_profile_cache(candidate_id)
+        except Exception:
+            logger.warning(
+                "[profile-commands] cache invalidation failed candidate=%s",
+                candidate_id,
+            )
+
+    # Verify against what the candidate will actually see. Operations are
+    # idempotent, so re-applying one to the fresh payload changes nothing
+    # exactly when the edit holds.
+    failed: set[str] = set()
+    try:
+        fresh = await get_profile_payload(candidate_id)
+        for command in resolved:
+            probe = copy.deepcopy(fresh)
+            holds = commands.apply_to_payload(
+                probe, stored.get(command.op["id"], command.op)
+            )
+            if not holds or _comparable(probe) != _comparable(fresh):
+                failed.add(command.op["id"])
+    except Exception:
+        logger.exception(
+            "[profile-commands] verification failed candidate=%s", candidate_id
+        )
+    if failed:
+        logger.warning(
+            "[profile-commands] edit did not hold candidate=%s count=%d",
+            candidate_id,
+            len(failed),
+        )
+        for command in resolved:
+            if command.op["id"] in failed:
+                problems.append(
+                    f"{command.change['label']} could not be shown on your profile."
+                )
+        resolved = [command for command in resolved if command.op["id"] not in failed]
+        if not resolved:
+            return CommandOutcome(status="failed", problems=problems)
+
+    changes = [
+        command.change for command in resolved if not command.change.get("unchanged")
+    ]
+    unchanged = [
+        command.change for command in resolved if command.change.get("unchanged")
+    ]
+    for change in unchanged:
+        problems.append(f'"{change.get("after")}" was already on your profile.')
+    logger.info(
+        "[profile-commands] applied candidate=%s operations=%d problems=%d",
+        candidate_id,
+        len(resolved),
+        len(problems),
+    )
+    return CommandOutcome(
+        status="partial" if problems else "applied",
+        changes=changes or unchanged,
+        problems=problems,
+        clarification=planned["clarification"] if problems else None,
+    )

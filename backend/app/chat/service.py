@@ -973,6 +973,10 @@ class ChatResponse(BaseModel):
     # Sequence of the background analyst/writer run this turn queued; the
     # client refreshes the profile until that run has finished.
     profile_refresh_seq: int | None = None
+    # Explicit profile edits applied by code during this turn (already saved):
+    # {"status", "changes": [{section, label, before, after, highlight}],
+    #  "sections", "problems"}. The client refreshes and highlights them.
+    profile_edits: dict[str, Any] | None = None
 
 
 class CandidateContextFact(BaseModel):
@@ -1528,6 +1532,10 @@ ALTER TABLE candidate_chat_requests
     ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS matching_completed_at TIMESTAMPTZ
 """
+ALTER_CHAT_REQUESTS_EDIT_PROGRESS = """
+ALTER TABLE candidate_chat_requests
+    ADD COLUMN IF NOT EXISTS edit_progress JSONB
+"""
 CREATE_CHAT_REQUESTS_IDX = """
 CREATE INDEX IF NOT EXISTS idx_ccr_processing
 ON candidate_chat_requests(status, processing_started_at)
@@ -2047,6 +2055,39 @@ async def _resolve_pending_confirmation(
                 {"id": confirmation_id, "status": status},
             )
             return True
+
+
+async def get_chat_request_progress(
+    candidate_id: str,
+    session_id: str,
+    request_id: str,
+    authorization: str | None = None,
+) -> dict[str, Any]:
+    """Live stage of a chat turn, polled by the client while it waits."""
+    _authorize_candidate(candidate_id, authorization)
+    async with SessionLocal() as db:
+        result = await db.execute(
+            text(
+                "SELECT status, edit_progress FROM candidate_chat_requests "
+                "WHERE candidate_id = :cid AND session_id = :sid AND request_id = :rid"
+            ),
+            {"cid": candidate_id, "sid": session_id, "rid": request_id},
+        )
+        row = result.mappings().fetchone()
+    if not row:
+        return {"status": "pending", "stage": None, "label": None}
+    progress = row.get("edit_progress")
+    if isinstance(progress, str):
+        try:
+            progress = json.loads(progress)
+        except ValueError:
+            progress = None
+    progress = progress if isinstance(progress, dict) else {}
+    return {
+        "status": row.get("status"),
+        "stage": progress.get("stage"),
+        "label": progress.get("label"),
+    }
 
 
 async def get_pending_confirmation(

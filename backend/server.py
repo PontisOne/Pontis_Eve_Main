@@ -607,8 +607,12 @@ async def _enrich_profile_payload(candidate_id: str, payload: dict, candidate: d
     """Add prompt-first Eve state and overlay manual edits not yet written."""
     from app.profile.eve_runner import apply_pending_edits
 
+    from app.profile.command_service import apply_overrides_to_payload
+
     payload["eve_ai"] = await _build_eve_ai_payload(candidate_id, payload, candidate)
     apply_pending_edits(payload, payload["eve_ai"].get("pending_edits") or [])
+    # Explicit chat edits are enforced on every read, whatever any store says.
+    apply_overrides_to_payload(payload, candidate)
 
 
 async def _build_eve_ai_payload(candidate_id: str, payload: dict, candidate: dict) -> dict:
@@ -5736,6 +5740,7 @@ async def _ensure_schema() -> None:
             CREATE_CHAT_REQUESTS_TABLE,
             CREATE_CHAT_REQUESTS_IDX,
             ALTER_CHAT_REQUESTS_STAGE,
+            ALTER_CHAT_REQUESTS_EDIT_PROGRESS,
         ),
     )
 

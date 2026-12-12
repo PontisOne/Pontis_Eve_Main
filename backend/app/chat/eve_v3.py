@@ -26,7 +26,7 @@ from typing import Any
 from fastapi import HTTPException
 from sqlalchemy import text
 
-from app.profile import eve_context, eve_prompts, eve_runner
+from app.profile import command_service, eve_context, eve_prompts, eve_runner
 from app.profile.role_evaluation import (
     evidence_fingerprint,
     resolve_primary_role,
@@ -47,6 +47,7 @@ CHAT_REASONING_EFFORT: str | None = (
 if CHAT_REASONING_EFFORT in {"none", "off", "false", "0"}:
     CHAT_REASONING_EFFORT = None
 MAX_CANDIDATE_MESSAGE_CHARS = 4000
+COMMAND_PLANNER_MAX_TOKENS = 1500
 OPENING_INSTRUCTION = (
     "The candidate has just opened the chat on their dashboard and has not "
     "written anything yet. Write your first message."
@@ -380,6 +381,54 @@ def find_repeats(
     return repeats
 
 
+# How the profile meter and analyst phrase a missing detail, keyed by the
+# repeat-check topic it asks about.
+_DETAIL_TOPICS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("where they are based", re.compile(r"\b(based in|city and country)\b", re.I)),
+    ("work mode", re.compile(r"\b(remote|hybrid|on-?site|work mode)\b", re.I)),
+    ("relocation", re.compile(r"\breloca\w*", re.I)),
+    ("pay expectation", re.compile(r"\b(pay|salary|compensation)\b", re.I)),
+    ("availability", re.compile(r"\b(notice period|start date|can start)\b", re.I)),
+    ("employment type", re.compile(r"\bemployment type\b", re.I)),
+    (
+        "target roles",
+        re.compile(r"\b(job titles|kinds? of role|roles they want)\b", re.I),
+    ),
+    (
+        "work authorization",
+        re.compile(r"\b(sponsorship|authori[sz]ation|work in each)\b", re.I),
+    ),
+    ("certifications", re.compile(r"\bcertifications?\b", re.I)),
+)
+_TOPIC_PATTERNS = dict(_TOPICS)
+DETAIL_COVERED_SIMILARITY = 0.5
+
+
+def detail_already_covered(
+    detail: str, *, known: KnownFacts, asked_before: list[str]
+) -> bool:
+    """True when a missing-detail hint was already answered somewhere.
+
+    The hint comes from the saved profile, which can lag the conversation:
+    the candidate may have answered it on the voice call or earlier in the
+    chat before the profile writer caught up. Eve must not ask it again.
+    """
+    for topic, pattern in _DETAIL_TOPICS:
+        if not pattern.search(detail):
+            continue
+        if topic in known.facts:
+            return True
+        question_pattern = _TOPIC_PATTERNS.get(topic)
+        if question_pattern and any(
+            question_pattern.search(question) for question in asked_before
+        ):
+            return True
+    return any(
+        _similarity(detail, question) >= DETAIL_COVERED_SIMILARITY
+        for question in asked_before
+    )
+
+
 def remove_questions(reply: str, questions: list[str]) -> str:
     remaining = [
         sentence
@@ -452,91 +501,158 @@ def clean_reply(content: str) -> str:
     return value.strip()
 
 
-async def _explicit_profile_changes(
+async def _complete_json(
+    messages: list[dict[str, str]], *, candidate_id: str, session_id: str
+) -> str:
+    """One deterministic JSON completion (temperature 0) for the edit planner."""
+    service = _service()
+    response = await service.openai_client.chat.completions.create(
+        model=service.SARVAM_MODEL,
+        messages=messages,
+        temperature=0,
+        max_tokens=COMMAND_PLANNER_MAX_TOKENS,
+        reasoning_effort=None,
+        response_format={"type": "json_object"},
+        _telemetry={
+            "workflow": "chat_profile_commands",
+            "function_name": "eve_v3_profile_commands",
+            "candidate_id": candidate_id,
+            "session_id": session_id,
+            "endpoint": "/api/chat",
+        },
+    )
+    return response.choices[0].message.content or ""
+
+
+def _progress_reporter(request: Any) -> command_service.ProgressReporter | None:
+    """Record live progress on this chat request for the client to poll."""
+    request_id = getattr(request, "request_id", None)
+    if not request_id:
+        return None
+    service = _service()
+    params = {
+        "cid": str(request.candidate_id),
+        "sid": request.session_id,
+        "rid": request_id,
+    }
+
+    async def report(stage: str, label: str) -> None:
+        async with service.SessionLocal() as db:
+            await db.execute(
+                text(
+                    "UPDATE candidate_chat_requests "
+                    "SET edit_progress = CAST(:progress AS jsonb), updated_at = now() "
+                    "WHERE candidate_id = :cid AND session_id = :sid "
+                    "AND request_id = :rid"
+                ),
+                {
+                    **params,
+                    "progress": json.dumps(
+                        {"stage": stage, "label": label}, ensure_ascii=False
+                    ),
+                },
+            )
+            await db.commit()
+
+    return report
+
+
+async def _run_profile_commands(
     message: str,
     candidate_id: str,
     session_id: str,
-) -> dict[str, Any]:
-    """Interpret explicit edits, then resolve deletions against saved identities."""
-    if not re.search(
-        r"\b(remove|delete|take off|drop|join|start|available|notice)\b",
-        message,
-        re.I,
-    ):
-        return {}
+    recent: list[dict[str, Any]],
+    *,
+    report: command_service.ProgressReporter | None = None,
+) -> command_service.CommandOutcome:
+    """Apply any explicit profile edit in ``message`` before Eve replies."""
     service = _service()
-    candidate = await service._get_candidate_row(candidate_id)
-    raw = service._parse_raw_data(candidate.get("raw_data"))
-    writer = eve_context._as_dict(raw.get("profile_writer"))
-    display = eve_context._as_dict(writer.get("display"))
-    names = [
-        str(item.get("name") or "").strip()
-        for item in display.get("certifications") or []
-        if isinstance(item, dict)
-    ]
-    names.extend(
-        str(item.get("name") if isinstance(item, dict) else item).strip()
-        for item in raw.get("certifications") or []
-    )
-    from app.profile.service import certification_key
+    runner = eve_runner._deps()
 
-    names = list({certification_key(name): name for name in names if name}.values())
-    try:
-        decision = await _complete(
-            [
-                {
-                    "role": "system",
-                    "content": (
-                        "Extract only explicit candidate requests from the latest message. "
-                        "Return JSON with certification_to_remove (a name or null) and "
-                        "availability (a string or null). Never infer a deletion from "
-                        "discussion. Availability must be the candidate's own stated "
-                        "start time, such as 'immediately'. No other keys."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        {
-                            "message": message,
-                            "saved_certifications": names,
-                        },
-                        ensure_ascii=False,
-                    ),
-                },
-            ],
-            candidate_id=candidate_id,
-            session_id=session_id,
+    async def complete_json(messages: list[dict[str, str]]) -> str:
+        return await _complete_json(
+            messages, candidate_id=candidate_id, session_id=session_id
         )
-        extracted = json.loads(decision)
-    except (HTTPException, ValueError, TypeError):
-        return {}
-    if not isinstance(extracted, dict):
-        return {}
-    updates: dict[str, Any] = {}
-    target = extracted.get("certification_to_remove")
-    if (
-        isinstance(target, str)
-        and target.strip()
-        and re.search(r"\b(remove|delete|take off|drop)\b", message, re.I)
-    ):
-        target_key = certification_key(target)
-        matches = [name for name in names if certification_key(name) == target_key]
-        if len(matches) == 1 and target_key in certification_key(message):
-            updates["profile_deletions"] = {"certifications": matches}
-    availability = extracted.get("availability")
-    if (
-        isinstance(availability, str)
-        and availability.strip()
-        and availability.casefold().strip() in message.casefold()
-        and not re.search(
-            r"\b(?:cannot|can't|not)\s+(?:join|start|be available)\s+immediately\b",
-            message,
-            re.I,
+
+    return await command_service.execute_chat_commands(
+        candidate_id,
+        message,
+        [
+            {"role": str(item.get("role")), "content": str(item.get("content") or "")}
+            for item in recent
+            if isinstance(item, dict)
+        ],
+        complete_json=complete_json,
+        get_profile_payload=service._get_candidate_profile_payload,
+        session_factory=runner.session_factory,
+        increment_matching_profile_revision=runner.increment_matching_profile_revision,
+        invalidate_profile_cache=service.profile_cache.invalidate,
+        report=report,
+    )
+
+
+def _describe_value(value: Any) -> str:
+    if value is None or value == "":
+        return "(empty)"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def profile_command_note(outcome: command_service.CommandOutcome) -> str:
+    """System note telling Eve exactly what happened to the profile this turn."""
+    if outcome.status in {"applied", "partial"}:
+        lines = []
+        for change in outcome.changes:
+            before, after = change.get("before"), change.get("after")
+            if before is not None and after is not None:
+                lines.append(
+                    f"{change['label']}: {_describe_value(before)} -> "
+                    f"{_describe_value(after)}"
+                )
+            elif after is not None:
+                lines.append(f"{change['label']}: added {_describe_value(after)}")
+            else:
+                lines.append(f"{change['label']}: removed {_describe_value(before)}")
+        note = (
+            "\nPROFILE EDIT ALREADY SAVED. The system applied the candidate's request "
+            "and it is visible on their profile right now: "
+            + "; ".join(lines)
+            + ". Confirm it in one short sentence using the exact new value; a card "
+            "under your message already lists every change, so do not repeat them "
+            "all. Do not say it will be updated later and do not ask them to "
+            "confirm it again. A follow-up question is optional."
         )
-    ):
-        updates["availability"] = availability.strip()[:200]
-    return updates
+        if outcome.problems:
+            note += (
+                " These parts were NOT applied: "
+                + " ".join(outcome.problems)
+                + " Say so plainly and ask what they want instead."
+            )
+        return note
+    if outcome.status == "clarify":
+        return (
+            "\nPROFILE EDIT NOT MADE YET. The candidate asked to change their profile, "
+            "but nothing was changed because the request needs one detail: "
+            f"{outcome.clarification} Ask exactly this, briefly. Do not claim anything "
+            "was saved."
+        )
+    if outcome.status == "refused":
+        return (
+            "\nPROFILE EDIT REFUSED. Nothing was saved. Explain kindly, in one or two "
+            f"sentences: {outcome.refusal}"
+        )
+    if outcome.status == "failed":
+        detail = (" " + " ".join(outcome.problems)) if outcome.problems else ""
+        return (
+            "\nPROFILE EDIT FAILED. If the candidate asked to change their profile, "
+            "say plainly that the change was not saved this time and ask them to send "
+            f"it again.{detail} Never claim it was saved."
+        )
+    return (
+        "\nNo direct profile edit was made for this message. Never claim that you "
+        "changed, saved or updated their profile."
+    )
 
 
 async def _complete(
@@ -710,6 +826,8 @@ async def build_context(candidate_id: str) -> ChatContext:
     }
     meter = _meter(scoring_candidate, raw, preferences)
     percent, label = _strength(candidate, raw, preferences, meter)
+    known = KnownFacts.build(writer, preferences)
+    asked_before = previous_questions(history, voice)
     notes = eve_context.build_system_notes(
         writer=writer,
         analyst=analyst,
@@ -717,6 +835,9 @@ async def build_context(candidate_id: str) -> ChatContext:
         preferences=preferences,
         not_suitable_in_a_row=not_suitable,
         returning_after_break=eve_context.is_returning_after_break(last_chat_at),
+        already_covered=lambda detail: detail_already_covered(
+            detail, known=known, asked_before=asked_before
+        ),
     )
     role_evaluation = validate_snapshot(
         eve_context._as_dict(eve_ai_state.get("role_evaluation")),
@@ -758,7 +879,6 @@ async def build_context(candidate_id: str) -> ChatContext:
         + "\n\n# Current conversation plan\n"
         + SEARCH_PLAN
     )
-    known = KnownFacts.build(writer, preferences)
     system_prompt += (
         "\n\n# Saved candidate facts\n"
         + (
@@ -977,38 +1097,27 @@ async def chat_turn(request: Any) -> Any:
         raise HTTPException(status_code=400, detail="Please type a message for Eve.")
     message = latest.content.strip()[:MAX_CANDIDATE_MESSAGE_CHARS]
 
-    updates = await _explicit_profile_changes(message, candidate_id, request.session_id)
-    applied_updates: dict[str, Any] = {}
-    if updates:
-        result = await service._persist_chat_profile_update_background(
-            candidate_id, updates
+    session_messages = await service._load_chat_window(candidate_id, request.session_id)
+    # Explicit edits are applied by code, before Eve replies, so the reply can
+    # only describe what is actually on the profile now.
+    report = _progress_reporter(request)
+    outcome = await _run_profile_commands(
+        message, candidate_id, request.session_id, session_messages, report=report
+    )
+    if report is not None:
+        stage, label = (
+            ("confirming", "Saved to your profile. Eve is confirming the change…")
+            if outcome.applied
+            else ("replying", "Eve is writing her reply…")
         )
-        if result.get("deleted", {}).get("certifications"):
-            applied_updates["profile_deletions"] = {
-                "certifications": result["deleted"]["certifications"]
-            }
-        if "availability" in updates and result.get("updated"):
-            applied_updates["availability"] = updates["availability"]
+        try:
+            await report(stage, label)
+        except Exception:
+            logger.debug("[eve-chat] progress report failed", exc_info=True)
 
     context = await build_context(candidate_id)
-    if applied_updates:
-        context.system_prompt += (
-            "\nThe candidate's explicit profile edit has been saved: "
-            + json.dumps(applied_updates, ensure_ascii=False)
-            + ". Acknowledge it as saved."
-        )
-    elif re.search(
-        r"\b(remove|delete|take off|drop|join|start|available|notice)\b",
-        message,
-        re.I,
-    ):
-        context.system_prompt += (
-            "\nNo profile edit was confirmed for this message. Do not claim "
-            "that the requested change was saved or will certainly be saved. "
-            "Ask for the exact detail if the request is ambiguous."
-        )
+    context.system_prompt += profile_command_note(outcome)
     conversation = context.history[-eve_context.CHAT_HISTORY_MESSAGES :]
-    session_messages = await service._load_chat_window(candidate_id, request.session_id)
     already_saved = bool(
         session_messages
         and session_messages[-1].get("role") == "user"
@@ -1038,7 +1147,7 @@ async def chat_turn(request: Any) -> Any:
         session_id=request.session_id,
         request_id=request.request_id,
         profile_refresh_seq=seq,
-        profile_updates=applied_updates,
+        profile_edits=outcome.public() if outcome.status != "none" else None,
     )
 
 

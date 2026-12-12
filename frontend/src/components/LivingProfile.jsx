@@ -183,12 +183,17 @@ function OpenToMatchesBadge({ isOpen, onToggle }) {
   );
 }
 
-function SectionLabel({ children }) {
+function SectionLabel({ children, updated = false }) {
   return (
     <div className="flex items-center gap-3 mb-4">
       <h3 className="shrink-0 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#4A4A48]">
         {children}
       </h3>
+      {updated && (
+        <span data-testid="profile-section-updated" className="profile-updated-badge">
+          Updated
+        </span>
+      )}
       <div className="h-px flex-1 bg-black/[0.08]" />
     </div>
   );
@@ -282,7 +287,59 @@ function _formatEducationDates(education) {
   return education?.dates || "";
 }
 
-function ResumeExperienceEntry({ exp }) {
+const PROFILE_LINE_SPLIT = /(?<=[.!?])\s+|\n+/;
+
+function profileLineKey(value) {
+  return String(value ?? "")
+    .replace(/^[–•\-*\s]+/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?;:,\s]+$/, "");
+}
+
+/** True when `text` is something the candidate just changed from chat. */
+export function isProfileTextUpdated(text, highlights = []) {
+  const target = profileLineKey(text);
+  if (!target) return false;
+  return highlights.some((highlight) => {
+    const wanted = profileLineKey(highlight?.text);
+    if (!wanted) return false;
+    return highlight?.match === "substring" ? target.includes(wanted) : target === wanted;
+  });
+}
+
+function descriptionLines(description) {
+  return String(description || "")
+    .split(PROFILE_LINE_SPLIT)
+    .map((item) => item.replace(/^[–•-]\s*/, "").trim())
+    .filter(Boolean);
+}
+
+function ExperienceDescription({ text, highlights }) {
+  const lines = descriptionLines(text);
+  if (!lines.length) return null;
+  const lineClass = (line) =>
+    isProfileTextUpdated(line, highlights) ? " profile-line--updated" : "";
+  if (lines.length === 1) {
+    return (
+      <p className={`mt-1 text-[12.5px] leading-relaxed text-[#4A4A48]${lineClass(lines[0])}`}>
+        {lines[0]}
+      </p>
+    );
+  }
+  return (
+    <ul className="mt-1 space-y-1 text-[12.5px] leading-relaxed text-[#4A4A48]" data-testid="experience-lines">
+      {lines.map((line, index) => (
+        <li key={`${index}-${line}`} className={`profile-line${lineClass(line)}`}>
+          {line}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function ResumeExperienceEntry({ exp, highlights = [] }) {
   const _highlights = String(exp.description || exp.summary || "")
     .split(/\n+|(?<=\.)\s+(?=[A-Z])/)
     .map((item) => item.replace(/^[–•-]\s*/, "").trim())
@@ -295,7 +352,7 @@ function ResumeExperienceEntry({ exp }) {
     >
       <span className="absolute -left-[4.5px] top-1.5 h-2 w-2 rounded-full border-2 border-[#7B6FB8] bg-[#FDFDFC]" />
       <div className="flex flex-col gap-1 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
-        <h4 className="text-[14px] font-semibold leading-snug text-[#1F1F1F]">
+        <h4 className={`text-[14px] font-semibold leading-snug text-[#1F1F1F]${isProfileTextUpdated(exp.title, highlights) ? " profile-line--updated" : ""}`}>
           {exp.title || "Role not provided"}
         </h4>
         {exp.dates && (
@@ -303,7 +360,7 @@ function ResumeExperienceEntry({ exp }) {
         )}
       </div>
       {exp.company && (
-        <p className="mt-0.5 text-[12.5px] font-medium text-[#6A5E9D]">{exp.company}</p>
+        <p className={`mt-0.5 text-[12.5px] font-medium text-[#6A5E9D]${isProfileTextUpdated(exp.company, highlights) ? " profile-line--updated" : ""}`}>{exp.company}</p>
       )}
       {exp.projects?.length > 0 && (
         <div className="mt-3 space-y-3">
@@ -313,9 +370,7 @@ function ResumeExperienceEntry({ exp }) {
                 <h5 className="text-[12.5px] font-semibold text-[#1F1F1F]">{project.title}</h5>
               )}
               {project.description && (
-                <p className="mt-1 text-[12.5px] leading-relaxed text-[#4A4A48]">
-                  {project.description}
-                </p>
+                <ExperienceDescription text={project.description} highlights={highlights} />
               )}
             </div>
           ))}
@@ -874,6 +929,7 @@ export function ProfileTab({
   onPhotoChange,
   onProfileUpdated,
   highlightedSections = [],
+  highlights = [],
 }) {
   const profile = normalizeProfileForDisplay(user);
   // The active dashboard candidate is authoritative. Profile data can be a
@@ -887,6 +943,16 @@ export function ProfileTab({
     [profile.experience],
   );
   const experienceCount = groupedExperience.length;
+  React.useEffect(() => {
+    if (!highlights.length) return;
+    const hidden = groupedExperience.slice(DEFAULT_VISIBLE_EXPERIENCES);
+    const touched = hidden.some((exp) =>
+      [exp.title, exp.company, ...(exp.projects || []).flatMap((project) => descriptionLines(project.description))]
+        .some((text) => isProfileTextUpdated(text, highlights)),
+    );
+    // Show the role the candidate just edited even when it is collapsed.
+    if (touched) setShowAllExperiences(true);
+  }, [groupedExperience, highlights]);
   const visibleExperiences = showAllExperiences
     ? groupedExperience
     : groupedExperience.slice(0, DEFAULT_VISIBLE_EXPERIENCES);
@@ -971,7 +1037,7 @@ export function ProfileTab({
 
       {/* Resume content */}
       <section id={profileSectionId("summary")} className={highlightedSections.includes("profile-summary") ? "profile-section--highlighted" : ""}>
-        <SectionLabel>Summary</SectionLabel>
+        <SectionLabel updated={highlightedSections.includes("profile-summary")}>Summary</SectionLabel>
         {(() => {
           // Bio is derived from the latest saved profile so chat and voice
           // updates cannot leave a stale, separately stored bio behind.
@@ -986,7 +1052,7 @@ export function ProfileTab({
 
       <section id={profileSectionId("work-experience")} className={highlightedSections.includes("profile-work-experience") ? "profile-section--highlighted" : ""}>
         <div className="flex items-start justify-between gap-4">
-          <SectionLabel>Work Experience</SectionLabel>
+          <SectionLabel updated={highlightedSections.includes("profile-work-experience")}>Work Experience</SectionLabel>
           {experienceCount > DEFAULT_VISIBLE_EXPERIENCES && (
             <button
               type="button"
@@ -1002,7 +1068,7 @@ export function ProfileTab({
         {experienceCount > 0 ? (
           <div>
             {visibleExperiences.map((exp) => (
-              <ResumeExperienceEntry key={exp.id} exp={exp} />
+              <ResumeExperienceEntry key={exp.id} exp={exp} highlights={highlights} />
             ))}
           </div>
         ) : (
@@ -1011,7 +1077,7 @@ export function ProfileTab({
       </section>
 
       <section id={profileSectionId("education")} className={highlightedSections.includes("profile-education") ? "profile-section--highlighted" : ""}>
-        <SectionLabel>Education</SectionLabel>
+        <SectionLabel updated={highlightedSections.includes("profile-education")}>Education</SectionLabel>
         {profile.education?.length > 0 ? (
           <div>
             {profile.education.map((edu) => (
@@ -1024,7 +1090,7 @@ export function ProfileTab({
       </section>
 
       <section id={profileSectionId("skills")} className={highlightedSections.includes("profile-skills") ? "profile-section--highlighted" : ""}>
-        <SectionLabel>Skills</SectionLabel>
+        <SectionLabel updated={highlightedSections.includes("profile-skills")}>Skills</SectionLabel>
         {profile.keySkills?.length > 0 ? (
           <div className="flex flex-wrap gap-2">
             {profile.keySkills.map((sk) => (
@@ -1042,7 +1108,7 @@ export function ProfileTab({
       </section>
 
       <section id={profileSectionId("certifications")} className={highlightedSections.includes("profile-certifications") ? "profile-section--highlighted" : ""}>
-        <SectionLabel>Certifications</SectionLabel>
+        <SectionLabel updated={highlightedSections.includes("profile-certifications")}>Certifications</SectionLabel>
         {profile.certifications?.length > 0 ? (
           <div className="flex flex-wrap gap-2">
             {profile.certifications.map((c) => (
@@ -1060,7 +1126,7 @@ export function ProfileTab({
       </section>
 
       <section id={profileSectionId("preferred-roles")} className={highlightedSections.includes("profile-preferred-roles") ? "profile-section--highlighted" : ""}>
-        <SectionLabel>Preferred Roles</SectionLabel>
+        <SectionLabel updated={highlightedSections.includes("profile-preferred-roles")}>Preferred Roles</SectionLabel>
         {profile.preferred_roles?.length > 0 ? (
           <div className="flex flex-wrap gap-1.5">
             {profile.preferred_roles.map((r) => (
@@ -1078,7 +1144,7 @@ export function ProfileTab({
       </section>
 
       <section id={profileSectionId("employment-types")} className={highlightedSections.includes("profile-employment-types") ? "profile-section--highlighted" : ""}>
-        <SectionLabel>Employment Types</SectionLabel>
+        <SectionLabel updated={highlightedSections.includes("profile-employment-types")}>Employment Types</SectionLabel>
         {profile.employment_types?.length > 0 ? (
           <div className="flex flex-wrap gap-1.5">
             {profile.employment_types.map((type) => (
@@ -1096,7 +1162,7 @@ export function ProfileTab({
       </section>
 
       <section id={profileSectionId("relocation")} className={highlightedSections.includes("profile-relocation") ? "profile-section--highlighted" : ""}>
-        <SectionLabel>Relocation</SectionLabel>
+        <SectionLabel updated={highlightedSections.includes("profile-relocation")}>Relocation</SectionLabel>
         {profile.willing_to_relocate === true ? (
           <p className="text-[13px] text-[#4A4A48] font-normal">Ready to relocate</p>
         ) : (
@@ -1105,7 +1171,7 @@ export function ProfileTab({
       </section>
 
       <section id={profileSectionId("additional-information")} className={highlightedSections.includes("profile-additional-information") ? "profile-section--highlighted" : ""}>
-        <SectionLabel>Additional Information</SectionLabel>
+        <SectionLabel updated={highlightedSections.includes("profile-additional-information")}>Additional Information</SectionLabel>
         {profile.additional_information ? (
           <p className="text-[13px] text-[#4A4A48] leading-[1.75] font-normal">
             {profile.additional_information}
@@ -2636,6 +2702,7 @@ export default function LivingProfile({
 }) {
   const profileContentRef = React.useRef(null);
   const [highlightedSections, setHighlightedSections] = React.useState([]);
+  const [highlights, setHighlights] = React.useState([]);
   const highlightTimeoutRef = React.useRef(null);
   const [pdfGenerating, setPdfGenerating] = React.useState(false);
 
@@ -2651,6 +2718,7 @@ export default function LivingProfile({
         .filter(Boolean);
       if (!targets.length) return;
       setHighlightedSections(sections);
+      setHighlights(profileNavigationRequest?.highlights || []);
       const containerRect = container.getBoundingClientRect();
       const targetRect = targets[0].getBoundingClientRect();
       const visible = targetRect.top >= containerRect.top && targetRect.bottom <= containerRect.bottom;
@@ -2668,7 +2736,12 @@ export default function LivingProfile({
         }
       }
       window.clearTimeout(highlightTimeoutRef.current);
-      highlightTimeoutRef.current = window.setTimeout(() => setHighlightedSections([]), 3000);
+      // Chat edits stay marked longer so the candidate can find what changed.
+      const duration = Number(profileNavigationRequest?.durationMs) || 3000;
+      highlightTimeoutRef.current = window.setTimeout(() => {
+        setHighlightedSections([]);
+        setHighlights([]);
+      }, duration);
     });
     return () => window.cancelAnimationFrame(frame);
   }, [activeTab, profileNavigationRequest]);
@@ -2749,6 +2822,7 @@ export default function LivingProfile({
               onPhotoChange={onPhotoChange}
               onProfileUpdated={onProfileUpdated}
               highlightedSections={highlightedSections}
+              highlights={highlights}
             />
           )}
           {activeTab === "jobs" && (

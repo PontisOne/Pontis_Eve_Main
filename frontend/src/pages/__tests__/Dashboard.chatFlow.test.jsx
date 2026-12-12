@@ -23,10 +23,15 @@ vi.mock("../../components/onboarding/VoiceIntake", () => ({ default: (props) => 
   return <div data-testid="voice-intake" />;
 }}));
 vi.mock("../../components/ChatHub", () => ({ default: (props) => (
-  <div data-testid="chat-hub">
+  <div
+    data-testid="chat-hub"
+    data-sending={props.sending ? "true" : "false"}
+    data-progress={props.progressLabel || ""}
+    data-pause-locked={props.pauseLocked ? "true" : "false"}
+  >
     <div data-testid="chat-transcript">
       {(props.chats || []).map((chat) => (
-        <div key={chat.id} data-sender={chat.sender}>{chat.content}</div>
+        <div key={chat.id} data-sender={chat.sender} data-profile-edit={chat.profileEdit ? "applied" : undefined}>{chat.content}</div>
       ))}
     </div>
     <input
@@ -316,6 +321,127 @@ describe("Dashboard chat flow regressions", () => {
       "React",
       "Leadership",
     ]);
+  });
+
+  it("shows an applied chat edit immediately, before the background writer finishes, and marks it", async () => {
+    saveOnboardingState({ candidateId: "cand-123", isOpenToMatches: true, activeTab: "jobs" });
+    const pendingWriter = { status: { requested_seq: 5, completed_seq: 4, failed_seq: 0 } };
+    mockRequests([
+      makeProfile({ profile_strength_percent: 90, headline: "Engineer at Viral Bug", eve_ai: pendingWriter }),
+      makeProfile({ profile_strength_percent: 90, headline: "Engineer at Pontis", eve_ai: pendingWriter }),
+    ]);
+    const edit = {
+      status: "applied",
+      sections: ["profile-summary", "profile-work-experience"],
+      problems: [],
+      changes: [{
+        section: null,
+        label: "Everywhere on your profile",
+        before: "Viral Bug",
+        after: "Pontis",
+        highlight: "Pontis",
+        match: "substring",
+      }],
+    };
+    mockChatReplies([{ data: { reply: "Done, Viral Bug is now Pontis everywhere.", profile_refresh_seq: 5, profile_edits: edit } }]);
+
+    renderResult = renderDashboard();
+    await waitForSelector(renderResult.container, '[data-testid="jobs-deck"]');
+    act(() => {
+      Array.from(renderResult.container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Chat with Eve")
+      )?.click();
+    });
+    await waitForSelector(renderResult.container, '[data-testid="chat-hub"]');
+    act(() => {
+      setInputValue(renderResult.container.querySelector('[data-testid="chat-text-input"]'), "Change my company from Viral Bug to Pontis");
+      renderResult.container.querySelector('[data-testid="chat-send-btn"]').click();
+    });
+
+    // No timers advanced: the writer (completed_seq 4 < 5) is still running.
+    await waitForCondition(() => lastLivingProfileProps?.userProfile?.headline === "Engineer at Pontis");
+    await waitForCondition(() => Boolean(lastLivingProfileProps?.profileNavigationRequest?.highlights));
+    expect(lastLivingProfileProps.profileNavigationRequest).toMatchObject({
+      sections: ["profile-summary", "profile-work-experience"],
+      highlights: [{ text: "Pontis", match: "substring" }],
+      durationMs: 8000,
+    });
+    const eveReply = Array.from(renderResult.container.querySelectorAll('[data-sender="eve"]')).find((node) =>
+      node.textContent.includes("Pontis everywhere")
+    );
+    expect(eveReply.getAttribute("data-profile-edit")).toBe("applied");
+  });
+
+  it("keeps the composer locked with live progress until the edited profile is on screen", async () => {
+    saveOnboardingState({ candidateId: "cand-123", isOpenToMatches: true, activeTab: "jobs" });
+    let chatPosted = false;
+    let resolveChat;
+    let resolveEditedProfile;
+    let progress = { status: "processing", stage: "reading", label: "Reading your message…" };
+    const editedProfile = new Promise((resolve) => { resolveEditedProfile = resolve; });
+    axios.get.mockImplementation((url) => {
+      if (url.includes("/progress")) return Promise.resolve({ data: progress });
+      if (url.includes("/profile")) {
+        if (!chatPosted) return Promise.resolve({ data: makeProfile({ profile_strength_percent: 90, headline: "Engineer at Viral Bug" }) });
+        return editedProfile;
+      }
+      if (url.includes("/chat")) return Promise.resolve({ data: { messages: [] } });
+      if (url.includes("/jobs")) return Promise.resolve({ data: [{ id: "job-1", company: "Acme" }] });
+      if (url.includes("/documents")) return Promise.resolve({ data: { resume: null, certificates: [] } });
+      return Promise.resolve({ data: [] });
+    });
+    axios.post.mockImplementation((url) => {
+      if (url.includes("/chat/opening")) return Promise.resolve({ data: { reply: "Hi", created: true } });
+      chatPosted = true;
+      return new Promise((resolve) => { resolveChat = resolve; });
+    });
+
+    renderResult = renderDashboard();
+    await waitForSelector(renderResult.container, '[data-testid="jobs-deck"]');
+    act(() => {
+      Array.from(renderResult.container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Chat with Eve")
+      )?.click();
+    });
+    const hub = () => renderResult.container.querySelector('[data-testid="chat-hub"]');
+    await waitForSelector(renderResult.container, '[data-testid="chat-hub"]');
+    act(() => {
+      setInputValue(renderResult.container.querySelector('[data-testid="chat-text-input"]'), "Change my company from Viral Bug to Pontis");
+      renderResult.container.querySelector('[data-testid="chat-send-btn"]').click();
+    });
+    await waitForCondition(() => hub().dataset.sending === "true");
+
+    // The backend reports its real stages while the request runs.
+    await act(async () => { jest.advanceTimersByTime(600); });
+    await waitForCondition(() => hub().dataset.progress === "Reading your message…");
+    expect(hub().dataset.pauseLocked).toBe("false");
+    progress = { status: "processing", stage: "saving", label: "Updating your profile…" };
+    await act(async () => { jest.advanceTimersByTime(600); });
+    await waitForCondition(() => hub().dataset.progress === "Updating your profile…");
+    expect(hub().dataset.pauseLocked).toBe("true");
+
+    // The reply arrives, but the edited profile has not loaded yet: still locked.
+    await act(async () => {
+      resolveChat({ data: {
+        reply: "Done, Viral Bug is now Pontis everywhere.",
+        profile_refresh_seq: 0,
+        profile_edits: {
+          status: "applied",
+          sections: ["profile-work-experience"],
+          problems: [],
+          changes: [{ label: "Everywhere on your profile", before: "Viral Bug", after: "Pontis", highlight: "Pontis", match: "substring" }],
+        },
+      } });
+    });
+    await waitForCondition(() => hub().dataset.progress === "Showing the change on your profile…");
+    expect(hub().dataset.sending).toBe("true");
+
+    await act(async () => {
+      resolveEditedProfile({ data: makeProfile({ profile_strength_percent: 90, headline: "Engineer at Pontis" }) });
+    });
+    await waitForCondition(() => hub().dataset.sending === "false");
+    expect(lastLivingProfileProps.userProfile.headline).toBe("Engineer at Pontis");
+    expect(hub().dataset.progress).toBe("");
   });
 
   it("persists a certification deletion and refreshes the right profile panel from backend data", async () => {

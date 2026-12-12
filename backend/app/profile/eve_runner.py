@@ -24,7 +24,7 @@ from typing import Any
 
 from sqlalchemy import text
 
-from app.profile import eve_ai, eve_context
+from app.profile import command_service, eve_ai, eve_context
 from app.profile.role_evaluation import (
     evidence_fingerprint,
     resolve_primary_role,
@@ -805,6 +805,10 @@ async def _save(
                 )
                 documents_changed = writer["semantic_documents"] != previous_documents
                 matching_changed = preferences_changed or documents_changed
+            # Explicit candidate edits (chat commands) outrank the writer: put
+            # back anything this run changed, in the same transaction.
+            if await command_service.reapply_overrides(db, candidate_id):
+                matching_changed = True
             if matching_changed:
                 await deps.increment_matching_profile_revision(db, candidate_id)
     logger.info(

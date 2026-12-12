@@ -337,12 +337,13 @@ def build_already_known(
     return "Already known, do not ask again: " + "; ".join(facts) + "."
 
 
-def missing_detail(analyst: dict[str, Any] | None) -> str:
+def analyst_gaps(analyst: dict[str, Any] | None) -> list[str]:
     by_id = {
         item.get("id"): item
         for item in _as_dict(analyst).get("dimensions") or []
         if isinstance(item, dict)
     }
+    gaps: list[str] = []
     for dimension in MISSING_DETAIL_ORDER:
         item = by_id.get(dimension)
         if (
@@ -350,8 +351,13 @@ def missing_detail(analyst: dict[str, Any] | None) -> str:
             and int(item.get("conversation_level") or 0) < 3
             and str(item.get("gap") or "").strip()
         ):
-            return str(item["gap"]).strip()
-    return ""
+            gaps.append(str(item["gap"]).strip())
+    return gaps
+
+
+def missing_detail(analyst: dict[str, Any] | None) -> str:
+    gaps = analyst_gaps(analyst)
+    return gaps[0] if gaps else ""
 
 
 def open_questions(writer: dict[str, Any] | None) -> str:
@@ -382,18 +388,29 @@ def build_system_notes(
     not_suitable_in_a_row: int = 0,
     returning_after_break: bool = False,
     meter: dict[str, Any] | None = None,
+    already_covered: Callable[[str], bool] | None = None,
 ) -> str:
     """Build the chat agent's optional system notes (chat setup, section 1).
 
     The missing detail comes from the profile meter first, so Eve asks about
     what will actually raise the profile strength; the analyst's gap is the
-    fallback when the meter has nothing left to ask.
+    fallback when the meter has nothing left to ask. ``already_covered``
+    skips a detail the resume, the voice call or the chat already answered
+    but the saved profile has not caught up with yet, so Eve never asks it.
     """
-    from app.profile.profile_meter import missing_detail as meter_missing_detail
+    from app.profile.profile_meter import ranked_missing_details
 
     lines: list[str] = []
-    detail = meter_missing_detail(meter, MISSING_DETAIL_ORDER) or missing_detail(
-        analyst
+    detail = next(
+        (
+            item
+            for item in [
+                *ranked_missing_details(meter, MISSING_DETAIL_ORDER),
+                *analyst_gaps(analyst),
+            ]
+            if not (already_covered and already_covered(item))
+        ),
+        "",
     )
     if detail:
         lines.append(f"Missing detail: {detail}")
