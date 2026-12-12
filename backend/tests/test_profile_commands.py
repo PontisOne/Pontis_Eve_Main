@@ -48,7 +48,9 @@ def _payload() -> dict[str, Any]:
                 "description": "Fixed bugs in billing.",
             },
         ],
-        "education": [{"id": "edu-0", "degree": "BTech", "institution": "VIT", "end_date": "2020"}],
+        "education": [
+            {"id": "edu-0", "degree": "BTech", "institution": "VIT", "end_date": "2020"}
+        ],
     }
 
 
@@ -82,17 +84,28 @@ def _writer() -> dict[str, Any]:
                 },
             ],
             "skills": [{"name": "Python"}, {"name": "Java"}],
-            "education": [{"credential": "BTech", "institution": "VIT", "year": "2020"}],
+            "education": [
+                {"credential": "BTech", "institution": "VIT", "year": "2020"}
+            ],
             "certifications": [{"name": "AWS Certification"}],
         },
-        "filters": {"target_titles": ["Backend Engineer"], "employment_types": ["full_time"]},
+        "filters": {
+            "target_titles": ["Backend Engineer"],
+            "employment_types": ["full_time"],
+        },
         "semantic_documents": [
-            {"type": "role", "ref": "Viral Bug|2022-01", "text": "At Viral Bug the candidate builds APIs."}
+            {
+                "type": "role",
+                "ref": "Viral Bug|2022-01",
+                "text": "At Viral Bug the candidate builds APIs.",
+            }
         ],
     }
 
 
-def _resolve(planned: dict[str, Any], payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def _resolve(
+    planned: dict[str, Any], payload: dict[str, Any] | None = None
+) -> dict[str, Any]:
     return commands.resolve(planned, commands.build_view(payload or _payload())).op
 
 
@@ -115,8 +128,14 @@ def test_view_numbers_every_visible_line() -> None:
 
 
 def test_resolution_names_records_by_identity_not_position() -> None:
-    op = _resolve({"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Shipped X"})
-    assert op["role"] == {"company": "Viral Bug", "title": "Backend Engineer", "start": "2022-01"}
+    op = _resolve(
+        {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Shipped X"}
+    )
+    assert op["role"] == {
+        "company": "Viral Bug",
+        "title": "Backend Engineer",
+        "start": "2022-01",
+    }
     assert op["old"] == "Led migration to FastAPI."
     assert op["index"] == 1
 
@@ -125,12 +144,24 @@ def test_resolution_names_records_by_identity_not_position() -> None:
     ("planned", "message"),
     [
         ({"op": "set_line", "role_id": "exp-0", "line": 9, "text": "x"}, "no line 9"),
-        ({"op": "set_line", "role_id": "exp-7", "line": 1, "text": "x"}, "couldn't find that role"),
-        ({"op": "set_line", "role_id": "exp-0", "line": 1, "text": " "}, "What should the new line say"),
+        (
+            {"op": "set_line", "role_id": "exp-7", "line": 1, "text": "x"},
+            "couldn't find that role",
+        ),
+        (
+            {"op": "set_line", "role_id": "exp-0", "line": 1, "text": " "},
+            "What should the new line say",
+        ),
         ({"op": "remove_item", "field": "skills", "value": "Go"}, 'I don\'t see "Go"'),
-        ({"op": "replace_text", "find": "Infosys", "replace": "Pontis"}, "couldn't find \"Infosys\""),
+        (
+            {"op": "replace_text", "find": "Infosys", "replace": "Pontis"},
+            'couldn\'t find "Infosys"',
+        ),
         ({"op": "set_field", "field": "email", "value": "a@b.co"}, "can't be edited"),
-        ({"op": "add_item", "field": "employment_types", "value": "gig"}, "Employment type must"),
+        (
+            {"op": "add_item", "field": "employment_types", "value": "gig"},
+            "Employment type must",
+        ),
         ({"op": "add_role", "value": {"title": "Lead"}}, "job title and the company"),
         ({"op": "explode"}, "couldn't work out"),
     ],
@@ -142,7 +173,12 @@ def test_unresolvable_requests_explain_why(planned, message) -> None:
 
 @pytest.mark.parametrize(
     "value",
-    ["Call me on +91 98765 43210", "Mail asha@example.com", "I am married with two kids", "Born on 1 May 1995"],
+    [
+        "Call me on +91 98765 43210",
+        "Mail asha@example.com",
+        "I am married with two kids",
+        "Born on 1 May 1995",
+    ],
 )
 def test_personal_data_is_refused_even_on_request(value) -> None:
     op = _resolve({"op": "set_field", "field": "summary", "value": value})
@@ -151,7 +187,9 @@ def test_personal_data_is_refused_even_on_request(value) -> None:
 
 
 def test_removals_are_always_allowed() -> None:
-    commands.check_allowed(_resolve({"op": "remove_line", "role_id": "exp-1", "line": 1}))
+    commands.check_allowed(
+        _resolve({"op": "remove_line", "role_id": "exp-1", "line": 1})
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -161,12 +199,19 @@ def test_removals_are_always_allowed() -> None:
 
 def test_set_line_changes_only_that_line_in_every_store() -> None:
     op = _resolve(
-        {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Built a FastAPI service handling 2M requests/day"}
+        {
+            "op": "set_line",
+            "role_id": "exp-0",
+            "line": 2,
+            "text": "Built a FastAPI service handling 2M requests/day",
+        }
     )
     payload = _payload()
     writer = _writer()
     legacy = commands.LegacyState(
-        columns={"work_experience": copy.deepcopy(_payload()["experience"])}, raw={}, parsed={}
+        columns={"work_experience": copy.deepcopy(_payload()["experience"])},
+        raw={},
+        parsed={},
     )
     assert commands.apply_to_payload(payload, op)
     commands.apply_to_writer(writer, op)
@@ -184,22 +229,41 @@ def test_set_line_changes_only_that_line_in_every_store() -> None:
         "Wrote tests",
     ]
     assert role["bullets"][0]["number_status"] == "stated"
-    assert _lines(legacy.columns["work_experience"][0])[1] == "Built a FastAPI service handling 2M requests/day"
+    assert (
+        _lines(legacy.columns["work_experience"][0])[1]
+        == "Built a FastAPI service handling 2M requests/day"
+    )
     # The other role is untouched.
     assert payload["experience"][1] == _payload()["experience"][1]
 
 
 def test_line_inside_a_multi_sentence_bullet_is_edited_alone() -> None:
     payload = _payload()
-    payload["experience"][0]["description"] = "Owns billing. Runs on-call.\nWrote tests."
-    op = _resolve({"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Leads on-call"}, payload)
+    payload["experience"][0]["description"] = (
+        "Owns billing. Runs on-call.\nWrote tests."
+    )
+    op = _resolve(
+        {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Leads on-call"},
+        payload,
+    )
     commands.apply_to_payload(payload, op)
-    assert payload["experience"][0]["description"] == "Owns billing. Leads on-call\nWrote tests."
+    assert (
+        payload["experience"][0]["description"]
+        == "Owns billing. Leads on-call\nWrote tests."
+    )
 
 
 def test_add_and_remove_lines() -> None:
     payload = _payload()
-    add = _resolve({"op": "add_line", "role_id": "exp-0", "text": "Mentors two juniors", "after_line": 1}, payload)
+    add = _resolve(
+        {
+            "op": "add_line",
+            "role_id": "exp-0",
+            "text": "Mentors two juniors",
+            "after_line": 1,
+        },
+        payload,
+    )
     commands.apply_to_payload(payload, add)
     assert _lines(payload["experience"][0])[1] == "Mentors two juniors"
     remove = _resolve({"op": "remove_line", "role_id": "exp-0", "line": 4}, payload)
@@ -209,7 +273,10 @@ def test_add_and_remove_lines() -> None:
         "Mentors two juniors",
         "Led migration to FastAPI.",
     ]
-    top = _resolve({"op": "add_line", "role_id": "exp-1", "text": "First", "after_line": 0}, payload)
+    top = _resolve(
+        {"op": "add_line", "role_id": "exp-1", "text": "First", "after_line": 0},
+        payload,
+    )
     commands.apply_to_payload(payload, top)
     assert _lines(payload["experience"][1])[0] == "First"
 
@@ -247,13 +314,19 @@ def test_rename_reaches_every_store_including_search_documents() -> None:
 def test_rename_matches_whole_words_only() -> None:
     payload = _payload()
     payload["keySkills"] = ["Java", "JavaScript"]
-    commands.apply_to_payload(payload, _resolve({"op": "replace_text", "find": "Java", "replace": "Kotlin"}, payload))
+    commands.apply_to_payload(
+        payload,
+        _resolve({"op": "replace_text", "find": "Java", "replace": "Kotlin"}, payload),
+    )
     assert payload["keySkills"] == ["Kotlin", "JavaScript"]
 
 
 def test_rename_to_a_longer_name_containing_the_old_is_idempotent() -> None:
     payload = _payload()
-    op = _resolve({"op": "replace_text", "find": "Viral Bug", "replace": "Viral Bug Labs"}, payload)
+    op = _resolve(
+        {"op": "replace_text", "find": "Viral Bug", "replace": "Viral Bug Labs"},
+        payload,
+    )
     for _ in range(3):
         commands.apply_to_payload(payload, op)
     assert payload["headline"] == "Backend Engineer at Viral Bug Labs"
@@ -266,10 +339,19 @@ def test_rename_to_a_longer_name_containing_the_old_is_idempotent() -> None:
 
 def test_replay_restores_edits_a_writer_run_reverted_and_is_idempotent() -> None:
     overrides = [
-        _resolve({"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Built the 2M req/day API"}),
+        _resolve(
+            {
+                "op": "set_line",
+                "role_id": "exp-0",
+                "line": 2,
+                "text": "Built the 2M req/day API",
+            }
+        ),
         _resolve({"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"}),
         _resolve({"op": "remove_item", "field": "skills", "value": "Java"}),
-        _resolve({"op": "set_field", "field": "headline", "value": "Senior Backend Engineer"}),
+        _resolve(
+            {"op": "set_field", "field": "headline", "value": "Senior Backend Engineer"}
+        ),
     ]
     reverted = _writer()  # a fresh run built from the old resume
     commands.replay(reverted, overrides, commands.apply_to_writer)
@@ -285,15 +367,26 @@ def test_replay_restores_edits_a_writer_run_reverted_and_is_idempotent() -> None
 
 
 def test_set_line_replay_survives_a_reworded_line() -> None:
-    op = _resolve({"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Shipped the API"})
+    op = _resolve(
+        {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Shipped the API"}
+    )
     writer = _writer()
-    writer["display"]["experience"][0]["bullets"][0]["text"] = "Moved services to FastAPI"
+    writer["display"]["experience"][0]["bullets"][0]["text"] = (
+        "Moved services to FastAPI"
+    )
     commands.apply_to_writer(writer, op)
     assert writer["display"]["experience"][0]["bullets"][0]["text"] == "Shipped the API"
 
 
 def test_role_field_change_replays_after_it_landed() -> None:
-    op = _resolve({"op": "set_role_field", "role_id": "exp-1", "field": "company", "value": "Tata Consultancy"})
+    op = _resolve(
+        {
+            "op": "set_role_field",
+            "role_id": "exp-1",
+            "field": "company",
+            "value": "Tata Consultancy",
+        }
+    )
     payload = _payload()
     for _ in range(2):
         assert commands.apply_to_payload(payload, op)
@@ -303,7 +396,15 @@ def test_role_field_change_replays_after_it_landed() -> None:
 def test_dates_are_recomputed_when_a_role_date_changes() -> None:
     payload = _payload()
     commands.apply_to_payload(
-        payload, _resolve({"op": "set_role_field", "role_id": "exp-1", "field": "end", "value": "2021-06"})
+        payload,
+        _resolve(
+            {
+                "op": "set_role_field",
+                "role_id": "exp-1",
+                "field": "end",
+                "value": "2021-06",
+            }
+        ),
     )
     assert payload["experience"][1]["dates"] == "2020-01 — 2021-06"
 
@@ -313,16 +414,35 @@ def test_add_and_remove_roles_and_education() -> None:
     add = _resolve(
         {
             "op": "add_role",
-            "value": {"title": "Lead", "company": "Pontis", "start": "2025-01", "end": "present", "lines": ["Leads"]},
+            "value": {
+                "title": "Lead",
+                "company": "Pontis",
+                "start": "2025-01",
+                "end": "present",
+                "lines": ["Leads"],
+            },
         }
     )
     remove = _resolve({"op": "remove_role", "role_id": "exp-1"})
-    edu = _resolve({"op": "set_education_field", "education_id": "edu-0", "field": "degree", "value": "B.Tech CSE"})
+    edu = _resolve(
+        {
+            "op": "set_education_field",
+            "education_id": "edu-0",
+            "field": "degree",
+            "value": "B.Tech CSE",
+        }
+    )
     for op in (add, remove, edu, add):
         commands.apply_to_payload(payload, op)
         commands.apply_to_writer(writer, op)
-    assert [role["company"] for role in payload["experience"]] == ["Pontis", "Viral Bug"]
-    assert [role["company"] for role in writer["display"]["experience"]] == ["Pontis", "Viral Bug"]
+    assert [role["company"] for role in payload["experience"]] == [
+        "Pontis",
+        "Viral Bug",
+    ]
+    assert [role["company"] for role in writer["display"]["experience"]] == [
+        "Pontis",
+        "Viral Bug",
+    ]
     assert writer["display"]["experience"][0]["bullets"][0]["text"] == "Leads"
     assert payload["education"][0]["degree"] == "B.Tech CSE"
     assert writer["display"]["education"][0]["credential"] == "B.Tech CSE"
@@ -335,12 +455,23 @@ def test_add_and_remove_roles_and_education() -> None:
 
 def test_lists_and_preferences_follow_the_candidate() -> None:
     payload, writer = _payload(), _writer()
-    legacy = commands.LegacyState(columns={"skills": ["Python", "Java"]}, raw={}, parsed={})
-    preferences = {"employment_types": ["Full-time"], "preferred_roles": ["Backend Engineer"]}
+    legacy = commands.LegacyState(
+        columns={"skills": ["Python", "Java"]}, raw={}, parsed={}
+    )
+    preferences = {
+        "employment_types": ["Full-time"],
+        "preferred_roles": ["Backend Engineer"],
+    }
     ops = [
         _resolve({"op": "add_item", "field": "skills", "value": "Docker"}),
         _resolve({"op": "add_item", "field": "employment_types", "value": "contract"}),
-        _resolve({"op": "remove_item", "field": "preferred_roles", "value": "backend engineer"}),
+        _resolve(
+            {
+                "op": "remove_item",
+                "field": "preferred_roles",
+                "value": "backend engineer",
+            }
+        ),
         _resolve({"op": "set_field", "field": "remote_preference", "value": "remote"}),
     ]
     for op in ops:
@@ -361,8 +492,12 @@ def test_lists_and_preferences_follow_the_candidate() -> None:
 
 
 def test_certification_removal_leaves_a_tombstone_and_readding_clears_it() -> None:
-    legacy = commands.LegacyState(columns={}, raw={"certifications": ["AWS Certification"]}, parsed={})
-    remove = _resolve({"op": "remove_item", "field": "certifications", "value": "aws certification"})
+    legacy = commands.LegacyState(
+        columns={}, raw={"certifications": ["AWS Certification"]}, parsed={}
+    )
+    remove = _resolve(
+        {"op": "remove_item", "field": "certifications", "value": "aws certification"}
+    )
     commands.apply_to_legacy(legacy, remove)
     assert legacy.raw["certifications"] == []
     assert legacy.raw["certifications_removed"] == ["AWS Certification"]
@@ -373,7 +508,8 @@ def test_certification_removal_leaves_a_tombstone_and_readding_clears_it() -> No
 
 def test_adding_an_existing_item_reports_unchanged() -> None:
     command = commands.resolve(
-        {"op": "add_item", "field": "skills", "value": "python"}, commands.build_view(_payload())
+        {"op": "add_item", "field": "skills", "value": "python"},
+        commands.build_view(_payload()),
     )
     assert command.change["unchanged"] is True
 
@@ -394,9 +530,15 @@ def test_newer_overrides_supersede_older_ones() -> None:
 
 def test_editing_a_line_again_drops_the_previous_edit_of_it() -> None:
     payload = _payload()
-    first = _resolve({"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Version one"}, payload)
+    first = _resolve(
+        {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Version one"},
+        payload,
+    )
     commands.apply_to_payload(payload, first)
-    second = _resolve({"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Version two"}, payload)
+    second = _resolve(
+        {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Version two"},
+        payload,
+    )
     assert commands.merge_overrides([first], [second]) == [second]
 
 
@@ -507,7 +649,12 @@ class _FakeDB:
                 if name != "cid":
                     self.prefs[name] = (
                         json.loads(value)
-                        if name in {"preferred_roles", "preferred_locations", "employment_types"}
+                        if name
+                        in {
+                            "preferred_roles",
+                            "preferred_locations",
+                            "employment_types",
+                        }
                         else value
                     )
         return _Result()
@@ -524,7 +671,10 @@ def _db() -> _FakeDB:
             "skills": ["Python", "Java"],
             "work_experience": copy.deepcopy(payload["experience"]),
             "education": [{"degree": "BTech", "institution": "VIT"}],
-            "raw_data": {"profile_writer": _writer(), "certifications": ["AWS Certification"]},
+            "raw_data": {
+                "profile_writer": _writer(),
+                "certifications": ["AWS Certification"],
+            },
             "parsed_resume_json": {},
         },
         {
@@ -548,7 +698,9 @@ def _payload_from(db: _FakeDB):
     return get_profile_payload
 
 
-async def _execute(db: _FakeDB, plan: dict[str, Any], *, payload_getter=None) -> tuple[CommandOutcome, list]:
+async def _execute(
+    db: _FakeDB, plan: dict[str, Any], *, payload_getter=None
+) -> tuple[CommandOutcome, list]:
     revisions: list[str] = []
     invalidated: list[str] = []
 
@@ -583,7 +735,12 @@ async def test_execute_applies_to_every_store_and_records_overrides() -> None:
             "intent": "edit",
             "operations": [
                 {"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"},
-                {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Built the 2M req/day API"},
+                {
+                    "op": "set_line",
+                    "role_id": "exp-0",
+                    "line": 2,
+                    "text": "Built the 2M req/day API",
+                },
                 {"op": "set_field", "field": "availability", "value": "Immediately"},
             ],
         },
@@ -600,7 +757,10 @@ async def test_execute_applies_to_every_store_and_records_overrides() -> None:
     assert "Built the 2M req/day API" in row["work_experience"][0]["description"]
     writer = row["raw_data"]["profile_writer"]
     assert writer["display"]["experience"][0]["company"] == "Pontis"
-    assert writer["display"]["experience"][0]["bullets"][0]["text"] == "Built the 2M req/day API"
+    assert (
+        writer["display"]["experience"][0]["bullets"][0]["text"]
+        == "Built the 2M req/day API"
+    )
     assert writer["filters"]["availability_text"] == "Immediately"
     assert row["raw_data"]["availability"] == "Immediately"
     assert db.prefs["notice_period"] == "Immediately"
@@ -615,9 +775,16 @@ async def test_writer_save_puts_back_what_a_run_reverted() -> None:
     db = _db()
     await _execute(
         db,
-        {"intent": "edit", "operations": [{"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"}]},
+        {
+            "intent": "edit",
+            "operations": [
+                {"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"}
+            ],
+        },
     )
-    db.row["raw_data"]["profile_writer"] = _writer()  # a run rebuilt from the old resume
+    db.row["raw_data"]["profile_writer"] = (
+        _writer()
+    )  # a run rebuilt from the old resume
     assert await command_service.reapply_overrides(db, "c1")
     assert "Viral Bug" not in json.dumps(db.row["raw_data"]["profile_writer"])
     assert not await command_service.reapply_overrides(db, "c1")
@@ -631,7 +798,12 @@ async def test_line_edit_and_rename_both_survive_a_fully_reverted_store() -> Non
         {
             "intent": "edit",
             "operations": [
-                {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Built the 2M req/day API"},
+                {
+                    "op": "set_line",
+                    "role_id": "exp-0",
+                    "line": 2,
+                    "text": "Built the 2M req/day API",
+                },
                 {"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"},
             ],
         },
@@ -649,7 +821,9 @@ async def test_line_edit_and_rename_both_survive_a_fully_reverted_store() -> Non
 
 def test_a_second_edit_of_a_renamed_role_keeps_working() -> None:
     rename = _resolve({"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"})
-    line = _resolve({"op": "set_line", "role_id": "exp-0", "line": 1, "text": "Owns the API"})
+    line = _resolve(
+        {"op": "set_line", "role_id": "exp-0", "line": 1, "text": "Owns the API"}
+    )
     merged = commands.merge_overrides([line], [rename])
     assert [op["type"] for op in merged] == ["replace_text", "set_line"]
     assert merged[1]["role"]["company"] == "Pontis"
@@ -661,7 +835,11 @@ async def test_ambiguous_request_asks_and_changes_nothing() -> None:
     before = copy.deepcopy(db.row)
     outcome, (revisions, _) = await _execute(
         db,
-        {"intent": "edit", "operations": [], "clarification": "Which role: Viral Bug or TCS?"},
+        {
+            "intent": "edit",
+            "operations": [],
+            "clarification": "Which role: Viral Bug or TCS?",
+        },
     )
     assert outcome.status == "clarify"
     assert outcome.clarification == "Which role: Viral Bug or TCS?"
@@ -672,7 +850,13 @@ async def test_ambiguous_request_asks_and_changes_nothing() -> None:
 async def test_invalid_target_becomes_a_clarification_with_the_reason() -> None:
     db = _db()
     outcome, _ = await _execute(
-        db, {"intent": "edit", "operations": [{"op": "set_line", "role_id": "exp-0", "line": 7, "text": "x"}]}
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {"op": "set_line", "role_id": "exp-0", "line": 7, "text": "x"}
+            ],
+        },
     )
     assert outcome.status == "clarify"
     assert "no line 7" in outcome.clarification
@@ -705,7 +889,13 @@ async def test_sensitive_request_is_refused_and_not_saved() -> None:
         db,
         {
             "intent": "edit",
-            "operations": [{"op": "set_field", "field": "summary", "value": "Reach me at asha@example.com"}],
+            "operations": [
+                {
+                    "op": "set_field",
+                    "field": "summary",
+                    "value": "Reach me at asha@example.com",
+                }
+            ],
         },
     )
     assert outcome.status == "refused"
@@ -715,9 +905,17 @@ async def test_sensitive_request_is_refused_and_not_saved() -> None:
 @pytest.mark.asyncio
 async def test_planner_refusal_is_passed_through() -> None:
     outcome, _ = await _execute(
-        _db(), {"intent": "edit", "operations": [], "refusal": "Profiles never include your age."}
+        _db(),
+        {
+            "intent": "edit",
+            "operations": [],
+            "refusal": "Profiles never include your age.",
+        },
     )
-    assert outcome.status == "refused" and outcome.refusal == "Profiles never include your age."
+    assert (
+        outcome.status == "refused"
+        and outcome.refusal == "Profiles never include your age."
+    )
 
 
 @pytest.mark.asyncio
@@ -755,7 +953,10 @@ async def test_edit_that_does_not_show_on_the_profile_is_reported_as_failed() ->
 
     outcome, _ = await _execute(
         db,
-        {"intent": "edit", "operations": [{"op": "set_field", "field": "headline", "value": "Lead"}]},
+        {
+            "intent": "edit",
+            "operations": [{"op": "set_field", "field": "headline", "value": "Lead"}],
+        },
         payload_getter=stale_payload,
     )
     assert outcome.status == "failed"
@@ -772,13 +973,160 @@ def test_eve_notes_match_what_happened() -> None:
         CommandOutcome(
             status="partial",
             changes=[{"label": "Headline", "before": "A", "after": "B"}],
-            problems=["\"Rust\" isn't listed."],
+            problems=['"Rust" isn\'t listed.'],
         )
     )
-    assert "ALREADY SAVED" in applied and '"A" -> "B"' in applied and "NOT applied" in applied
+    assert (
+        "ALREADY SAVED" in applied
+        and '"A" -> "B"' in applied
+        and "NOT applied" in applied
+    )
     assert "Ask exactly this" in eve_v3.profile_command_note(
         CommandOutcome(status="clarify", clarification="Which role?")
     )
-    assert "REFUSED" in eve_v3.profile_command_note(CommandOutcome(status="refused", refusal="No."))
+    assert "REFUSED" in eve_v3.profile_command_note(
+        CommandOutcome(status="refused", refusal="No.")
+    )
     assert "not saved" in eve_v3.profile_command_note(CommandOutcome(status="failed"))
     assert "Never claim" in eve_v3.profile_command_note(CommandOutcome(status="none"))
+
+
+# ---------------------------------------------------------------------------
+# Live progress
+# ---------------------------------------------------------------------------
+
+
+async def _execute_with_progress(plan: dict[str, Any]) -> tuple[CommandOutcome, list]:
+    db = _db()
+    stages: list[tuple[str, str]] = []
+
+    async def complete(_messages):
+        return json.dumps(plan)
+
+    async def increment(*_args):
+        return None
+
+    async def report(stage, label):
+        stages.append((stage, label))
+
+    outcome = await command_service.execute_chat_commands(
+        "c1",
+        "message",
+        [],
+        complete_json=complete,
+        get_profile_payload=_payload_from(db),
+        session_factory=db,
+        increment_matching_profile_revision=increment,
+        report=report,
+    )
+    return outcome, stages
+
+
+@pytest.mark.asyncio
+async def test_edit_reports_each_real_step_in_order() -> None:
+    outcome, stages = await _execute_with_progress(
+        {
+            "intent": "edit",
+            "operations": [
+                {
+                    "op": "set_line",
+                    "role_id": "exp-0",
+                    "line": 2,
+                    "text": "Shipped the API",
+                }
+            ],
+        }
+    )
+    assert outcome.status == "applied"
+    assert [stage for stage, _ in stages] == [
+        "reading",
+        "locating",
+        "found",
+        "saving",
+        "verifying",
+    ]
+    assert dict(stages)["found"] == "Found it: Backend Engineer at Viral Bug · line 2"
+
+
+@pytest.mark.asyncio
+async def test_plain_chat_only_reports_reading() -> None:
+    _, stages = await _execute_with_progress({"intent": "none", "operations": []})
+    assert [stage for stage, _ in stages] == ["reading"]
+
+
+@pytest.mark.asyncio
+async def test_a_broken_progress_reporter_never_blocks_the_edit() -> None:
+    db = _db()
+
+    async def complete(_messages):
+        return json.dumps(
+            {
+                "intent": "edit",
+                "operations": [
+                    {"op": "set_field", "field": "headline", "value": "Lead"}
+                ],
+            }
+        )
+
+    async def increment(*_args):
+        return None
+
+    async def broken(*_args):
+        raise RuntimeError("progress table missing")
+
+    outcome = await command_service.execute_chat_commands(
+        "c1",
+        "message",
+        [],
+        complete_json=complete,
+        get_profile_payload=_payload_from(db),
+        session_factory=db,
+        increment_matching_profile_revision=increment,
+        report=broken,
+    )
+    assert outcome.status == "applied"
+    assert db.row["current_role"] == "Lead"
+
+
+@pytest.mark.asyncio
+async def test_progress_endpoint_returns_the_latest_stage(monkeypatch) -> None:
+    from app.chat import service as chat_service
+
+    rows = {
+        "r1": {
+            "status": "processing",
+            "edit_progress": json.dumps(
+                {"stage": "saving", "label": "Updating your profile…"}
+            ),
+        },
+    }
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _statement, params):
+            return _Result(mapping=rows.get(params["rid"]))
+
+    authorized = []
+    monkeypatch.setattr(chat_service, "SessionLocal", Session, raising=False)
+    monkeypatch.setattr(
+        chat_service,
+        "_authorize_candidate",
+        lambda cid, auth: authorized.append(cid),
+        raising=False,
+    )
+    found = await chat_service.get_chat_request_progress("c1", "s1", "r1", "Bearer x")
+    missing = await chat_service.get_chat_request_progress(
+        "c1", "s1", "nope", "Bearer x"
+    )
+    assert found == {
+        "status": "processing",
+        "stage": "saving",
+        "label": "Updating your profile…",
+    }
+    assert missing == {"status": "pending", "stage": None, "label": None}
+    assert authorized == ["c1", "c1"]

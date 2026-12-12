@@ -60,6 +60,16 @@ _VERIFY_KEYS = (
 )
 
 
+ProgressReporter = Callable[[str, str], Awaitable[None]]
+
+
+def _places(resolved: list[Any]) -> str:
+    """Name where the edit lands, e.g. "Backend Engineer at Pontis · line 2"."""
+    labels = list(dict.fromkeys(command.change["label"] for command in resolved))
+    shown = "; ".join(labels[:3])
+    return shown + (f" and {len(labels) - 3} more" if len(labels) > 3 else "")
+
+
 def _comparable(payload: dict[str, Any]) -> str:
     def strip_ids(value: Any) -> Any:
         if isinstance(value, dict):
@@ -376,8 +386,23 @@ async def execute_chat_commands(
     session_factory: Callable[[], Any],
     increment_matching_profile_revision: Callable[[Any, str], Awaitable[None]],
     invalidate_profile_cache: Callable[[str], Awaitable[Any]] | None = None,
+    report: ProgressReporter | None = None,
 ) -> CommandOutcome:
-    """Interpret one message and apply any explicit profile edit it asks for."""
+    """Interpret one message and apply any explicit profile edit it asks for.
+
+    ``report(stage, label)`` is called as each real step starts, so the
+    candidate can watch the edit happen.
+    """
+
+    async def progress(stage: str, label: str) -> None:
+        if report is None:
+            return
+        try:
+            await report(stage, label)
+        except Exception:  # progress is cosmetic; never fail the edit for it
+            logger.debug("[profile-commands] progress report failed", exc_info=True)
+
+    await progress("reading", "Reading your message…")
     try:
         payload = await get_profile_payload(candidate_id)
         view = commands.build_view(payload)
@@ -395,6 +420,7 @@ async def execute_chat_commands(
     if planned["refusal"] and not planned["operations"]:
         return CommandOutcome(status="refused", refusal=planned["refusal"])
 
+    await progress("locating", "Checking where this goes on your profile…")
     resolved: list[commands.ResolvedCommand] = []
     problems: list[str] = []
     for item in planned["operations"]:
@@ -423,6 +449,8 @@ async def execute_chat_commands(
             problems=problems,
         )
 
+    await progress("found", "Found it: " + _places(resolved))
+    await progress("saving", "Updating your profile…")
     try:
         stored = await apply_operations(
             candidate_id,
@@ -449,6 +477,7 @@ async def execute_chat_commands(
     # exactly when the edit holds.
     failed: set[str] = set()
     try:
+        await progress("verifying", "Making sure it shows on your profile…")
         fresh = await get_profile_payload(candidate_id)
         for command in resolved:
             probe = copy.deepcopy(fresh)

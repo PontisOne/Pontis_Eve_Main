@@ -19,7 +19,7 @@ PLANNER_PROMPT = """You turn a job seeker's chat message into explicit edits to 
 
 You receive PROFILE (exactly what the candidate sees, with ids and numbered lines per role), RECENT_CONVERSATION (the last few chat turns, for context such as "yes, the second one") and MESSAGE (the newest candidate message).
 
-Decide whether MESSAGE asks to change the profile: an instruction or correction such as change, update, edit, replace, rename, correct, fix, add, remove, delete, put, set, "should be", "make it", or an answer that completes an edit Eve just asked about. Plain conversation, questions and new facts told in passing ("I also enjoy hiking") are not edits; return intent "none" for them.
+Decide whether MESSAGE asks to change the profile: an instruction or correction such as change, update, edit, replace, rename, correct, fix, add, remove, delete, put, set, "should be", "make it", or an answer that completes an edit Eve just asked about. A plain statement that directly contradicts a value shown in PROFILE also counts as a correction: if PROFILE shows location "Pune" and MESSAGE says "I moved to Bangalore last month", set location to "Bangalore"; if it shows notice period "60 days" and MESSAGE says "my notice is 30 days now", set availability. Plain conversation, questions and new facts told in passing ("I also enjoy hiking") are not edits; return intent "none" for them.
 
 Output schema:
 {"intent": "edit" | "none", "operations": [ ... ], "clarification": string or null, "refusal": string or null}

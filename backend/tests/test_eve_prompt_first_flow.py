@@ -649,3 +649,49 @@ def test_pending_edits_overlay_the_writer_display_newest_first_wins() -> None:
     assert payload["skills"] == ["SQL"]
     assert payload["experience"][0]["company"] == "Acme"
     assert payload["availability"] == payload["notice_period"] == "Immediate"
+
+
+@pytest.mark.asyncio
+async def test_run_profile_commands_calls_the_real_command_service(monkeypatch) -> None:
+    """The chat turn and the command service must agree on the call signature."""
+    from app.profile import command_service
+
+    seen: dict[str, Any] = {}
+
+    async def fake_payload(_candidate_id):
+        return {"name": "A", "experience": []}
+
+    class Service:
+        _get_candidate_profile_payload = staticmethod(fake_payload)
+
+        class profile_cache:  # noqa: N801
+            @staticmethod
+            async def invalidate(_candidate_id):
+                return None
+
+    class Deps:
+        session_factory = object
+        increment_matching_profile_revision = staticmethod(lambda *_a: None)
+
+    async def fake_plan(message, view, recent, complete_json):
+        seen["planned"] = message
+        return {
+            "intent": "none",
+            "operations": [],
+            "clarification": None,
+            "refusal": None,
+            "invalid_operations": 0,
+        }
+
+    async def report(stage, label):
+        seen.setdefault("stages", []).append(stage)
+
+    monkeypatch.setattr(eve_v3, "_service", lambda: Service)
+    monkeypatch.setattr(eve_runner, "_deps", lambda: Deps)
+    monkeypatch.setattr(command_service.command_planner, "plan", fake_plan)
+    outcome = await eve_v3._run_profile_commands(
+        "hello", "cand-1", "sess-1", [], report=report
+    )
+    assert outcome.status == "none"
+    assert seen["planned"] == "hello"
+    assert seen["stages"]
