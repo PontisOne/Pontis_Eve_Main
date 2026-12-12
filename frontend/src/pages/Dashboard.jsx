@@ -974,6 +974,12 @@ function Dashboard() {
       const appliedEdits = Array.isArray(profileEdits?.changes) && profileEdits.changes.length > 0
         ? profileEdits
         : null;
+      // "Bring back the original": Eve lists the past edits to pick from.
+      const undoChoices = profileEdits?.status === "undo_options" &&
+        Array.isArray(profileEdits.undo_options) && profileEdits.undo_options.length > 0
+        ? profileEdits
+        : null;
+      const cardEdit = appliedEdits || undoChoices;
       if (res?.data?.confirmation_status === "pending" && res?.data?.confirmation_id) {
         setPendingConfirmation(res.data.confirmation || {
           id: res.data.confirmation_id,
@@ -1005,7 +1011,7 @@ function Dashboard() {
             id: `e-${Date.now()}-${++chatMessageSequenceRef.current}`,
             sender: "eve",
             content: repairMojibake(reply),
-            ...(appliedEdits ? { profileEdit: appliedEdits } : {}),
+            ...(cardEdit ? { profileEdit: cardEdit } : {}),
           },
         ]);
       } else {
@@ -1064,6 +1070,72 @@ function Dashboard() {
       }
     }
   }, [candidateId, fetchJobs, getChatSessionId, refreshProfile, showProfileEdit, startChatProgressPolling]);
+
+  // Undo the chat edits the candidate ticked. The composer stays locked until
+  // the restored profile is on screen, exactly like a new edit.
+  const undoProfileEdits = React.useCallback(async (editIds) => {
+    if (!candidateId || sending || !Array.isArray(editIds) || editIds.length === 0) return false;
+    latestChatTurnRef.current += 1;
+    setSending(true);
+    setChatError(null);
+    setChatProgress({ stage: "saving", label: "Undoing your changes…" });
+    try {
+      const { data } = await axios.post(
+        `${API}/candidate/${candidateId}/chat/profile-edits/undo`,
+        { session_id: getChatSessionId(), edit_ids: editIds },
+      );
+      if (!mountedRef.current) return false;
+      const edits = data?.profile_edits;
+      const undone = Array.isArray(edits?.changes) && edits.changes.length > 0
+        ? { ...edits, undone: true }
+        : null;
+      const reply = String(data?.reply || "").trim();
+      if (reply) {
+        setChats((prev) => [
+          ...prev,
+          {
+            id: `e-${Date.now()}-${++chatMessageSequenceRef.current}`,
+            sender: "eve",
+            content: repairMojibake(reply),
+            ...(undone ? { profileEdit: undone } : {}),
+          },
+        ]);
+      }
+      if (!undone) return false;
+      setChatProgress({ stage: "showing", label: "Showing the restored version on your profile…" });
+      const refreshSeq = Number(data?.profile_refresh_seq) || 0;
+      profileRefreshSeqRef.current = refreshSeq;
+      const restoredProfile = await refreshProfile();
+      if (!mountedRef.current) return true;
+      if (restoredProfile) {
+        showProfileEdit(undone, `undo-${Date.now()}`);
+      } else {
+        setChatError("Your changes were undone, but the profile couldn't refresh. Reload the page to see it.");
+      }
+      if (refreshSeq) {
+        // Older edits are rebuilt from the resume in the background.
+        waitForProfileRefresh({
+          seq: refreshSeq,
+          refresh: refreshProfile,
+          isCancelled: () => !mountedRef.current || profileRefreshSeqRef.current !== refreshSeq,
+        }).then((refreshed) => {
+          if (mountedRef.current && profileRefreshSeqRef.current === refreshSeq) fetchJobs(false, refreshed);
+        });
+      }
+      return true;
+    } catch (err) {
+      console.error("undo request failed", err);
+      if (mountedRef.current) {
+        setChatError("The undo couldn't be confirmed. Please try again; it's safe to repeat.");
+      }
+      return false;
+    } finally {
+      if (mountedRef.current) {
+        setChatProgress(null);
+        setSending(false);
+      }
+    }
+  }, [candidateId, fetchJobs, getChatSessionId, refreshProfile, sending, showProfileEdit]);
 
   const pauseChat = React.useCallback(() => {
     if (!sending || chatEditLocked) return;
@@ -1482,6 +1554,7 @@ function Dashboard() {
                 chatError={chatError || (openingFailed ? "Eve couldn't load the conversation. Refresh to try again." : null)}
                 onRetryChat={retryLastChat}
                 onViewProfileEdit={showProfileEdit}
+                onUndoProfileEdits={undoProfileEdits}
                 progressLabel={chatProgress?.label}
                 pauseLocked={chatEditLocked}
                 onMicClick={async () => {
@@ -1679,6 +1752,7 @@ function Dashboard() {
                 composerFocusToken={composerFocusToken}
                 chatError={chatError || (openingFailed ? "Eve couldn't load the conversation. Refresh to try again." : null)}
                 onViewProfileEdit={showProfileEdit}
+                onUndoProfileEdits={undoProfileEdits}
                 progressLabel={chatProgress?.label}
                 pauseLocked={chatEditLocked}
                 onMicClick={async () => {

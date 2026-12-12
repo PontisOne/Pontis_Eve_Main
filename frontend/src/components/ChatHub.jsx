@@ -1,5 +1,5 @@
 import React from "react";
-import { Plus, Send, Pause, ChevronDown, Phone, CircleCheck, LoaderCircle } from "lucide-react";
+import { Plus, Send, Pause, ChevronDown, Phone, CircleCheck, LoaderCircle, Undo2 } from "lucide-react";
 import { repairMojibake } from "@/lib/textEncoding";
 
 function CallSummaryPill({ label, time }) {
@@ -70,7 +70,7 @@ export function ProfileEditCard({ edit, onView }) {
     >
       <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#3F7A4F]">
         <CircleCheck className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
-        <span>Profile updated</span>
+        <span>{edit?.undone ? "Changes undone" : "Profile updated"}</span>
       </div>
       <ul className="mt-2 space-y-2">
         {changes.map((change, index) => {
@@ -103,6 +103,96 @@ export function ProfileEditCard({ edit, onView }) {
           className="mt-2.5 text-[11.5px] font-medium text-[#6A5E9D] underline underline-offset-2 hover:text-[#1F1F1F]"
         >
           Show on profile
+        </button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Lists the candidate's recent chat edits so they pick exactly what to undo.
+ * Nothing changes until they press Undo; each undo restores what that edit
+ * replaced, so other edits stay as they are.
+ */
+export function UndoOptionsCard({ edit, onUndo, disabled = false }) {
+  const options = Array.isArray(edit?.undo_options) ? edit.undo_options : [];
+  const [selected, setSelected] = React.useState(
+    () => new Set(options.filter((option) => option?.selected).map((option) => option.id)),
+  );
+  const [state, setState] = React.useState("idle"); // idle | working | done
+  if (!options.length) return null;
+  const done = state === "done";
+  const toggle = (id) => {
+    setSelected((previous) => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const submit = async () => {
+    if (!onUndo || !selected.size || state !== "idle") return;
+    setState("working");
+    const ok = await onUndo(options.filter((option) => selected.has(option.id)).map((option) => option.id));
+    setState(ok ? "done" : "idle");
+  };
+  return (
+    <div
+      data-testid="undo-options-card"
+      className="profile-edit-card mt-2 max-w-[92%] rounded-xl border border-[#D8D5E3] bg-white px-3.5 py-3 shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+    >
+      <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#4A4A48]">
+        <Undo2 className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
+        <span>{done ? "Undone" : "Pick the changes to undo"}</span>
+      </div>
+      <ul className="mt-2 space-y-1.5">
+        {options.map((option) => {
+          const before = formatEditValue(option?.before);
+          const after = formatEditValue(option?.after);
+          const inputId = `undo-option-${option.id}`;
+          return (
+            <li key={option.id} data-testid="undo-option" className="text-[12px] leading-[1.5]">
+              <label htmlFor={inputId} className="flex cursor-pointer items-start gap-2 rounded-lg px-1.5 py-1 hover:bg-[#F5F4F9]">
+                <input
+                  id={inputId}
+                  type="checkbox"
+                  data-testid="undo-option-checkbox"
+                  className="mt-[3px] h-3.5 w-3.5 accent-[#6A5E9D]"
+                  checked={selected.has(option.id)}
+                  disabled={done || state === "working"}
+                  onChange={() => toggle(option.id)}
+                />
+                <span className="min-w-0">
+                  <span className="block font-medium text-[#4A4A48]">{repairMojibake(String(option?.label || "Profile edit"))}</span>
+                  {after && <span className="block text-[#9A9A98] line-through decoration-[#C9C6D3]">{after}</span>}
+                  {before ? (
+                    <span className="block text-[#1F1F1F]">Back to: {before}</span>
+                  ) : (
+                    <span className="block text-[#1F1F1F]">{after ? "Remove it again" : "Put it back"}</span>
+                  )}
+                  {option?.exact === false && (
+                    <span className="block text-[11px] text-[#8A5A00]">Restored from your resume</span>
+                  )}
+                </span>
+              </label>
+            </li>
+          );
+        })}
+      </ul>
+      {!done && (
+        <button
+          type="button"
+          data-testid="undo-submit"
+          onClick={submit}
+          disabled={disabled || !selected.size || state !== "idle"}
+          className="mt-2.5 inline-flex items-center gap-1.5 rounded-full bg-[#1F1F1F] px-3.5 py-1.5 text-[12px] font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          {state === "working" && <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+          {state === "working"
+            ? "Undoing…"
+            : selected.size > 1
+              ? `Undo ${selected.size} changes`
+              : "Undo"}
         </button>
       )}
     </div>
@@ -149,6 +239,7 @@ export default function ChatHub({
   chatError,
   onRetryChat,
   onViewProfileEdit,
+  onUndoProfileEdits,
   progressLabel,
   pauseLocked = false,
 }) {
@@ -203,7 +294,11 @@ export default function ChatHub({
           return (
             <div key={c.id}>
               <EveMessage content={c.content} />
-              {c.profileEdit && <ProfileEditCard edit={c.profileEdit} onView={onViewProfileEdit} />}
+              {c.profileEdit?.status === "undo_options" ? (
+                <UndoOptionsCard edit={c.profileEdit} onUndo={onUndoProfileEdits} disabled={sending} />
+              ) : (
+                c.profileEdit && <ProfileEditCard edit={c.profileEdit} onView={onViewProfileEdit} />
+              )}
             </div>
           );
         })}

@@ -22,6 +22,7 @@ vi.mock("../../components/onboarding/VoiceIntake", () => ({ default: (props) => 
   mockVoiceIntakeOnComplete = props.onComplete;
   return <div data-testid="voice-intake" />;
 }}));
+let mockUndoResult = null;
 vi.mock("../../components/ChatHub", () => ({ default: (props) => (
   <div
     data-testid="chat-hub"
@@ -31,7 +32,7 @@ vi.mock("../../components/ChatHub", () => ({ default: (props) => (
   >
     <div data-testid="chat-transcript">
       {(props.chats || []).map((chat) => (
-        <div key={chat.id} data-sender={chat.sender} data-profile-edit={chat.profileEdit ? "applied" : undefined}>{chat.content}</div>
+        <div key={chat.id} data-sender={chat.sender} data-profile-edit={chat.profileEdit ? (chat.profileEdit.status === "undo_options" ? "undo" : "applied") : undefined}>{chat.content}</div>
       ))}
     </div>
     <input
@@ -41,6 +42,9 @@ vi.mock("../../components/ChatHub", () => ({ default: (props) => (
     />
     <button data-testid="chat-send-btn" onClick={(e) => props.onSend?.(e)}>
       send
+    </button>
+    <button type="button" data-testid="mock-undo" onClick={() => { mockUndoResult = props.onUndoProfileEdits?.(["edit-1"]); }}>
+      undo
     </button>
     {props.onMicClick && (
       <button data-testid="chat-mic-btn" onClick={props.onMicClick}>
@@ -370,6 +374,101 @@ describe("Dashboard chat flow regressions", () => {
       node.textContent.includes("Pontis everywhere")
     );
     expect(eveReply.getAttribute("data-profile-edit")).toBe("applied");
+  });
+
+  it("lists past edits for an undo request and restores only the picked ones", async () => {
+    saveOnboardingState({ candidateId: "cand-123", isOpenToMatches: true, activeTab: "jobs" });
+    let undone = false;
+    axios.get.mockImplementation((url) => {
+      if (url.includes("/progress")) return Promise.resolve({ data: { status: "processing" } });
+      if (url.includes("/profile")) {
+        return Promise.resolve({
+          data: makeProfile({
+            profile_strength_percent: 90,
+            headline: undone ? "AI Automation Engineer" : "Workflow Developer",
+          }),
+        });
+      }
+      if (url.includes("/chat")) return Promise.resolve({ data: { messages: [] } });
+      if (url.includes("/jobs")) return Promise.resolve({ data: [{ id: "job-1", company: "Acme" }] });
+      if (url.includes("/documents")) return Promise.resolve({ data: { resume: null, certificates: [] } });
+      return Promise.resolve({ data: [] });
+    });
+    const undoChoices = {
+      status: "undo_options",
+      changes: [],
+      sections: [],
+      problems: [],
+      undo_options: [{
+        id: "edit-1",
+        label: "Workflow Developer at Viral Bug · title",
+        before: "AI Automation Engineer",
+        after: "Workflow Developer",
+        selected: true,
+        exact: true,
+        section: "profile-work-experience",
+      }],
+    };
+    let undoBody = null;
+    axios.post.mockImplementation((url, body) => {
+      if (url.includes("/chat/opening")) return Promise.resolve({ data: { reply: "Hi", created: true } });
+      if (url.includes("/profile-edits/undo")) {
+        undoBody = body;
+        undone = true;
+        return Promise.resolve({
+          data: {
+            reply: "Done, I've undone: Workflow Developer at Viral Bug · title.",
+            profile_refresh_seq: null,
+            profile_edits: {
+              status: "applied",
+              sections: ["profile-work-experience"],
+              problems: [],
+              changes: [{
+                section: "profile-work-experience",
+                label: "Undone: Workflow Developer at Viral Bug · title",
+                before: "Workflow Developer",
+                after: "AI Automation Engineer",
+                highlight: "AI Automation Engineer",
+                match: "substring",
+              }],
+            },
+          },
+        });
+      }
+      return Promise.resolve({ data: { reply: "Tick the changes to undo below.", profile_edits: undoChoices } });
+    });
+
+    renderResult = renderDashboard();
+    await waitForSelector(renderResult.container, '[data-testid="jobs-deck"]');
+    act(() => {
+      Array.from(renderResult.container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Chat with Eve")
+      )?.click();
+    });
+    await waitForSelector(renderResult.container, '[data-testid="chat-hub"]');
+    act(() => {
+      setInputValue(renderResult.container.querySelector('[data-testid="chat-text-input"]'), "bring back my original experience");
+      renderResult.container.querySelector('[data-testid="chat-send-btn"]').click();
+    });
+    await waitForSelector(renderResult.container, '[data-profile-edit="undo"]');
+    // Asking to undo changes nothing on the profile by itself.
+    expect(lastLivingProfileProps.userProfile.headline).toBe("Workflow Developer");
+
+    await act(async () => {
+      renderResult.container.querySelector('[data-testid="mock-undo"]').click();
+      await mockUndoResult;
+    });
+    expect(undoBody).toEqual({ session_id: expect.any(String), edit_ids: ["edit-1"] });
+    await waitForCondition(() => lastLivingProfileProps?.userProfile?.headline === "AI Automation Engineer");
+    expect(lastLivingProfileProps.profileNavigationRequest).toMatchObject({
+      sections: ["profile-work-experience"],
+      highlights: [{ text: "AI Automation Engineer", match: "substring" }],
+    });
+    const confirmation = Array.from(renderResult.container.querySelectorAll('[data-sender="eve"]')).find((node) =>
+      node.textContent.includes("Done, I've undone")
+    );
+    expect(confirmation.getAttribute("data-profile-edit")).toBe("applied");
+    expect(renderResult.container.querySelector('[data-testid="chat-hub"]').getAttribute("data-sending")).toBe("false");
   });
 
   it("keeps the composer locked with live progress until the edited profile is on screen", async () => {

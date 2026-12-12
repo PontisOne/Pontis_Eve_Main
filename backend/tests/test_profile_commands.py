@@ -1130,3 +1130,217 @@ async def test_progress_endpoint_returns_the_latest_stage(monkeypatch) -> None:
     }
     assert missing == {"status": "pending", "stage": None, "label": None}
     assert authorized == ["c1", "c1"]
+
+
+# ---------------------------------------------------------------------------
+# Undo
+# ---------------------------------------------------------------------------
+
+
+async def _undo(db: _FakeDB, ids: list[str]) -> CommandOutcome:
+    async def increment(_db, _candidate_id):
+        return None
+
+    return await command_service.undo_edits(
+        "c1",
+        ids,
+        get_profile_payload=_payload_from(db),
+        session_factory=db,
+        increment_matching_profile_revision=increment,
+    )
+
+
+def _overrides(db: _FakeDB) -> list[dict[str, Any]]:
+    return db.row["raw_data"].get("candidate_overrides") or []
+
+
+@pytest.mark.asyncio
+async def test_undo_request_lists_edits_and_never_deletes_anything() -> None:
+    db = _db()
+    await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {
+                    "op": "set_role_field",
+                    "role_id": "exp-0",
+                    "field": "title",
+                    "value": "Workflow Developer",
+                }
+            ],
+        },
+    )
+    edit_id = _overrides(db)[0]["id"]
+    before = copy.deepcopy(db.row)
+    outcome, _ = await _execute(
+        db, {"intent": "undo", "operations": [], "undo_ids": [edit_id]}
+    )
+    assert outcome.status == "undo_options"
+    assert db.row == before  # asking to undo changes nothing by itself
+    [option] = outcome.undo_options
+    assert option["id"] == edit_id
+    assert option["selected"] is True
+    assert option["exact"] is True
+    assert option["before"] == "Backend Engineer"
+    assert option["after"] == "Workflow Developer"
+    assert outcome.public()["undo_options"] == outcome.undo_options
+
+
+@pytest.mark.asyncio
+async def test_undo_with_no_chat_edits_says_so() -> None:
+    outcome, _ = await _execute(_db(), {"intent": "undo", "operations": []})
+    assert outcome.status == "undo_empty"
+
+
+@pytest.mark.asyncio
+async def test_undo_title_change_restores_the_original_everywhere() -> None:
+    db = _db()
+    await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {
+                    "op": "set_role_field",
+                    "role_id": "exp-0",
+                    "field": "title",
+                    "value": "Workflow Developer",
+                }
+            ],
+        },
+    )
+    assert db.row["work_experience"][0]["title"] == "Workflow Developer"
+    outcome = await _undo(db, [_overrides(db)[0]["id"]])
+    assert outcome.status == "applied", outcome.problems
+    assert db.row["work_experience"][0]["title"] == "Backend Engineer"
+    writer = db.row["raw_data"]["profile_writer"]["display"]["experience"][0]
+    assert writer["title"] == "Backend Engineer"
+    assert len(db.row["work_experience"]) == 2  # nothing deleted
+    payload = await _payload_from(db)("c1")
+    assert payload["experience"][0]["title"] == "Backend Engineer"
+    [change] = outcome.changes
+    assert change["before"] == "Workflow Developer"
+    assert change["after"] == "Backend Engineer"
+    # The undone edit is no longer offered and its reversal stays in force.
+    assert commands.undo_options(_overrides(db)) == []
+
+
+@pytest.mark.asyncio
+async def test_undo_removed_role_brings_it_back_with_its_lines() -> None:
+    db = _db()
+    await _execute(
+        db,
+        {"intent": "edit", "operations": [{"op": "remove_role", "role_id": "exp-1"}]},
+    )
+    assert [r["company"] for r in db.row["work_experience"]] == ["Viral Bug"]
+    outcome = await _undo(db, [_overrides(db)[0]["id"]])
+    assert outcome.status == "applied", outcome.problems
+    restored = [r for r in db.row["work_experience"] if r["company"] == "TCS"]
+    assert restored and restored[0]["title"] == "Intern"
+    payload = await _payload_from(db)("c1")
+    role = next(r for r in payload["experience"] if r["company"] == "TCS")
+    assert "Fixed bugs in billing" in role["description"]
+
+
+@pytest.mark.asyncio
+async def test_undo_one_of_several_edits_keeps_the_others() -> None:
+    db = _db()
+    await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {"op": "set_field", "field": "availability", "value": "Immediately"},
+                {
+                    "op": "set_line",
+                    "role_id": "exp-0",
+                    "line": 2,
+                    "text": "Built the 2M req/day API",
+                },
+            ],
+        },
+    )
+    line_edit = next(op for op in _overrides(db) if op["type"] == "set_line")
+    outcome = await _undo(db, [line_edit["id"]])
+    assert outcome.status == "applied", outcome.problems
+    payload = await _payload_from(db)("c1")
+    description = payload["experience"][0]["description"]
+    assert "Led migration to FastAPI" in description
+    assert "Built the 2M req/day API" not in description
+    assert payload["availability"] == "Immediately"
+
+
+@pytest.mark.asyncio
+async def test_undo_rename_also_moves_later_edits_back() -> None:
+    db = _db()
+    await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"}
+            ],
+        },
+    )
+    rename = _overrides(db)[0]
+    await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {"op": "add_line", "role_id": "exp-0", "text": "Mentored two juniors"}
+            ],
+        },
+    )
+    outcome = await _undo(db, [rename["id"]])
+    assert outcome.status == "applied", outcome.problems
+    payload = await _payload_from(db)("c1")
+    role = payload["experience"][0]
+    assert role["company"] == "Viral Bug"
+    assert "Mentored two juniors" in role["description"]
+
+
+@pytest.mark.asyncio
+async def test_undo_older_edit_without_history_asks_for_a_rebuild() -> None:
+    db = _db()
+    db.row["raw_data"]["candidate_overrides"] = [
+        {
+            "id": "old-1",
+            "at": "2026-12-12T05:00:00+00:00",
+            "type": "remove_role",
+            "role": {"company": "TCS", "title": "Intern", "start": "2020-01"},
+        }
+    ]
+    outcome = await _undo(db, ["old-1"])
+    assert outcome.status == "applied"
+    assert outcome.rebuild is True
+    assert outcome.public()["rebuild"] is True
+    assert _overrides(db) == []  # no longer enforced, so a rebuild can restore it
+
+
+@pytest.mark.asyncio
+async def test_undo_unknown_edit_is_reported() -> None:
+    outcome = await _undo(_db(), ["missing"])
+    assert outcome.status == "failed"
+    assert outcome.problems
+
+
+def test_every_reversible_edit_has_an_inverse() -> None:
+    view = commands.build_view(_payload())
+    planned = [
+        {"op": "set_field", "field": "location", "value": "Delhi"},
+        {"op": "add_item", "field": "skills", "value": "Go"},
+        {"op": "remove_item", "field": "skills", "value": "Java"},
+        {"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"},
+        {"op": "set_role_field", "role_id": "exp-0", "field": "title", "value": "X"},
+        {"op": "set_line", "role_id": "exp-0", "line": 1, "text": "New"},
+        {"op": "add_line", "role_id": "exp-0", "text": "Extra"},
+        {"op": "remove_line", "role_id": "exp-0", "line": 2},
+        {"op": "remove_role", "role_id": "exp-1"},
+        {"op": "add_role", "value": {"title": "Dev", "company": "Acme"}},
+    ]
+    for item in planned:
+        op = commands.resolve(item, view).op
+        assert commands.inverse_ops(op), item
+        assert commands.describe_op(op)["label"]
