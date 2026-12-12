@@ -119,6 +119,37 @@ describe("ChatHub composer", () => {
     expect(onMicClick).toHaveBeenCalledTimes(1);
   });
 
+  it("opens the file picker and sends a selected text attachment", async () => {
+    const onSendWithAttachment = vi.fn((event, selectedAttachment) => {
+      event.preventDefault();
+      expect(selectedAttachment).toMatchObject({ name: "notes.txt", content: "Career notes" });
+    });
+    act(() => {
+      root.render(
+        <ChatHub
+          chats={[]}
+          inputValue=""
+          setInputValue={jest.fn()}
+          onSend={onSendWithAttachment}
+          sending={false}
+        />
+      );
+    });
+
+    const input = container.querySelector('[data-testid="chat-attach-input"]');
+    const file = new File(["Career notes"], "notes.txt", { type: "text/plain" });
+    await act(async () => {
+      Object.defineProperty(input, "files", { configurable: true, value: [file] });
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(container.querySelector('[data-testid="chat-attachment-chip"]').textContent).toBe("notes.txt");
+    act(() => container.querySelector('[data-testid="chat-send-btn"]').click());
+    expect(onSendWithAttachment).toHaveBeenCalledTimes(1);
+  });
+
   it("repairs mojibake in chat content before rendering", () => {
     act(() => {
       root.render(

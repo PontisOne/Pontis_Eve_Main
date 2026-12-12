@@ -1164,12 +1164,17 @@ function Dashboard() {
     }
   }, [candidateId, confirmationState, getChatSessionId, pendingConfirmation, refreshProfile]);
 
-  const handleSendMessage = async (e) => {
+  const handleSendMessage = async (e, attachment = null) => {
     e.preventDefault();
     const text = inputValue.trim();
-    if (!text || sending || !chatRestored) return;
+    if ((!text && !attachment) || sending || !chatRestored) return false;
 
-    const userMsg = { id: `u-${Date.now()}-${++chatMessageSequenceRef.current}`, sender: "user", content: text };
+    const attachmentText = attachment
+      ? `\n\n[Attached file: ${attachment.name}]\n${attachment.content}`
+      : "";
+    const messageText = `${text}${attachmentText}`.trim();
+
+    const userMsg = { id: `u-${Date.now()}-${++chatMessageSequenceRef.current}`, sender: "user", content: messageText };
     const nextChats = [...chats, userMsg];
     setChats(nextChats);
     setInputValue("");
@@ -1179,12 +1184,13 @@ function Dashboard() {
     // The backend owns the durable transcript and supplies the complete
     // conversation to Sarvam. Send only this new turn so the request stays
     // bounded even after a long-running conversation.
-    const historyPayload = [{ role: "user", content: text }];
+    const historyPayload = [{ role: "user", content: messageText }];
     const turnId = latestChatTurnRef.current + 1;
     latestChatTurnRef.current = turnId;
     const requestId = globalThis.crypto?.randomUUID?.() ||
       `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     await _sendToEve(historyPayload, turnId, requestId);
+    return true;
   };
 
   const handleSuggestionClick = React.useCallback((suggestion) => {
