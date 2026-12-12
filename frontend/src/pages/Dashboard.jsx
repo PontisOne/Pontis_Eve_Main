@@ -8,6 +8,7 @@ import { Bell } from "lucide-react";
 import Sidebar from "../components/Sidebar";
 import ChatHub from "../components/ChatHub";
 import LivingProfile, { JobsTab } from "../components/LivingProfile";
+import BillingPage from "../components/BillingPage";
 import CandidateSettingsModal from "../components/CandidateSettingsModal";
 import {
   isVoiceIntakeCompleteStatus,
@@ -263,24 +264,6 @@ function ResumeContextPanel({ candidateId, candidateToken, documents, docsLoadin
       )}
     </aside>
   );
-}
-
-function BillingContextPanel({ candidateId }) {
-  const [billing, setBilling] = React.useState(null);
-  React.useEffect(() => {
-    if (!candidateId) return;
-    axios.get(`${API}/candidate/${candidateId}/billing`).then(({ data }) => setBilling(data)).catch(() => setBilling({}));
-  }, [candidateId]);
-  if (!billing) return <aside data-testid="billing-context" className="h-full p-6 text-sm text-[#777571]">Loading billing summary…</aside>;
-  const latest = billing.history?.[0];
-  return <aside data-testid="billing-context" className="h-full overflow-y-auto eve-scroll bg-[#FDFDFC] px-8 py-6">
-    <p className="text-[12px] font-semibold uppercase tracking-[.12em] text-[#7B6FB8]">Billing summary</p>
-    <h2 className="mt-1 text-[16px] font-medium text-[#1F1F1F]">{billing.status || "Subscription"}</h2>
-    <section className="mt-5 rounded-xl border border-black/[0.07] bg-white p-4">
-      <p className="text-[12px] font-medium text-[#777571]">Latest payment</p>
-      {latest ? <><p className="mt-2 text-sm font-medium capitalize text-[#1F1F1F]">{latest.status || "Payment"}</p><p className="mt-1 text-[13px] text-[#777571]">₹{((latest.amount_paise || 0) / 100).toLocaleString("en-IN")}</p></> : <p className="mt-2 text-[13px] text-[#777571]">No payment history yet.</p>}
-    </section>
-  </aside>;
 }
 
 function SectionContextPanel({ tab, selectedJob, documents, opportunitiesCount }) {
@@ -1180,12 +1163,17 @@ function Dashboard() {
     }
   }, [candidateId, confirmationState, getChatSessionId, pendingConfirmation, refreshProfile]);
 
-  const handleSendMessage = async (e) => {
+  const handleSendMessage = async (e, attachment = null) => {
     e.preventDefault();
     const text = inputValue.trim();
-    if (!text || sending || !chatRestored) return;
+    if ((!text && !attachment) || sending || !chatRestored) return false;
 
-    const userMsg = { id: `u-${Date.now()}-${++chatMessageSequenceRef.current}`, sender: "user", content: text };
+    const attachmentText = attachment
+      ? `\n\n[Attached file: ${attachment.name}]\n${attachment.content}`
+      : "";
+    const messageText = `${text}${attachmentText}`.trim();
+
+    const userMsg = { id: `u-${Date.now()}-${++chatMessageSequenceRef.current}`, sender: "user", content: messageText };
     const nextChats = [...chats, userMsg];
     setChats(nextChats);
     setInputValue("");
@@ -1195,12 +1183,13 @@ function Dashboard() {
     // The backend owns the durable transcript and supplies the complete
     // conversation to Sarvam. Send only this new turn so the request stays
     // bounded even after a long-running conversation.
-    const historyPayload = [{ role: "user", content: text }];
+    const historyPayload = [{ role: "user", content: messageText }];
     const turnId = latestChatTurnRef.current + 1;
     latestChatTurnRef.current = turnId;
     const requestId = globalThis.crypto?.randomUUID?.() ||
       `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     await _sendToEve(historyPayload, turnId, requestId);
+    return true;
   };
 
   const handleSuggestionClick = React.useCallback((suggestion) => {
@@ -1385,10 +1374,13 @@ function Dashboard() {
       {/* Dashboard top header with Bell */}
       <div className="shrink-0 grid h-16 grid-cols-[1fr_auto_1fr] items-center px-3 py-1 sm:px-5 border-b border-black/[0.05]">
         <div className="flex min-h-6 items-center">
-          <div
-            role="img"
-            aria-label="Pontis"
-            className="h-9 w-[156px] overflow-hidden rounded-md bg-[#1F1F1F] bg-no-repeat sm:h-10 sm:w-[174px]"
+          <button
+            type="button"
+            data-testid="pontis-logo-btn"
+            aria-label="Jobs"
+            title="Jobs"
+            onClick={() => handleSidebarTabChange("jobs")}
+            className="h-9 w-[156px] overflow-hidden rounded-md bg-[#1F1F1F] bg-no-repeat text-left sm:h-10 sm:w-[174px]"
             style={{
               backgroundImage: "url('/pontis.one.jpeg')",
               backgroundSize: "220px auto",
@@ -1610,7 +1602,11 @@ function Dashboard() {
             </div>
           ) : displayedRightPanelTab === "resume" ? (
             <ResumeContextPanel candidateId={candidateId} candidateToken={candidateToken} documents={documents} docsLoading={docsLoading} />
-          ) : displayedRightPanelTab === "billing" ? <BillingContextPanel candidateId={candidateId} />
+          ) : displayedRightPanelTab === "billing" ? (
+            <div className="h-full overflow-y-auto eve-scroll">
+              <BillingPage candidateId={candidateId} onUpgrade={() => setShowSubscriptionPlanPopup(true)} />
+            </div>
+          )
             : ["tracked", "documents", "opportunities"].includes(displayedRightPanelTab) ? <SectionContextPanel tab={displayedRightPanelTab} selectedJob={selectedJob} documents={documents} opportunitiesCount={opportunitiesCount} /> : <LivingProfile
             activeTab={displayedRightPanelTab}
             userProfile={userProfile}

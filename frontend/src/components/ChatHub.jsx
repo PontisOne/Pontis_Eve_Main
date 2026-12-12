@@ -245,6 +245,9 @@ export default function ChatHub({
 }) {
   const scrollRef = React.useRef(null);
   const inputRef = React.useRef(null);
+  const fileInputRef = React.useRef(null);
+  const [attachment, setAttachment] = React.useState(null);
+  const [attachmentError, setAttachmentError] = React.useState("");
 
   const resizeInput = React.useCallback(() => {
     const input = inputRef.current;
@@ -270,6 +273,51 @@ export default function ChatHub({
     if (!composerFocusToken) return;
     inputRef.current?.focus();
   }, [composerFocusToken]);
+
+  const handleAttachmentChange = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    const allowedTypes = new Set([
+      "text/plain",
+      "text/markdown",
+      "text/csv",
+      "application/json",
+    ]);
+    const allowedExtension = /\.(txt|md|csv|json|log)$/i.test(file.name);
+    if (!allowedTypes.has(file.type) && !allowedExtension) {
+      setAttachment(null);
+      setAttachmentError("Use a text file");
+      return;
+    }
+    if (file.size > 100_000) {
+      setAttachment(null);
+      setAttachmentError("File too large");
+      return;
+    }
+    try {
+      const content = typeof file.text === "function"
+        ? await file.text()
+        : await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = reject;
+          reader.readAsText(file);
+        });
+      setAttachment({ name: file.name, content: content.slice(0, 80_000) });
+      setAttachmentError("");
+    } catch {
+      setAttachment(null);
+      setAttachmentError("Couldn’t read file");
+    }
+  };
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    const selectedAttachment = attachment;
+    const result = await onSend(event, selectedAttachment);
+    if (result !== false) setAttachment(null);
+  };
 
   return (
     <section
@@ -354,23 +402,43 @@ export default function ChatHub({
         </div>
       )}
 
+      {attachmentError && (
+        <p data-testid="chat-attachment-error" className="mx-6 mb-2 text-[11.5px] text-red-700">
+          {attachmentError}
+        </p>
+      )}
+
       {/* Composer */}
       <div className="px-6 pb-6 pt-2">
         <form
-          onSubmit={onSend}
+          onSubmit={handleSubmit}
           data-testid="chat-input-area"
           aria-busy={sending}
           className="flex items-end gap-2 bg-white border border-black/[0.06] rounded-2xl pl-3 pr-1.5 py-1.5 shadow-[0_2px_6px_rgba(0,0,0,0.03)] focus-within:border-black/[0.14] transition-colors"
         >
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".txt,.md,.csv,.json,.log,text/plain,text/markdown,text/csv,application/json"
+            className="hidden"
+            data-testid="chat-attach-input"
+            onChange={handleAttachmentChange}
+          />
           <button
             type="button"
             className="w-7 h-7 rounded-full flex items-center justify-center text-[#9A9A98] hover:bg-black/[0.04]"
             data-testid="chat-attach-btn"
             aria-label="Attach"
             disabled={sending || !chatReady}
+            onClick={() => fileInputRef.current?.click()}
           >
             <Plus className="w-4 h-4" strokeWidth={1.75} />
           </button>
+          {attachment && (
+            <span data-testid="chat-attachment-chip" className="max-w-28 truncate rounded-md bg-[#F1F0ED] px-2 py-1 text-[11px] text-[#4A4A48]" title={attachment.name}>
+              {attachment.name}
+            </span>
+          )}
           <textarea
             ref={inputRef}
             data-testid="chat-text-input"
@@ -432,7 +500,7 @@ export default function ChatHub({
             <button
               type="submit"
               data-testid="chat-send-btn"
-              disabled={!inputValue.trim() || !chatReady}
+              disabled={(!inputValue.trim() && !attachment) || !chatReady}
               className="w-8 h-8 rounded-full bg-[#1F1F1F] text-white flex items-center justify-center disabled:opacity-40 hover:bg-black transition-colors"
               aria-label="Send"
             >
