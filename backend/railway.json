@@ -15,7 +15,8 @@
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261209_chat_request_leases.sql",
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261209_job_change_events.sql",
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261211_eve_prompt_first_flow.sql",
-      "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261212_chat_request_edit_progress.sql"
+      "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261212_chat_request_edit_progress.sql",
+      "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261213_resume_fix_chat_messages.sql"
     ]
   }
 }

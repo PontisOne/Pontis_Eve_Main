@@ -4,6 +4,8 @@ import { useSearchParams } from "react-router-dom";
 import { API } from "../lib/apiConfig";
 import { useApplicationFollowUp } from "../components/ApplicationFollowUp";
 import SkillGapPanel from "../components/SkillGapPanel";
+import ResumeSuggestionCard from "../components/ResumeSuggestionCard";
+import ResumeCanvas from "../components/ResumeCanvas";
 const plain = (value) => (value == null ? "" : String(value));
 const list = (value) => Array.isArray(value) ? value : [];
 const skillKey = (value) => plain(value).trim().toLowerCase();
@@ -104,12 +106,11 @@ export default function ResumeEditor() {
   const [newlyAddedSkills, setNewlyAddedSkills] = React.useState([]);
   const [error, setError] = React.useState("");
   const chatStorageKey = `eve:resume-chat:${candidateId || "unknown"}:${recommendationId || "unknown"}`;
-  const [chatMessages, setChatMessages] = React.useState(() => {
-    try {
-      const saved = JSON.parse(window.localStorage.getItem(chatStorageKey) || "[]");
-      return Array.isArray(saved) ? saved.filter((item) => item && ["user", "assistant"].includes(item.role) && typeof item.content === "string").slice(-30) : [];
-    } catch { return []; }
-  });
+  // The Fix My Resume conversation is stored on the server, one session per
+  // job, so it survives reloads and other devices and stays separate from
+  // Eve's main chat.
+  const [chatMessages, setChatMessages] = React.useState([]);
+  const [chatLoading, setChatLoading] = React.useState(true);
   const [chatInput, setChatInput] = React.useState("");
   const [chatBusy, setChatBusy] = React.useState(false);
   const [chatError, setChatError] = React.useState("");
@@ -119,9 +120,6 @@ export default function ResumeEditor() {
     try { return new Set(JSON.parse(window.localStorage.getItem(`${chatStorageKey}:interaction`) || "{}").applied || []); } catch { return new Set(); }
   });
   const [appliedDocumentChanges, setAppliedDocumentChanges] = React.useState([]);
-  const [previewUrl, setPreviewUrl] = React.useState("");
-  const [previewBusy, setPreviewBusy] = React.useState(false);
-  const [previewError, setPreviewError] = React.useState("");
   const skillsPreviewRef = React.useRef(null);
   const [remainingCredits] = React.useState(initialRemainingCredits === null ? null : Number(initialRemainingCredits));
   const [confirmedSkills, setConfirmedSkills] = React.useState(selectedSkills);
@@ -129,6 +127,11 @@ export default function ResumeEditor() {
   const [rejectedChangeIds, setRejectedChangeIds] = React.useState(() => {
     try { return new Set(JSON.parse(window.localStorage.getItem(`${chatStorageKey}:interaction`) || "{}").rejected || []); } catch { return new Set(); }
   });
+  // Read by the chat loader without re-running it whenever a set changes.
+  const appliedIdsRef = React.useRef(appliedChangeIds);
+  appliedIdsRef.current = appliedChangeIds;
+  const rejectedIdsRef = React.useRef(rejectedChangeIds);
+  rejectedIdsRef.current = rejectedChangeIds;
   const [fixCreditClaimId, setFixCreditClaimId] = React.useState(initialFixCreditClaimId);
   // ContentEditable blur and button click can share one event turn. Keep the
   // current parsed list outside render state so Save never posts a stale array.
@@ -145,9 +148,35 @@ export default function ResumeEditor() {
     ...old,
     [skillKey(item.skill)]: { status: "confirmed", evidence: item.candidate_evidence || [] },
   }));
-  React.useEffect(() => {
-    try { window.localStorage.setItem(chatStorageKey, JSON.stringify(chatMessages.slice(-30))); } catch { /* storage is optional */ }
-  }, [chatStorageKey, chatMessages]);
+  const loadChat = React.useCallback(async () => {
+    if (!candidateId || !recommendationId) return;
+    setChatLoading(true); setChatError("");
+    try {
+      const { data } = await axios.get(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-chat`, { __eveSilentError: true });
+      setChatMessages(list(data?.messages).filter((item) => item && ["user", "assistant"].includes(item.role) && typeof item.content === "string"));
+      const pending = data?.pending_suggestion;
+      const openChanges = list(pending?.document_changes).filter((change) => !appliedIdsRef.current.has(change.change_id) && !rejectedIdsRef.current.has(change.change_id));
+      setPendingSuggestion(openChanges.length && pending?.resume_changes ? { ...pending, document_changes: openChanges } : null);
+    } catch (e) {
+      setChatError(apiMessage(e, "Eve couldn't load this conversation. You can still ask a question."));
+    } finally { setChatLoading(false); }
+  }, [candidateId, recommendationId]);
+  React.useEffect(() => { loadChat(); }, [loadChat]);
+  const resetChat = async () => {
+    if (chatBusy) return;
+    setChatBusy(true);
+    try {
+      await axios.delete(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-chat`);
+      setPendingSuggestion(null);
+      setChatMessages([]);
+    } catch (e) {
+      setChatError(apiMessage(e, "Couldn't start over. Please try again."));
+      setChatBusy(false);
+      return;
+    }
+    setChatBusy(false);
+    await loadChat();
+  };
   React.useEffect(() => {
     try {
       window.localStorage.setItem(`${chatStorageKey}:interaction`, JSON.stringify({
@@ -178,21 +207,6 @@ export default function ResumeEditor() {
       .catch((e) => setError(apiMessage(e, "Unable to load your resume.")));
   }, [candidateId, recommendationId, selectedSkills, params]);
 
-  React.useEffect(() => {
-    if (!candidateId || !recommendationId || !resume || !guidance?.original_resume_mime_type) return undefined;
-    let active = true;
-    setPreviewBusy(true); setPreviewError("");
-    axios.get(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume/preview`, { responseType: "blob" })
-      .then(({ data }) => { if (active) setPreviewUrl((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(data); }); })
-      .catch((error) => {
-        if (!active) return;
-        const status = error?.response?.status;
-        const detail = error?.response?.data?.detail;
-        setPreviewError(status ? `Uploaded resume preview failed (${status})${typeof detail === "string" ? `: ${detail}` : "."}` : "Unable to reach the uploaded resume preview endpoint.");
-      })
-      .finally(() => { if (active) setPreviewBusy(false); });
-    return () => { active = false; };
-  }, [candidateId, recommendationId, guidance, result]);
   React.useEffect(() => {
     const element = skillsPreviewRef.current;
     if (!element || !resume) return;
@@ -265,9 +279,9 @@ export default function ResumeEditor() {
     }
     setChatMessages((old) => [...old, { role: "user", content: message }]); setChatInput(""); setChatBusy(true); setChatError("");
     try {
-      const { data } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-chat`, { resume, messages: chatMessages, message, confirmation_state: skillConfirmations, interaction_state: { applied_change_ids: [...appliedChangeIds], rejected_change_ids: [...rejectedChangeIds] } });
+      const { data } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-chat`, { resume, message, confirmation_state: skillConfirmations, interaction_state: { applied_change_ids: [...appliedChangeIds], rejected_change_ids: [...rejectedChangeIds] } });
       setChatMessages((old) => [...old, { role: "assistant", content: data.message }]);
-      if (data.resume_changes) setPendingSuggestion(data);
+      setPendingSuggestion(data.resume_changes && list(data.document_changes).length ? data : null);
     } catch (e) { setChatError(apiMessage(e, "Eve is unavailable right now. Your draft is unchanged.")); }
     finally { setChatBusy(false); }
   };
@@ -291,6 +305,25 @@ export default function ResumeEditor() {
     setPendingSuggestion(null);
     setApplyingSuggestion(true);
     window.setTimeout(() => setApplyingSuggestion(false), 900);
+  };
+  // A line the candidate rewrote directly on their resume page.
+  const editLine = (plan) => {
+    setResume((old) => {
+      const current = list(old.document_changes);
+      if (plan.kind === "update") {
+        return { ...old, document_changes: current.map((item) => item.change_id === plan.changeId ? { ...item, content: plan.content } : item) };
+      }
+      const pageEdit = {
+        change_id: globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `change-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        section: "document",
+        action: "replace_text",
+        original_text: plan.original,
+        content: plan.content,
+        candidate_evidence: "Edited by the candidate on their resume",
+        requires_approval: true,
+      };
+      return { ...old, document_changes: [...current, pageEdit] };
+    });
   };
   const rejectSuggestion = () => {
     const ids = (pendingSuggestion?.document_changes || []).map((change) => change.change_id).filter(Boolean);
@@ -402,6 +435,8 @@ export default function ResumeEditor() {
     }}
     className="mt-2 leading-6 outline-none rounded hover:bg-slate-50 focus:bg-amber-50 focus:ring-1 focus:ring-amber-300"
   />;
+  const hasOriginal = Boolean(guidance?.original_resume_mime_type);
+  const unsavedChanges = list(resume.document_changes).filter((item) => item?.change_id && !appliedChangeIds.has(item.change_id));
   const download = async () => {
     if (!result?.resume_download_url) return;
     const response = await axios.get(`${API}${result.resume_download_url}`, { responseType: "blob" });
@@ -412,9 +447,11 @@ export default function ResumeEditor() {
   return <main className="min-h-screen bg-slate-100 p-4 text-slate-900 md:p-8" data-testid="resume-editor-page">
     <header className="mx-auto mb-5 flex max-w-[1500px] items-center justify-between"><div><p className="text-lg font-semibold">Review Your New Resume</p><p className="text-xs text-slate-500">ATS-friendly draft for this job. Review every detail before saving.</p>{remainingCredits != null && <p data-testid="resume-fix-credit-balance" className="mt-1 text-xs font-medium text-slate-700">{remainingCredits} {initialCreditPhase === "starter" ? "starter" : "daily"} credits remaining</p>}</div><div className="flex items-center gap-3"><button onClick={save} disabled={saving} className="rounded-lg bg-[#70659A] px-5 py-2.5 text-sm font-medium text-white disabled:opacity-50">{saving ? "Saving…" : "Save Changes"}</button><button type="button" data-testid="resume-editor-back" onClick={() => window.history?.back?.()} className="rounded-lg bg-black/[.05] px-5 py-2.5 text-sm font-medium text-slate-700">Back</button></div></header>
     <div className="mx-auto grid max-w-[1500px] gap-6 lg:grid-cols-[minmax(320px,40%)_minmax(0,60%)]">
-      <article className={`order-2 min-h-[1056px] bg-white px-8 py-12 shadow-lg transition-shadow md:px-16 ${applyingSuggestion ? "ring-2 ring-[#70659A] shadow-xl" : ""}`} data-testid="resume-document">
+      <article className={`order-2 bg-white shadow-lg transition-shadow ${hasOriginal ? "p-4 md:p-6" : "min-h-[1056px] px-8 py-12 md:px-16"} ${applyingSuggestion ? "ring-2 ring-[#70659A] shadow-xl" : ""}`} data-testid="resume-document">
         {applyingSuggestion && <div className="mb-4 flex items-center gap-2 rounded-lg bg-violet-50 px-3 py-2 text-xs text-violet-800" role="status"><span className="inline-block h-2 w-2 animate-pulse rounded-full bg-violet-600" /> Eve is placing the approved update in the correct section…</div>}
-        <div className="mb-6" data-testid="actual-document-preview"><p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Document preview</p>{previewBusy && <p className="rounded bg-slate-100 p-3 text-sm text-slate-600">Rendering latest document…</p>}{previewError && <p className="rounded bg-amber-50 p-3 text-sm text-amber-800">{previewError}</p>}{previewUrl && <iframe title="Updated resume document preview" src={previewUrl} className="h-[900px] w-full rounded border" />}</div>
+        {hasOriginal && <ResumeCanvas candidateId={candidateId} recommendationId={recommendationId} changes={unsavedChanges} savedChanges={appliedDocumentChanges} refreshKey={result} onEditLine={editLine} />}
+        <details open={!hasOriginal} className={hasOriginal ? "mt-6 rounded-lg border bg-slate-50 p-4" : ""} data-testid="resume-text-editor">
+        <summary className={hasOriginal ? "cursor-pointer text-sm font-medium text-slate-700" : "sr-only"}>Edit as text (used for job matching)</summary>
         <header className="border-b-2 border-slate-800 pb-5 text-center"><Editable value={resume.name} onChange={(v) => update("name", v)} className="text-3xl font-bold tracking-wide" testId="resume-name" /><Editable value={resume.headline} onChange={(v) => update("headline", v)} className="mt-1 text-lg text-slate-600" testId="resume-headline" /><Editable value={[resume.location, resume.email, resume.phone].filter(Boolean).join(" | ")} onChange={(v) => { const [location, email, phone] = v.split("|").map((x) => x.trim()); setResume((old) => ({ ...old, location, email, phone })); }} className="mt-2 text-sm text-slate-600" testId="resume-contact" /></header>
         <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">PROFESSIONAL SUMMARY</h2><Editable value={resume.bio} onChange={(v) => update("bio", v)} className={`mt-3 whitespace-pre-wrap leading-6 ${appliedDocumentChanges.some((change) => change.section === "summary") ? "rounded bg-green-100" : ""}`} multiline testId="resume-summary" /></section>
         <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">SKILLS</h2>{renderSkills()}</section>
@@ -422,9 +459,10 @@ export default function ResumeEditor() {
         {list(resume.projects).length > 0 && <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">PROJECTS</h2><div className="mt-3">{renderEntries("projects")}</div></section>}
         <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">EDUCATION</h2><div className="mt-3">{renderEntries("education")}</div></section>
         {list(resume.certifications).length > 0 && <section className="mt-7"><h2 className="border-b text-sm font-bold tracking-[.18em]">CERTIFICATIONS</h2><Editable value={list(resume.certifications).join(" • ")} onChange={(v) => update("certifications", v.split(/[,•\n]/).map((x) => x.trim()).filter(Boolean))} className="mt-3" multiline testId="resume-certifications" /></section>}
+        </details>
       </article>
-      <aside className="order-1 space-y-4"><SkillGapPanel skillGaps={skillGaps.map((item) => ({ ...item, skillKey: skillKey(item.skill) }))} confirmations={skillConfirmations} onConfirm={confirmSkill} /><section className="flex max-h-[70vh] min-h-[520px] flex-col rounded-xl bg-white p-5 shadow-sm" data-testid="eve-chat-panel"><p className="text-base font-semibold">AI Chat - Eve</p><p className="mt-1 text-xs text-slate-600">Ask about your resume and review suggestions before applying.</p><div className="min-h-0 flex-1 space-y-3 overflow-y-auto py-4" data-testid="eve-chat-history">{chatMessages.length === 0 && <p className="rounded-lg bg-[#EEEAF8] p-3 text-sm">Tell me which part of your resume you would like to improve.</p>}{chatMessages.map((item, index) => <div key={index} className={`rounded-lg p-3 text-sm ${item.role === "user" ? "ml-6 bg-slate-100" : "mr-6 bg-[#EEEAF8]"}`}>{item.content}</div>)}{chatBusy && <p className="text-xs text-slate-500">Eve is thinking...</p>}</div>{pendingSuggestion && <div className="mb-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm"><p className="font-semibold">Eve prepared a suggestion</p><div className="mt-2 flex gap-2"><button type="button" onClick={applySuggestion} className="rounded bg-slate-900 px-3 py-2 text-xs text-white">Apply to Resume</button><button type="button" onClick={rejectSuggestion} className="rounded bg-white px-3 py-2 text-xs">Reject</button></div></div>}<form onSubmit={sendChat} className="flex gap-2"><input value={chatInput} onChange={(event) => setChatInput(event.target.value)} placeholder="Ask Eve about your resume..." className="min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm" aria-label="Message Eve" /><button type="submit" disabled={chatBusy || !chatInput.trim()} className="rounded-lg bg-[#70659A] px-4 py-2 text-sm text-white disabled:opacity-50">Send</button></form>{chatError && <p className="mt-2 text-xs text-red-700">{chatError}</p>}</section><section className="rounded-xl bg-[#EEEAF8] p-5 shadow-sm"><p className="text-sm font-semibold">ATS-friendly draft created</p><p className="mt-4 text-xs font-semibold uppercase tracking-wide text-[#62578F]">What changed</p><ul className="mt-3 space-y-2 text-sm"><li>• Summary shortened to the strongest two sentences</li><li>• Selected missing skills added</li><li>• Experience converted into concise bullet points</li><li>• Project descriptions reduced to key evidence</li></ul><p className="mt-4 text-xs text-slate-600">Only your existing information was reorganized. Review before saving.</p></section><section className="rounded-xl bg-white p-5 shadow-sm"><p className="text-xs font-bold tracking-wide text-slate-500">JOB MATCH</p><p className="mt-2 text-3xl font-bold">{oldScore == null ? "—" : `${oldScore}%`}</p><p className="mt-5 text-sm font-medium">Missing skills from the job description:</p><div className="mt-2 flex flex-wrap gap-2">{list(guidance?.missing_skills).map((skill) => <button type="button" key={skill} onClick={() => addSuggestedSkill(skill)} className="rounded-full bg-slate-100 px-2.5 py-1 text-xs hover:bg-slate-200">+ {skill}</button>)}</div>{guidance?.experience_requirement ? <div className="mt-5 border-t pt-4"><p className="text-xs font-medium">Experience comparison</p><p className="mt-2 text-xs text-slate-600">Required: {guidance.experience_requirement}</p><p className="text-xs text-slate-600">Your resume: {resume.experience_years ? `${resume.experience_years} years` : "Not specified"}</p></div> : <p className="mt-5 text-xs text-slate-600">No specific experience requirement provided.</p>}</section>
-        {result && <section className="rounded-xl bg-emerald-50 p-5" data-testid="resume-save-result"><p className="font-semibold text-emerald-900">Resume updated ✓</p><p className="mt-3 text-sm">Previous match: {oldScore == null ? "—" : `${oldScore}%`}</p><p className="text-sm">New match: <strong><MatchOdometer from={oldScore} to={newScore} /></strong></p><p className="text-sm">Actual change: {change == null ? "—" : `${change >= 0 ? "+" : ""}${change} percentage points`}</p>{result.score_delta === 0 && <p className="mt-1 text-xs text-slate-600">The score did not change; the saved evidence may need stronger job-relevant support.</p>}{result.newly_matched_skills?.length > 0 && <p className="mt-1 text-xs text-slate-600">Newly matched: {result.newly_matched_skills.join(", ")}</p>}{result.remaining_missing_skills?.length > 0 && <p className="mt-1 text-xs text-slate-600">Remaining gaps: {result.remaining_missing_skills.join(", ")}</p>}<button onClick={download} className="mt-4 w-full rounded-lg bg-white py-2 text-sm font-medium">Download Updated Resume</button><button onClick={() => openApplication({ ...guidance, id: guidance?.id || recommendationId })} disabled={!guidance?.job_url} className="mt-2 w-full rounded-lg bg-slate-900 py-2 text-sm font-medium text-white disabled:opacity-50">Apply Now</button></section>}
+      <aside className="order-1 space-y-4"><SkillGapPanel skillGaps={skillGaps.map((item) => ({ ...item, skillKey: skillKey(item.skill) }))} confirmations={skillConfirmations} onConfirm={confirmSkill} /><section className="flex max-h-[70vh] min-h-[520px] flex-col rounded-xl bg-white p-5 shadow-sm" data-testid="eve-chat-panel"><div className="flex items-start justify-between gap-3"><div><p className="text-base font-semibold">AI Chat - Eve</p><p className="mt-1 text-xs text-slate-600">Eve compares your resume with this job and suggests changes. Nothing is applied until you approve it.</p></div><button type="button" data-testid="eve-chat-reset" onClick={resetChat} disabled={chatBusy || chatLoading} className="shrink-0 rounded-lg bg-black/[.05] px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50">Start over</button></div><div className="min-h-0 flex-1 space-y-3 overflow-y-auto py-4" data-testid="eve-chat-history">{chatLoading && chatMessages.length === 0 && <p className="text-xs text-slate-500" data-testid="eve-chat-loading">Eve is comparing your resume with this job…</p>}{!chatLoading && chatMessages.length === 0 && <p className="rounded-lg bg-[#EEEAF8] p-3 text-sm">Tell me which part of your resume you would like to improve for this job.</p>}{chatMessages.map((item, index) => <div key={item.id || index} className={`whitespace-pre-wrap rounded-lg p-3 text-sm ${item.role === "user" ? "ml-6 bg-slate-100" : "mr-6 bg-[#EEEAF8]"}`}>{item.content}</div>)}{chatBusy && <p className="text-xs text-slate-500">Eve is thinking...</p>}</div>{pendingSuggestion && <ResumeSuggestionCard suggestion={pendingSuggestion} onApply={applySuggestion} onReject={rejectSuggestion} disabled={chatBusy} />}<form onSubmit={sendChat} className="flex gap-2"><input value={chatInput} onChange={(event) => setChatInput(event.target.value)} placeholder="Ask Eve about this job or your resume..." className="min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm" aria-label="Message Eve" /><button type="submit" disabled={chatBusy || !chatInput.trim()} className="rounded-lg bg-[#70659A] px-4 py-2 text-sm text-white disabled:opacity-50">Send</button></form>{chatError && <p className="mt-2 text-xs text-red-700">{chatError}</p>}</section><section className="rounded-xl bg-[#EEEAF8] p-5 shadow-sm"><p className="text-sm font-semibold">ATS-friendly draft created</p><p className="mt-4 text-xs font-semibold uppercase tracking-wide text-[#62578F]">What changed</p><ul className="mt-3 space-y-2 text-sm"><li>• Summary shortened to the strongest two sentences</li><li>• Selected missing skills added</li><li>• Experience converted into concise bullet points</li><li>• Project descriptions reduced to key evidence</li></ul><p className="mt-4 text-xs text-slate-600">Only your existing information was reorganized. Review before saving.</p></section><section className="rounded-xl bg-white p-5 shadow-sm"><p className="text-xs font-bold tracking-wide text-slate-500">JOB MATCH</p><p className="mt-2 text-3xl font-bold">{oldScore == null ? "—" : `${oldScore}%`}</p><p className="mt-5 text-sm font-medium">Missing skills from the job description:</p><div className="mt-2 flex flex-wrap gap-2">{list(guidance?.missing_skills).map((skill) => <button type="button" key={skill} onClick={() => addSuggestedSkill(skill)} className="rounded-full bg-slate-100 px-2.5 py-1 text-xs hover:bg-slate-200">+ {skill}</button>)}</div>{guidance?.experience_requirement ? <div className="mt-5 border-t pt-4"><p className="text-xs font-medium">Experience comparison</p><p className="mt-2 text-xs text-slate-600">Required: {guidance.experience_requirement}</p><p className="text-xs text-slate-600">Your resume: {resume.experience_years ? `${resume.experience_years} years` : "Not specified"}</p></div> : <p className="mt-5 text-xs text-slate-600">No specific experience requirement provided.</p>}</section>
+        {result && <section className="rounded-xl bg-emerald-50 p-5" data-testid="resume-save-result"><p className="font-semibold text-emerald-900">Resume updated ✓</p><p className="mt-3 text-sm">Previous match: {oldScore == null ? "—" : `${oldScore}%`}</p><p className="text-sm">New match: <strong><MatchOdometer from={oldScore} to={newScore} /></strong></p><p className="text-sm">Actual change: {change == null ? "—" : `${change >= 0 ? "+" : ""}${change} percentage points`}</p>{result.eligibility_warning && <p className="mt-1 text-xs text-amber-800" data-testid="resume-eligibility-warning">{result.eligibility_warning}</p>}{list(result.fallback_change_ids).length > 0 && <p className="mt-1 text-xs text-sky-900" data-testid="resume-fallback-notice">{list(result.fallback_change_ids).length === 1 ? "1 change" : `${list(result.fallback_change_ids).length} changes`} could not fit into your resume's layout and {list(result.fallback_change_ids).length === 1 ? "was" : "were"} added on an extra page at the end.</p>}{result.score_delta === 0 && !result.eligibility_warning && <p className="mt-1 text-xs text-slate-600">The score did not change; the saved evidence may need stronger job-relevant support.</p>}{result.newly_matched_skills?.length > 0 && <p className="mt-1 text-xs text-slate-600">Newly matched: {result.newly_matched_skills.join(", ")}</p>}{result.remaining_missing_skills?.length > 0 && <p className="mt-1 text-xs text-slate-600">Remaining gaps: {result.remaining_missing_skills.join(", ")}</p>}<button onClick={download} className="mt-4 w-full rounded-lg bg-white py-2 text-sm font-medium">Download Updated Resume</button><button onClick={() => openApplication({ ...guidance, id: guidance?.id || recommendationId })} disabled={!guidance?.job_url} className="mt-2 w-full rounded-lg bg-slate-900 py-2 text-sm font-medium text-white disabled:opacity-50">Apply Now</button></section>}
         {applicationFollowUpModal}</aside>
     </div>{claimWarning && <p className="mx-auto mt-4 max-w-[1180px] text-sm text-amber-700" data-testid="resume-claim-warning">{claimWarning}</p>}{error && <p className="mx-auto mt-4 max-w-[1180px] text-sm text-red-700">{error}</p>}
   </main>;

@@ -6,6 +6,7 @@ document from parsed profile JSON and never mutates the source file.
 
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -16,6 +17,22 @@ from docx.oxml import OxmlElement
 from docx.text.paragraph import Paragraph
 
 from .section_mapper import section_for_heading
+
+SUPPORTED_SECTIONS = {
+    "summary",
+    "skills",
+    "work_experience",
+    "projects",
+    "education",
+    "certifications",
+}
+SUPPORTED_ACTIONS = {
+    "add_entry",
+    "update_entry",
+    "add_detail",
+    "add_skill",
+    "replace_text",
+}
 
 
 class UnsupportedDocxEdit(ValueError):
@@ -91,6 +108,50 @@ def _resolve_entry(
     raise UnsupportedDocxEdit("A stable DOCX entry target is required.")
 
 
+def _collapse_space(value: str) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _replace_paragraph_text(
+    document: Document, heading: Paragraph | None, change: dict[str, Any]
+) -> None:
+    """Rewrite one paragraph, keeping its paragraph and run style.
+
+    The original text must occur in exactly one paragraph of the section, or
+    (when the section has none, or is unknown) of the whole document;
+    otherwise the edit is ambiguous and the save is refused.
+    """
+    original = _collapse_space(change.get("original_text"))
+    content = str(change.get("content") or "").strip()
+    if not original:
+        raise UnsupportedDocxEdit("A rewrite needs the original text it replaces.")
+    pattern = re.compile(re.escape(original), re.IGNORECASE)
+    def matching(paragraphs: list[Paragraph]) -> list[Paragraph]:
+        return [p for p in paragraphs if pattern.search(_collapse_space(p.text))]
+
+    matches = []
+    if heading is not None:
+        matches = matching(_section_paragraphs(document, heading))
+    if not matches:
+        matches = matching(list(_paragraphs(document)))
+    if len(matches) != 1:
+        raise UnsupportedDocxEdit(
+            "The text to rewrite was not found exactly once in the DOCX section."
+        )
+    paragraph = matches[0]
+    current = _collapse_space(paragraph.text)
+    replaced = pattern.sub(lambda _match: content, current, count=1)
+    runs = list(paragraph.runs)
+    if not runs:
+        paragraph.add_run(replaced)
+        return
+    # Keep the first run (and therefore its font) and drop the rest; the
+    # paragraph itself keeps its style, indentation and bullet numbering.
+    runs[0].text = replaced
+    for run in runs[1:]:
+        run._r.getparent().remove(run._r)
+
+
 def locate_sections(document: Document) -> dict[str, Paragraph]:
     sections: dict[str, Paragraph] = {}
     for paragraph in _paragraphs(document):
@@ -117,11 +178,24 @@ def apply_changes(source: Path, destination: Path, changes: list[dict[str, Any]]
             section = str(change.get("section") or "")
             content = str(change.get("content") or "").strip()
             action = str(change.get("action") or "add_skill" if section == "skills" else change.get("action") or "add_entry")
-            if section not in {"summary", "skills", "work_experience", "projects", "education", "certifications"} or action not in {"add_entry", "update_entry", "add_detail", "add_skill"} or not content:
+            rewrite = action == "replace_text"
+            if (
+                (
+                    section not in SUPPORTED_SECTIONS
+                    and not (rewrite and section == "document")
+                )
+                or action not in SUPPORTED_ACTIONS
+                or not content
+            ):
                 raise UnsupportedDocxEdit("Invalid DOCX section change.")
-            if content.casefold() in existing_text:
+            if not rewrite and content.casefold() in existing_text:
                 continue
             heading = sections.get(section)
+            if rewrite:
+                # A rewrite may target any line (the candidate can edit the
+                # page directly); the section only narrows the search.
+                _replace_paragraph_text(document, heading, change)
+                continue
             if heading is None:
                 raise UnsupportedDocxEdit(f"No recognizable {section} heading was found.")
             if action in {"update_entry", "add_detail"}:
