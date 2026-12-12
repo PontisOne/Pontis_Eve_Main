@@ -1,5 +1,5 @@
 import React from "react";
-import { Plus, Send, Pause, ChevronDown, Phone, Mic } from "lucide-react";
+import { Plus, Send, Pause, ChevronDown, Phone, Mic, CircleCheck, LoaderCircle } from "lucide-react";
 import { repairMojibake } from "@/lib/textEncoding";
 
 function CallSummaryPill({ label, time }) {
@@ -47,6 +47,68 @@ function ActionSummary({ label }) {
   );
 }
 
+function formatEditValue(value) {
+  if (value === null || value === undefined || value === "") return "";
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  return repairMojibake(String(value));
+}
+
+/**
+ * Confirms an explicit profile edit Eve has already saved. The values come
+ * from the backend's applied operations, not from Eve's wording, so the card
+ * always shows exactly what is now on the profile.
+ */
+export function ProfileEditCard({ edit, onView }) {
+  const changes = Array.isArray(edit?.changes) ? edit.changes : [];
+  if (!changes.length) return null;
+  const problems = Array.isArray(edit?.problems) ? edit.problems : [];
+  return (
+    <div
+      data-testid="profile-edit-card"
+      role="status"
+      className="profile-edit-card mt-2 max-w-[92%] rounded-xl border border-[#D8D5E3] bg-white px-3.5 py-3 shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+    >
+      <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#3F7A4F]">
+        <CircleCheck className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
+        <span>Profile updated</span>
+      </div>
+      <ul className="mt-2 space-y-2">
+        {changes.map((change, index) => {
+          const before = formatEditValue(change?.before);
+          const after = formatEditValue(change?.after);
+          return (
+            <li key={`${change?.label}-${index}`} data-testid="profile-edit-change" className="text-[12px] leading-[1.5]">
+              <p className="font-medium text-[#4A4A48]">
+                {repairMojibake(String(change?.label || "Profile"))}
+                {change?.count > 1 ? <span className="font-normal text-[#9A9A98]"> · {change.count} places</span> : null}
+              </p>
+              {before && (
+                <p className="text-[#9A9A98] line-through decoration-[#C9C6D3]" data-testid="profile-edit-before">{before}</p>
+              )}
+              {after && <p className="text-[#1F1F1F]" data-testid="profile-edit-after">{after}</p>}
+            </li>
+          );
+        })}
+      </ul>
+      {problems.length > 0 && (
+        <p data-testid="profile-edit-problems" className="mt-2 text-[11.5px] text-[#8A5A00]">
+          {problems.join(" ")}
+        </p>
+      )}
+      {onView && (
+        <button
+          type="button"
+          data-testid="profile-edit-view"
+          onClick={() => onView(edit)}
+          className="mt-2.5 text-[11.5px] font-medium text-[#6A5E9D] underline underline-offset-2 hover:text-[#1F1F1F]"
+        >
+          Show on profile
+        </button>
+      )}
+    </div>
+  );
+}
+
 function EveMessage({ content }) {
   return (
     <div className="max-w-[92%] pr-2">
@@ -86,6 +148,9 @@ export default function ChatHub({
   onReject,
   chatError,
   onRetryChat,
+  onViewProfileEdit,
+  progressLabel,
+  pauseLocked = false,
 }) {
   const scrollRef = React.useRef(null);
   const inputRef = React.useRef(null);
@@ -104,7 +169,7 @@ export default function ChatHub({
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [chats, sending]);
+  }, [chats, sending, progressLabel]);
 
   React.useEffect(() => {
     resizeInput();
@@ -134,10 +199,12 @@ export default function ChatHub({
           if (c.isActionSummary)
             return <ActionSummary key={c.id} label={c.label} />;
 
-          return c.sender === "user" ? (
-            <UserMessage key={c.id} content={c.content} />
-          ) : (
-            <EveMessage key={c.id} content={c.content} />
+          if (c.sender === "user") return <UserMessage key={c.id} content={c.content} />;
+          return (
+            <div key={c.id}>
+              <EveMessage content={c.content} />
+              {c.profileEdit && <ProfileEditCard edit={c.profileEdit} onView={onViewProfileEdit} />}
+            </div>
           );
         })}
 
@@ -157,7 +224,9 @@ export default function ChatHub({
               className="w-1.5 h-1.5 rounded-full bg-[#B5B5B3] animate-pulse"
               style={{ animationDelay: "240ms" }}
             />
-            <span className="ml-1">Eve is working on it…</span>
+            <span className="ml-1" data-testid="chat-progress-label">
+              {repairMojibake(progressLabel || "Eve is working on it…")}
+            </span>
           </div>
         )}
       </div>
@@ -225,7 +294,7 @@ export default function ChatHub({
                 e.currentTarget.form?.requestSubmit();
               }
             }}
-            placeholder="Ask Eve anything…"
+            placeholder={sending ? "You can type again once Eve is done…" : "Ask Eve anything…"}
             className="flex-1 min-w-0 max-h-40 resize-none bg-transparent border-none text-[13.5px] leading-5 text-[#1F1F1F] placeholder:text-[#B5B5B3] focus:outline-none py-1 font-normal"
             disabled={sending || !chatReady}
           />
@@ -241,7 +310,18 @@ export default function ChatHub({
               <Mic className="w-4 h-4" strokeWidth={1.75} />
             </button>
           )}
-          {sending ? (
+          {sending && pauseLocked ? (
+            <button
+              type="button"
+              data-testid="chat-busy-btn"
+              disabled
+              className="w-8 h-8 rounded-full bg-[#1F1F1F] text-white flex items-center justify-center opacity-60 cursor-not-allowed"
+              aria-label="Eve is updating your profile"
+              title="Eve is updating your profile"
+            >
+              <LoaderCircle className="w-3.5 h-3.5 animate-spin" strokeWidth={2.25} />
+            </button>
+          ) : sending ? (
             <button
               type="button"
               data-testid="chat-pause-btn"

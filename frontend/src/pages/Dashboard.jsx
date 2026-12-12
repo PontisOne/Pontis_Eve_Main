@@ -104,6 +104,14 @@ const PROFILE_UPDATE_SECTION_BY_FIELD = {
   hobbies: "profile-additional-information",
 };
 
+// How long a chat edit stays marked on the profile.
+const PROFILE_EDIT_HIGHLIGHT_MS = 8000;
+// How often the live progress of a chat turn is polled.
+const CHAT_PROGRESS_POLL_MS = 500;
+// Stages during which a profile edit is being written: the turn can't be
+// paused then, because the change would land without the candidate knowing.
+const CHAT_EDIT_LOCKED_STAGES = new Set(["found", "saving", "verifying", "confirming", "showing"]);
+
 function profileUpdateSections(updates) {
   if (!updates || typeof updates !== "object") return [];
   const sections = Object.keys(updates).map((field) => PROFILE_UPDATE_SECTION_BY_FIELD[field]).filter(Boolean);
@@ -886,6 +894,8 @@ function Dashboard() {
   const chatMessageSequenceRef = React.useRef(0);
   const activeChatAbortControllerRef = React.useRef(null);
   const [profileNavigationRequest, setProfileNavigationRequest] = React.useState(null);
+  const [chatProgress, setChatProgress] = React.useState(null);
+  const chatEditLocked = sending && CHAT_EDIT_LOCKED_STAGES.has(chatProgress?.stage);
 
   const profileRefreshSeqRef = React.useRef(0);
   const mountedRef = React.useRef(true);
@@ -896,10 +906,56 @@ function Dashboard() {
     };
   }, []);
 
+  // Scroll the profile to an applied chat edit and mark exactly what changed.
+  const showProfileEdit = React.useCallback((edit, key = "view") => {
+    const sections = Array.isArray(edit?.sections) ? edit.sections : [];
+    if (!sections.length) return;
+    const highlights = (edit.changes || [])
+      .filter((change) => change?.highlight)
+      .map((change) => ({ text: change.highlight, match: change.match || "line" }));
+    setProfileNavigationRequest({
+      sections,
+      highlights,
+      durationMs: PROFILE_EDIT_HIGHLIGHT_MS,
+      requestId: `${Date.now()}-${key}`,
+    });
+  }, []);
+
+  // Poll the backend's live stage for this chat turn ("Reading your
+  // message…", "Found it: …", "Updating your profile…"). Best-effort: a
+  // failed poll only means the generic typing text stays on screen.
+  const startChatProgressPolling = React.useCallback((requestId, turnId) => {
+    if (!candidateId || !requestId) return () => {};
+    let stopped = false;
+    let timer = null;
+    const poll = async () => {
+      if (stopped) return;
+      try {
+        const { data } = await axios.get(
+          `${API}/candidate/${candidateId}/chat/requests/${encodeURIComponent(requestId)}/progress`,
+          { params: { session_id: getChatSessionId() }, __eveSilentError: true },
+        );
+        if (!stopped && turnId === latestChatTurnRef.current && data?.label) {
+          setChatProgress({ stage: data.stage, label: data.label });
+        }
+      } catch {
+        // Progress is cosmetic; the chat request itself reports failures.
+      }
+      if (!stopped) timer = window.setTimeout(poll, CHAT_PROGRESS_POLL_MS);
+    };
+    timer = window.setTimeout(poll, CHAT_PROGRESS_POLL_MS);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [candidateId, getChatSessionId]);
+
   const _sendToEve = React.useCallback(async (historyPayload, turnId, requestId) => {
     const abortController = new AbortController();
     activeChatAbortControllerRef.current = abortController;
     setSending(true);
+    setChatProgress(null);
+    const stopProgress = startChatProgressPolling(requestId, turnId);
     try {
       const res = await axios.post(`${API}/chat`, {
         messages: historyPayload,
@@ -907,11 +963,17 @@ function Dashboard() {
         request_id: requestId,
         candidate_id: candidateId,
       }, { signal: abortController.signal });
+      stopProgress();
       if (turnId !== latestChatTurnRef.current) return;
       setChatError(null);
       setFailedChatRequest(null);
       const reply = res?.data?.reply?.trim();
       const profileUpdates = res?.data?.profile_updates;
+      // Explicit edits the backend already applied and saved this turn.
+      const profileEdits = res?.data?.profile_edits;
+      const appliedEdits = Array.isArray(profileEdits?.changes) && profileEdits.changes.length > 0
+        ? profileEdits
+        : null;
       if (res?.data?.confirmation_status === "pending" && res?.data?.confirmation_id) {
         setPendingConfirmation(res.data.confirmation || {
           id: res.data.confirmation_id,
@@ -939,7 +1001,12 @@ function Dashboard() {
       if (reply) {
         setChats((prev) => [
           ...prev,
-          { id: `e-${Date.now()}-${++chatMessageSequenceRef.current}`, sender: "eve", content: repairMojibake(reply) },
+          {
+            id: `e-${Date.now()}-${++chatMessageSequenceRef.current}`,
+            sender: "eve",
+            content: repairMojibake(reply),
+            ...(appliedEdits ? { profileEdit: appliedEdits } : {}),
+          },
         ]);
       } else {
         toast.error("Eve didn't respond. Try again?");
@@ -948,11 +1015,25 @@ function Dashboard() {
       // successful turn so the meter, Jobs gate, and profile fields use the
       // profile that was actually persisted by the backend.
       // The profile writer runs in the background after the reply, so poll
-      // until the run for this turn (profile_refresh_seq) has finished. The
-      // composer is released first; polling never blocks the next message.
+      // until the run for this turn (profile_refresh_seq) has finished.
+      // An explicit edit keeps the composer locked until the edited profile
+      // is on screen; after that, writer polling never blocks the next message.
       if (candidateId) {
         const refreshSeq = Number(res?.data?.profile_refresh_seq) || 0;
         profileRefreshSeqRef.current = refreshSeq;
+        if (appliedEdits) {
+          // The edit is already committed: show it now rather than after the
+          // background profile writer finishes, and point at what changed.
+          setChatProgress({ stage: "showing", label: "Showing the change on your profile…" });
+          const editedProfile = await refreshProfile();
+          if (!mountedRef.current || profileRefreshSeqRef.current !== refreshSeq) return;
+          if (editedProfile) {
+            showProfileEdit(appliedEdits, turnId);
+          } else {
+            setChatError("Your change is saved, but the profile couldn't refresh. Reload the page to see it.");
+          }
+        }
+        setChatProgress(null);
         setSending(false);
         const refreshedProfile = await waitForProfileRefresh({
           seq: refreshSeq,
@@ -961,7 +1042,7 @@ function Dashboard() {
         });
         if (!mountedRef.current || profileRefreshSeqRef.current !== refreshSeq) return;
         fetchJobs(false, refreshedProfile);
-        if (refreshedProfile && affectedSections.length > 0) {
+        if (refreshedProfile && affectedSections.length > 0 && !appliedEdits) {
           setProfileNavigationRequest({ sections: affectedSections, requestId: `${Date.now()}-${turnId}` });
         }
       }
@@ -973,22 +1054,27 @@ function Dashboard() {
       setChatError("Eve could not complete that message. You can retry safely.");
       setFailedChatRequest({ historyPayload, turnId, requestId });
     } finally {
+      stopProgress();
       if (activeChatAbortControllerRef.current === abortController) {
         activeChatAbortControllerRef.current = null;
       }
-      if (turnId === latestChatTurnRef.current) setSending(false);
+      if (turnId === latestChatTurnRef.current) {
+        setChatProgress(null);
+        setSending(false);
+      }
     }
-  }, [candidateId, fetchJobs, getChatSessionId, refreshProfile]);
+  }, [candidateId, fetchJobs, getChatSessionId, refreshProfile, showProfileEdit, startChatProgressPolling]);
 
   const pauseChat = React.useCallback(() => {
-    if (!sending) return;
+    if (!sending || chatEditLocked) return;
     latestChatTurnRef.current += 1;
     activeChatAbortControllerRef.current?.abort();
     activeChatAbortControllerRef.current = null;
     setSending(false);
+    setChatProgress(null);
     setFailedChatRequest(null);
     setChatError("Eve paused this response. You can send another message when ready.");
-  }, [sending]);
+  }, [sending, chatEditLocked]);
 
   React.useEffect(() => () => {
     activeChatAbortControllerRef.current?.abort();
@@ -1395,6 +1481,9 @@ function Dashboard() {
                 onReject={() => resolveConfirmation("reject")}
                 chatError={chatError || (openingFailed ? "Eve couldn't load the conversation. Refresh to try again." : null)}
                 onRetryChat={retryLastChat}
+                onViewProfileEdit={showProfileEdit}
+                progressLabel={chatProgress?.label}
+                pauseLocked={chatEditLocked}
                 onMicClick={async () => {
                   userChoseCenterViewRef.current = true;
                   const fresh = await refreshProfile();
@@ -1588,6 +1677,9 @@ function Dashboard() {
                 onPause={pauseChat}
                 composerFocusToken={composerFocusToken}
                 chatError={chatError || (openingFailed ? "Eve couldn't load the conversation. Refresh to try again." : null)}
+                onViewProfileEdit={showProfileEdit}
+                progressLabel={chatProgress?.label}
+                pauseLocked={chatEditLocked}
                 onMicClick={async () => {
                   userChoseCenterViewRef.current = true;
                   const fresh = await refreshProfile();

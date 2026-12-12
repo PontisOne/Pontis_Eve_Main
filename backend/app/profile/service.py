@@ -251,36 +251,6 @@ async def update_profile(
         previous_raw.get("primary_target_role") or ""
     )
 
-    async with dependencies.persistence.session_local() as db:
-        await db.execute(
-            text(
-                '\n            UPDATE candidates SET name = :name, "current_role" = :headline, location = :location,\n'
-                '                experience_years = :experience_years, summary = :bio,\n'
-                '                work_experience = CAST(:work_experience AS json), education = CAST(:education AS json),\n'
-                '                skills = CAST(:skills AS json), raw_data = CAST(:raw_data AS jsonb),\n'
-                '                parsed_resume_json = CAST(:parsed_resume AS jsonb), updated_at = now()\n'
-                '            WHERE id = :cid\n        '
-            ),
-            {
-                "cid": candidate_id,
-                "name": name,
-                "headline": headline,
-                "location": location,
-                "experience_years": years,
-                "bio": bio,
-                "work_experience": json.dumps(work_experience),
-                "education": json.dumps(education),
-                "skills": json.dumps(skills),
-                "raw_data": json.dumps(raw),
-                "parsed_resume": json.dumps(parsed),
-            },
-        )
-        if matching_changed:
-            await dependencies.increment_matching_profile_revision(db, candidate_id)
-        await db.commit()
-    await dependencies.persistence.profile_cache.invalidate(candidate_id)
-    if matching_changed:
-        asyncio.ensure_future(dependencies.trigger_matching(candidate_id))
     changes = _manual_edit_changes(
         fields_set,
         {
@@ -315,6 +285,41 @@ async def update_profile(
             ),
         },
     )
+    # A manual save is the newest explicit instruction for these fields, so
+    # it replaces any earlier chat override of them.
+    from app.profile.command_service import drop_overrides_for_manual_edit
+
+    drop_overrides_for_manual_edit(raw, set(changes))
+    async with dependencies.persistence.session_local() as db:
+        await db.execute(
+            text(
+                '\n            UPDATE candidates SET name = :name, "current_role" = :headline, location = :location,\n'
+                '                experience_years = :experience_years, summary = :bio,\n'
+                '                work_experience = CAST(:work_experience AS json), education = CAST(:education AS json),\n'
+                '                skills = CAST(:skills AS json), raw_data = CAST(:raw_data AS jsonb),\n'
+                '                parsed_resume_json = CAST(:parsed_resume AS jsonb), updated_at = now()\n'
+                '            WHERE id = :cid\n        '
+            ),
+            {
+                "cid": candidate_id,
+                "name": name,
+                "headline": headline,
+                "location": location,
+                "experience_years": years,
+                "bio": bio,
+                "work_experience": json.dumps(work_experience),
+                "education": json.dumps(education),
+                "skills": json.dumps(skills),
+                "raw_data": json.dumps(raw),
+                "parsed_resume": json.dumps(parsed),
+            },
+        )
+        if matching_changed:
+            await dependencies.increment_matching_profile_revision(db, candidate_id)
+        await db.commit()
+    await dependencies.persistence.profile_cache.invalidate(candidate_id)
+    if matching_changed:
+        asyncio.ensure_future(dependencies.trigger_matching(candidate_id))
     if changes and dependencies.request_profile_ai is not None:
         # The profile writer is authoritative for the displayed profile, so a
         # manual edit is handed to it as the candidate's own words. Until the

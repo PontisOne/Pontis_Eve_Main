@@ -29,6 +29,18 @@ async def get_chat_opening(
     return await service.get_chat_opening(candidate_id, session_id, authorization)
 
 
+@router.get("/candidate/{candidate_id}/chat/requests/{request_id}/progress")
+async def get_chat_request_progress(
+    candidate_id: str,
+    request_id: str,
+    session_id: str = Query(..., min_length=1, max_length=160),
+    authorization: str | None = Header(default=None),
+):
+    return await service.get_chat_request_progress(
+        candidate_id, session_id, request_id, authorization
+    )
+
+
 @router.get("/candidate/{candidate_id}/chat/confirmation")
 async def get_pending_confirmation(
     candidate_id: str,

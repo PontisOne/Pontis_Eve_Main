@@ -1,0 +1,1132 @@
+"""Explicit chat profile commands: exact edits, everywhere, and never undone."""
+
+from __future__ import annotations
+
+import copy
+import json
+from typing import Any
+
+import pytest
+
+from app.chat import eve_v3
+from app.profile import command_planner, command_service, commands
+from app.profile.command_service import CommandOutcome
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+def _payload() -> dict[str, Any]:
+    return {
+        "name": "Asha",
+        "headline": "Backend Engineer at Viral Bug",
+        "bio": "Backend engineer at Viral Bug building Python services.",
+        "location": "Pune",
+        "availability": "60 days",
+        "keySkills": ["Python", "Java"],
+        "certifications": ["AWS Certification"],
+        "preferred_roles": ["Backend Engineer"],
+        "employment_types": ["Full-time"],
+        "experience": [
+            {
+                "id": "exp-0",
+                "title": "Backend Engineer",
+                "company": "Viral Bug",
+                "start_date": "2022-01",
+                "end_date": "",
+                "dates": "2022-01 — Present",
+                "description": "Builds APIs.\nLed migration to FastAPI.\nWrote tests.",
+            },
+            {
+                "id": "exp-1",
+                "title": "Intern",
+                "company": "TCS",
+                "start_date": "2020-01",
+                "end_date": "2021-01",
+                "dates": "2020-01 — 2021-01",
+                "description": "Fixed bugs in billing.",
+            },
+        ],
+        "education": [
+            {"id": "edu-0", "degree": "BTech", "institution": "VIT", "end_date": "2020"}
+        ],
+    }
+
+
+def _writer() -> dict[str, Any]:
+    return {
+        "display": {
+            "headline": "Backend Engineer at Viral Bug",
+            "summary": "Backend engineer at Viral Bug building Python services.",
+            "highlights": [],
+            "experience": [
+                {
+                    "kind": "job",
+                    "title": "Backend Engineer",
+                    "company": "Viral Bug",
+                    "start": "2022-01",
+                    "end": "present",
+                    "scope": "Builds APIs",
+                    "bullets": [
+                        {"text": "Led migration to FastAPI", "number_status": "none"},
+                        {"text": "Wrote tests", "number_status": "none"},
+                    ],
+                },
+                {
+                    "kind": "internship",
+                    "title": "Intern",
+                    "company": "TCS",
+                    "start": "2020-01",
+                    "end": "2021-01",
+                    "scope": "Fixed bugs in billing",
+                    "bullets": [],
+                },
+            ],
+            "skills": [{"name": "Python"}, {"name": "Java"}],
+            "education": [
+                {"credential": "BTech", "institution": "VIT", "year": "2020"}
+            ],
+            "certifications": [{"name": "AWS Certification"}],
+        },
+        "filters": {
+            "target_titles": ["Backend Engineer"],
+            "employment_types": ["full_time"],
+        },
+        "semantic_documents": [
+            {
+                "type": "role",
+                "ref": "Viral Bug|2022-01",
+                "text": "At Viral Bug the candidate builds APIs.",
+            }
+        ],
+    }
+
+
+def _resolve(
+    planned: dict[str, Any], payload: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    return commands.resolve(planned, commands.build_view(payload or _payload())).op
+
+
+def _lines(record: dict[str, Any]) -> list[str]:
+    return commands.split_lines(record["description"])
+
+
+# ---------------------------------------------------------------------------
+# View and resolution
+# ---------------------------------------------------------------------------
+
+
+def test_view_numbers_every_visible_line() -> None:
+    view = commands.build_view(_payload())
+    role = view["experience"][0]
+    assert role["id"] == "exp-0"
+    assert role["end"] == "present"
+    assert [line["line"] for line in role["lines"]] == [1, 2, 3]
+    assert role["lines"][1]["text"] == "Led migration to FastAPI."
+
+
+def test_resolution_names_records_by_identity_not_position() -> None:
+    op = _resolve(
+        {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Shipped X"}
+    )
+    assert op["role"] == {
+        "company": "Viral Bug",
+        "title": "Backend Engineer",
+        "start": "2022-01",
+    }
+    assert op["old"] == "Led migration to FastAPI."
+    assert op["index"] == 1
+
+
+@pytest.mark.parametrize(
+    ("planned", "message"),
+    [
+        ({"op": "set_line", "role_id": "exp-0", "line": 9, "text": "x"}, "no line 9"),
+        (
+            {"op": "set_line", "role_id": "exp-7", "line": 1, "text": "x"},
+            "couldn't find that role",
+        ),
+        (
+            {"op": "set_line", "role_id": "exp-0", "line": 1, "text": " "},
+            "What should the new line say",
+        ),
+        ({"op": "remove_item", "field": "skills", "value": "Go"}, 'I don\'t see "Go"'),
+        (
+            {"op": "replace_text", "find": "Infosys", "replace": "Pontis"},
+            'couldn\'t find "Infosys"',
+        ),
+        ({"op": "set_field", "field": "email", "value": "a@b.co"}, "can't be edited"),
+        (
+            {"op": "add_item", "field": "employment_types", "value": "gig"},
+            "Employment type must",
+        ),
+        ({"op": "add_role", "value": {"title": "Lead"}}, "job title and the company"),
+        ({"op": "explode"}, "couldn't work out"),
+    ],
+)
+def test_unresolvable_requests_explain_why(planned, message) -> None:
+    with pytest.raises(commands.CommandError, match=message):
+        commands.resolve(planned, commands.build_view(_payload()))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Call me on +91 98765 43210",
+        "Mail asha@example.com",
+        "I am married with two kids",
+        "Born on 1 May 1995",
+    ],
+)
+def test_personal_data_is_refused_even_on_request(value) -> None:
+    op = _resolve({"op": "set_field", "field": "summary", "value": value})
+    with pytest.raises(commands.CommandError, match="never include"):
+        commands.check_allowed(op)
+
+
+def test_removals_are_always_allowed() -> None:
+    commands.check_allowed(
+        _resolve({"op": "remove_line", "role_id": "exp-1", "line": 1})
+    )
+
+
+# ---------------------------------------------------------------------------
+# Exactly one line, exact wording
+# ---------------------------------------------------------------------------
+
+
+def test_set_line_changes_only_that_line_in_every_store() -> None:
+    op = _resolve(
+        {
+            "op": "set_line",
+            "role_id": "exp-0",
+            "line": 2,
+            "text": "Built a FastAPI service handling 2M requests/day",
+        }
+    )
+    payload = _payload()
+    writer = _writer()
+    legacy = commands.LegacyState(
+        columns={"work_experience": copy.deepcopy(_payload()["experience"])},
+        raw={},
+        parsed={},
+    )
+    assert commands.apply_to_payload(payload, op)
+    commands.apply_to_writer(writer, op)
+    commands.apply_to_legacy(legacy, op)
+
+    assert _lines(payload["experience"][0]) == [
+        "Builds APIs.",
+        "Built a FastAPI service handling 2M requests/day",
+        "Wrote tests.",
+    ]
+    role = writer["display"]["experience"][0]
+    assert role["scope"] == "Builds APIs"
+    assert [bullet["text"] for bullet in role["bullets"]] == [
+        "Built a FastAPI service handling 2M requests/day",
+        "Wrote tests",
+    ]
+    assert role["bullets"][0]["number_status"] == "stated"
+    assert (
+        _lines(legacy.columns["work_experience"][0])[1]
+        == "Built a FastAPI service handling 2M requests/day"
+    )
+    # The other role is untouched.
+    assert payload["experience"][1] == _payload()["experience"][1]
+
+
+def test_line_inside_a_multi_sentence_bullet_is_edited_alone() -> None:
+    payload = _payload()
+    payload["experience"][0]["description"] = (
+        "Owns billing. Runs on-call.\nWrote tests."
+    )
+    op = _resolve(
+        {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Leads on-call"},
+        payload,
+    )
+    commands.apply_to_payload(payload, op)
+    assert (
+        payload["experience"][0]["description"]
+        == "Owns billing. Leads on-call\nWrote tests."
+    )
+
+
+def test_add_and_remove_lines() -> None:
+    payload = _payload()
+    add = _resolve(
+        {
+            "op": "add_line",
+            "role_id": "exp-0",
+            "text": "Mentors two juniors",
+            "after_line": 1,
+        },
+        payload,
+    )
+    commands.apply_to_payload(payload, add)
+    assert _lines(payload["experience"][0])[1] == "Mentors two juniors"
+    remove = _resolve({"op": "remove_line", "role_id": "exp-0", "line": 4}, payload)
+    commands.apply_to_payload(payload, remove)
+    assert _lines(payload["experience"][0]) == [
+        "Builds APIs.",
+        "Mentors two juniors",
+        "Led migration to FastAPI.",
+    ]
+    top = _resolve(
+        {"op": "add_line", "role_id": "exp-1", "text": "First", "after_line": 0},
+        payload,
+    )
+    commands.apply_to_payload(payload, top)
+    assert _lines(payload["experience"][1])[0] == "First"
+
+
+# ---------------------------------------------------------------------------
+# Everywhere
+# ---------------------------------------------------------------------------
+
+
+def test_rename_reaches_every_store_including_search_documents() -> None:
+    op = _resolve({"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"})
+    payload, writer = _payload(), _writer()
+    legacy = commands.LegacyState(
+        columns={
+            "current_role": "Backend Engineer at Viral Bug",
+            "summary": "At Viral Bug.",
+            "work_experience": copy.deepcopy(_payload()["experience"]),
+        },
+        raw={},
+        parsed={"work_experience": [{"company": "Viral Bug"}]},
+    )
+    commands.apply_to_payload(payload, op)
+    commands.apply_to_writer(writer, op)
+    commands.apply_to_legacy(legacy, op)
+
+    assert "Viral Bug" not in json.dumps(payload)
+    assert payload["headline"] == "Backend Engineer at Pontis"
+    assert payload["experience"][0]["company"] == "Pontis"
+    assert "Viral Bug" not in json.dumps(writer)
+    assert writer["semantic_documents"][0]["ref"] == "Pontis|2022-01"
+    assert "Viral Bug" not in json.dumps(legacy.columns)
+    assert legacy.parsed["work_experience"][0]["company"] == "Pontis"
+
+
+def test_rename_matches_whole_words_only() -> None:
+    payload = _payload()
+    payload["keySkills"] = ["Java", "JavaScript"]
+    commands.apply_to_payload(
+        payload,
+        _resolve({"op": "replace_text", "find": "Java", "replace": "Kotlin"}, payload),
+    )
+    assert payload["keySkills"] == ["Kotlin", "JavaScript"]
+
+
+def test_rename_to_a_longer_name_containing_the_old_is_idempotent() -> None:
+    payload = _payload()
+    op = _resolve(
+        {"op": "replace_text", "find": "Viral Bug", "replace": "Viral Bug Labs"},
+        payload,
+    )
+    for _ in range(3):
+        commands.apply_to_payload(payload, op)
+    assert payload["headline"] == "Backend Engineer at Viral Bug Labs"
+
+
+# ---------------------------------------------------------------------------
+# Never undone: replay over a writer run that reverted the edit
+# ---------------------------------------------------------------------------
+
+
+def test_replay_restores_edits_a_writer_run_reverted_and_is_idempotent() -> None:
+    overrides = [
+        _resolve(
+            {
+                "op": "set_line",
+                "role_id": "exp-0",
+                "line": 2,
+                "text": "Built the 2M req/day API",
+            }
+        ),
+        _resolve({"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"}),
+        _resolve({"op": "remove_item", "field": "skills", "value": "Java"}),
+        _resolve(
+            {"op": "set_field", "field": "headline", "value": "Senior Backend Engineer"}
+        ),
+    ]
+    reverted = _writer()  # a fresh run built from the old resume
+    commands.replay(reverted, overrides, commands.apply_to_writer)
+    display = reverted["display"]
+    assert display["headline"] == "Senior Backend Engineer"
+    assert display["experience"][0]["company"] == "Pontis"
+    assert display["experience"][0]["bullets"][0]["text"] == "Built the 2M req/day API"
+    assert [skill["name"] for skill in display["skills"]] == ["Python"]
+
+    again = copy.deepcopy(reverted)
+    commands.replay(again, overrides, commands.apply_to_writer)
+    assert again == reverted
+
+
+def test_set_line_replay_survives_a_reworded_line() -> None:
+    op = _resolve(
+        {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Shipped the API"}
+    )
+    writer = _writer()
+    writer["display"]["experience"][0]["bullets"][0]["text"] = (
+        "Moved services to FastAPI"
+    )
+    commands.apply_to_writer(writer, op)
+    assert writer["display"]["experience"][0]["bullets"][0]["text"] == "Shipped the API"
+
+
+def test_role_field_change_replays_after_it_landed() -> None:
+    op = _resolve(
+        {
+            "op": "set_role_field",
+            "role_id": "exp-1",
+            "field": "company",
+            "value": "Tata Consultancy",
+        }
+    )
+    payload = _payload()
+    for _ in range(2):
+        assert commands.apply_to_payload(payload, op)
+    assert payload["experience"][1]["company"] == "Tata Consultancy"
+
+
+def test_dates_are_recomputed_when_a_role_date_changes() -> None:
+    payload = _payload()
+    commands.apply_to_payload(
+        payload,
+        _resolve(
+            {
+                "op": "set_role_field",
+                "role_id": "exp-1",
+                "field": "end",
+                "value": "2021-06",
+            }
+        ),
+    )
+    assert payload["experience"][1]["dates"] == "2020-01 — 2021-06"
+
+
+def test_add_and_remove_roles_and_education() -> None:
+    payload, writer = _payload(), _writer()
+    add = _resolve(
+        {
+            "op": "add_role",
+            "value": {
+                "title": "Lead",
+                "company": "Pontis",
+                "start": "2025-01",
+                "end": "present",
+                "lines": ["Leads"],
+            },
+        }
+    )
+    remove = _resolve({"op": "remove_role", "role_id": "exp-1"})
+    edu = _resolve(
+        {
+            "op": "set_education_field",
+            "education_id": "edu-0",
+            "field": "degree",
+            "value": "B.Tech CSE",
+        }
+    )
+    for op in (add, remove, edu, add):
+        commands.apply_to_payload(payload, op)
+        commands.apply_to_writer(writer, op)
+    assert [role["company"] for role in payload["experience"]] == [
+        "Pontis",
+        "Viral Bug",
+    ]
+    assert [role["company"] for role in writer["display"]["experience"]] == [
+        "Pontis",
+        "Viral Bug",
+    ]
+    assert writer["display"]["experience"][0]["bullets"][0]["text"] == "Leads"
+    assert payload["education"][0]["degree"] == "B.Tech CSE"
+    assert writer["display"]["education"][0]["credential"] == "B.Tech CSE"
+
+
+# ---------------------------------------------------------------------------
+# Lists, preferences and certifications
+# ---------------------------------------------------------------------------
+
+
+def test_lists_and_preferences_follow_the_candidate() -> None:
+    payload, writer = _payload(), _writer()
+    legacy = commands.LegacyState(
+        columns={"skills": ["Python", "Java"]}, raw={}, parsed={}
+    )
+    preferences = {
+        "employment_types": ["Full-time"],
+        "preferred_roles": ["Backend Engineer"],
+    }
+    ops = [
+        _resolve({"op": "add_item", "field": "skills", "value": "Docker"}),
+        _resolve({"op": "add_item", "field": "employment_types", "value": "contract"}),
+        _resolve(
+            {
+                "op": "remove_item",
+                "field": "preferred_roles",
+                "value": "backend engineer",
+            }
+        ),
+        _resolve({"op": "set_field", "field": "remote_preference", "value": "remote"}),
+    ]
+    for op in ops:
+        commands.apply_to_payload(payload, op)
+        commands.apply_to_writer(writer, op)
+        commands.apply_to_legacy(legacy, op)
+        commands.apply_to_preferences(preferences, op)
+    assert payload["keySkills"] == ["Python", "Java", "Docker"]
+    assert legacy.columns["skills"] == ["Python", "Java", "Docker"]
+    assert writer["display"]["skills"][-1]["source"] == "candidate"
+    assert writer["filters"]["employment_types"] == ["full_time", "contract"]
+    assert preferences["employment_types"] == ["Full-time", "Contract"]
+    assert preferences["preferred_roles"] == []
+    assert writer["filters"]["target_titles"] == []
+    assert payload["remote_preference"] == "Remote"
+    assert writer["filters"]["work_modes"] == ["remote"]
+    assert preferences["remote_preference"] == "Remote"
+
+
+def test_certification_removal_leaves_a_tombstone_and_readding_clears_it() -> None:
+    legacy = commands.LegacyState(
+        columns={}, raw={"certifications": ["AWS Certification"]}, parsed={}
+    )
+    remove = _resolve(
+        {"op": "remove_item", "field": "certifications", "value": "aws certification"}
+    )
+    commands.apply_to_legacy(legacy, remove)
+    assert legacy.raw["certifications"] == []
+    assert legacy.raw["certifications_removed"] == ["AWS Certification"]
+    commands.apply_to_legacy(legacy, {**remove, "type": "add_item"})
+    assert legacy.raw["certifications"] == ["AWS Certification"]
+    assert legacy.raw["certifications_removed"] == []
+
+
+def test_adding_an_existing_item_reports_unchanged() -> None:
+    command = commands.resolve(
+        {"op": "add_item", "field": "skills", "value": "python"},
+        commands.build_view(_payload()),
+    )
+    assert command.change["unchanged"] is True
+
+
+# ---------------------------------------------------------------------------
+# Override bookkeeping
+# ---------------------------------------------------------------------------
+
+
+def test_newer_overrides_supersede_older_ones() -> None:
+    first = _resolve({"op": "set_field", "field": "headline", "value": "A"})
+    second = _resolve({"op": "set_field", "field": "headline", "value": "B"})
+    add = _resolve({"op": "add_item", "field": "skills", "value": "Docker"})
+    remove = {**add, "type": "remove_item", "id": "x"}
+    merged = commands.merge_overrides([first, add], [second, remove])
+    assert merged == [second, remove]
+
+
+def test_editing_a_line_again_drops_the_previous_edit_of_it() -> None:
+    payload = _payload()
+    first = _resolve(
+        {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Version one"},
+        payload,
+    )
+    commands.apply_to_payload(payload, first)
+    second = _resolve(
+        {"op": "set_line", "role_id": "exp-0", "line": 2, "text": "Version two"},
+        payload,
+    )
+    assert commands.merge_overrides([first], [second]) == [second]
+
+
+def test_manual_editor_save_wins_over_earlier_chat_overrides() -> None:
+    raw = {
+        "candidate_overrides": [
+            _resolve({"op": "set_field", "field": "summary", "value": "Chat summary"}),
+            _resolve({"op": "set_line", "role_id": "exp-0", "line": 1, "text": "x"}),
+            _resolve({"op": "add_item", "field": "skills", "value": "Docker"}),
+        ]
+    }
+    command_service.drop_overrides_for_manual_edit(raw, {"bio", "work_experience"})
+    assert [op["type"] for op in raw["candidate_overrides"]] == ["add_item"]
+
+
+def test_payload_enforcement_reads_overrides_from_the_row() -> None:
+    payload = _payload()
+    op = _resolve({"op": "set_field", "field": "headline", "value": "Staff Engineer"})
+    command_service.apply_overrides_to_payload(
+        payload, {"raw_data": json.dumps({"candidate_overrides": [op]})}
+    )
+    assert payload["headline"] == "Staff Engineer"
+
+
+# ---------------------------------------------------------------------------
+# Planner parsing
+# ---------------------------------------------------------------------------
+
+
+def test_planner_parse_accepts_fenced_json_and_drops_unknown_ops() -> None:
+    parsed = command_planner._parse(
+        '```json\n{"intent":"edit","operations":[{"op":"set_field","field":"name","value":"A"},'
+        '{"op":"hack"}],"clarification":null,"refusal":null}\n```'
+    )
+    assert parsed["operations"] == [{"op": "set_field", "field": "name", "value": "A"}]
+    assert parsed["invalid_operations"] == 1
+
+
+@pytest.mark.asyncio
+async def test_planner_retries_once_then_gives_up() -> None:
+    calls = []
+
+    async def complete(_messages):
+        calls.append(1)
+        return "not json"
+
+    with pytest.raises(command_planner.PlannerUnavailable):
+        await command_planner.plan("hi", {}, [], complete)
+    assert len(calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# Persistence: one transaction over every store, then verification
+# ---------------------------------------------------------------------------
+
+
+class _Result:
+    def __init__(self, row: Any = None, mapping: dict | None = None) -> None:
+        self._row, self._mapping = row, mapping
+
+    def fetchone(self) -> Any:
+        return self._row
+
+    def mappings(self) -> _Result:
+        return _Result(self._mapping)
+
+
+class _FakeDB:
+    """In-memory candidates + candidate_preferences rows."""
+
+    def __init__(self, row: dict[str, Any], prefs: dict[str, Any] | None) -> None:
+        self.row, self.prefs, self.statements = row, prefs, []
+
+    def __call__(self) -> _FakeDB:
+        return self
+
+    async def __aenter__(self) -> _FakeDB:
+        return self
+
+    async def __aexit__(self, *_args: Any) -> None:
+        return None
+
+    def begin(self) -> _FakeDB:
+        return self
+
+    async def execute(self, statement: Any, params: dict | None = None) -> _Result:
+        sql = " ".join(str(statement).split())
+        params = params or {}
+        self.statements.append(sql)
+        if sql.startswith("SELECT raw_data->'candidate_overrides'"):
+            return _Result((self.row["raw_data"].get("candidate_overrides"),))
+        if sql.startswith("SELECT name,"):
+            return _Result(mapping=copy.deepcopy(self.row))
+        if sql.startswith("SELECT") and "candidate_preferences" in sql:
+            return _Result(mapping=copy.deepcopy(self.prefs))
+        if sql.startswith("UPDATE candidates"):
+            for name, value in params.items():
+                if name in {"skills", "work_experience", "education"}:
+                    self.row[name] = json.loads(value)
+                elif name == "raw_data":
+                    self.row["raw_data"] = json.loads(value)
+                elif name == "parsed":
+                    self.row["parsed_resume_json"] = json.loads(value)
+                elif name != "cid":
+                    self.row[name] = value
+        elif sql.startswith("UPDATE candidate_preferences"):
+            for name, value in params.items():
+                if name != "cid":
+                    self.prefs[name] = (
+                        json.loads(value)
+                        if name
+                        in {
+                            "preferred_roles",
+                            "preferred_locations",
+                            "employment_types",
+                        }
+                        else value
+                    )
+        return _Result()
+
+
+def _db() -> _FakeDB:
+    payload = _payload()
+    return _FakeDB(
+        {
+            "name": "Asha",
+            "current_role": "Backend Engineer at Viral Bug",
+            "summary": payload["bio"],
+            "location": "Pune",
+            "skills": ["Python", "Java"],
+            "work_experience": copy.deepcopy(payload["experience"]),
+            "education": [{"degree": "BTech", "institution": "VIT"}],
+            "raw_data": {
+                "profile_writer": _writer(),
+                "certifications": ["AWS Certification"],
+            },
+            "parsed_resume_json": {},
+        },
+        {
+            "preferred_roles": ["Backend Engineer"],
+            "preferred_locations": [],
+            "employment_types": ["Full-time"],
+            "remote_preference": None,
+            "expected_salary": None,
+            "notice_period": "60 days",
+            "willing_to_relocate": None,
+        },
+    )
+
+
+def _payload_from(db: _FakeDB):
+    """A stand-in projection: the static payload plus the row's overrides."""
+
+    async def get_profile_payload(_candidate_id: str) -> dict[str, Any]:
+        return command_service.apply_overrides_to_payload(_payload(), db.row)
+
+    return get_profile_payload
+
+
+async def _execute(
+    db: _FakeDB, plan: dict[str, Any], *, payload_getter=None
+) -> tuple[CommandOutcome, list]:
+    revisions: list[str] = []
+    invalidated: list[str] = []
+
+    async def complete(_messages):
+        return json.dumps(plan)
+
+    async def increment(_db, candidate_id):
+        revisions.append(candidate_id)
+
+    async def invalidate(candidate_id):
+        invalidated.append(candidate_id)
+
+    outcome = await command_service.execute_chat_commands(
+        "c1",
+        "message",
+        [],
+        complete_json=complete,
+        get_profile_payload=payload_getter or _payload_from(db),
+        session_factory=db,
+        increment_matching_profile_revision=increment,
+        invalidate_profile_cache=invalidate,
+    )
+    return outcome, [revisions, invalidated]
+
+
+@pytest.mark.asyncio
+async def test_execute_applies_to_every_store_and_records_overrides() -> None:
+    db = _db()
+    outcome, (revisions, invalidated) = await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"},
+                {
+                    "op": "set_line",
+                    "role_id": "exp-0",
+                    "line": 2,
+                    "text": "Built the 2M req/day API",
+                },
+                {"op": "set_field", "field": "availability", "value": "Immediately"},
+            ],
+        },
+    )
+    assert outcome.status == "applied", outcome.problems
+    assert [change["label"] for change in outcome.changes] == [
+        "Backend Engineer at Viral Bug · line 2",
+        "Availability",
+        "Everywhere on your profile",
+    ]
+    row = db.row
+    assert row["current_role"] == "Backend Engineer at Pontis"
+    assert row["work_experience"][0]["company"] == "Pontis"
+    assert "Built the 2M req/day API" in row["work_experience"][0]["description"]
+    writer = row["raw_data"]["profile_writer"]
+    assert writer["display"]["experience"][0]["company"] == "Pontis"
+    assert (
+        writer["display"]["experience"][0]["bullets"][0]["text"]
+        == "Built the 2M req/day API"
+    )
+    assert writer["filters"]["availability_text"] == "Immediately"
+    assert row["raw_data"]["availability"] == "Immediately"
+    assert db.prefs["notice_period"] == "Immediately"
+    assert len(row["raw_data"]["candidate_overrides"]) == 3
+    assert revisions == ["c1"] and invalidated == ["c1"]
+    public = outcome.public()
+    assert "profile-work-experience" in public["sections"]
+
+
+@pytest.mark.asyncio
+async def test_writer_save_puts_back_what_a_run_reverted() -> None:
+    db = _db()
+    await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"}
+            ],
+        },
+    )
+    db.row["raw_data"]["profile_writer"] = (
+        _writer()
+    )  # a run rebuilt from the old resume
+    assert await command_service.reapply_overrides(db, "c1")
+    assert "Viral Bug" not in json.dumps(db.row["raw_data"]["profile_writer"])
+    assert not await command_service.reapply_overrides(db, "c1")
+
+
+@pytest.mark.asyncio
+async def test_line_edit_and_rename_both_survive_a_fully_reverted_store() -> None:
+    db = _db()
+    await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {
+                    "op": "set_line",
+                    "role_id": "exp-0",
+                    "line": 2,
+                    "text": "Built the 2M req/day API",
+                },
+                {"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"},
+            ],
+        },
+    )
+    # A later run (or resume upload) rebuilds everything from the old resume.
+    db.row["raw_data"]["profile_writer"] = _writer()
+    db.row["work_experience"] = copy.deepcopy(_payload()["experience"])
+    await command_service.reapply_overrides(db, "c1")
+    role = db.row["raw_data"]["profile_writer"]["display"]["experience"][0]
+    assert role["company"] == "Pontis"
+    assert role["bullets"][0]["text"] == "Built the 2M req/day API"
+    assert db.row["work_experience"][0]["company"] == "Pontis"
+    assert "Built the 2M req/day API" in db.row["work_experience"][0]["description"]
+
+
+def test_a_second_edit_of_a_renamed_role_keeps_working() -> None:
+    rename = _resolve({"op": "replace_text", "find": "Viral Bug", "replace": "Pontis"})
+    line = _resolve(
+        {"op": "set_line", "role_id": "exp-0", "line": 1, "text": "Owns the API"}
+    )
+    merged = commands.merge_overrides([line], [rename])
+    assert [op["type"] for op in merged] == ["replace_text", "set_line"]
+    assert merged[1]["role"]["company"] == "Pontis"
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_request_asks_and_changes_nothing() -> None:
+    db = _db()
+    before = copy.deepcopy(db.row)
+    outcome, (revisions, _) = await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [],
+            "clarification": "Which role: Viral Bug or TCS?",
+        },
+    )
+    assert outcome.status == "clarify"
+    assert outcome.clarification == "Which role: Viral Bug or TCS?"
+    assert db.row == before and revisions == []
+
+
+@pytest.mark.asyncio
+async def test_invalid_target_becomes_a_clarification_with_the_reason() -> None:
+    db = _db()
+    outcome, _ = await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {"op": "set_line", "role_id": "exp-0", "line": 7, "text": "x"}
+            ],
+        },
+    )
+    assert outcome.status == "clarify"
+    assert "no line 7" in outcome.clarification
+
+
+@pytest.mark.asyncio
+async def test_partial_success_reports_the_part_that_failed() -> None:
+    db = _db()
+    outcome, _ = await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {"op": "add_item", "field": "skills", "value": "Docker"},
+                {"op": "remove_item", "field": "skills", "value": "Rust"},
+            ],
+        },
+    )
+    assert outcome.status == "partial"
+    assert outcome.changes[0]["after"] == "Docker"
+    assert any("Rust" in problem for problem in outcome.problems)
+    assert db.row["skills"] == ["Python", "Java", "Docker"]
+
+
+@pytest.mark.asyncio
+async def test_sensitive_request_is_refused_and_not_saved() -> None:
+    db = _db()
+    before = copy.deepcopy(db.row)
+    outcome, _ = await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {
+                    "op": "set_field",
+                    "field": "summary",
+                    "value": "Reach me at asha@example.com",
+                }
+            ],
+        },
+    )
+    assert outcome.status == "refused"
+    assert db.row == before
+
+
+@pytest.mark.asyncio
+async def test_planner_refusal_is_passed_through() -> None:
+    outcome, _ = await _execute(
+        _db(),
+        {
+            "intent": "edit",
+            "operations": [],
+            "refusal": "Profiles never include your age.",
+        },
+    )
+    assert (
+        outcome.status == "refused"
+        and outcome.refusal == "Profiles never include your age."
+    )
+
+
+@pytest.mark.asyncio
+async def test_plain_conversation_is_not_an_edit() -> None:
+    db = _db()
+    outcome, (revisions, _) = await _execute(db, {"intent": "none", "operations": []})
+    assert outcome.status == "none" and revisions == []
+
+
+@pytest.mark.asyncio
+async def test_planner_failure_is_reported_not_hidden() -> None:
+    db = _db()
+
+    async def broken(_messages):
+        return "nope"
+
+    outcome = await command_service.execute_chat_commands(
+        "c1",
+        "change my headline",
+        [],
+        complete_json=broken,
+        get_profile_payload=_payload_from(db),
+        session_factory=db,
+        increment_matching_profile_revision=lambda *_a: None,
+    )
+    assert outcome.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_edit_that_does_not_show_on_the_profile_is_reported_as_failed() -> None:
+    db = _db()
+
+    async def stale_payload(_candidate_id):
+        return _payload()  # ignores overrides: the edit never becomes visible
+
+    outcome, _ = await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [{"op": "set_field", "field": "headline", "value": "Lead"}],
+        },
+        payload_getter=stale_payload,
+    )
+    assert outcome.status == "failed"
+    assert "could not be shown" in outcome.problems[0]
+
+
+# ---------------------------------------------------------------------------
+# Eve's note for each outcome
+# ---------------------------------------------------------------------------
+
+
+def test_eve_notes_match_what_happened() -> None:
+    applied = eve_v3.profile_command_note(
+        CommandOutcome(
+            status="partial",
+            changes=[{"label": "Headline", "before": "A", "after": "B"}],
+            problems=['"Rust" isn\'t listed.'],
+        )
+    )
+    assert (
+        "ALREADY SAVED" in applied
+        and '"A" -> "B"' in applied
+        and "NOT applied" in applied
+    )
+    assert "Ask exactly this" in eve_v3.profile_command_note(
+        CommandOutcome(status="clarify", clarification="Which role?")
+    )
+    assert "REFUSED" in eve_v3.profile_command_note(
+        CommandOutcome(status="refused", refusal="No.")
+    )
+    assert "not saved" in eve_v3.profile_command_note(CommandOutcome(status="failed"))
+    assert "Never claim" in eve_v3.profile_command_note(CommandOutcome(status="none"))
+
+
+# ---------------------------------------------------------------------------
+# Live progress
+# ---------------------------------------------------------------------------
+
+
+async def _execute_with_progress(plan: dict[str, Any]) -> tuple[CommandOutcome, list]:
+    db = _db()
+    stages: list[tuple[str, str]] = []
+
+    async def complete(_messages):
+        return json.dumps(plan)
+
+    async def increment(*_args):
+        return None
+
+    async def report(stage, label):
+        stages.append((stage, label))
+
+    outcome = await command_service.execute_chat_commands(
+        "c1",
+        "message",
+        [],
+        complete_json=complete,
+        get_profile_payload=_payload_from(db),
+        session_factory=db,
+        increment_matching_profile_revision=increment,
+        report=report,
+    )
+    return outcome, stages
+
+
+@pytest.mark.asyncio
+async def test_edit_reports_each_real_step_in_order() -> None:
+    outcome, stages = await _execute_with_progress(
+        {
+            "intent": "edit",
+            "operations": [
+                {
+                    "op": "set_line",
+                    "role_id": "exp-0",
+                    "line": 2,
+                    "text": "Shipped the API",
+                }
+            ],
+        }
+    )
+    assert outcome.status == "applied"
+    assert [stage for stage, _ in stages] == [
+        "reading",
+        "locating",
+        "found",
+        "saving",
+        "verifying",
+    ]
+    assert dict(stages)["found"] == "Found it: Backend Engineer at Viral Bug · line 2"
+
+
+@pytest.mark.asyncio
+async def test_plain_chat_only_reports_reading() -> None:
+    _, stages = await _execute_with_progress({"intent": "none", "operations": []})
+    assert [stage for stage, _ in stages] == ["reading"]
+
+
+@pytest.mark.asyncio
+async def test_a_broken_progress_reporter_never_blocks_the_edit() -> None:
+    db = _db()
+
+    async def complete(_messages):
+        return json.dumps(
+            {
+                "intent": "edit",
+                "operations": [
+                    {"op": "set_field", "field": "headline", "value": "Lead"}
+                ],
+            }
+        )
+
+    async def increment(*_args):
+        return None
+
+    async def broken(*_args):
+        raise RuntimeError("progress table missing")
+
+    outcome = await command_service.execute_chat_commands(
+        "c1",
+        "message",
+        [],
+        complete_json=complete,
+        get_profile_payload=_payload_from(db),
+        session_factory=db,
+        increment_matching_profile_revision=increment,
+        report=broken,
+    )
+    assert outcome.status == "applied"
+    assert db.row["current_role"] == "Lead"
+
+
+@pytest.mark.asyncio
+async def test_progress_endpoint_returns_the_latest_stage(monkeypatch) -> None:
+    from app.chat import service as chat_service
+
+    rows = {
+        "r1": {
+            "status": "processing",
+            "edit_progress": json.dumps(
+                {"stage": "saving", "label": "Updating your profile…"}
+            ),
+        },
+    }
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _statement, params):
+            return _Result(mapping=rows.get(params["rid"]))
+
+    authorized = []
+    monkeypatch.setattr(chat_service, "SessionLocal", Session, raising=False)
+    monkeypatch.setattr(
+        chat_service,
+        "_authorize_candidate",
+        lambda cid, auth: authorized.append(cid),
+        raising=False,
+    )
+    found = await chat_service.get_chat_request_progress("c1", "s1", "r1", "Bearer x")
+    missing = await chat_service.get_chat_request_progress(
+        "c1", "s1", "nope", "Bearer x"
+    )
+    assert found == {
+        "status": "processing",
+        "stage": "saving",
+        "label": "Updating your profile…",
+    }
+    assert missing == {"status": "pending", "stage": None, "label": None}
+    assert authorized == ["c1", "c1"]

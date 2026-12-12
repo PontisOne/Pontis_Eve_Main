@@ -53,57 +53,21 @@ async def test_semantic_review_moves_off_answered_project(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_explicit_chat_edits_target_saved_profile_sections(monkeypatch) -> None:
-    class Service:
-        @staticmethod
-        async def _get_candidate_row(_candidate_id):
-            return {"raw_data": {
-                "profile_writer": {"display": {"certifications": [
-                    {"name": "AWS DevOps intern"},
-                    {"name": "AWS Solutions Architect"},
-                ]}}
-            }}
-
-        @staticmethod
-        def _parse_raw_data(value):
-            return value
-
-    replies = iter([
-        '{"certification_to_remove":"AWS DevOps intern","availability":null}',
-        '{"certification_to_remove":null,"availability":"immediately"}',
-    ])
-
-    async def fake_complete(_messages, **_kwargs):
-        return next(replies)
-
-    monkeypatch.setattr(eve_v3, "_service", lambda: Service)
-    monkeypatch.setattr(eve_v3, "_complete", fake_complete)
-    removal = await eve_v3._explicit_profile_changes(
-        "please remove aws devops intern from certifications", "candidate", "session"
-    )
-    availability = await eve_v3._explicit_profile_changes(
-        "I can join immediately", "candidate", "session"
-    )
-    assert removal == {"profile_deletions": {"certifications": ["AWS DevOps intern"]}}
-    assert availability == {"availability": "immediately"}
-
-
-@pytest.mark.asyncio
 async def test_chat_turn_applies_edit_before_claiming_saved(monkeypatch) -> None:
     from types import SimpleNamespace
 
+    from app.profile.command_service import CommandOutcome
+
     applied = []
+    change = {
+        "section": "profile-certifications",
+        "label": "Certifications",
+        "before": "AWS DevOps intern",
+        "after": None,
+    }
 
     class Service:
         ChatResponse = SimpleNamespace
-
-        @staticmethod
-        async def _persist_chat_profile_update_background(_candidate_id, updates):
-            applied.append(updates)
-            return {
-                "updated": True,
-                "deleted": {"certifications": ["AWS DevOps intern"]},
-            }
 
         @staticmethod
         async def _load_chat_window(_candidate_id, _session_id):
@@ -113,8 +77,9 @@ async def test_chat_turn_applies_edit_before_claiming_saved(monkeypatch) -> None
         async def _save_chat_window(_candidate_id, _session_id, _messages):
             return None
 
-    async def fake_changes(_message, _candidate_id, _session_id):
-        return {"profile_deletions": {"certifications": ["AWS DevOps intern"]}}
+    async def fake_commands(message, _candidate_id, _session_id, _recent, **_kwargs):
+        applied.append(message)
+        return CommandOutcome(status="applied", changes=[change])
 
     async def fake_context(_candidate_id):
         return eve_v3.ChatContext(
@@ -123,15 +88,16 @@ async def test_chat_turn_applies_edit_before_claiming_saved(monkeypatch) -> None
         )
 
     async def fake_generate(context, _conversation, **_kwargs):
-        assert applied
-        assert "has been saved" in context.system_prompt
+        assert applied, "the edit must be applied before Eve writes her reply"
+        assert "PROFILE EDIT ALREADY SAVED" in context.system_prompt
+        assert "AWS DevOps intern" in context.system_prompt
         return "I've removed that certification from your profile."
 
     async def fake_queue(_candidate_id, **_kwargs):
         return 3
 
     monkeypatch.setattr(eve_v3, "_service", lambda: Service)
-    monkeypatch.setattr(eve_v3, "_explicit_profile_changes", fake_changes)
+    monkeypatch.setattr(eve_v3, "_run_profile_commands", fake_commands)
     monkeypatch.setattr(eve_v3, "build_context", fake_context)
     monkeypatch.setattr(eve_v3, "_generate", fake_generate)
     monkeypatch.setattr(eve_runner, "request_profile_ai", fake_queue)
@@ -139,8 +105,60 @@ async def test_chat_turn_applies_edit_before_claiming_saved(monkeypatch) -> None
         candidate_id="candidate", session_id="session", request_id="request",
         messages=[SimpleNamespace(role="user", content="Remove AWS DevOps intern")],
     ))
-    assert result.profile_updates == applied[0]
+    assert result.profile_edits["status"] == "applied"
+    assert result.profile_edits["changes"] == [change]
+    assert result.profile_edits["sections"] == ["profile-certifications"]
     assert result.profile_refresh_seq == 3
+
+
+@pytest.mark.asyncio
+async def test_chat_turn_without_edit_forbids_claiming_a_save(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from app.profile.command_service import CommandOutcome
+
+    class Service:
+        ChatResponse = SimpleNamespace
+
+        @staticmethod
+        async def _load_chat_window(_candidate_id, _session_id):
+            return []
+
+        @staticmethod
+        async def _save_chat_window(_candidate_id, _session_id, _messages):
+            return None
+
+    async def fake_commands(*_args, **_kwargs):
+        return CommandOutcome(status="none")
+
+    async def fake_context(_candidate_id):
+        return eve_v3.ChatContext(
+            system_prompt="system", history=[], voice_transcript="",
+            known=eve_v3.KnownFacts(),
+        )
+
+    prompts = []
+
+    async def fake_generate(context, _conversation, **_kwargs):
+        prompts.append(context.system_prompt)
+        return "Happy to help."
+
+    async def fake_queue(_candidate_id, **_kwargs):
+        return 1
+
+    monkeypatch.setattr(eve_v3, "_service", lambda: Service)
+    monkeypatch.setattr(eve_v3, "_run_profile_commands", fake_commands)
+    monkeypatch.setattr(eve_v3, "build_context", fake_context)
+    monkeypatch.setattr(eve_v3, "_generate", fake_generate)
+    monkeypatch.setattr(eve_runner, "request_profile_ai", fake_queue)
+    result = await eve_v3.chat_turn(SimpleNamespace(
+        candidate_id="candidate", session_id="session", request_id="request",
+        messages=[SimpleNamespace(role="user", content="What roles suit me?")],
+    ))
+    assert "Never claim" in prompts[0]
+    assert result.profile_edits is None
+
+
 WRITER = {
     "filters": {
         "base_location": {"city": "Pune", "region": "Maharashtra", "country": "India"},
@@ -244,6 +262,80 @@ def test_system_notes_include_open_questions_and_signals() -> None:
     assert "Roles marked not suitable in a row: 3" in notes
     assert "Returning after a break: yes" in notes
     assert "Already known" in notes
+
+
+_METER_GAPS = {
+    "ninety_percent_guidance": {
+        "items": [
+            {
+                "question": "the pay they are looking for",
+                "topic_id": "comp_logistics",
+                "points": 4,
+            },
+            {
+                "question": "the city and country they are based in",
+                "topic_id": "location_auth",
+                "points": 4,
+            },
+            {
+                "question": "what they own in their most recent role",
+                "topic_id": "recent_impact",
+                "points": 3,
+            },
+        ]
+    }
+}
+
+
+def test_missing_detail_skips_what_the_voice_call_already_answered() -> None:
+    voice = "Eve: What pay are you looking for?\nCaller: Around 18 LPA."
+    asked = eve_v3.previous_questions([], voice)
+    notes = eve_context.build_system_notes(
+        writer=None,
+        analyst=None,
+        meter=_METER_GAPS,
+        already_covered=lambda detail: eve_v3.detail_already_covered(
+            detail, known=eve_v3.KnownFacts(), asked_before=asked
+        ),
+    )
+    assert "Missing detail: the city and country they are based in" in notes
+    assert "pay they are looking for" not in notes
+
+
+def test_missing_detail_skips_saved_facts_and_chat_answers() -> None:
+    chat = [
+        {"role": "assistant", "content": "Where are you based these days?"},
+        {"role": "user", "content": "Pune"},
+    ]
+    asked = eve_v3.previous_questions(chat, "")
+    known = eve_v3.KnownFacts({"pay expectation": "18 LPA"})
+    notes = eve_context.build_system_notes(
+        writer=None,
+        analyst=None,
+        meter=_METER_GAPS,
+        already_covered=lambda detail: eve_v3.detail_already_covered(
+            detail, known=known, asked_before=asked
+        ),
+    )
+    assert "Missing detail: what they own in their most recent role" in notes
+
+
+def test_unanswered_question_is_still_missing() -> None:
+    chat = [{"role": "assistant", "content": "What pay are you looking for?"}]
+    asked = eve_v3.previous_questions(chat, "")
+    assert not eve_v3.detail_already_covered(
+        "the pay they are looking for", known=eve_v3.KnownFacts(), asked_before=asked
+    )
+
+
+def test_no_missing_detail_when_everything_is_covered() -> None:
+    notes = eve_context.build_system_notes(
+        writer=None,
+        analyst=None,
+        meter=_METER_GAPS,
+        already_covered=lambda _detail: True,
+    )
+    assert "Missing detail" not in notes
 
 
 def test_returning_after_break_uses_seven_days() -> None:
@@ -557,3 +649,49 @@ def test_pending_edits_overlay_the_writer_display_newest_first_wins() -> None:
     assert payload["skills"] == ["SQL"]
     assert payload["experience"][0]["company"] == "Acme"
     assert payload["availability"] == payload["notice_period"] == "Immediate"
+
+
+@pytest.mark.asyncio
+async def test_run_profile_commands_calls_the_real_command_service(monkeypatch) -> None:
+    """The chat turn and the command service must agree on the call signature."""
+    from app.profile import command_service
+
+    seen: dict[str, Any] = {}
+
+    async def fake_payload(_candidate_id):
+        return {"name": "A", "experience": []}
+
+    class Service:
+        _get_candidate_profile_payload = staticmethod(fake_payload)
+
+        class profile_cache:  # noqa: N801
+            @staticmethod
+            async def invalidate(_candidate_id):
+                return None
+
+    class Deps:
+        session_factory = object
+        increment_matching_profile_revision = staticmethod(lambda *_a: None)
+
+    async def fake_plan(message, view, recent, complete_json):
+        seen["planned"] = message
+        return {
+            "intent": "none",
+            "operations": [],
+            "clarification": None,
+            "refusal": None,
+            "invalid_operations": 0,
+        }
+
+    async def report(stage, label):
+        seen.setdefault("stages", []).append(stage)
+
+    monkeypatch.setattr(eve_v3, "_service", lambda: Service)
+    monkeypatch.setattr(eve_runner, "_deps", lambda: Deps)
+    monkeypatch.setattr(command_service.command_planner, "plan", fake_plan)
+    outcome = await eve_v3._run_profile_commands(
+        "hello", "cand-1", "sess-1", [], report=report
+    )
+    assert outcome.status == "none"
+    assert seen["planned"] == "hello"
+    assert seen["stages"]

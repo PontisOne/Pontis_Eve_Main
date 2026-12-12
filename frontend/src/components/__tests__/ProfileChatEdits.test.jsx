@@ -1,0 +1,327 @@
+import { act } from "react";
+import ReactDOM from "react-dom/client";
+
+import ChatHub, { ProfileEditCard } from "../ChatHub";
+import LivingProfile, { isProfileTextUpdated } from "../LivingProfile";
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+jest.mock("sonner", () => ({
+  toast: { error: jest.fn(), success: jest.fn() },
+}));
+
+const EDIT = {
+  status: "applied",
+  sections: ["profile-work-experience"],
+  problems: [],
+  changes: [
+    {
+      section: "profile-work-experience",
+      label: "Backend Engineer at Pontis · line 2",
+      before: "Led migration to FastAPI.",
+      after: "Built a FastAPI service handling 2M requests/day",
+      highlight: "Built a FastAPI service handling 2M requests/day",
+    },
+  ],
+};
+
+function mount(element) {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = ReactDOM.createRoot(container);
+  act(() => root.render(element));
+  return {
+    container,
+    rerender(next) {
+      act(() => root.render(next));
+    },
+    unmount() {
+      act(() => root.unmount());
+      container.remove();
+    },
+  };
+}
+
+describe("isProfileTextUpdated", () => {
+  it("matches whole lines ignoring case, spacing and end punctuation", () => {
+    const highlights = [{ text: "Built the API", match: "line" }];
+    expect(isProfileTextUpdated("built  the API.", highlights)).toBe(true);
+    expect(isProfileTextUpdated("Built the API for billing", highlights)).toBe(false);
+  });
+
+  it("matches inside text for renames", () => {
+    const highlights = [{ text: "Pontis", match: "substring" }];
+    expect(isProfileTextUpdated("Backend Engineer at Pontis", highlights)).toBe(true);
+    expect(isProfileTextUpdated("", highlights)).toBe(false);
+  });
+});
+
+describe("ProfileEditCard", () => {
+  it("shows exactly what changed, before and after", () => {
+    const view = mount(<ProfileEditCard edit={EDIT} onView={jest.fn()} />);
+    const card = view.container.querySelector('[data-testid="profile-edit-card"]');
+    expect(card.textContent).toContain("Profile updated");
+    expect(card.textContent).toContain("Backend Engineer at Pontis · line 2");
+    expect(view.container.querySelector('[data-testid="profile-edit-before"]').textContent).toBe(
+      "Led migration to FastAPI.",
+    );
+    expect(view.container.querySelector('[data-testid="profile-edit-after"]').textContent).toBe(
+      "Built a FastAPI service handling 2M requests/day",
+    );
+    view.unmount();
+  });
+
+  it("reports parts that were not applied and counts renamed places", () => {
+    const view = mount(
+      <ProfileEditCard
+        edit={{
+          ...EDIT,
+          problems: ['I don\'t see "Rust" in your skills.'],
+          changes: [{ label: "Everywhere on your profile", before: "Viral Bug", after: "Pontis", count: 4 }],
+        }}
+      />,
+    );
+    expect(view.container.textContent).toContain("4 places");
+    expect(view.container.querySelector('[data-testid="profile-edit-problems"]').textContent).toContain("Rust");
+    expect(view.container.querySelector('[data-testid="profile-edit-view"]')).toBeNull();
+    view.unmount();
+  });
+
+  it("renders nothing without applied changes", () => {
+    const view = mount(<ProfileEditCard edit={{ changes: [] }} />);
+    expect(view.container.innerHTML).toBe("");
+    view.unmount();
+  });
+
+  it("formats removals and booleans", () => {
+    const view = mount(
+      <ProfileEditCard
+        edit={{
+          changes: [
+            { label: "Skills", before: "Java", after: null },
+            { label: "Willing to relocate", before: null, after: true },
+          ],
+        }}
+      />,
+    );
+    expect(view.container.textContent).toContain("Java");
+    expect(view.container.textContent).toContain("Yes");
+    view.unmount();
+  });
+});
+
+describe("ChatHub with an applied profile edit", () => {
+  it("shows the card under Eve's reply and opens the profile on request", () => {
+    const onViewProfileEdit = jest.fn();
+    const view = mount(
+      <ChatHub
+        chats={[
+          { id: "u1", sender: "user", content: "Change line 2" },
+          { id: "e1", sender: "eve", content: "Done, line 2 is updated.", profileEdit: EDIT },
+          { id: "e2", sender: "eve", content: "Anything else?" },
+        ]}
+        inputValue=""
+        setInputValue={jest.fn()}
+        onSend={jest.fn()}
+        sending={false}
+        onViewProfileEdit={onViewProfileEdit}
+      />,
+    );
+    expect(view.container.querySelectorAll('[data-testid="profile-edit-card"]')).toHaveLength(1);
+    act(() => {
+      view.container.querySelector('[data-testid="profile-edit-view"]').click();
+    });
+    expect(onViewProfileEdit).toHaveBeenCalledWith(EDIT);
+    view.unmount();
+  });
+});
+
+describe("LivingProfile marks what a chat edit changed", () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      callback(0);
+      return 1;
+    });
+    jest.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    window.requestAnimationFrame.mockRestore();
+    window.cancelAnimationFrame.mockRestore();
+    jest.useRealTimers();
+  });
+
+  function profileElement(request, experience) {
+    return (
+      <LivingProfile
+        activeTab="profile"
+        userProfile={{
+          name: "Asha",
+          experience,
+          education: [],
+          keySkills: [],
+          preferred_roles: [],
+          certifications: [],
+          isOpenToMatches: true,
+        }}
+        jobs={[]}
+        documents={{ resume: null, certificates: [] }}
+        docsLoading={false}
+        candidateId="c1"
+        selectedJob={null}
+        setSelectedJob={jest.fn()}
+        onTrackJob={jest.fn()}
+        onDismissJob={jest.fn()}
+        onToggleOpenToMatches={jest.fn()}
+        onResumeReplaced={jest.fn()}
+        onCertUploaded={jest.fn()}
+        onCertReplaced={jest.fn()}
+        onResumeDeleted={jest.fn()}
+        onCertDeleted={jest.fn()}
+        onInterested={jest.fn()}
+        onPhotoChange={jest.fn()}
+        onJobViewed={jest.fn()}
+        profileNavigationRequest={request}
+      />
+    );
+  }
+
+  const experience = [
+    {
+      id: "exp-0",
+      title: "Backend Engineer",
+      company: "Pontis",
+      start_date: "2022-01",
+      dates: "2022 - Present",
+      description: "Builds APIs. Built a FastAPI service handling 2M requests/day. Wrote tests.",
+    },
+  ];
+
+  it("shows each line separately, marks the changed one and badges the section until it fades", () => {
+    const view = mount(profileElement(null, experience));
+    view.rerender(
+      profileElement(
+        {
+          sections: ["profile-work-experience"],
+          highlights: [{ text: "Built a FastAPI service handling 2M requests/day", match: "line" }],
+          durationMs: 8000,
+          requestId: "r1",
+        },
+        experience,
+      ),
+    );
+    const lines = Array.from(view.container.querySelectorAll('[data-testid="experience-lines"] li'));
+    expect(lines.map((line) => line.textContent)).toEqual([
+      "Builds APIs.",
+      "Built a FastAPI service handling 2M requests/day.",
+      "Wrote tests.",
+    ]);
+    expect(lines[1].className).toContain("profile-line--updated");
+    expect(lines[0].className).not.toContain("profile-line--updated");
+    const section = view.container.querySelector("#profile-work-experience");
+    expect(section.className).toContain("profile-section--highlighted");
+    expect(section.querySelector('[data-testid="profile-section-updated"]')).not.toBeNull();
+
+    act(() => {
+      jest.advanceTimersByTime(7900);
+    });
+    expect(view.container.querySelector(".profile-line--updated")).not.toBeNull();
+    act(() => {
+      jest.advanceTimersByTime(200);
+    });
+    expect(view.container.querySelector(".profile-line--updated")).toBeNull();
+    expect(view.container.querySelector('[data-testid="profile-section-updated"]')).toBeNull();
+    view.unmount();
+  });
+
+  it("marks a renamed company", () => {
+    const view = mount(profileElement(null, experience));
+    view.rerender(
+      profileElement(
+        {
+          sections: ["profile-work-experience"],
+          highlights: [{ text: "Pontis", match: "substring" }],
+          requestId: "r2",
+        },
+        experience,
+      ),
+    );
+    const company = Array.from(view.container.querySelectorAll("p")).find(
+      (node) => node.textContent === "Pontis",
+    );
+    expect(company.className).toContain("profile-line--updated");
+    view.unmount();
+  });
+
+  it("expands collapsed roles when the edited role is hidden", () => {
+    const many = [
+      ...["A", "B", "C"].map((name, index) => ({
+        id: `exp-${index}`,
+        title: `Role ${name}`,
+        company: `Co ${name}`,
+        start_date: `202${4 - index}-01`,
+        end_date: `202${5 - index}-01`,
+        description: `Did ${name}.`,
+      })),
+      {
+        id: "exp-old",
+        title: "Intern",
+        company: "TCS",
+        start_date: "2015-01",
+        end_date: "2016-01",
+        description: "Fixed billing bugs.",
+      },
+    ];
+    const view = mount(profileElement(null, many));
+    expect(view.container.textContent).not.toContain("Fixed billing bugs");
+    view.rerender(
+      profileElement(
+        {
+          sections: ["profile-work-experience"],
+          highlights: [{ text: "Fixed billing bugs", match: "line" }],
+          requestId: "r3",
+        },
+        many,
+      ),
+    );
+    expect(view.container.textContent).toContain("Fixed billing bugs");
+    view.unmount();
+  });
+});
+
+describe("ChatHub while an edit is running", () => {
+  function hub(props) {
+    return (
+      <ChatHub
+        chats={[]}
+        inputValue=""
+        setInputValue={jest.fn()}
+        onSend={jest.fn()}
+        onPause={jest.fn()}
+        {...props}
+      />
+    );
+  }
+
+  it("shows the live stage and locks the composer without a pause option", () => {
+    const view = mount(hub({ sending: true, progressLabel: "Found it: Backend Engineer at Pontis · line 2", pauseLocked: true }));
+    expect(view.container.querySelector('[data-testid="chat-progress-label"]').textContent).toBe(
+      "Found it: Backend Engineer at Pontis · line 2",
+    );
+    expect(view.container.querySelector('[data-testid="chat-text-input"]').disabled).toBe(true);
+    expect(view.container.querySelector('[data-testid="chat-pause-btn"]')).toBeNull();
+    expect(view.container.querySelector('[data-testid="chat-busy-btn"]').disabled).toBe(true);
+    expect(view.container.querySelector('[data-testid="chat-send-btn"]')).toBeNull();
+    view.unmount();
+  });
+
+  it("falls back to the generic text and allows pausing before any edit starts", () => {
+    const view = mount(hub({ sending: true }));
+    expect(view.container.querySelector('[data-testid="chat-progress-label"]').textContent).toBe(
+      "Eve is working on it…",
+    );
+    expect(view.container.querySelector('[data-testid="chat-pause-btn"]')).not.toBeNull();
+    view.unmount();
+  });
+});

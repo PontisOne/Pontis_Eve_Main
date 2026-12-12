@@ -105,6 +105,68 @@ code {
     background-color: rgba(15, 15, 15, 0.03);
 }
 
+/* Profile parts the candidate just changed from chat. The section gets a soft
+   ring and an "Updated" badge; the exact line or name gets a highlighter mark
+   that fades out, so the change is easy to find without staying loud. */
+.profile-section--highlighted {
+    border-radius: 12px;
+    animation: profile-section-updated 2.4s ease-out 1;
+    box-shadow: 0 0 0 1px rgba(123, 111, 184, 0.28);
+    background-color: rgba(123, 111, 184, 0.04);
+    margin-left: -12px;
+    margin-right: -12px;
+    padding-left: 12px;
+    padding-right: 12px;
+    transition: background-color 600ms ease, box-shadow 600ms ease;
+}
+
+.profile-updated-badge {
+    flex-shrink: 0;
+    border-radius: 9999px;
+    background-color: #ecebf6;
+    color: #5a4f92;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    padding: 1px 8px;
+    animation: profile-badge-in 300ms ease-out 1;
+}
+
+.profile-line--updated {
+    border-radius: 4px;
+    background-color: rgba(250, 214, 92, 0.38);
+    box-shadow: 0 0 0 2px rgba(250, 214, 92, 0.38);
+    animation: profile-line-updated 1.6s ease-out 1;
+}
+
+.profile-edit-card {
+    animation: profile-badge-in 240ms ease-out 1;
+}
+
+@keyframes profile-section-updated {
+    0% { box-shadow: 0 0 0 4px rgba(123, 111, 184, 0.30); background-color: rgba(123, 111, 184, 0.10); }
+    100% { box-shadow: 0 0 0 1px rgba(123, 111, 184, 0.28); background-color: rgba(123, 111, 184, 0.04); }
+}
+
+@keyframes profile-line-updated {
+    0% { background-color: rgba(250, 214, 92, 0.75); }
+    100% { background-color: rgba(250, 214, 92, 0.38); }
+}
+
+@keyframes profile-badge-in {
+    from { opacity: 0; transform: translateY(2px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .profile-section--highlighted,
+    .profile-updated-badge,
+    .profile-line--updated,
+    .profile-edit-card {
+        animation: none;
+    }
+}
+
 /* Job description rendered HTML */
 .job-description-html p {
     margin-bottom: 0.6em;
