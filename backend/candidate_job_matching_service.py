@@ -4,8 +4,8 @@ import logging
 import re
 import uuid
 from contextvars import ContextVar
-from datetime import UTC, datetime
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from functools import wraps
 from typing import Any, Literal
 
@@ -80,6 +80,7 @@ class MatchingRefreshResult:
 
     def __bool__(self) -> bool:
         return self.status == "completed"
+
 
 # Backward-compatible test seam retained for callers that patch the legacy name.
 timezone = UTC
@@ -434,7 +435,7 @@ def _phrase_set(text: str) -> set:
     return tokens
 
 
-def _term_in_text(term: str, text: str, text_tokens: set) -> bool:
+def _term_in_text(term: Any, text: str, text_tokens: set) -> bool:
     """
     Return True only when the normalized term matches as a complete token (single-word)
     or as an exact phrase (multi-word) in the normalized text.
@@ -567,6 +568,9 @@ _GENERIC_TRANSFERABLE_SKILL_KEYS = {
     "adaptability",
     "timemanagement",
     "interpersonalskills",
+    "stakeholdercommunication",
+    "verbalcommunication",
+    "writtencommunication",
 }
 
 
@@ -619,12 +623,20 @@ def _target_role_score(
             and "software engineer" in normalized_title
         )
         ai_ml_role = (
-            ("ai" in normalized_role.split() or "artificial intelligence" in normalized_role)
-            and any(term in normalized_title for term in ("machine learning", "ml engineer"))
+            "ai" in normalized_role.split()
+            or "artificial intelligence" in normalized_role
+        ) and any(
+            term in normalized_title for term in ("machine learning", "ml engineer")
         )
         if title_hit <= 0 and (software_role or ai_ml_role):
             specialization_evidence = (
-                bool(text_tokens & (_ROLE_TECHNOLOGY_TOKENS | {"machine", "learning", "models", "model"}))
+                bool(
+                    text_tokens
+                    & (
+                        _ROLE_TECHNOLOGY_TOKENS
+                        | {"machine", "learning", "models", "model"}
+                    )
+                )
                 if ai_ml_role
                 else bool(text_tokens & (_role_tokens(role) & _ROLE_TECHNOLOGY_TOKENS))
             )
@@ -649,7 +661,9 @@ def _target_role_score(
             technology_in_text = bool(
                 (_role_tokens(role) & _ROLE_TECHNOLOGY_TOKENS) & text_tokens
             )
-            if (not related_family and not (role_family_in_text and technology_in_text)) or text_hit < 0.5:
+            if (
+                not related_family and not (role_family_in_text and technology_in_text)
+            ) or text_hit < 0.5:
                 continue
         score = title_hit * 0.8 + text_hit * 0.2
         if title_hit <= 0:
@@ -810,6 +824,27 @@ def _sort_scored_recommendations(
             key=lambda item: (item[1], item[2].get("role_family_priority", 0)),
             reverse=True,
         )
+
+
+def _narrow_scored_to_target_role_intent(
+    scored: list[tuple[str, float, dict]], signals: dict[str, Any]
+) -> tuple[list[tuple[str, float, dict]], bool]:
+    """Retain only jobs with positive target-role evidence when intent exists.
+
+    The eligibility gate already requires this same positive evidence for an
+    explicit target role.  Keeping the narrowing as a named, side-effect-free
+    operation documents that it is a defensive intent boundary, not a second
+    compatibility threshold.  A zero-match result falls back to all eligible
+    jobs so role scoring cannot erase otherwise valid results.
+    """
+    if not signals.get("has_explicit_target_roles"):
+        return scored, False
+    intent_scored = [
+        item for item in scored if item[2].get("target_role_score", 0.0) > 0.0
+    ]
+    if not intent_scored:
+        return scored, False
+    return intent_scored, len(intent_scored) != len(scored)
 
 
 def _skills_score(candidate_skills: list[str], job_text: str) -> float:
@@ -1232,7 +1267,26 @@ def _candidate_experience_reconciliation(candidate: dict[str, Any]) -> dict[str,
         ):
             continue
         start, end = _parse_experience_window(item)
-        if start is None:
+        # A start date without a trustworthy end date is incomplete history,
+        # not proof of current employment.  Only explicit current/open-ended
+        # markers may be measured through ``now``.
+        has_explicit_current_end = bool(
+            item.get("is_current") is True
+            or item.get("current") is True
+            or any(
+                _is_open_ended_experience_value(item.get(key))
+                for key in ("end_date", "endDate", "end", "to")
+            )
+            or any(
+                _is_open_ended_experience_value(part)
+                for part in re.split(
+                    r"\s+(?:[\u2013\u2014-]|â€”|to)\s+",
+                    _normalize_text(item.get("dates") or item.get("duration") or ""),
+                    maxsplit=1,
+                )[1:]
+            )
+        )
+        if start is None or (end is None and not has_explicit_current_end):
             continue
         effective_end = end or now
         if effective_end < start:
@@ -1366,10 +1420,8 @@ def _job_experience_bounds(job_text: str) -> tuple[float | None, float | None]:
             max_years = high if max_years is None else min(max_years, high)
 
     for match in re.finditer(
-        (
-            r"(?:minimum|min\.?|at least|requires?|requiring)?\s*"
-            r"(?:of\s*)?(?P<years>\d+(?:\.\d+)?)\s*\+\s*(?:years?|yrs?)"
-        ),
+        r"(?:minimum|min\.?|at least|requires?|requiring)?\s*"
+        r"(?:of\s*)?(?P<years>\d+(?:\.\d+)?)\s*\+\s*(?:years?|yrs?)",
         normalized,
     ):
         years = float(match.group("years"))
@@ -1383,25 +1435,26 @@ def _job_experience_bounds(job_text: str) -> tuple[float | None, float | None]:
         normalized,
     )
     for match in re.finditer(
-        (
-            r"(?:minimum|min\.?|at least|requires?|requiring)?\s*"
-            r"(?:of\s*)?(?P<years>\d+(?:\.\d+)?)\s*(?:years?|yrs?)"
-        ),
+        r"(?P<prefix>\b(?:minimum|min\.?|at least|requires?|requiring|up to)\b\s*)?"
+        r"(?:of\s*)?(?P<years>\d+(?:\.\d+)?)\s*(?:years?|yrs?)",
         range_free,
     ):
         years = float(match.group("years"))
-        min_years = years if min_years is None else max(min_years, years)
-        # Bare "5 years" is treated as an exact stated band; phrases that
-        # explicitly establish a floor remain open-ended.
-        prefix = (
-            match.group(0)[: match.group(0).lower().find(str(int(years)))]
-            .strip()
-            .lower()
-            if str(int(years)) in match.group(0)
-            else ""
-        )
-        if not prefix and max_years is None:
-            max_years = years
+        prefix = (match.group("prefix") or "").strip().lower()
+        context = range_free[max(0, match.start() - 24) : match.end() + 24]
+        # Preferred/approximate mentions are signals, not hard eligibility
+        # boundaries.  Explicit "up to" is the only single-value maximum.
+        if re.search(
+            r"\b(?:preferred|prefer|around|about|approximately|approx)\b", context
+        ):
+            continue
+        if prefix == "up to":
+            max_years = years if max_years is None else min(max_years, years)
+        else:
+            # A bare requirement such as "5 years" is conventionally a
+            # minimum.  This also makes the parser tolerant of provider text
+            # that omits the plus sign.
+            min_years = years if min_years is None else max(min_years, years)
 
     if min_years is not None and max_years is not None and max_years < min_years:
         return None, None
@@ -1485,9 +1538,9 @@ def experience_eligibility(
         "eligible": reason is None,
         "decision": "eligible" if reason is None else "rejected",
         "rejection_reason": reason,
-        "metadata_status": "invalid" if invalid_metadata else (
-            "unknown" if min_years is None and max_years is None else "valid"
-        ),
+        "metadata_status": "invalid"
+        if invalid_metadata
+        else ("unknown" if min_years is None and max_years is None else "valid"),
     }
     logger.info(
         "[experience-eligibility] candidate_years=%s job_min_years=%s "
@@ -1622,14 +1675,14 @@ def _job_passes_experience(
     )
 
 
-def _job_passes_skills_or_role(
+def _skill_role_eligibility_reason(
     signals: dict[str, Any],
     job_title: str,
     job_text: str,
     required_skills: list[str] | None = None,
     semantic_role_score: float | None = None,
     responsibility_relevance: float | None = None,
-) -> bool:
+) -> str | None:
     """Require meaningful role/skill evidence before ranking a job.
 
     An explicit mandatory-skill section must be fully covered. Otherwise, a
@@ -1651,15 +1704,40 @@ def _job_passes_skills_or_role(
             for required_skill in skill_values(skill)
             if canonical_skill_key(required_skill)
         ):
-            return False
+            return "missing_mandatory_skills"
         # Explicit target roles still require role evidence. Mandatory skills
         # cannot turn an unrelated role into a recommendation.
         if signals.get("has_explicit_target_roles"):
-            return role_score > 0.0
-        return True
+            return None if role_score > 0.0 else "missing_role_evidence"
+        return None
     if signals.get("has_explicit_target_roles"):
-        return role_score > 0.0
-    return role_score >= 0.5 or skill_hits >= 2 or title_skill_hits >= 1
+        return None if role_score > 0.0 else "missing_role_evidence"
+    return (
+        None
+        if role_score >= 0.5 or skill_hits >= 2 or title_skill_hits >= 1
+        else "insufficient_skill_or_role_evidence"
+    )
+
+
+def _job_passes_skills_or_role(
+    signals: dict[str, Any],
+    job_title: str,
+    job_text: str,
+    required_skills: list[str] | None = None,
+    semantic_role_score: float | None = None,
+    responsibility_relevance: float | None = None,
+) -> bool:
+    return (
+        _skill_role_eligibility_reason(
+            signals,
+            job_title,
+            job_text,
+            required_skills,
+            semantic_role_score,
+            responsibility_relevance,
+        )
+        is None
+    )
 
 
 def _normalize_structured_required_skills(value: Any) -> list[str]:
@@ -1685,7 +1763,11 @@ def _normalize_structured_required_skills(value: Any) -> list[str]:
             candidates = skill_values(item)
         elif isinstance(item, dict):
             marker = item.get("required", item.get("mandatory"))
-            if marker is False or item.get("preferred") is True or item.get("optional") is True:
+            if (
+                marker is False
+                or item.get("preferred") is True
+                or item.get("optional") is True
+            ):
                 continue
             raw_name = item.get("name") or item.get("skill")
             candidates = skill_values(raw_name) if isinstance(raw_name, str) else []
@@ -1737,16 +1819,29 @@ def _remote_only(value: Any) -> bool:
 
 
 def _job_work_mode(job: dict[str, Any]) -> str:
-    policy = re.sub(r"[^a-z0-9]+", " ", _normalize_text(
-        job.get("remote_policy") or job.get("workplace_type") or job.get("work_mode")
-    ).casefold()).strip()
+    policy = re.sub(
+        r"[^a-z0-9]+",
+        " ",
+        _normalize_text(
+            job.get("remote_policy")
+            or job.get("workplace_type")
+            or job.get("work_mode")
+        ).casefold(),
+    ).strip()
     if policy in {"unknown", "unspecified", "not specified", ""}:
         policy = ""
     if policy in {"hybrid", "hybrid work", "hybrid workplace"} or "hybrid" in policy:
         return "hybrid"
-    if policy in {"onsite", "office", "office based", "in office", "in office based"} or "onsite" in policy or "on site" in policy:
+    if (
+        policy in {"onsite", "office", "office based", "in office", "in office based"}
+        or "onsite" in policy
+        or "on site" in policy
+    ):
         return "onsite"
-    if policy in {"remote", "remote solely", "work from home", "wfh", "fully remote"} or "remote" in policy:
+    if (
+        policy in {"remote", "remote solely", "work from home", "wfh", "fully remote"}
+        or "remote" in policy
+    ):
         return "remote"
     if job.get("remote") is True:
         return "remote"
@@ -1790,10 +1885,15 @@ def _apply_location_pool_policy(
     scored: list[tuple[str, float, dict]], signals: dict[str, Any]
 ) -> list[tuple[str, float, dict]]:
     """Keep preferred locations primary and use relocation only to fill ten."""
-    if not signals.get("preferred_locations") or signals.get("willing_to_relocate") is not True:
+    if (
+        not signals.get("preferred_locations")
+        or signals.get("willing_to_relocate") is not True
+    ):
         return scored
     preferred = [item for item in scored if item[2].get("location_pool") == "preferred"]
-    fallback = [item for item in scored if item[2].get("location_pool") == "relocation_fallback"]
+    fallback = [
+        item for item in scored if item[2].get("location_pool") == "relocation_fallback"
+    ]
     if len(preferred) >= 10:
         return preferred
     return preferred + fallback[: max(0, 10 - len(preferred))]
@@ -1909,8 +2009,18 @@ def _preference_score(
         )
     mode = _job_work_mode(job)
     if signals.get("remote_preference") and mode:
-        desired = re.sub(r"[^a-z0-9]+", " ", _normalize_text(signals["remote_preference"]).casefold())
-        desired_mode = "remote" if "remote" in desired else ("hybrid" if "hybrid" in desired else ("onsite" if "onsite" in desired or "office" in desired else ""))
+        desired = re.sub(
+            r"[^a-z0-9]+", " ", _normalize_text(signals["remote_preference"]).casefold()
+        )
+        desired_mode = (
+            "remote"
+            if "remote" in desired
+            else (
+                "hybrid"
+                if "hybrid" in desired
+                else ("onsite" if "onsite" in desired or "office" in desired else "")
+            )
+        )
         scored["work_mode"] = 1.0 if desired_mode and mode == desired_mode else 0.0
     location = " ".join(
         str(job.get(k) or "") for k in ("location", "city", "state", "country")
@@ -2015,6 +2125,13 @@ def _build_candidate_signals(candidate: dict[str, Any]) -> dict[str, Any]:
     if not target_roles and current_role:
         target_roles = [current_role]
 
+    work_exp = candidate.get("work_experience") or []
+    if isinstance(work_exp, str):
+        try:
+            work_exp = json.loads(work_exp)
+        except Exception:
+            work_exp = []
+
     # Skills: merge DB skills with any voice-extracted skills stored in raw_data
     skills_raw = candidate.get("skills") or []
     if isinstance(skills_raw, str):
@@ -2036,13 +2153,15 @@ def _build_candidate_signals(candidate: dict[str, Any]) -> dict[str, Any]:
     # Also include voice-extracted skills from raw_data; they may not yet be
     # merged into the skills column.
     voice_skills = raw_data.get("skills") or []
+    seen = {s.casefold() for s in skills if isinstance(s, str)}
     if isinstance(voice_skills, list):
-        seen = {s.casefold() for s in skills if isinstance(s, str)}
         for vs in voice_skills:
             name = (
                 vs.get("name") or vs.get("skill") or ""
                 if isinstance(vs, dict)
-                else vs if isinstance(vs, str) else ""
+                else vs
+                if isinstance(vs, str)
+                else ""
             )
             if isinstance(name, str):
                 name = name.strip()
@@ -2050,13 +2169,21 @@ def _build_candidate_signals(candidate: dict[str, Any]) -> dict[str, Any]:
                 skills.append(name)
                 seen.add(name.casefold())
 
+    # Structured skills attached to a work-history entry are candidate
+    # evidence too.  Restrict this to explicit skill-like fields so arbitrary
+    # responsibility prose cannot become a claimed skill.
+    if isinstance(work_exp, list):
+        for work_item in work_exp:
+            if not isinstance(work_item, dict):
+                continue
+            for key in ("skills", "technologies", "tools", "tech_stack"):
+                for value in skill_values(work_item.get(key)):
+                    name = value.strip()
+                    if name and name.casefold() not in seen:
+                        skills.append(name)
+                        seen.add(name.casefold())
+
     # Past roles from work experience
-    work_exp = candidate.get("work_experience") or []
-    if isinstance(work_exp, str):
-        try:
-            work_exp = json.loads(work_exp)
-        except Exception:
-            work_exp = []
     past_roles = (
         [w.get("title", "") for w in work_exp if isinstance(w, dict) and w.get("title")]
         if isinstance(work_exp, list)
@@ -2099,7 +2226,9 @@ def _build_candidate_signals(candidate: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _preference_signal_guard(candidate: dict[str, Any], signals: dict[str, Any]) -> list[str]:
+def _preference_signal_guard(
+    candidate: dict[str, Any], signals: dict[str, Any]
+) -> list[str]:
     """Fail closed when authoritative preferences were not propagated.
 
     An explicit value in ``candidate_preferences`` must never silently become
@@ -2129,19 +2258,28 @@ def _preference_signal_guard(candidate: dict[str, Any], signals: dict[str, Any])
             backfill = _as_list(
                 candidate.get("target_roles")
                 or candidate.get("preferred_roles")
-                or (raw_data.get("target_roles") if isinstance(raw_data, dict) else None)
-                or (raw_data.get("preferred_roles") if isinstance(raw_data, dict) else None)
+                or (
+                    raw_data.get("target_roles") if isinstance(raw_data, dict) else None
+                )
+                or (
+                    raw_data.get("preferred_roles")
+                    if isinstance(raw_data, dict)
+                    else None
+                )
             )
             backfill = [str(value).strip() for value in backfill if str(value).strip()]
             if backfill:
                 signals["target_roles"] = backfill
                 logger.info(
-                    "[matching] backfilled missing target role signals candidate=%s roles=%s",
-                    candidate.get("id"), backfill,
+                    "[matching] backfilled missing target role signals "
+                    "candidate=%s roles=%s",
+                    candidate.get("id"),
+                    backfill,
                 )
             else:
                 logger.warning(
-                    "[matching] preferred role signals unavailable candidate=%s; continuing refresh",
+                    "[matching] preferred role signals unavailable "
+                    "candidate=%s; continuing refresh",
                     candidate.get("id"),
                 )
 
@@ -2158,7 +2296,10 @@ def _preference_signal_guard(candidate: dict[str, Any], signals: dict[str, Any])
             failures.append("employment_types")
 
     authoritative_remote = _normalize(prefs.get("remote_preference"))
-    if authoritative_remote and _normalize(signals.get("remote_preference")) != authoritative_remote:
+    if (
+        authoritative_remote
+        and _normalize(signals.get("remote_preference")) != authoritative_remote
+    ):
         failures.append("remote_preference")
 
     if prefs.get("willing_to_relocate") is not None and signals.get(
@@ -2286,6 +2427,7 @@ def _extract_job_required_skills(job_text: str) -> list[str]:
                 and len(item.split()) <= 6
                 and not rejected_start.match(item)
                 and not rejected.search(item)
+                and canonical_skill_key(item) not in _GENERIC_TRANSFERABLE_SKILL_KEYS
                 and not item.endswith((".", "!", "?"))
             ):
                 skills.append(item)
@@ -2816,7 +2958,11 @@ async def _persist_candidate_recommendations(
             {"cid": candidate_id, "jid": stale_job_id},
         )
         rowcount = getattr(result, "rowcount", None)
-        if isinstance(rowcount, int) and rowcount >= 0 and hidden_count_precommit is not None:
+        if (
+            isinstance(rowcount, int)
+            and rowcount >= 0
+            and hidden_count_precommit is not None
+        ):
             hidden_count_precommit += rowcount
         else:
             hidden_count_precommit = None
@@ -2831,7 +2977,8 @@ async def _persist_candidate_recommendations(
                         recommendation_rank = :rank,
                         match_reason = CAST(:match_reason AS jsonb),
                         generated_at = now(),
-                        hidden_at = CASE WHEN hidden_reason IS NULL THEN NULL ELSE hidden_at END
+                        hidden_at = CASE WHEN hidden_reason IS NULL
+                            THEN NULL ELSE hidden_at END
                     WHERE id = :rid
                 """),
                 {
@@ -2865,10 +3012,16 @@ async def _persist_candidate_recommendations(
 
     current_job_ids = [job_id for job_id, _, _ in ranked_jobs]
     if current_job_ids:
-        placeholders = ", ".join(f":current_jid_{index}" for index in range(len(current_job_ids)))
-        params = {"cid": candidate_id, **{
-            f"current_jid_{index}": job_id for index, job_id in enumerate(current_job_ids)
-        }}
+        placeholders = ", ".join(
+            f":current_jid_{index}" for index in range(len(current_job_ids))
+        )
+        params = {
+            "cid": candidate_id,
+            **{
+                f"current_jid_{index}": job_id
+                for index, job_id in enumerate(current_job_ids)
+            },
+        }
         result = await db.execute(
             text(f"""
                 UPDATE candidate_job_recommendations
@@ -2888,7 +3041,11 @@ async def _persist_candidate_recommendations(
             {"cid": candidate_id},
         )
     rowcount = getattr(result, "rowcount", None)
-    if isinstance(rowcount, int) and rowcount >= 0 and hidden_count_precommit is not None:
+    if (
+        isinstance(rowcount, int)
+        and rowcount >= 0
+        and hidden_count_precommit is not None
+    ):
         hidden_count_precommit += rowcount
     else:
         hidden_count_precommit = None
@@ -2983,7 +3140,7 @@ async def refresh_candidate_job_matches(
     SessionLocal: async_sessionmaker,
     *,
     chat_request: dict[str, str] | None = None,
-) -> bool:
+) -> bool | MatchingRefreshResult:
     """
     Build candidate embedding, search Qdrant, re-rank with hybrid scoring,
     and upsert into candidate_job_recommendations.
@@ -3018,6 +3175,7 @@ async def refresh_candidate_job_matches(
             "preference_rejections": 0,
             "mandatory_skill_rejections": None,
             "role_evidence_rejections": None,
+            "insufficient_skill_or_role_evidence": None,
             "other_rejections": None,
             "eligible_before_target_role_narrowing": 0,
         },
@@ -3063,7 +3221,10 @@ async def refresh_candidate_job_matches(
         if not authoritative:
             await db.rollback()
             return MatchingRefreshResult(
-                "candidate_missing", candidate_id, failure_stage="candidate_lookup", retryable=False
+                "candidate_missing",
+                candidate_id,
+                failure_stage="candidate_lookup",
+                retryable=False,
             )
         candidate = dict(authoritative)
         prefs_result = await db.execute(
@@ -3086,15 +3247,21 @@ async def refresh_candidate_job_matches(
     if not lease.acquired:
         logger.info("[matching] Refresh contention for candidate %s", candidate_id)
         return MatchingRefreshResult(
-            "lease_contention", candidate_id, snapshot_revision=snapshot_revision,
-            failure_stage="lease_acquisition", retryable=True,
+            "lease_contention",
+            candidate_id,
+            snapshot_revision=snapshot_revision,
+            failure_stage="lease_acquisition",
+            retryable=True,
         )
     lease_generation = lease.generation
     if lease_generation is None:
         logger.error("[matching] Acquired refresh lease without a generation")
         return MatchingRefreshResult(
-            "lease_failed", candidate_id, snapshot_revision=snapshot_revision,
-            failure_stage="lease_generation", retryable=True,
+            "lease_failed",
+            candidate_id,
+            snapshot_revision=snapshot_revision,
+            failure_stage="lease_generation",
+            retryable=True,
         )
     ready, readiness_reason = candidate_ready_for_matching(candidate)
     logger.info(
@@ -3108,9 +3275,13 @@ async def refresh_candidate_job_matches(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
         return MatchingRefreshResult(
-            "profile_not_ready", candidate_id, snapshot_revision=snapshot_revision,
-            lease_generation=lease_generation, failure_stage=readiness_reason,
-            retryable=False, diagnostics={"readiness_reason": readiness_reason},
+            "profile_not_ready",
+            candidate_id,
+            snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation,
+            failure_stage=readiness_reason,
+            retryable=False,
+            diagnostics={"readiness_reason": readiness_reason},
         )
 
     # Read target intent before retrieval; it is also reused by the existing
@@ -3129,9 +3300,13 @@ async def refresh_candidate_job_matches(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
         return MatchingRefreshResult(
-            "preference_signal_failed", candidate_id, snapshot_revision=snapshot_revision,
-            lease_generation=lease_generation, failure_stage="preference_signal_guard",
-            retryable=False, diagnostics={"fields": propagation_failures},
+            "preference_signal_failed",
+            candidate_id,
+            snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation,
+            failure_stage="preference_signal_guard",
+            retryable=False,
+            diagnostics={"fields": propagation_failures},
         )
     opportunity_type = signals.get("opportunity_type", "jobs")
     candidate_text = build_candidate_text(candidate)
@@ -3143,8 +3318,11 @@ async def refresh_candidate_job_matches(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
         return MatchingRefreshResult(
-            "profile_not_ready", candidate_id, snapshot_revision=snapshot_revision,
-            lease_generation=lease_generation, failure_stage="empty_candidate_profile",
+            "profile_not_ready",
+            candidate_id,
+            snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation,
+            failure_stage="empty_candidate_profile",
             retryable=False,
         )
 
@@ -3157,11 +3335,14 @@ async def refresh_candidate_job_matches(
         if isinstance(raw_data, str):
             raw_data = json.loads(raw_data)
         writer = raw_data.get("profile_writer") if isinstance(raw_data, dict) else None
-        documents = writer.get("semantic_documents") if isinstance(writer, dict) else None
+        documents = (
+            writer.get("semantic_documents") if isinstance(writer, dict) else None
+        )
         if isinstance(documents, list) and documents:
             logger.info(
                 "[matching] semantic_document_retrieval candidate=%s documents=%d",
-                candidate_id, len(documents),
+                candidate_id,
+                len(documents),
             )
             score_by_job: dict[str, float] = {}
             for document in documents:
@@ -3171,30 +3352,48 @@ async def refresh_candidate_job_matches(
                 for job_id, score in search_job_chunks(
                     generate_embedding(text_value), limit=QDRANT_TOP_K
                 ):
-                    score_by_job[job_id] = max(score_by_job.get(job_id, float("-inf")), score)
-            job_scores = sorted(score_by_job.items(), key=lambda item: item[1], reverse=True)[:QDRANT_TOP_K]
+                    score_by_job[job_id] = max(
+                        score_by_job.get(job_id, float("-inf")), score
+                    )
+            job_scores = sorted(
+                score_by_job.items(), key=lambda item: item[1], reverse=True
+            )[:QDRANT_TOP_K]
             if not job_scores:
                 logger.warning(
-                    "[matching] semantic_documents_empty_results candidate=%s fallback=aggregate",
+                    "[matching] semantic_documents_empty_results "
+                    "candidate=%s fallback=aggregate",
                     candidate_id,
                 )
-                job_scores = search_job_chunks(generate_embedding(candidate_text), limit=QDRANT_TOP_K)
+                job_scores = search_job_chunks(
+                    generate_embedding(candidate_text), limit=QDRANT_TOP_K
+                )
         else:
             logger.info(
-                "[matching] semantic_document_retrieval_unavailable candidate=%s fallback=aggregate",
+                "[matching] semantic_document_retrieval_unavailable "
+                "candidate=%s fallback=aggregate",
                 candidate_id,
             )
-            job_scores = search_job_chunks(generate_embedding(candidate_text), limit=QDRANT_TOP_K)
+            job_scores = search_job_chunks(
+                generate_embedding(candidate_text), limit=QDRANT_TOP_K
+            )
     except Exception as exc:
         _emit_refresh_diagnostics(
             candidate_id,
             refresh_correlation_id,
-            {"refresh_status": "retrieval_failed", "failure_reason": type(exc).__name__, **telemetry},
+            {
+                "refresh_status": "retrieval_failed",
+                "failure_reason": type(exc).__name__,
+                **telemetry,
+            },
         )
         return MatchingRefreshResult(
-            "retrieval_failed", candidate_id, snapshot_revision=snapshot_revision,
-            lease_generation=lease_generation, failure_stage=type(exc).__name__,
-            retryable=True, diagnostics={"exception_type": type(exc).__name__},
+            "retrieval_failed",
+            candidate_id,
+            snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation,
+            failure_stage=type(exc).__name__,
+            retryable=True,
+            diagnostics={"exception_type": type(exc).__name__},
         )
     broad_retrieval = job_scores
     broad_diag = getattr(broad_retrieval, "diagnostics", None)
@@ -3203,7 +3402,9 @@ async def refresh_candidate_job_matches(
             "broad_raw_hits": getattr(broad_diag, "raw_hits", len(job_scores)),
             "broad_unique_jobs": getattr(broad_diag, "unique_job_ids", len(job_scores)),
             "broad_invalid_job_ids": getattr(broad_diag, "invalid_job_ids", None),
-            "broad_duplicate_points": getattr(broad_diag, "duplicate_points_removed", None),
+            "broad_duplicate_points": getattr(
+                broad_diag, "duplicate_points_removed", None
+            ),
         }
     )
     broad_retrieval_ids = {job_id for job_id, _ in job_scores}
@@ -3243,10 +3444,18 @@ async def refresh_candidate_job_matches(
         target_diag = getattr(target_role_scores, "diagnostics", None)
         telemetry["retrieval"].update(
             {
-                "target_role_raw_hits": getattr(target_diag, "raw_hits", len(target_role_scores)),
-                "target_role_unique_jobs": getattr(target_diag, "unique_job_ids", len(target_role_scores)),
-                "target_role_invalid_job_ids": getattr(target_diag, "invalid_job_ids", None),
-                "target_role_duplicate_points": getattr(target_diag, "duplicate_points_removed", None),
+                "target_role_raw_hits": getattr(
+                    target_diag, "raw_hits", len(target_role_scores)
+                ),
+                "target_role_unique_jobs": getattr(
+                    target_diag, "unique_job_ids", len(target_role_scores)
+                ),
+                "target_role_invalid_job_ids": getattr(
+                    target_diag, "invalid_job_ids", None
+                ),
+                "target_role_duplicate_points": getattr(
+                    target_diag, "duplicate_points_removed", None
+                ),
             }
         )
         logger.info(
@@ -3289,8 +3498,12 @@ async def refresh_candidate_job_matches(
     )
     telemetry["retrieval"].update(
         {
-            "merged_unique_jobs": merged_retrieval_diagnostics.final_merged_unique_job_ids,
-            "cross_channel_duplicates": merged_retrieval_diagnostics.cross_channel_duplicate_job_ids,
+            "merged_unique_jobs": (
+                merged_retrieval_diagnostics.final_merged_unique_job_ids
+            ),
+            "cross_channel_duplicates": (
+                merged_retrieval_diagnostics.cross_channel_duplicate_job_ids
+            ),
         }
     )
     logger.info(
@@ -3329,14 +3542,16 @@ async def refresh_candidate_job_matches(
         )
         async with SessionLocal() as fallback_db:
             fallback_rows = await fallback_db.execute(
-                text("""
+                text(
+                    """
                     SELECT id
                     FROM job_descriptions
                     WHERE {visible_where}
                       AND COALESCE(opportunity_type, 'jobs') = ANY(:opportunity_types)
                     ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST
                     LIMIT 500
-                """.format(visible_where=candidate_visible_where("job_descriptions"))),
+                """.format(visible_where=candidate_visible_where("job_descriptions"))
+                ),
                 {"opportunity_types": fallback_opportunity_types},
             )
             fallback_ids = [str(row[0]) for row in fallback_rows.fetchall()]
@@ -3381,17 +3596,24 @@ async def refresh_candidate_job_matches(
                 SessionLocal, candidate_id, owner_token, lease_generation
             )
             return MatchingRefreshResult(
-                "retrieval_failed", candidate_id, snapshot_revision=snapshot_revision,
-                lease_generation=lease_generation, failure_stage="retrieval_health",
+                "retrieval_failed",
+                candidate_id,
+                snapshot_revision=snapshot_revision,
+                lease_generation=lease_generation,
+                failure_stage="retrieval_health",
                 retryable=True,
             )
         await _release_refresh_lease_safely(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
         return MatchingRefreshResult(
-            "retrieval_empty", candidate_id, snapshot_revision=snapshot_revision,
-            lease_generation=lease_generation, failure_stage="empty_retrieval",
-            retryable=False, diagnostics={"retrieval_health": "healthy", "retrieved_job_ids": 0},
+            "retrieval_empty",
+            candidate_id,
+            snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation,
+            failure_stage="empty_retrieval",
+            retryable=False,
+            diagnostics={"retrieval_health": "healthy", "retrieved_job_ids": 0},
         )
 
     # Keep broad candidate-to-job semantic similarity separate from the
@@ -3427,8 +3649,11 @@ async def refresh_candidate_job_matches(
                 SessionLocal, candidate_id, owner_token, lease_generation
             )
             return MatchingRefreshResult(
-                "lease_failed", candidate_id, snapshot_revision=snapshot_revision,
-                lease_generation=lease_generation, failure_stage="lease_renewal_before_job_lookup",
+                "lease_failed",
+                candidate_id,
+                snapshot_revision=snapshot_revision,
+                lease_generation=lease_generation,
+                failure_stage="lease_renewal_before_job_lookup",
                 retryable=True,
             )
         await db.commit()
@@ -3458,8 +3683,7 @@ async def refresh_candidate_job_matches(
             },
         )
         job_details = {
-            str(row[0]): _refresh_job_details_from_row(row)
-            for row in rows.fetchall()
+            str(row[0]): _refresh_job_details_from_row(row) for row in rows.fetchall()
         }
 
     if not job_details:
@@ -3494,9 +3718,13 @@ async def refresh_candidate_job_matches(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
         return MatchingRefreshResult(
-            "retrieved_jobs_unusable", candidate_id, snapshot_revision=snapshot_revision,
-            lease_generation=lease_generation, failure_stage="database_job_lookup",
-            retryable=True, diagnostics={"retrieved_job_ids": len(candidate_job_ids), "usable_jobs": 0},
+            "retrieved_jobs_unusable",
+            candidate_id,
+            snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation,
+            failure_stage="database_job_lookup",
+            retryable=True,
+            diagnostics={"retrieved_job_ids": len(candidate_job_ids), "usable_jobs": 0},
         )
     logger.info(
         "[matching] candidate=%s active DB overlap=%d discarded_missing_or_inactive=%d",
@@ -3506,7 +3734,8 @@ async def refresh_candidate_job_matches(
     )
     telemetry["database_validation"].update(
         {
-            "retrieved_jobs_missing_from_postgres": len(candidate_job_ids) - len(job_details),
+            "retrieved_jobs_missing_from_postgres": len(candidate_job_ids)
+            - len(job_details),
             "lifecycle_visible_jobs": len(job_details),
         }
     )
@@ -3527,6 +3756,9 @@ async def refresh_candidate_job_matches(
     )
     experience_ineligible_job_ids: set[str] = set()
     rejected_skills_role = 0
+    rejected_mandatory_skills = 0
+    rejected_role_evidence = 0
+    rejected_insufficient_evidence = 0
     rejected_preferences = 0
     for index, (job_id, job_data) in enumerate(job_details.items(), start=1):
         if index == 1 or index % 25 == 0:
@@ -3536,9 +3768,13 @@ async def refresh_candidate_job_matches(
                 ):
                     await lease_db.rollback()
                     return MatchingRefreshResult(
-                        "lease_failed", candidate_id, snapshot_revision=snapshot_revision,
-                        lease_generation=lease_generation, failure_stage="lease_renewal_during_scoring",
-                        retryable=True, diagnostics={"jobs_processed": index - 1},
+                        "lease_failed",
+                        candidate_id,
+                        snapshot_revision=snapshot_revision,
+                        lease_generation=lease_generation,
+                        failure_stage="lease_renewal_during_scoring",
+                        retryable=True,
+                        diagnostics={"jobs_processed": index - 1},
                     )
                 await lease_db.commit()
         job_text = _job_text(
@@ -3567,15 +3803,22 @@ async def refresh_candidate_job_matches(
         responsibility_relevance = _responsibility_score(
             signals.get("responsibilities") or [], _job_responsibilities(job_data)
         )
-        if not _job_passes_skills_or_role(
+        skill_role_reason = _skill_role_eligibility_reason(
             signals,
             job_data["title"],
             job_text,
             required_skills,
             role_semantic_score,
             responsibility_relevance,
-        ):
+        )
+        if skill_role_reason is not None:
             rejected_skills_role += 1
+            if skill_role_reason == "missing_mandatory_skills":
+                rejected_mandatory_skills += 1
+            elif skill_role_reason == "missing_role_evidence":
+                rejected_role_evidence += 1
+            else:
+                rejected_insufficient_evidence += 1
             continue
         sem = semantic_map.get(job_id)
         final, components = _hybrid_score(
@@ -3596,7 +3839,9 @@ async def refresh_candidate_job_matches(
         components["role_family_relationship"] = role_family_alignment["relationship"]
         components["role_family_priority"] = role_family_alignment["priority"]
         components["location_pool"] = _location_pool(job_data, signals)
-        components["relocation_fallback"] = components["location_pool"] == "relocation_fallback"
+        components["relocation_fallback"] = (
+            components["location_pool"] == "relocation_fallback"
+        )
         scored.append((job_id, final, components))
         logger.info(
             "[job-match] job=%r target_role_score=%.4f skills_score=%.4f "
@@ -3614,13 +3859,9 @@ async def refresh_candidate_job_matches(
     # but a current-role/skill match cannot displace an available target-role
     # match. Fall back to the broader eligible set only if Qdrant returned no
     # target-role matches.
-    if signals["has_explicit_target_roles"]:
-        intent_scored = [
-            item for item in scored if item[2].get("target_role_score", 0.0) > 0.0
-        ]
-        if intent_scored:
-            scored = intent_scored
-            telemetry["ranking"]["target_role_narrowing_applied"] = True
+    telemetry["eligibility"]["eligible_before_target_role_narrowing"] = len(scored)
+    scored, narrowing_applied = _narrow_scored_to_target_role_intent(scored, signals)
+    telemetry["ranking"]["target_role_narrowing_applied"] = narrowing_applied
 
     telemetry["ranking"]["count_after_target_role_narrowing"] = len(scored)
 
@@ -3648,6 +3889,9 @@ async def refresh_candidate_job_matches(
             "experience_rejections": rejected_experience,
             "preference_rejections": rejected_preferences,
             "combined_skill_role_rejections": rejected_skills_role,
+            "mandatory_skill_rejections": rejected_mandatory_skills,
+            "role_evidence_rejections": rejected_role_evidence,
+            "insufficient_skill_or_role_evidence": rejected_insufficient_evidence,
         }
     )
     logger.info(
@@ -3693,8 +3937,11 @@ async def refresh_candidate_job_matches(
             SessionLocal, candidate_id, owner_token, lease_generation
         )
         return MatchingRefreshResult(
-            "eligibility_rejected", candidate_id, snapshot_revision=snapshot_revision,
-            lease_generation=lease_generation, failure_stage="eligibility",
+            "eligibility_rejected",
+            candidate_id,
+            snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation,
+            failure_stage="eligibility",
             retryable=False,
             diagnostics={
                 "total_jobs_evaluated": len(job_details),
@@ -3726,10 +3973,15 @@ async def refresh_candidate_job_matches(
                 telemetry["persistence"]["persistence_committed"] = False
                 if telemetry["persistence"].get("persistence_error") is None:
                     telemetry["persistence"]["persistence_error"] = "persistence_fence"
-                _emit_refresh_diagnostics(candidate_id, refresh_correlation_id, telemetry)
+                _emit_refresh_diagnostics(
+                    candidate_id, refresh_correlation_id, telemetry
+                )
                 return MatchingRefreshResult(
-                    "persistence_failed", candidate_id, snapshot_revision=snapshot_revision,
-                    lease_generation=lease_generation, failure_stage="persistence_fence",
+                    "persistence_failed",
+                    candidate_id,
+                    snapshot_revision=snapshot_revision,
+                    lease_generation=lease_generation,
+                    failure_stage="persistence_fence",
                     retryable=True,
                 )
             commit_attempted = True
@@ -3745,9 +3997,13 @@ async def refresh_candidate_job_matches(
         )
         _emit_refresh_diagnostics(candidate_id, refresh_correlation_id, telemetry)
         return MatchingRefreshResult(
-            "persistence_failed", candidate_id, snapshot_revision=snapshot_revision,
-            lease_generation=lease_generation, failure_stage=type(exc).__name__,
-            retryable=True, diagnostics={"exception_type": type(exc).__name__},
+            "persistence_failed",
+            candidate_id,
+            snapshot_revision=snapshot_revision,
+            lease_generation=lease_generation,
+            failure_stage=type(exc).__name__,
+            retryable=True,
+            diagnostics={"exception_type": type(exc).__name__},
         )
 
     await _release_refresh_lease_safely(
@@ -3757,8 +4013,11 @@ async def refresh_candidate_job_matches(
     telemetry["refresh_correlation_id"] = refresh_correlation_id
     _emit_refresh_diagnostics(candidate_id, refresh_correlation_id, telemetry)
     return MatchingRefreshResult(
-        "completed", candidate_id, snapshot_revision=snapshot_revision,
-        lease_generation=lease_generation, recommendations_persisted=len(ranked_jobs),
+        "completed",
+        candidate_id,
+        snapshot_revision=snapshot_revision,
+        lease_generation=lease_generation,
+        recommendations_persisted=len(ranked_jobs),
         retryable=False,
         diagnostics={"refresh_correlation_id": refresh_correlation_id},
     )
@@ -3839,24 +4098,34 @@ def _candidate_with_recommendation_resume(
         except json.JSONDecodeError:
             parsed = {}
     parsed = dict(parsed) if isinstance(parsed, dict) else {}
-    for field in ("skills", "work_experience", "education", "projects", "certifications"):
-        scoped = recommendation_resume.get(field)
+    for resume_field in (
+        "skills",
+        "work_experience",
+        "education",
+        "projects",
+        "certifications",
+    ):
+        scoped = recommendation_resume.get(resume_field)
         if not isinstance(scoped, list) or not scoped:
             continue
-        baseline = candidate.get(field) if isinstance(candidate.get(field), list) else []
+        baseline_value = candidate.get(resume_field)
+        baseline = baseline_value if isinstance(baseline_value, list) else []
         combined = list(baseline)
-        seen = {json.dumps(item, sort_keys=True, default=str).casefold() for item in combined}
+        seen = {
+            json.dumps(item, sort_keys=True, default=str).casefold()
+            for item in combined
+        }
         for item in scoped:
             key = json.dumps(item, sort_keys=True, default=str).casefold()
             if key not in seen:
                 combined.append(item)
                 seen.add(key)
-        merged[field] = combined
-        parsed[field] = combined
-    for field in ("current_role", "summary", "experience_years"):
-        if recommendation_resume.get(field) not in (None, ""):
-            merged[field] = recommendation_resume[field]
-            parsed[field] = recommendation_resume[field]
+        merged[resume_field] = combined
+        parsed[resume_field] = combined
+    for resume_field in ("current_role", "summary", "experience_years"):
+        if recommendation_resume.get(resume_field) not in (None, ""):
+            merged[resume_field] = recommendation_resume[resume_field]
+            parsed[resume_field] = recommendation_resume[resume_field]
     merged["parsed_resume_json"] = parsed
     return merged
 
@@ -3879,7 +4148,8 @@ async def refresh_candidate_job_match(
     async with SessionLocal() as db:
         row = await db.execute(
             text("""
-            SELECT cjr.match_reason, cjr.match_score, jd.title, jd.description, jd.requirements,
+            SELECT cjr.match_reason, cjr.match_score, jd.title, jd.description,
+                   jd.requirements,
                    jd.skills, jd.skills_required, jd.experience_required,
                    jd.location, jd.employment_type, jd.remote, jd.remote_policy,
                    jd.industry, jd.salary_range, jd.city, jd.state, jd.country,
@@ -3895,7 +4165,9 @@ async def refresh_candidate_job_match(
     if not selected:
         return
     reason = selected["match_reason"] or {}
-    previous_match_score = selected.get("match_score") if hasattr(selected, "get") else None
+    previous_match_score = (
+        selected.get("match_score") if hasattr(selected, "get") else None
+    )
     if isinstance(reason, str):
         try:
             reason = _json.loads(reason)
@@ -3907,7 +4179,9 @@ async def refresh_candidate_job_match(
     # as current evidence.
     semantic_score = None
     semantic_role_score = None
-    match_candidate = _candidate_with_recommendation_resume(candidate, recommendation_resume)
+    match_candidate = _candidate_with_recommendation_resume(
+        candidate, recommendation_resume
+    )
     signals = _build_candidate_signals(match_candidate)
     # Use the same normalized job inputs as the full recommendation refresh.
     # Omitting metadata here reset preference/experience components whenever a
@@ -4082,9 +4356,11 @@ async def refresh_candidate_job_match(
     # selected job. Resume editing may improve evidence while causing small
     # semantic-score variance; never make an improvement look like a
     # regression by replacing a higher score with a lower recalculation.
-    persisted_score = max(
-        float(previous_match_score), float(score)
-    ) if previous_match_score is not None else score
+    persisted_score = (
+        max(float(previous_match_score), float(score))
+        if previous_match_score is not None
+        else score
+    )
     async with SessionLocal() as db:
         await db.execute(
             text("""

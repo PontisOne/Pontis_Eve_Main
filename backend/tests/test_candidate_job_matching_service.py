@@ -19,10 +19,28 @@ VOICE_INTAKE_COMPLETED = matcher.voice_intake_completed
 
 def test_refresh_job_row_combines_skills_required_not_industry():
     row = [
-        "job-1", "Backend Engineer", "Build APIs", "", ["Python"],
-        "Acme", "Engineering", "Hyderabad", "Full-time", "1-3 years",
-        "mid-level", "", "Hyderabad", "Telangana", "India", False,
-        "FinTech", ["FastAPI"], {}, "onsite", "jobs", "Own APIs",
+        "job-1",
+        "Backend Engineer",
+        "Build APIs",
+        "",
+        ["Python"],
+        "Acme",
+        "Engineering",
+        "Hyderabad",
+        "Full-time",
+        "1-3 years",
+        "mid-level",
+        "",
+        "Hyderabad",
+        "Telangana",
+        "India",
+        False,
+        "FinTech",
+        ["FastAPI"],
+        {},
+        "onsite",
+        "jobs",
+        "Own APIs",
     ]
 
     details = matcher._refresh_job_details_from_row(row)
@@ -51,7 +69,11 @@ class _MarkerDb:
 @pytest.mark.asyncio
 async def test_chat_matching_completion_is_fenced_by_request_owner():
     db = _MarkerDb(1)
-    request = {"session_id": "session-1", "request_id": "request-1", "owner_token": "owner-1"}
+    request = {
+        "session_id": "session-1",
+        "request_id": "request-1",
+        "owner_token": "owner-1",
+    }
 
     assert await matcher._mark_chat_matching_completed(db, "candidate-1", request)
     sql, params = db.calls[0]
@@ -68,7 +90,11 @@ async def test_chat_matching_completion_is_fenced_by_request_owner():
 @pytest.mark.asyncio
 async def test_stale_chat_matching_owner_cannot_record_completion():
     db = _MarkerDb(0)
-    request = {"session_id": "session-1", "request_id": "request-1", "owner_token": "old-owner"}
+    request = {
+        "session_id": "session-1",
+        "request_id": "request-1",
+        "owner_token": "old-owner",
+    }
 
     assert not await matcher._mark_chat_matching_completed(db, "candidate-1", request)
 
@@ -92,7 +118,7 @@ def test_required_skill_extraction_ignores_responsibility_prose_and_headings():
 
     extracted = matcher._extract_job_required_skills(jd)
 
-    assert extracted == ["Python", "SQL", "FastAPI", "Stakeholder communication"]
+    assert extracted == ["Python", "SQL", "FastAPI"]
     assert "Essential Key Responsibilities" not in extracted
     assert "Be a trusted advisor" not in extracted
     assert "manage risk" not in [skill.lower() for skill in extracted]
@@ -104,19 +130,63 @@ def test_nullable_matching_terms_are_safe():
 
 
 def test_preferred_structured_skills_do_not_become_mandatory():
-    assert matcher._normalize_structured_required_skills([
-        {"name": "Python", "required": True},
-        {"name": "Docker", "preferred": True},
-        {"name": "Kubernetes", "optional": True},
-    ]) == ["Python"]
+    assert matcher._normalize_structured_required_skills(
+        [
+            {"name": "Python", "required": True},
+            {"name": "Docker", "preferred": True},
+            {"name": "Kubernetes", "optional": True},
+        ]
+    ) == ["Python"]
 
 
 def test_malformed_candidate_skill_metadata_is_ignored():
-    signals = matcher._build_candidate_signals({
-        "skills": [None, {"skill": "Python"}, {"name": None}, 42],
-        "raw_data": {"skills": [None, {"name": "FastAPI"}, {"skill": None}]},
-    })
+    signals = matcher._build_candidate_signals(
+        {
+            "skills": [None, {"skill": "Python"}, {"name": None}, 42],
+            "raw_data": {"skills": [None, {"name": "FastAPI"}, {"skill": None}]},
+        }
+    )
     assert signals["skills"] == ["Python", "FastAPI"]
+
+
+def test_structured_work_history_skills_are_candidate_evidence():
+    signals = matcher._build_candidate_signals(
+        {
+            "work_experience": [
+                {"title": "Backend Developer", "technologies": ["Python", "FastAPI"]}
+            ]
+        }
+    )
+
+    assert signals["skills"] == ["Python", "FastAPI"]
+    assert matcher._job_passes_skills_or_role(
+        signals,
+        "Backend Engineer",
+        "Backend Engineer\nRequired Skills:\nPython, FastAPI",
+        ["Python", "FastAPI"],
+    )
+
+
+def test_skill_role_reason_distinguishes_mandatory_and_role_failures():
+    missing_skill = matcher._skill_role_eligibility_reason(
+        {"skills": ["Python"], "target_roles": []},
+        "Backend Engineer",
+        "Backend Engineer",
+        ["Python", "FastAPI"],
+    )
+    missing_role = matcher._skill_role_eligibility_reason(
+        {
+            "skills": ["Python"],
+            "target_roles": ["Python Backend Engineer"],
+            "has_explicit_target_roles": True,
+        },
+        "Frontend Developer",
+        "Build responsive interfaces with React",
+        [],
+    )
+
+    assert missing_skill == "missing_mandatory_skills"
+    assert missing_role == "missing_role_evidence"
 
 
 def test_generic_title_can_match_role_family_and_specialization_in_description():
@@ -145,6 +215,8 @@ def test_generic_title_with_unrelated_description_does_not_match_role():
         "Build responsive frontend interfaces with React",
         required_skills=["Java"],
     )
+
+
 def test_fresh_semantic_target_role_survives_final_filtering(monkeypatch):
     state: dict[str, Any] = {
         "jobs": {
@@ -225,18 +297,22 @@ def test_required_skill_extraction_reads_inline_competencies_list():
 
 
 def test_required_skill_extraction_ignores_generic_requires_prose():
-    assert matcher._extract_job_required_skills(
-        "The role requires collaboration with backend teams."
-    ) == []
+    assert (
+        matcher._extract_job_required_skills(
+            "The role requires collaboration with backend teams."
+        )
+        == []
+    )
     assert matcher._extract_job_required_skills(
         "Requirements: Python, FastAPI, PostgreSQL"
     ) == ["Python", "FastAPI", "PostgreSQL"]
     assert matcher._extract_job_required_skills(
         "Must have experience with Java and Spring Boot."
     ) == ["Java", "Spring Boot"]
-    assert matcher._extract_job_required_skills(
-        "Nice to have: Docker and Kubernetes."
-    ) == []
+    assert (
+        matcher._extract_job_required_skills("Nice to have: Docker and Kubernetes.")
+        == []
+    )
 
 
 def test_adding_a_missing_required_skill_increases_skill_match_score():
@@ -538,7 +614,9 @@ async def test_stale_job_update_hides_recommendation_that_becomes_ineligible():
         cast(async_sessionmaker[Any], lambda: Session()),
     )
 
-    assert writes == [{"rid": "rec-1", "cid": "candidate-1", "reason": "target_role_mismatch"}]
+    assert writes == [
+        {"rid": "rec-1", "cid": "candidate-1", "reason": "target_role_mismatch"}
+    ]
 
 
 @pytest.mark.asyncio
@@ -677,14 +755,18 @@ def test_single_job_refresh_revalidates_current_preferences(
         async def commit(self):
             pass
 
-    monkeypatch.setattr(matcher, "_build_candidate_signals", lambda _: {
-        "target_roles": ["Backend Engineer"],
-        "skills": ["Python"],
-        "past_roles": [],
-        "responsibilities": [],
-        "experience_reconciliation_status": "consistent",
-        **signals,
-    })
+    monkeypatch.setattr(
+        matcher,
+        "_build_candidate_signals",
+        lambda _: {
+            "target_roles": ["Backend Engineer"],
+            "skills": ["Python"],
+            "past_roles": [],
+            "responsibilities": [],
+            "experience_reconciliation_status": "consistent",
+            **signals,
+        },
+    )
     monkeypatch.setattr(
         matcher,
         "_hybrid_score",
@@ -755,17 +837,21 @@ def test_single_job_refresh_does_not_unhide_existing_hidden_recommendation(monke
         async def commit(self):
             pass
 
-    monkeypatch.setattr(matcher, "_build_candidate_signals", lambda _: {
-        "target_roles": ["Backend Engineer"],
-        "skills": ["Python"],
-        "past_roles": [],
-        "responsibilities": [],
-        "experience_reconciliation_status": "consistent",
-        "remote_preference": "",
-        "preferred_locations": ["Hyderabad"],
-        "willing_to_relocate": False,
-        "employment_types": ["full-time"],
-    })
+    monkeypatch.setattr(
+        matcher,
+        "_build_candidate_signals",
+        lambda _: {
+            "target_roles": ["Backend Engineer"],
+            "skills": ["Python"],
+            "past_roles": [],
+            "responsibilities": [],
+            "experience_reconciliation_status": "consistent",
+            "remote_preference": "",
+            "preferred_locations": ["Hyderabad"],
+            "willing_to_relocate": False,
+            "employment_types": ["full-time"],
+        },
+    )
     monkeypatch.setattr(
         matcher,
         "_hybrid_score",
@@ -865,7 +951,11 @@ def test_single_job_refresh_hides_stored_recommendation_missing_required_skill(
 
     assert len(writes) == 1
     assert "SET hidden_at = COALESCE(hidden_at, NOW())" in writes[0][0]
-    assert writes[0][1] == {"rid": "rec-1", "cid": "candidate-1", "reason": "target_role_mismatch"}
+    assert writes[0][1] == {
+        "rid": "rec-1",
+        "cid": "candidate-1",
+        "reason": "target_role_mismatch",
+    }
 
 
 class FixedDateTime(datetime):
@@ -1045,9 +1135,10 @@ class FakeSession:
     async def commit(self):
         commits = self.state.get("commits", 0) + 1
         self.state["commits"] = commits
-        if self.state.get("fail_commit_after_persistence") and self.state.get(
-            "last_full_recommendation_revision"
-        ) is not None:
+        if (
+            self.state.get("fail_commit_after_persistence")
+            and self.state.get("last_full_recommendation_revision") is not None
+        ):
             raise RuntimeError("recommendation commit failed")
         if self.state.get("fail_commit_at") == commits:
             raise RuntimeError("recommendation commit failed")
@@ -1096,7 +1187,9 @@ def _telemetry_refresh_state(*, fail_commit_at: int | None = None) -> dict[str, 
 def _patch_telemetry_refresh(monkeypatch, events):
     monkeypatch.setattr(matcher, "build_candidate_text", lambda _: "Python engineer")
     monkeypatch.setattr(matcher, "generate_embedding", lambda _: [0.1])
-    monkeypatch.setattr(matcher, "search_job_chunks", lambda *_args, **_kwargs: [("job-1", 0.95)])
+    monkeypatch.setattr(
+        matcher, "search_job_chunks", lambda *_args, **_kwargs: [("job-1", 0.95)]
+    )
     monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda _: {})
     monkeypatch.setattr(
         matcher,
@@ -1107,7 +1200,7 @@ def _patch_telemetry_refresh(monkeypatch, events):
 
 @pytest.mark.asyncio
 async def test_persistence_telemetry_records_commit_and_precommit_counts(monkeypatch):
-    events = []
+    events: list[dict[str, Any]] = []
     state = _telemetry_refresh_state()
     _patch_telemetry_refresh(monkeypatch, events)
 
@@ -1129,7 +1222,7 @@ async def test_refresh_event_keeps_one_correlation_id_and_survives_telemetry_fai
     monkeypatch,
 ):
     state = _telemetry_refresh_state()
-    emitted = []
+    emitted: list[Any] = []
     _patch_telemetry_refresh(monkeypatch, emitted)
     original_emit = matcher._emit_refresh_diagnostics
 
@@ -1163,7 +1256,7 @@ async def test_refresh_event_keeps_one_correlation_id_and_survives_telemetry_fai
 async def test_persistence_telemetry_marks_commit_failure_without_committed_result(
     monkeypatch,
 ):
-    events = []
+    events: list[dict[str, Any]] = []
     state = _telemetry_refresh_state()
     state["fail_commit_after_persistence"] = True
     _patch_telemetry_refresh(monkeypatch, events)
@@ -1183,7 +1276,7 @@ async def test_persistence_telemetry_marks_commit_failure_without_committed_resu
 
 @pytest.mark.asyncio
 async def test_chat_completion_failure_is_reported_before_commit(monkeypatch):
-    events = []
+    events: list[dict[str, Any]] = []
     state = _telemetry_refresh_state()
     _patch_telemetry_refresh(monkeypatch, events)
 
@@ -1234,7 +1327,9 @@ def test_empty_qdrant_retrieval_does_not_commit_candidate_freshness_marker(monke
 
 
 @pytest.mark.asyncio
-async def test_successful_trigger_persists_recommendations_and_completes_retry(monkeypatch):
+async def test_successful_trigger_persists_recommendations_and_completes_retry(
+    monkeypatch,
+):
     state: dict[str, Any] = {
         "matching_profile_revision": 7,
         "candidate": {
@@ -1253,8 +1348,8 @@ async def test_successful_trigger_persists_recommendations_and_completes_retry(m
             }
         },
     }
-    completed = []
-    scheduled = []
+    completed: list[Any] = []
+    scheduled: list[Any] = []
 
     monkeypatch.setattr(server, "SessionLocal", _typed_session_factory(state))
     monkeypatch.setattr(
@@ -1330,7 +1425,9 @@ async def test_persistence_exception_rolls_back_and_releases_lease(monkeypatch):
     monkeypatch.setattr(matcher, "_release_refresh_lease_safely", release)
     monkeypatch.setattr(matcher, "build_candidate_text", lambda _: "Python engineer")
     monkeypatch.setattr(matcher, "generate_embedding", lambda _: [0.1])
-    monkeypatch.setattr(matcher, "search_job_chunks", lambda *_args, **_kwargs: [("job-1", 0.95)])
+    monkeypatch.setattr(
+        matcher, "search_job_chunks", lambda *_args, **_kwargs: [("job-1", 0.95)]
+    )
     monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda _: {})
 
     result = await matcher.refresh_candidate_job_matches(
@@ -1342,13 +1439,16 @@ async def test_persistence_exception_rolls_back_and_releases_lease(monkeypatch):
     assert len(released) == 1
     assert released[0][1] == "candidate"
     assert released[0][3] == 1
-    assert state.get("rollbacks", 0) >= 1
+    rollbacks = state.get("rollbacks", 0)
+    assert isinstance(rollbacks, int) and rollbacks >= 1
     assert "hidden_updates" not in state
     assert "last_full_recommendation_revision" not in state
 
 
 @pytest.mark.asyncio
-async def test_recommendation_commit_exception_preserves_error_and_fences_state(monkeypatch):
+async def test_recommendation_commit_exception_preserves_error_and_fences_state(
+    monkeypatch,
+):
     state = {
         "matching_profile_revision": 7,
         "candidate": {
@@ -1375,7 +1475,9 @@ async def test_recommendation_commit_exception_preserves_error_and_fences_state(
     monkeypatch.setattr(matcher, "_release_refresh_lease_safely", release)
     monkeypatch.setattr(matcher, "build_candidate_text", lambda _: "Python engineer")
     monkeypatch.setattr(matcher, "generate_embedding", lambda _: [0.1])
-    monkeypatch.setattr(matcher, "search_job_chunks", lambda *_args, **_kwargs: [("job-1", 0.95)])
+    monkeypatch.setattr(
+        matcher, "search_job_chunks", lambda *_args, **_kwargs: [("job-1", 0.95)]
+    )
     monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda _: {})
 
     result = await matcher.refresh_candidate_job_matches(
@@ -1387,6 +1489,7 @@ async def test_recommendation_commit_exception_preserves_error_and_fences_state(
     assert len(released) == 1
     assert released[0][1] == "candidate"
     assert released[0][3] == 1
+    assert isinstance(state["rollbacks"], int)
     assert state["rollbacks"] >= 1
     assert "hidden_updates" not in state
     assert "last_full_recommendation_revision" not in state
@@ -1487,11 +1590,14 @@ def test_refresh_job_detail_query_binds_opportunity_type_without_changing_filter
     query, params = state["job_detail_queries"][0]
     normalized_query = " ".join(query.split())
     assert (
-        "COALESCE(job_descriptions.opportunity_type, 'jobs') = :opportunity_type"
+        "COALESCE(job_descriptions.opportunity_type, 'jobs') = ANY(:opportunity_types)"
         in normalized_query
     )
     assert 'opportunity_type") = "' not in query
-    assert params["opportunity_type"] == opportunity_type
+    expected_opportunity_types = (
+        ["jobs", "job"] if opportunity_type == "jobs" else ["intern"]
+    )
+    assert params["opportunity_types"] == expected_opportunity_types
     assert "candidate_visible_where" not in query
     assert "id::text IN" in query
 
@@ -1719,9 +1825,7 @@ def test_experience_reconciliation_supports_aliases_and_current_employment(monke
 def test_experience_reconciliation_preserves_conflicting_reported_value(monkeypatch):
     candidate = {
         "experience_years": 5,
-        "work_experience": [
-            {"start_date": "2020-01-01", "end_date": "2021-01-01"}
-        ],
+        "work_experience": [{"start_date": "2020-01-01", "end_date": "2021-01-01"}],
     }
 
     result = matcher._candidate_experience_reconciliation(candidate)
@@ -1732,11 +1836,44 @@ def test_experience_reconciliation_preserves_conflicting_reported_value(monkeypa
     assert result["experience_reconciliation_status"] == "conflict"
 
 
+def test_incomplete_history_does_not_override_reported_experience(monkeypatch):
+    monkeypatch.setattr(matcher, "datetime", FixedDateTime2026)
+    monkeypatch.setattr(matcher, "timezone", timezone)
+    result = matcher._candidate_experience_reconciliation(
+        {
+            "experience_years": 5,
+            "work_experience": [{"start_date": "2024-01-01"}],
+        }
+    )
+
+    assert result["calculated_experience_years"] is None
+    assert result["reconciled_experience_years"] == 5
+    assert result["experience_reconciliation_status"] == "reported_fallback"
+
+
+def test_reported_and_valid_history_conflict_is_explicit(monkeypatch):
+    monkeypatch.setattr(matcher, "datetime", FixedDateTime2026)
+    monkeypatch.setattr(matcher, "timezone", timezone)
+    result = matcher._candidate_experience_reconciliation(
+        {
+            "experience_years": 3,
+            "work_experience": [{"start_date": "2018-01-01", "end_date": "2022-01-01"}],
+        }
+    )
+
+    assert result["calculated_experience_years"] == pytest.approx(4.0, rel=0.01)
+    assert result["reconciled_experience_years"] == pytest.approx(4.0, rel=0.01)
+    assert result["experience_reconciliation_status"] == "conflict"
+
+
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), True, -1, 81])
 def test_invalid_reported_experience_is_unknown_without_valid_history(value):
-    assert matcher._candidate_total_experience_years(
-        {"experience_years": value, "work_experience": []}
-    ) is None
+    assert (
+        matcher._candidate_total_experience_years(
+            {"experience_years": value, "work_experience": []}
+        )
+        is None
+    )
 
 
 def test_matching_signals_expose_reconciliation_provenance():
@@ -1821,13 +1958,16 @@ def test_boolean_current_fields_are_supported(monkeypatch, field):
 
 
 def test_total_experience_fallback_and_unknown_malformed_history():
-    assert matcher._candidate_total_experience_years(
-        {
-            "total_experience_years": 4.2,
-            "experience_years": None,
-            "work_experience": [42],
-        }
-    ) == 4.2
+    assert (
+        matcher._candidate_total_experience_years(
+            {
+                "total_experience_years": 4.2,
+                "experience_years": None,
+                "work_experience": [42],
+            }
+        )
+        == 4.2
+    )
     assert matcher._candidate_total_experience_years({"work_experience": [42]}) is None
 
 
@@ -1855,9 +1995,7 @@ def test_hybrid_components_and_explanation_preserve_reconciliation_provenance():
     signals = matcher._build_candidate_signals(
         {
             "experience_years": 5,
-            "work_experience": [
-                {"start_date": "2020-01-01", "end_date": "2021-01-01"}
-            ],
+            "work_experience": [{"start_date": "2020-01-01", "end_date": "2021-01-01"}],
         }
     )
     score, components = matcher._hybrid_score(
@@ -1874,9 +2012,12 @@ def test_hybrid_components_and_explanation_preserve_reconciliation_provenance():
 
     assert components["experience_reconciliation_status"] == "conflict"
     assert components["reconciled_experience_years"] == pytest.approx(1.0, rel=0.01)
-    assert diagnostics["match_explanation"]["experience_reconciliation"][
-        "reported_experience_years"
-    ] == 5
+    assert (
+        diagnostics["match_explanation"]["experience_reconciliation"][
+            "reported_experience_years"
+        ]
+        == 5
+    )
 
 
 def test_job_eligibility_filters_experience_and_requires_relevance():
@@ -1941,7 +2082,7 @@ def test_explicit_preferred_roles_prioritize_a_transition_over_current_role(
                 "description": "Build backend APIs with Java and Spring Boot.",
                 "skills": ["Java", "Spring Boot"],
             },
-        }
+        },
     }
     monkeypatch.setattr(
         matcher, "build_candidate_text", lambda candidate: "Java Backend Developer"
@@ -2000,7 +2141,7 @@ def test_preferred_role_retrieval_adds_java_job_for_python_candidate(monkeypatch
                 "description": "Build backend APIs with Java and Spring Boot.",
                 "skills": ["Java", "Spring Boot"],
             },
-        }
+        },
     }
     embedded_texts = []
 
@@ -2289,7 +2430,7 @@ def test_refresh_can_recommend_more_than_two_distinct_active_eligible_jobs(monke
                 "skills": ["Java", "Spring Boot"],
             }
             for i in range(4)
-        }
+        },
     }
     monkeypatch.setattr(
         matcher, "build_candidate_text", lambda candidate: "Java backend engineer"
@@ -2334,7 +2475,7 @@ def test_refresh_preserves_active_database_filtering(monkeypatch):
                 "skills": ["Java"],
                 "visible": False,
             },
-        }
+        },
     }
     monkeypatch.setattr(
         matcher, "build_candidate_text", lambda candidate: "Java engineer"
@@ -2358,7 +2499,9 @@ def test_refresh_preserves_active_database_filtering(monkeypatch):
     assert state["inserted"] == ["active"]
 
 
-def test_refresh_allows_resume_only_candidate_before_voice_intake_completes(monkeypatch):
+def test_refresh_allows_resume_only_candidate_before_voice_intake_completes(
+    monkeypatch,
+):
     state = {
         "jobs": {
             "java-job": {
@@ -2366,8 +2509,7 @@ def test_refresh_allows_resume_only_candidate_before_voice_intake_completes(monk
                 "description": "Build Java APIs.",
                 "skills": ["Java"],
             }
-        }
-        ,
+        },
         "candidate": {"skills": ["Java"]},
     }
     monkeypatch.setattr(
@@ -2582,13 +2724,21 @@ def test_structured_data_location_is_used_when_top_level_location_is_missing():
     [("FullTime", "FULL_TIME"), ("FTE", "Permanent"), ("PartTime", "Part-time")],
 )
 def test_provider_employment_aliases_normalize_to_same_key(preferred, actual):
-    assert matcher._employment_type_key(preferred) == matcher._employment_type_key(actual)
+    assert matcher._employment_type_key(preferred) == matcher._employment_type_key(
+        actual
+    )
 
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [("On-site", "onsite"), ("OnSite", "onsite"), ("Office", "onsite"),
-     ("Remote Solely", "remote"), ("Work From Home", "remote"), ("Unknown", "")],
+    [
+        ("On-site", "onsite"),
+        ("OnSite", "onsite"),
+        ("Office", "onsite"),
+        ("Remote Solely", "remote"),
+        ("Work From Home", "remote"),
+        ("Unknown", ""),
+    ],
 )
 def test_provider_workplace_aliases_normalize(value, expected):
     assert matcher._job_work_mode({"remote_policy": value}) == expected
@@ -2611,7 +2761,11 @@ def test_preferred_location_pool_fills_only_the_remaining_capacity_with_relocati
         for index in range(7)
     ]
     fallback = [
-        (f"fallback-{index}", 0.9 - index / 100, {"location_pool": "relocation_fallback"})
+        (
+            f"fallback-{index}",
+            0.9 - index / 100,
+            {"location_pool": "relocation_fallback"},
+        )
         for index in range(6)
     ]
     result = matcher._apply_location_pool_policy(
@@ -2620,7 +2774,9 @@ def test_preferred_location_pool_fills_only_the_remaining_capacity_with_relocati
     )
     assert [item[0] for item in result] == [
         *(f"preferred-{index}" for index in range(7)),
-        "fallback-0", "fallback-1", "fallback-2",
+        "fallback-0",
+        "fallback-1",
+        "fallback-2",
     ]
 
 

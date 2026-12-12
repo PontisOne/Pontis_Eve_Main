@@ -11,12 +11,16 @@ from candidate_job_matching_service import (
 
 def test_supported_experience_formats_normalize_to_common_bounds():
     assert normalize_job_experience("3+ years") == (3.0, None)
-    assert normalize_job_experience("5 years") == (5.0, 5.0)
+    assert normalize_job_experience("5 years") == (5.0, None)
     assert normalize_job_experience("minimum 4 years") == (4.0, None)
     assert normalize_job_experience("at least 6 years") == (6.0, None)
     assert normalize_job_experience("2-4 years") == (2.0, 4.0)
     assert normalize_job_experience("2 to 4 years") == (2.0, 4.0)
     assert normalize_job_experience("1\N{EN DASH}3 yrs") == (1.0, 3.0)
+    assert normalize_job_experience("up to 5 years") == (None, 5.0)
+    assert normalize_job_experience("around 5 years") == (None, None)
+    assert normalize_job_experience("5 years preferred") == (None, None)
+    assert normalize_job_experience("experience of 5 years in Java") == (5.0, None)
     assert normalize_job_experience("", "0-2 years") == (0.0, 2.0)
     assert normalize_job_experience("", "", "1 to 3 years") == (1.0, 3.0)
 
@@ -29,6 +33,8 @@ def test_minimum_experience_matrix():
     assert experience_eligibility(2, "1-3 years")["eligible"]
     assert experience_eligibility(2, "2+ years")["eligible"]
     assert experience_eligibility(3, "2-4 years")["eligible"]
+    assert experience_eligibility(6, "5 years")["eligible"]
+    assert experience_eligibility(6, "5+ years")["eligible"]
 
 
 def test_upper_bound_violation_is_hard_rejection():

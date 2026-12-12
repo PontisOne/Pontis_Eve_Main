@@ -113,6 +113,62 @@ def test_target_role_matrix(title, expected):
 
 
 @pytest.mark.parametrize(
+    ("target", "title", "expected"),
+    [
+        ("AI Engineer", "AI Engineer", 1.0),
+        ("AI Engineer", "Machine Learning Engineer", 0.4),
+        ("Python Backend Developer", "Backend Software Engineer", 0.5),
+        ("Python Backend Developer", "Python Developer", 0.5),
+        ("Backend Developer", "Frontend Developer", 0.0),
+    ],
+)
+def test_target_role_compatibility_matrix(target, title, expected):
+    assert matcher._target_role_score([target], title, title) == pytest.approx(expected)
+
+
+def test_target_role_narrowing_retains_exact_and_compatible_jobs():
+    scored = [
+        ("exact", 0.7, {"target_role_score": 1.0}),
+        ("compatible", 0.9, {"target_role_score": 0.5}),
+        ("unrelated", 0.99, {"target_role_score": 0.0}),
+    ]
+
+    narrowed, applied = matcher._narrow_scored_to_target_role_intent(
+        scored,
+        {
+            "has_explicit_target_roles": True,
+            "target_roles": ["Backend Developer"],
+        },
+    )
+
+    assert applied is True
+    assert [item[0] for item in narrowed] == ["exact", "compatible"]
+
+
+def test_target_role_narrowing_falls_back_when_no_role_scores():
+    scored = [("eligible", 0.8, {"target_role_score": 0.0})]
+
+    narrowed, applied = matcher._narrow_scored_to_target_role_intent(
+        scored,
+        {"has_explicit_target_roles": True, "target_roles": ["Backend Developer"]},
+    )
+
+    assert applied is False
+    assert narrowed == scored
+
+
+def test_target_role_narrowing_is_inactive_without_explicit_target_role():
+    scored = [("job", 0.8, {"target_role_score": 0.0})]
+
+    narrowed, applied = matcher._narrow_scored_to_target_role_intent(
+        scored, {"has_explicit_target_roles": False, "target_roles": []}
+    )
+
+    assert applied is False
+    assert narrowed == scored
+
+
+@pytest.mark.parametrize(
     ("requirement", "eligible", "fit"),
     [
         ("2-4 years of experience", True, 1.0),
@@ -219,17 +275,33 @@ def test_stored_recommendation_relevance_preserves_unknown_experience():
     ("candidate_role", "title", "description", "expected"),
     [
         ("Backend Engineer", "Product Manager", "Works with backend engineers", False),
-        ("Python Backend Engineer", "Frontend Developer", "Build Python services", False),
+        (
+            "Python Backend Engineer",
+            "Frontend Developer",
+            "Build Python services",
+            False,
+        ),
         ("Python Backend Engineer", "Python Developer", "Build APIs", True),
-        ("Backend Engineer", "Software Engineer", "Build backend APIs with Python and FastAPI", True),
-        ("Python Developer", "Product Manager", "Owns roadmap for Python platform", False),
+        (
+            "Backend Engineer",
+            "Software Engineer",
+            "Build backend APIs with Python and FastAPI",
+            True,
+        ),
+        (
+            "Python Developer",
+            "Product Manager",
+            "Owns roadmap for Python platform",
+            False,
+        ),
     ],
 )
 def test_title_led_relevance_matrix(candidate_role, title, description, expected):
     signals = {"skills": ["Python", "FastAPI"], "target_roles": [candidate_role]}
-    assert matcher._job_passes_skills_or_role(
-        signals, title, f"{title}\n{description}"
-    ) is expected
+    assert (
+        matcher._job_passes_skills_or_role(signals, title, f"{title}\n{description}")
+        is expected
+    )
 
 
 def test_explicit_required_skills_are_hard_filter_but_preferred_skills_are_not():
@@ -302,7 +374,9 @@ def test_mixed_structured_mandatory_skills_ignore_malformed_entries():
         "Amazon Web Services"
     ]
     assert matcher._job_passes_skills_or_role(
-        signals, "Cloud Engineer", "Cloud Engineer AWS",
+        signals,
+        "Cloud Engineer",
+        "Cloud Engineer AWS",
         matcher._normalize_structured_required_skills(required),
     )
 
