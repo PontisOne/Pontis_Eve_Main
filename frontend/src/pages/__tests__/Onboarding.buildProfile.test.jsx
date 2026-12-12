@@ -106,6 +106,7 @@ describe("Build Your Profile screen", () => {
     view.unmount();
     const refreshed = renderOnboarding();
     expect(await waitForSelector(refreshed.container, '[data-testid="resume-processing-error"]')).toBeTruthy();
+    expect(refreshed.container.textContent).toContain("Eve is currently unavailable");
     expect(refreshed.container.querySelector('[data-testid="onboarding-talk-to-eve"]').disabled).toBe(true);
     expect(refreshed.container.querySelector('[data-testid="onboarding-type-instead"]')).toBeFalsy();
     expect(refreshed.container.querySelector('[data-testid="onboarding-parsing-typewriter"]')).toBeFalsy();

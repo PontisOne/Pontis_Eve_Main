@@ -54,6 +54,24 @@ const FALLBACK_SUMMARY = [
   },
 ];
 
+export const EVE_UNAVAILABLE_MESSAGE =
+  "Eve is currently unavailable. Please come back after some time. Your resume is safe, and you can retry later.";
+
+function isEveProviderFailure(error) {
+  const status = error?.response?.status;
+  const detail = String(error?.response?.data?.detail || error?.message || "").toLowerCase();
+  return (
+    !error?.response ||
+    [408, 429, 500, 502, 503, 504].includes(status) ||
+    /(llm|token|quota|rate.?limit|provider|sarvam|openai|groq|timeout|temporarily unavailable)/i.test(detail)
+  );
+}
+
+function resumeFailureMessage(error) {
+  if (isEveProviderFailure(error)) return EVE_UNAVAILABLE_MESSAGE;
+  return error?.response?.data?.detail || "Couldn't read that resume. Please try again.";
+}
+
 /* ---------- Layout primitives ---------- */
 
 function ProgressDots({ step, total = 5 }) {
@@ -1202,10 +1220,7 @@ export default function Onboarding() {
         setParsingReady(false);
         return false;
       }
-      const detail =
-        err?.response?.data?.detail ||
-        "Couldn't read that PDF. Please try again.";
-      setParsingError(detail);
+      setParsingError(resumeFailureMessage(err));
       setParsingReady(false);
       return false;
     }
@@ -1240,7 +1255,7 @@ export default function Onboarding() {
             setParsingError(null);
             setStep(2);
           } else {
-            setParsingError(lastError);
+            setParsingError(EVE_UNAVAILABLE_MESSAGE);
           }
         }
         const statusError = String(response.data?.last_error || "").toLowerCase();
