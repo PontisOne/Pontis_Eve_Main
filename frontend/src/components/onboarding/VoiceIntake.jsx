@@ -194,7 +194,7 @@ function recordVoiceTiming(update) {
   }
 }
 
-export default function VoiceIntake({ firstName, candidateId, onComplete, onPause, candidateProfile }) {
+export default function VoiceIntake({ firstName, candidateId, onComplete, onPause, candidateProfile, autoStart = false }) {
   const [showTranscript, setShowTranscript] = React.useState(true);
   const [submitting, setSubmitting] = React.useState(false);
   const [retryCount, setRetryCount] = React.useState(0);
@@ -213,6 +213,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
   const unmountedRef = React.useRef(false);
   const voiceCallStartedAtRef = React.useRef(null);
   const manualEndRequestedRef = React.useRef(false);
+  const autoStartTriggeredRef = React.useRef(false);
   const [voiceElapsedMs, setVoiceElapsedMs] = React.useState(0);
   const resolvedCandidateId = resolveVoiceIntakeCandidateId(candidateId, candidateProfile);
 
@@ -579,6 +580,12 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
     setVoiceElapsedMs(0);
     startWithFreshProfile();
   };
+
+  React.useEffect(() => {
+    if (!autoStart || autoStartTriggeredRef.current) return;
+    autoStartTriggeredRef.current = true;
+    handleStartCall();
+  }, [autoStart, handleStartCall]);
 
   const handleRetry = () => {
     setRetryCount((n) => n + 1);

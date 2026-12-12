@@ -1598,6 +1598,7 @@ function Dashboard() {
                   firstName={(voiceIntakeProfile || userProfile).name?.split(" ")[0] || "there"}
               candidateId={candidateId}
               candidateProfile={voiceIntakeProfile || userProfile}
+              autoStart
               onComplete={async (result) => {
                 if (result?.profile || result?.profile_updates) {
                   const updatePayload = result.profile || result.profile_updates || {};
