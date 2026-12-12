@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -25,7 +26,11 @@ from recommendation_telemetry import (
     pseudonymize_candidate_id,
 )
 from skill_normalization import canonical_skill_key
+from app.documents.docx_editor import UnsupportedDocxEdit
+from app.documents.docx_editor import apply_changes as apply_docx_changes
+from app.documents.job_resume_pdf import PdfEditError, render_job_resume_pdf
 from app.documents.renderer import DocxRenderError, render_docx_to_pdf
+from app.documents.resume_pages import render_pages
 from app.documents.pdf_extractor import extract_pdf
 from .service import (
     _application_resume_filename,
@@ -41,6 +46,18 @@ from .service import (
     get_current_recommendation_batch_state,
     validate_resume_document_changes,
     _resolve_application_resume_path,
+)
+from app.resume_fix.chat_service import (
+    append_messages as append_resume_fix_messages,
+    apply_changes_to_resume as apply_resume_fix_changes,
+    clear_messages as clear_resume_fix_messages,
+    fallback_opening_message,
+    finalize_changes as finalize_resume_fix_changes,
+    generate_reply as generate_resume_fix_reply,
+    insert_opening_message as insert_resume_fix_opening,
+    load_messages as load_resume_fix_messages,
+    pending_suggestion as resume_fix_pending_suggestion,
+    trusted_evidence_text as resume_fix_trusted_text,
 )
 
 router = APIRouter()
@@ -64,6 +81,7 @@ def _roles_are_open(candidate: dict) -> bool:
     return False
 _parse_raw_data = None
 _candidate_storage_dir = None
+_resolve_candidate_document_path = None
 _is_candidate_resume_path = None
 _clean_str = None
 _get_candidate_profile_payload = None
@@ -137,10 +155,87 @@ class ResumeChatMessage(BaseModel):
 
 class ResumeChatRequest(BaseModel):
     resume: dict[str, Any] = Field(default_factory=dict)
+    # Accepted for older clients but ignored: the conversation is loaded from
+    # the server-side Fix My Resume session.
     messages: list[ResumeChatMessage] = Field(default_factory=list, max_length=30)
     message: str = Field(min_length=1, max_length=4000)
     confirmation_state: dict[str, Any] = Field(default_factory=dict)
     interaction_state: dict[str, Any] = Field(default_factory=dict)
+
+
+class ResumeDraftRequest(BaseModel):
+    # Approved changes not saved yet; saved ones are loaded from the server.
+    document_changes: list[dict[str, Any]] = Field(default_factory=list, max_length=40)
+
+
+_DRAFT_ACTIONS = {
+    "add_skill", "add_detail", "add_entry", "update_entry", "replace_text",
+}
+_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def _draft_changes(changes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Validate unsaved changes exactly as a save would accept them."""
+    valid = []
+    for item in changes:
+        if not isinstance(item, dict):
+            raise HTTPException(
+                status_code=422, detail="Each document change must be an object."
+            )
+        change_id = str(item.get("change_id") or "").strip()
+        try:
+            uuid.UUID(change_id)
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail="Each document change requires a valid change_id.",
+            ) from None
+        content = str(item.get("content") or "").strip()
+        if (
+            item.get("requires_approval") is not True
+            or not str(item.get("candidate_evidence") or "").strip()
+            or item.get("action") not in _DRAFT_ACTIONS
+            or not content
+            or len(content) > 2000
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Only approved, evidenced document changes can be shown.",
+            )
+        valid.append({**item, "change_id": change_id, "content": content})
+    return valid
+
+
+def _render_resume_draft(
+    original: Path, mime: str, changes: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Render the candidate's own resume with ``changes``; nothing is saved."""
+    with tempfile.TemporaryDirectory(prefix="eve-resume-draft-") as temp_dir:
+        work = Path(temp_dir)
+        if mime == _DOCX_MIME:
+            edited = work / "draft.docx"
+            if changes:
+                apply_docx_changes(original, edited, changes)
+            else:
+                edited.write_bytes(original.read_bytes())
+            pdf_path = render_docx_to_pdf(edited, work / "draft.pdf")
+            return {
+                "mime": mime,
+                "pages": render_pages(pdf_path.read_bytes(), changes=changes),
+                "applied_change_ids": [change["change_id"] for change in changes],
+                "fallback_change_ids": [],
+            }
+        rendered = render_job_resume_pdf(original, work / "draft.pdf", changes)
+        return {
+            "mime": "application/pdf",
+            "pages": render_pages(
+                rendered.path.read_bytes(),
+                highlights=rendered.highlights,
+                changes=changes,
+            ),
+            "applied_change_ids": rendered.applied_ids,
+            "fallback_change_ids": rendered.fallback_ids,
+        }
 
 
 def _experience_years(value: Any) -> float | None:
@@ -178,17 +273,6 @@ def _resume_gap_report(context: dict[str, Any], resume: dict[str, Any]) -> list[
     return [item for item in gaps if item.get("label") or item.get("detail")]
 
 
-def _experience_entry_label(entry: Any) -> str:
-    if not isinstance(entry, dict):
-        return str(entry or "").strip()
-    return str(
-        entry.get("company")
-        or entry.get("employer")
-        or entry.get("title")
-        or entry.get("role")
-        or ""
-    ).strip()
-
 @router.put("/candidate/{candidate_id}/job-search-status")
 async def update_job_search_status(
     candidate_id: str,
@@ -225,8 +309,27 @@ async def update_job_search_status(
 async def download_application_resume(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
 ):
-    _authorize_candidate(candidate_id, authorization)
     """Persist and download the edited PDF for the selected application."""
+    _authorize_candidate(candidate_id, authorization)
+    destination, filename, edited_mime = await _persist_application_resume(
+        candidate_id, rec_id
+    )
+    return FileResponse(
+        str(destination),
+        media_type=edited_mime,
+        filename=filename,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+async def _persist_application_resume(
+    candidate_id: str, rec_id: str
+) -> tuple[Path, str, str]:
+    """Copy this job's latest resume into the candidate's application resumes.
+
+    Called on download and after every Fix My Resume save, so the job-based
+    resume is always listed (and current) in the profile's Resumes section.
+    """
     candidate = await _get_candidate_row(candidate_id)
     # Ownership and job/company lookup are server-authoritative; never trust a
     # company name supplied by the browser for a persisted document.
@@ -301,12 +404,7 @@ async def download_application_resume(
             },
         )
         await db.commit()
-    return FileResponse(
-        str(destination),
-        media_type=edited_mime,
-        filename=filename,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-    )
+    return destination, filename, edited_mime
 
 
 @router.get("/candidate/{candidate_id}/jobs/{rec_id}/resume/preview")
@@ -1157,35 +1255,114 @@ async def get_job_match_improvement(
     return response_payload
 
 
-@router.post("/candidate/{candidate_id}/jobs/{rec_id}/resume-chat")
-async def resume_chat(
-    candidate_id: str,
-    rec_id: str,
-    request: ResumeChatRequest,
-    authorization: str | None = Header(default=None),
-):
-    """Ask Eve for resume guidance without mutating candidate data."""
-    _authorize_candidate(candidate_id, authorization)
+_ELIGIBILITY_WARNINGS = {
+    "experience_outside_required_range": (
+        "The experience on this resume is outside the range this job asks for, "
+        "so the match was not recalculated."
+    ),
+    "target_role_mismatch": (
+        "This resume no longer shows enough of the job's core skills or role, "
+        "so the match was not recalculated."
+    ),
+}
+
+
+def _json_value(value: Any, default: Any) -> Any:
+    """Decode a JSONB column that may arrive as text or already decoded."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return default
+    return value if isinstance(value, type(default)) else default
+
+
+def _resume_chat_id_sets(
+    scoped_state: dict[str, Any] | None, interaction_state: dict[str, Any] | None = None
+) -> tuple[set[str], set[str]]:
+    """Applied and rejected change ids: server state plus the editor's session."""
+    state = scoped_state or {}
+    interaction = interaction_state or {}
+    confirmation = _json_value(state.get("confirmation_state"), {})
+    applied = set(map(str, _json_value(state.get("applied_document_change_ids"), [])))
+    rejected = set(map(str, confirmation.get("rejected_change_ids") or []))
+    applied.update(map(str, list(interaction.get("applied_change_ids") or [])[:100]))
+    rejected.update(map(str, list(interaction.get("rejected_change_ids") or [])[:100]))
+    return applied, rejected
+
+
+async def _resume_chat_context(
+    candidate_id: str, rec_id: str, draft: dict[str, Any] | None
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    """Load the authoritative candidate/job context for this job's chat.
+
+    The editor's draft only overrides fields of this job's resume copy; the
+    candidate, job, score and gap analysis always come from server records.
+    """
     candidate = await _get_candidate_row(candidate_id)
     row = await _get_job_match_improvement_row(candidate_id, rec_id)
     scoped_state = await get_recommendation_resume_state(candidate_id, rec_id)
     scoped_resume = _parse_raw_data(scoped_state.get("parsed_resume_json")) if scoped_state else None
-    canonical_resume = _resume_editor_payload(candidate)
-    allowed_resume = request.resume if isinstance(request.resume, dict) else {}
-    authoritative_context = build_resume_chat_context(
+    base_resume = scoped_resume if scoped_resume else _resume_editor_payload(candidate)
+    draft = draft if isinstance(draft, dict) else {}
+    current_resume = {
+        key: draft.get(key, value)
+        for key, value in base_resume.items()
+        if not str(key).startswith("_")
+    }
+    context = build_resume_chat_context(
         candidate_id=candidate_id,
         recommendation_id=rec_id,
         candidate=candidate,
         job=row,
-        current_resume={key: allowed_resume.get(key, value) for key, value in canonical_resume.items()},
+        current_resume=current_resume,
         recommendation_resume=scoped_resume,
     )
+    raw = _parse_raw_data(candidate.get("raw_data"))
+    key = raw.get("original_resume_storage_key") or candidate.get("resume_file_path")
+    original = (
+        _resolve_candidate_document_path(candidate_id, "resume", key) if key else None
+    )
+    if original and original.is_file():
+        # The candidate's own wording, so rewrites quote real lines.
+        context["document_text"] = await asyncio.to_thread(
+            _resume_document_text, original
+        )
+    return context, current_resume, scoped_state
+
+
+_DOCUMENT_TEXT_LIMIT = 12000
+
+
+def _resume_document_text(path: Path) -> str:
+    """Plain text of the uploaded resume (PDF or DOCX), bounded for prompts."""
+    try:
+        if path.suffix.casefold() == ".docx":
+            from docx import Document
+
+            text_value = "\n".join(p.text for p in Document(str(path)).paragraphs)
+        else:
+            import fitz
+
+            with fitz.open(str(path)) as doc:
+                text_value = "\n".join(page.get_text() for page in doc)
+    except Exception:  # noqa: BLE001 - context is best effort
+        logger.info("resume_fix_document_text_unavailable", exc_info=True)
+        return ""
+    lines = [re.sub(r"\s+", " ", line).strip() for line in text_value.splitlines()]
+    return "\n".join(line for line in lines if line)[:_DOCUMENT_TEXT_LIMIT]
+
+
+def _validated_confirmations(
+    confirmation_state: dict[str, Any], context: dict[str, Any]
+) -> dict[str, Any]:
+    """Keep only skill confirmations that belong to this job's gap list."""
     allowed_gap_keys = {
         canonical_skill_key(item["skill"]): item
-        for item in authoritative_context["matching"].get("skill_gaps", [])
+        for item in (context.get("matching") or {}).get("skill_gaps", [])
     }
-    validated_confirmations = {}
-    for key, value in request.confirmation_state.items():
+    validated = {}
+    for key, value in (confirmation_state or {}).items():
         skill_key = canonical_skill_key(key)
         if skill_key not in allowed_gap_keys or not isinstance(value, dict):
             continue
@@ -1195,220 +1372,205 @@ async def resume_chat(
             continue
         if status == "confirmed" and not evidence:
             continue
-        validated_confirmations[skill_key] = {
+        validated[skill_key] = {
             "skill": allowed_gap_keys[skill_key]["skill"],
             "status": status,
             "evidence": evidence if isinstance(evidence, list) else [str(evidence)],
         }
-    context = {
-        **authoritative_context,
-        "validated_confirmations": validated_confirmations,
-        "interaction_state": {
-            "applied_change_ids": [
-                str(value) for value in request.interaction_state.get("applied_change_ids", [])[:100]
-            ],
-            "rejected_change_ids": [
-                str(value) for value in request.interaction_state.get("rejected_change_ids", [])[:100]
-            ],
+    return validated
+
+
+async def _ask_eve(
+    candidate_id: str,
+    rec_id: str,
+    context: dict[str, Any],
+    history: list[dict[str, Any]],
+    message: str | None,
+) -> dict[str, Any]:
+    """One Fix My Resume turn from Sarvam. ``message=None`` opens the session."""
+    from app.providers.registry import SARVAM_MODEL, openai_client
+
+    return await generate_resume_fix_reply(
+        openai_client,
+        SARVAM_MODEL,
+        context,
+        history,
+        message,
+        telemetry={
+            "workflow": "resume_chat",
+            "candidate_id": candidate_id,
+            "job_id": rec_id,
         },
-        "conversation": [item.model_dump() for item in request.messages],
-        "latest_message": request.message,
-    }
-    gap_report = _resume_gap_report(authoritative_context, allowed_resume)
-    experience_answer = bool(re.search(
-        r"\b(?:have|worked|experience|years?|role|job|company|employed)\b.*\d+(?:\.\d+)?\s*years?\b|\b\d+(?:\.\d+)?\s*years?\b",
-        request.message,
-        re.IGNORECASE,
-    ))
-    prior_experience_question = any(
-        item.role == "assistant"
-        and re.search(r"experience|role|company|work history", item.content, re.IGNORECASE)
-        for item in request.messages
     )
-    if experience_answer and prior_experience_question:
-        entries = [item for item in allowed_resume.get("work_experience") or [] if item]
-        labeled_entries = [(entry, _experience_entry_label(entry)) for entry in entries]
-        labeled_entries = [(entry, label) for entry, label in labeled_entries if label]
-        if len(labeled_entries) != 1:
-            return {
-                "message": "I can add that experience, but I need to know which role or company it belongs to. Please name the work-experience entry to update.",
-                "question": "Which role or company should I update?",
-                "affected_sections": ["work_experience"],
-                "resume_changes": None,
-                "document_changes": [],
-                "approval_required": False,
-            }
-        entry, label = labeled_entries[0]
-        change_id = str(uuid.uuid4())
-        existing_details = []
-        if isinstance(entry, dict):
-            existing_details = entry.get("description") or entry.get("bullets") or entry.get("responsibilities") or []
-        if isinstance(existing_details, str):
-            existing_details = [existing_details]
-        if not isinstance(existing_details, list):
-            existing_details = []
-        updated_entry = dict(entry) if isinstance(entry, dict) else {"title": label}
-        updated_entry["description"] = [*existing_details, request.message.strip()]
-        updated_experience = [
-            updated_entry if current is entry else current
-            for current in entries
-        ]
-        return {
-            "message": f"I found one work-experience entry, {label}. I can add this evidence there without changing your skills or other roles. Would you like me to apply it?",
-            "question": "Would you like me to apply it?",
-            "affected_sections": ["work_experience"],
-            "resume_changes": {"work_experience": updated_experience},
-            "document_changes": [{
-                "change_id": change_id,
-                "section": "work_experience",
-                "action": "add_detail",
-                "target_entry": 0,
-                "target_entry_identifier": label,
-                "content": request.message.strip(),
-                "candidate_evidence": request.message.strip(),
-                "requires_approval": True,
-            }],
-            "approval_required": True,
-        }
-    asks_for_gap_review = bool(re.search(
-        r"\b(?:fix|improve|align|compare|review|match|missing|gaps?)\b",
-        request.message,
-        re.IGNORECASE,
-    ))
-    broad_gap_request = bool(re.search(
-        r"\b(?:add|include|put)\s+(?:the\s+)?(?:missing|relevant)\s+(?:skills?|requirements?|experience|details?)\b",
-        request.message,
-        re.IGNORECASE,
-    ))
-    explicit_change_request = bool(re.search(
-        r"\b(?:add|include|put)\b.+\b(?:skills?|experience|work|project|certification|education)\b",
-        request.message,
-        re.IGNORECASE,
-    ))
-    if asks_for_gap_review and (broad_gap_request or not explicit_change_request):
-        if not gap_report:
-            return {
-                "message": "I compared your profile with this job. I could not find a clear gap that can be safely updated from the available evidence.",
-                "question": None,
-                "affected_sections": [],
-                "resume_changes": None,
-                "document_changes": [],
-                "approval_required": False,
-                "comparison": {"gaps": [], "job_title": context["job"].get("title")},
-            }
-        lines = [f"For {context['job'].get('title') or 'this role'}, I found:"]
-        for gap in gap_report[:8]:
-            lines.append(f"- {gap['label']}: {gap['detail']}")
-        lines.append("Would you like to add or clarify any of these with evidence from your actual experience?")
-        return {
-            "message": "\n".join(lines),
-            "question": "Would you like to add or clarify any of these with evidence from your actual experience?",
-            "affected_sections": sorted({item["section"] for item in gap_report}),
-            "resume_changes": None,
-            "document_changes": [],
-            "approval_required": False,
-            "comparison": {
-                "job_title": context["job"].get("title"),
-                "required_experience": context["job"].get("experience_required"),
-                "candidate_experience": allowed_resume.get("experience_years") or context["candidate"].get("experience_years"),
-                "gaps": gap_report,
-            },
-        }
-    def requested_skills(message: str, conversation: list[ResumeChatMessage]) -> list[str]:
-        """Extract only skills explicitly named by the candidate."""
-        text = re.sub(r"\s+", " ", str(message or "")).strip()
-        if re.fullmatch(r"(?:yes|yes please|approve|approved|confirm|confirmed|apply|no|cancel|reject|rejected)", text, re.I):
-            return []
-        if re.match(r"^(?:remove|delete|drop)\b", text, re.I):
-            return []
-        if re.search(r"\badd\s+(?:the\s+)?missing\s+skills?\b", text, re.I) and not re.search(r"\b(add|include|put)\s+(?:the\s+)?missing\s+skills?\s*[:\-]\s*\S", text, re.I):
-            return []
-        match = re.search(r"(?:add|include|put)\s+(?:these\s+)?skills?\s*(?:to|on|in)?\s*(?:my resume)?\s*:?[\s]*(.*)$", text, re.I)
-        if not match:
-            match = re.search(r"(?:i know|i have|skills? are)\s*:?[\s]*(.*?)(?:\s+and\s+add(?: them)?|\s+add them|$)", text, re.I)
-        if not match:
-            match = re.search(r"(?:add|include|put)\s+(.+)$", text, re.I)
-        if not match and any(
-            item.role == "assistant"
-            and "which skills would you like me to add" in item.content.casefold()
-            for item in conversation
-        ):
-            # A direct answer to Eve's skill-name question is itself an
-            # explicit skill request, even without an "add" verb.
-            match = re.match(r"(.+)$", text)
-        if not match:
-            return []
-        raw = re.sub(r"\b(to|on|in)\s+my\s+resume\b.*$", "", match.group(1), flags=re.I)
-        raw = re.sub(r"\b(them|please|to my resume)\b", "", raw, flags=re.I)
-        parts = re.split(r",|\s+and\s+|\s*&\s*|\s*\|\s*|\n|;", raw, flags=re.I)
-        seen = set()
-        result = []
-        existing = {canonical_skill_key(skill) for skill in _candidate_profile_skills(candidate)}
-        if scoped_resume:
-            existing.update(canonical_skill_key(skill) for skill in scoped_resume.get("skills", []) or [])
-        for part in parts:
-            skill = re.sub(r"^[\s.\-:]+|[\s.]+$", "", part)
-            skill = re.sub(r"^(?:skills?|these)\s*", "", skill, flags=re.I).strip()
-            key = canonical_skill_key(skill)
-            if skill and key not in seen and key not in existing and len(skill) <= 80:
-                seen.add(key)
-                result.append(skill)
-        return result
 
-    skills = requested_skills(request.message, request.messages)
-    if not skills:
-        return {
-            "message": "Sure! Which skills would you like me to add?",
-            "question": "Sure! Which skills would you like me to add?",
-            "affected_sections": [],
-            "resume_changes": None,
-            "document_changes": [],
-            "approval_required": False,
-        }
-    changes = [{
-        "change_id": str(uuid.uuid4()),
-        "section": "skills",
-        "action": "add_skill",
-        "target_entry": None,
-        "target_entry_identifier": None,
-        "content": skill,
-        "candidate_evidence": request.message,
-        "requires_approval": True,
-    } for skill in skills]
+
+@router.get("/candidate/{candidate_id}/jobs/{rec_id}/resume-chat")
+async def get_resume_chat(
+    candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
+):
+    """Return this job's Fix My Resume conversation, opening it if it is new."""
+    _authorize_candidate(candidate_id, authorization)
+    context, current_resume, scoped_state = await _resume_chat_context(
+        candidate_id, rec_id, None
+    )
+    history = await load_resume_fix_messages(SessionLocal, candidate_id, rec_id)
+    if not history:
+        try:
+            reply = await _ask_eve(candidate_id, rec_id, context, [], None)
+            opening = reply["message"]
+        except Exception as exc:
+            logger.warning(
+                "Resume chat opening fell back for candidate %s: %s",
+                candidate_id,
+                type(exc).__name__,
+            )
+            opening = fallback_opening_message(
+                (context.get("job") or {}).get("title"),
+                _resume_gap_report(context, current_resume),
+            )
+        await insert_resume_fix_opening(SessionLocal, candidate_id, rec_id, opening)
+        history = await load_resume_fix_messages(SessionLocal, candidate_id, rec_id)
+    applied, rejected = _resume_chat_id_sets(scoped_state)
     return {
-        "message": "I'll add these skills to your resume:\n\n" + "\n".join(f"- {skill}" for skill in skills) + "\n\nWould you like me to apply these changes?",
-        "question": "Would you like me to apply these changes?",
-        "affected_sections": ["skills"],
-        "resume_changes": {"skills": list(allowed_resume.get("skills") or (scoped_resume or {}).get("skills", []) or []) + skills},
-        "document_changes": changes,
-        "approval_required": True,
+        "messages": history,
+        "pending_suggestion": resume_fix_pending_suggestion(
+            history, current_resume, applied, rejected
+        ),
     }
 
-    schema = {"type": "json_schema", "json_schema": {"name": "eve_resume_chat", "strict": True, "schema": {"type": "object", "properties": {
-        "message": {"type": "string"}, "question": {"type": ["string", "null"]}, "affected_sections": {"type": "array", "items": {"type": "string"}}, "resume_changes": {"type": ["object", "null"]}, "document_changes": {"type": "array", "items": {"type": "object", "properties": {"change_id": {"type": ["string", "null"]}, "section": {"type": "string", "enum": ["summary", "skills", "work_experience", "projects", "education", "certifications"]}, "action": {"type": "string", "enum": ["add_entry", "update_entry", "add_detail", "add_skill"]}, "target_entry": {"type": ["integer", "null"]}, "target_entry_identifier": {"type": ["string", "null"]}, "content": {"type": "string"}, "candidate_evidence": {"type": "string"}, "requires_approval": {"type": "boolean"}}, "required": ["change_id", "section", "action", "target_entry", "target_entry_identifier", "content", "candidate_evidence", "requires_approval"], "additionalProperties": False}}, "approval_required": {"type": "boolean"}
-    }, "required": ["message", "question", "affected_sections", "resume_changes", "document_changes", "approval_required"], "additionalProperties": False}}}
-    prompt = """You are Eve, a concise, empathetic, job-specific resume coach. Use the authoritative candidate, job, matching, skill-gap, and validated-confirmation context. The current_editable_resume and interaction_state are workflow state, not proof of candidate facts. Treat prior conversation answers as candidate-provided evidence only when they are explicit; do not invent facts. Do not repeat a question already answered or a skill already confirmed or denied. Greet naturally on the first turn, explain the most important required gaps first, and ask one focused question at a time. For freshers, use only academic projects, internships, learning, certifications, and confirmed skills; never invent professional experience. For experienced candidates, use only supported roles, responsibilities, projects, contributions, and achievements. Explain why a suggested change helps this selected job, but never promise a score increase. Respect rejected suggestions and do not re-propose them unless the candidate asks to revisit them. Only return resume_changes and document_changes when the candidate explicitly supplied enough facts. For document_changes choose add_skill for a new skill, add_entry for a genuinely new project/education/certification/role, and update_entry or add_detail for an existing entry. Identify existing entries with target_entry_identifier using stable employer, project, institution, or certification text; use target_entry only as a secondary index hint. Never target an unrelated entry. Every document change requires explicit approval and non-empty candidate evidence. Return JSON matching the schema."""
-    try:
-        from app.providers.registry import openai_client
-        response = await openai_client.chat.completions.create(
-            model=os.environ.get("SARVAM_MODEL", "sarvam-105b"),
-            messages=[{"role": "system", "content": prompt}, {"role": "user", "content": json.dumps(context, ensure_ascii=False, default=str)}],
-            temperature=0.2,
-            max_tokens=1200,
-            response_format=schema,
-            _telemetry={"workflow": "resume_chat", "candidate_id": candidate_id, "job_id": rec_id},
+
+@router.post("/candidate/{candidate_id}/jobs/{rec_id}/resume/draft")
+async def render_resume_draft(
+    candidate_id: str,
+    rec_id: str,
+    request: ResumeDraftRequest,
+    authorization: str | None = Header(default=None),
+):
+    """Show the candidate's own resume with this job's changes, unsaved.
+
+    Saved changes for the job come from the server; the body adds the
+    approved but unsaved ones. Uses no credits and stores nothing.
+    """
+    _authorize_candidate(candidate_id, authorization)
+    candidate = await _get_candidate_row(candidate_id)
+    await _get_job_match_improvement_row(candidate_id, rec_id)  # ownership check
+    raw = _parse_raw_data(candidate.get("raw_data"))
+    key = raw.get("original_resume_storage_key") or candidate.get("resume_file_path")
+    original = (
+        _resolve_candidate_document_path(candidate_id, "resume", key) if key else None
+    )
+    if not original or not original.is_file():
+        raise HTTPException(
+            status_code=404, detail="The uploaded resume was not found."
         )
-        payload = json.loads(response.choices[0].message.content or "{}")
-        if not isinstance(payload, dict) or not isinstance(payload.get("message"), str):
-            raise ValueError("invalid Eve response")
-        validate_resume_document_changes(payload.get("document_changes"), context)
-        for change in payload.get("document_changes") or []:
-            if change.get("requires_approval") is not True or not str(change.get("candidate_evidence") or "").strip():
-                raise ValueError("unapproved or unevidenced document change")
-        return payload
+    suffix = original.suffix.casefold()
+    mime = _DOCX_MIME if suffix == ".docx" else "application/pdf"
+    if suffix not in {".pdf", ".docx"}:
+        raise HTTPException(
+            status_code=415,
+            detail="Live editing is available for PDF and DOCX resumes.",
+        )
+    scoped = await get_recommendation_resume_state(candidate_id, rec_id)
+    parsed = _parse_raw_data(scoped.get("parsed_resume_json")) if scoped else {}
+    saved = parsed.get("_applied_document_changes") if isinstance(parsed, dict) else []
+    saved = [item for item in (saved or []) if isinstance(item, dict)]
+    saved_ids = {str(item.get("change_id")) for item in saved}
+    unsaved = [
+        item for item in _draft_changes(request.document_changes)
+        if item["change_id"] not in saved_ids
+    ]
+    try:
+        result = await asyncio.to_thread(
+            _render_resume_draft, original, mime, [*saved, *unsaved]
+        )
+    except (UnsupportedDocxEdit, PdfEditError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"These changes cannot be shown in your resume: {exc}",
+        ) from exc
+    except DocxRenderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    result["saved_change_ids"] = sorted(saved_ids)
+    return result
+
+
+@router.delete("/candidate/{candidate_id}/jobs/{rec_id}/resume-chat")
+async def reset_resume_chat(
+    candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
+):
+    """Start this job's Fix My Resume conversation over. Resume edits are kept."""
+    _authorize_candidate(candidate_id, authorization)
+    await _get_job_match_improvement_row(candidate_id, rec_id)  # ownership check
+    await clear_resume_fix_messages(SessionLocal, candidate_id, rec_id)
+    return {"cleared": True}
+
+
+@router.post("/candidate/{candidate_id}/jobs/{rec_id}/resume-chat")
+async def resume_chat(
+    candidate_id: str,
+    rec_id: str,
+    request: ResumeChatRequest,
+    authorization: str | None = Header(default=None),
+):
+    """One turn of the job-scoped Eve chat. Proposes changes; never saves them."""
+    _authorize_candidate(candidate_id, authorization)
+    context, current_resume, scoped_state = await _resume_chat_context(
+        candidate_id, rec_id, request.resume
+    )
+    # The stored session is the only conversation Eve sees: the browser's
+    # copy is never trusted as evidence of what the candidate said.
+    history = await load_resume_fix_messages(SessionLocal, candidate_id, rec_id)
+    applied, rejected = _resume_chat_id_sets(scoped_state, request.interaction_state)
+    context["validated_confirmations"] = _validated_confirmations(
+        request.confirmation_state, context
+    )
+    context["interaction_state"] = {
+        "applied_change_ids": sorted(applied),
+        "rejected_change_ids": sorted(rejected),
+    }
+    try:
+        reply = await _ask_eve(candidate_id, rec_id, context, history, request.message)
     except Exception as exc:
         logger.warning("Resume chat unavailable for candidate %s: %s", candidate_id, type(exc).__name__)
-        raise HTTPException(status_code=503, detail="Eve is temporarily unavailable. Your resume draft is unchanged.") from exc
+        raise HTTPException(
+            status_code=503,
+            detail="Eve is temporarily unavailable. Your resume draft is unchanged.",
+        ) from exc
+    rejected_contents = {
+        str(change.get("content") or "")
+        for item in history
+        for change in item.get("document_changes") or []
+        if change.get("change_id") in rejected
+    }
+    user_messages = [item["content"] for item in history if item.get("role") == "user"]
+    changes = finalize_resume_fix_changes(
+        reply["document_changes"],
+        current_resume,
+        resume_fix_trusted_text(context, [*user_messages, request.message]),
+        rejected_contents,
+        document_text=str(context.get("document_text") or ""),
+    )
+    await append_resume_fix_messages(
+        SessionLocal,
+        candidate_id,
+        rec_id,
+        [
+            {"role": "user", "content": request.message},
+            {
+                "role": "assistant",
+                "content": reply["message"],
+                "document_changes": changes,
+            },
+        ],
+    )
+    return {
+        "message": reply["message"],
+        "question": reply["question"],
+        "affected_sections": sorted({change["section"] for change in changes}),
+        "resume_changes": apply_resume_fix_changes(current_resume, changes) or None,
+        "document_changes": changes,
+        "approval_required": bool(changes),
+    }
 
 @router.post("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")
 async def improve_job_match(
@@ -1512,12 +1674,15 @@ async def improve_job_match(
             if scoped_for_matching
             else None
         )
-        await refresh_candidate_job_match(
+        refresh_outcome = await refresh_candidate_job_match(
             candidate_id,
             rec_id,
             candidate,
             SessionLocal,
             recommendation_resume=scoped_resume_for_matching,
+            # Keep the job the candidate is tailoring for visible; report
+            # ineligibility instead of silently removing the recommendation.
+            hide_when_ineligible=False,
         )
     except Exception as exc:
         logger.warning(
@@ -1529,6 +1694,23 @@ async def improve_job_match(
             status_code=503,
             detail="Your profile was updated, but the match could not be recalculated yet.",
         ) from exc
+    eligibility_warning = None
+    outcome = refresh_outcome if isinstance(refresh_outcome, dict) else {}
+    if outcome.get("status") == "ineligible":
+        eligibility_warning = _ELIGIBILITY_WARNINGS.get(
+            str(outcome.get("reason")),
+            "This job falls outside your saved job preferences, "
+            "so the match was not recalculated.",
+        )
+    try:
+        await _persist_application_resume(candidate_id, rec_id)
+    except Exception as exc:  # The save itself succeeded; listing is best effort.
+        logger.warning(
+            "Application resume listing failed for candidate %s recommendation %s: %s",
+            candidate_id,
+            rec_id,
+            type(exc).__name__,
+        )
     async with SessionLocal() as db:
         result = await db.execute(
             text("""
@@ -1610,6 +1792,10 @@ async def improve_job_match(
         "changes_applied": update_result.get("changed", []),
         "newly_matched_skills": newly_matched_skills,
         "match_diagnostics": refreshed_reason,
+        "eligibility_warning": eligibility_warning,
+        # Changes that could not be written into the candidate's own pages
+        # and were added on a continuation page instead.
+        "fallback_change_ids": update_result.get("fallback_change_ids") or [],
         "skill_gaps": after_skill_gaps,
         "remaining_missing_skills": scoped_missing_skills,
         "remaining_requirements": remaining["requirements"],

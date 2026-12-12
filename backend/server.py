@@ -22,6 +22,10 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from app.documents.docx_editor import UnsupportedDocxEdit, apply_changes as apply_docx_changes
+from app.documents.job_resume_pdf import render_job_resume_pdf
+from app.resume_fix.chat_service import (
+    apply_changes_to_resume as apply_resume_fix_changes,
+)
 from app.documents.pdf_editor import PdfEditError, apply_continuation_page
 
 import httpx
@@ -4624,6 +4628,22 @@ async def _save_resume_editor_updates(candidate_id: str, updates: dict) -> dict:
     }
 
 
+_DOCX_MIME_TYPE = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
+
+
+def _readable_pdf(path: Path | None) -> Path | None:
+    """``path`` when it is an existing file that starts like a PDF."""
+    if not path or not path.is_file():
+        return None
+    try:
+        with path.open("rb") as handle:
+            return path if handle.read(5) == b"%PDF-" else None
+    except OSError:
+        return None
+
+
 async def _save_recommendation_resume_updates(
     candidate_id: str, recommendation_id: str, updates: dict
 ) -> dict:
@@ -4692,7 +4712,19 @@ async def _save_recommendation_resume_updates(
             raise HTTPException(status_code=422, detail="Only approved, evidenced document changes can be saved.")
         if change_id not in applied_ids:
             pending.append({**item, "change_id": change_id})
+    page_edits = [item for item in pending if item.get("section") == "document"]
+    if page_edits:
+        # Lines edited directly on the resume page: mirror them into the
+        # structured copy used for job matching where the text is found.
+        next_values.update(apply_resume_fix_changes(next_values, page_edits))
     version = int(scoped.get("document_edit_version") or 0) if scoped else 0
+    existing_parsed = _parse_raw_data(scoped.get("parsed_resume_json")) if scoped else {}
+    existing_document_changes = existing_parsed.get("_applied_document_changes") if isinstance(existing_parsed, dict) else []
+    if not isinstance(existing_document_changes, list):
+        existing_document_changes = []
+    # Left over from the retired "regenerate the whole PDF" mode.
+    next_values.pop("_document_mode", None)
+    fallback_ids: list[str] = []
     if original_mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
         source = latest_path or original_path
         if not source or not source.is_file():
@@ -4707,15 +4739,36 @@ async def _save_recommendation_resume_updates(
             raise HTTPException(status_code=422, detail=f"The DOCX resume could not be updated safely: {exc}") from exc
         mime = original_mime
     else:
-        source = latest_path or original_path
-        if pending and source and source.is_file():
+        original_pdf = _readable_pdf(original_path)
+        if original_pdf and (pending or not latest_path):
+            # The candidate's own PDF, edited in place: every approved change
+            # for this job is rendered from the untouched upload, so edits
+            # never stack on an already edited file. Only a change that cannot
+            # be placed in the original pages goes on a continuation page.
             destination = scoped_root / f"edited_resume_v{version + 1}.pdf"
             try:
-                generated, _ = apply_continuation_page(source, destination, pending, applied_ids=applied_ids)
+                rendered = render_job_resume_pdf(
+                    original_pdf, destination, [*existing_document_changes, *pending]
+                )
+            except (PdfEditError, OSError) as exc:
+                destination.unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"The PDF resume could not be updated safely: {exc}",
+                ) from exc
+            fallback_ids = rendered.fallback_ids
+        elif pending and latest_path:
+            # No original upload to work from: keep the old continuation flow.
+            destination = scoped_root / f"edited_resume_v{version + 1}.pdf"
+            try:
+                generated, _ = apply_continuation_page(
+                    latest_path, destination, pending, applied_ids=applied_ids
+                )
             except PdfEditError as exc:
                 destination.unlink(missing_ok=True)
                 raise HTTPException(status_code=422, detail=f"The PDF continuation could not be generated safely: {exc}") from exc
             destination = generated
+            fallback_ids = [item["change_id"] for item in pending]
         elif latest_path and latest_path.is_file():
             destination = latest_path
         else:
@@ -4732,13 +4785,11 @@ async def _save_recommendation_resume_updates(
         "headline": str(next_values.get("headline") or "").strip(),
         "bio": str(next_values.get("bio") or "").strip(),
     }
-    existing_parsed = _parse_raw_data(scoped.get("parsed_resume_json")) if scoped else {}
-    existing_document_changes = existing_parsed.get("_applied_document_changes") if isinstance(existing_parsed, dict) else []
-    if not isinstance(existing_document_changes, list):
-        existing_document_changes = []
     parsed["_applied_document_changes"] = existing_document_changes + [
         item for item in pending if item.get("change_id")
     ]
+    if original_mime != _DOCX_MIME_TYPE:
+        parsed["_fallback_change_ids"] = fallback_ids
     existing_confirmation_state = scoped.get("confirmation_state") or {} if scoped else {}
     confirmation_state = {
         **(existing_confirmation_state if isinstance(existing_confirmation_state, dict) else {}),
@@ -4795,7 +4846,13 @@ async def _save_recommendation_resume_updates(
                 updated_at = now()
         """), metadata)
         await db.commit()
-    return {"updated": True, "matching_changed": False, "changed": list(updates.keys()), "artifact": metadata}
+    return {
+        "updated": True,
+        "matching_changed": False,
+        "changed": list(updates.keys()),
+        "artifact": metadata,
+        "fallback_change_ids": fallback_ids,
+    }
 
 
 

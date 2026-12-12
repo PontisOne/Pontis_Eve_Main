@@ -4199,7 +4199,8 @@ async def refresh_candidate_job_match(
     candidate: dict[str, Any],
     SessionLocal: async_sessionmaker,
     recommendation_resume: dict[str, Any] | None = None,
-) -> None:
+    hide_when_ineligible: bool = True,
+) -> dict[str, Any] | None:
     """Re-score one existing recommendation without retrieval or insertion.
 
     This intentionally reuses the established hybrid scorer and the semantic
@@ -4305,53 +4306,35 @@ async def refresh_candidate_job_match(
         reconciliation["experience_reconciliation_status"],
     )
     if not experience["eligible"]:
-        async with SessionLocal() as db:
-            await db.execute(
-                text("""
-                UPDATE candidate_job_recommendations
-                SET hidden_at = COALESCE(hidden_at, NOW()),
-                    hidden_reason = COALESCE(hidden_reason, :reason),
-                    generated_at = NOW()
-                WHERE id = :rid AND candidate_id = :cid
-            """),
-                {
-                    "rid": recommendation_id,
-                    "cid": candidate_id,
-                    "reason": "experience_outside_required_range",
-                },
-            )
-            await db.commit()
-        return
+        return await _mark_refreshed_recommendation_ineligible(
+            SessionLocal,
+            candidate_id,
+            recommendation_id,
+            "experience_outside_required_range",
+            hide_when_ineligible,
+        )
     preference_eligible, preference_reasons = _preference_eligibility(
         signals,
         job_metadata,
         reconciliation["reconciled_experience_years"],
     )
     if not preference_eligible:
-        async with SessionLocal() as db:
-            await db.execute(
-                text("""
-                UPDATE candidate_job_recommendations
-                SET hidden_at = COALESCE(hidden_at, NOW()),
-                    hidden_reason = COALESCE(hidden_reason, :reason),
-                    generated_at = NOW()
-                WHERE id = :rid AND candidate_id = :cid
-            """),
-                {
-                    "rid": recommendation_id,
-                    "cid": candidate_id,
-                    "reason": preference_reasons[0],
-                },
-            )
-            await db.commit()
+        outcome = await _mark_refreshed_recommendation_ineligible(
+            SessionLocal,
+            candidate_id,
+            recommendation_id,
+            preference_reasons[0],
+            hide_when_ineligible,
+        )
         logger.info(
-            "[matching] Stored recommendation hidden after preference revalidation "
-            "candidate=%s recommendation=%s reasons=%s",
+            "[matching] Stored recommendation ineligible after preference revalidation "
+            "candidate=%s recommendation=%s reasons=%s hidden=%s",
             candidate_id,
             recommendation_id,
             preference_reasons,
+            hide_when_ineligible,
         )
-        return
+        return outcome
     raw_required_skills = selected["skills_required"]
     required_skills = _normalize_structured_required_skills(raw_required_skills)
     if raw_required_skills is None or raw_required_skills == []:
@@ -4380,29 +4363,21 @@ async def refresh_candidate_job_match(
         semantic_role_score,
         responsibility_relevance,
     ):
-        async with SessionLocal() as db:
-            await db.execute(
-                text("""
-                UPDATE candidate_job_recommendations
-                SET hidden_at = COALESCE(hidden_at, NOW()),
-                    hidden_reason = COALESCE(hidden_reason, :reason),
-                    generated_at = NOW()
-                WHERE id = :rid AND candidate_id = :cid
-            """),
-                {
-                    "rid": recommendation_id,
-                    "cid": candidate_id,
-                    "reason": "target_role_mismatch",
-                },
-            )
-            await db.commit()
-        logger.info(
-            "[matching] Stored recommendation hidden after skills/role revalidation "
-            "candidate=%s recommendation=%s",
+        outcome = await _mark_refreshed_recommendation_ineligible(
+            SessionLocal,
             candidate_id,
             recommendation_id,
+            "target_role_mismatch",
+            hide_when_ineligible,
         )
-        return
+        logger.info(
+            "[matching] Stored recommendation ineligible after skills/role "
+            "revalidation candidate=%s recommendation=%s hidden=%s",
+            candidate_id,
+            recommendation_id,
+            hide_when_ineligible,
+        )
+        return outcome
     score, components = _hybrid_score(
         signals,
         selected["title"] or "",
@@ -4441,6 +4416,36 @@ async def refresh_candidate_job_match(
             },
         )
         await db.commit()
+    return {"status": "scored", "reason": None}
+
+
+async def _mark_refreshed_recommendation_ineligible(
+    SessionLocal: async_sessionmaker,
+    candidate_id: str,
+    recommendation_id: str,
+    reason: str,
+    hide: bool,
+) -> dict[str, Any]:
+    """Hide an ineligible recommendation, or only report it when ``hide`` is off.
+
+    Fix My Resume re-scores a recommendation from the job-scoped resume copy;
+    the canonical profile is unchanged, so an edit there must not remove the
+    job the candidate is actively tailoring for.
+    """
+    if hide:
+        async with SessionLocal() as db:
+            await db.execute(
+                text("""
+                UPDATE candidate_job_recommendations
+                SET hidden_at = COALESCE(hidden_at, NOW()),
+                    hidden_reason = COALESCE(hidden_reason, :reason),
+                    generated_at = NOW()
+                WHERE id = :rid AND candidate_id = :cid
+            """),
+                {"rid": recommendation_id, "cid": candidate_id, "reason": reason},
+            )
+            await db.commit()
+    return {"status": "hidden" if hide else "ineligible", "reason": reason}
 
 
 async def refresh_stale_candidate_job_scores(

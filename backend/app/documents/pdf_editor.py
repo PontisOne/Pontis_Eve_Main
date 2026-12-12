@@ -29,8 +29,24 @@ class PdfEditError(ValueError):
     """The PDF or approved changes are unsafe for continuation editing."""
 
 
-SUPPORTED_SECTIONS = {"summary", "skills", "work_experience", "projects", "education", "certifications"}
-SUPPORTED_ACTIONS = {"add_entry", "update_entry", "add_detail", "add_skill"}
+SUPPORTED_SECTIONS = {
+    "summary",
+    "skills",
+    "work_experience",
+    "projects",
+    "education",
+    "certifications",
+    "document",
+}
+SUPPORTED_ACTIONS = {
+    "add_entry",
+    "update_entry",
+    "add_detail",
+    "add_skill",
+    "replace_text",
+}
+# A rewrite lands here only when it could not be made in the original pages.
+REWRITE_TITLE = "Updated wording"
 SECTION_TITLES = {
     "summary": "Professional Summary",
     "skills": "Skills",
@@ -38,6 +54,7 @@ SECTION_TITLES = {
     "projects": "Projects",
     "education": "Education",
     "certifications": "Certifications",
+    "document": REWRITE_TITLE,
 }
 
 
@@ -74,7 +91,9 @@ def _build_continuation(changes: list[dict[str, Any]], destination: Path) -> Non
     story: list[Any] = [Paragraph("Resume Continuation", title), Paragraph("Additional confirmed information", styles["BodyText"]), Spacer(1, 12)]
     grouped: dict[str, list[str]] = {}
     for change in changes:
-        grouped.setdefault(change["section"], []).append(change["content"])
+        rewrite = change.get("action") == "replace_text"
+        key = "document" if rewrite else change["section"]
+        grouped.setdefault(key, []).append(change["content"])
     for section, contents in grouped.items():
         if not contents:
             continue
