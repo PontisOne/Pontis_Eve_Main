@@ -19,7 +19,6 @@ import { hydrateProfileStrength } from "../lib/profileStrength";
 import { mergeProfilesForDisplay, normalizeProfileForDisplay } from "../lib/profileNormalization";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import VoiceIntake from "../components/onboarding/VoiceIntake";
-import BillingPage from "../components/BillingPage";
 import { getVoiceIntakeCenterView } from "../lib/voiceIntakeRouting";
 import { API, BACKEND_URL } from "../lib/apiConfig";
 import { profileRolesOpen, waitForProfileRefresh } from "../lib/eveAi";
@@ -413,12 +412,6 @@ function Dashboard() {
   const handleSidebarTabChange = React.useCallback((tab) => {
     setActiveTabPersisted(tab);
     setRightPanelTab(tab);
-    // Profile is a conversational workspace.  Other sections own the middle
-    // panel and therefore do not alter the saved Jobs/Chat sub-tab selection.
-    if (tab === "profile") {
-      userChoseCenterViewRef.current = true;
-      setCenterView("chat");
-    }
   }, [setActiveTabPersisted]);
 
   const handleProfileCompletionGuidanceClick = React.useCallback(() => {
@@ -437,12 +430,8 @@ function Dashboard() {
     setCenterView("chat");
   }, [handleSidebarTabChange, setActiveTabPersisted, userProfile?.strengthPercent]);
 
-  const displayedRightPanelTab = activeSidebarTab === "jobs"
-    ? (centerView === "swipe" ? "resume" : "profile")
-    : activeSidebarTab;
-  // These section interfaces already contain their complete workflows. Hide
-  // their supplementary context panel so the content can use all remaining width.
-  const usesSingleContentPanel = ["tracked", "documents", "opportunities", "billing"].includes(activeSidebarTab);
+  const displayedRightPanelTab = rightPanelTab === "voice" ? "voice" : activeSidebarTab;
+  const usesSingleContentPanel = false;
 
   const toggleSidebar = React.useCallback(() => {
     const leftPanel = leftPanelRef.current;
@@ -801,21 +790,6 @@ function Dashboard() {
         setJobsLoading(false);
       });
   }, [candidateId]);
-
-  const opportunityType = userProfile?.opportunity_type === "intern" ? "intern" : "jobs";
-  // The selected center view and the candidate's primary opportunity preference
-  // are intentionally separate: selection controls the visible panel, while
-  // this controls the persistent emphasis in the tab labels.
-  const primaryCenterTab = userProfile?.opportunity_type === "jobs"
-    ? "jobs"
-    : userProfile?.opportunity_type === "intern"
-      ? "internships"
-      : "chat";
-  // Active styling is driven only by the visible center view. Candidate
-  // preference remains a separate, persistent font emphasis for inactive tabs.
-  const isJobsTabActive = opportunityType === "jobs" && centerView === "swipe";
-  const isInternshipsTabActive = opportunityType === "intern" && centerView === "swipe";
-  const isChatTabActive = centerView === "chat" || centerView === "voice";
 
   React.useEffect(() => {
     const onProfileUpdated = (event) => {
@@ -1520,6 +1494,7 @@ function Dashboard() {
             onLogout={handleLogout}
             onSettings={() => setSettingsOpen(true)}
             onGuidanceClick={handleProfileGuidanceClick}
+            onEveClick={() => handleSidebarTabChange("jobs")}
             collapsed={sidebarCollapsed}
             onToggleCollapsed={toggleSidebar}
           />
@@ -1536,8 +1511,7 @@ function Dashboard() {
           data-testid="dashboard-content-panel"
           data-single-content-panel={usesSingleContentPanel ? "true" : "false"}
         >
-          {activeSidebarTab === "profile" ? (
-            <div className="h-full flex flex-col bg-[#FBFBF9] min-h-0">
+          <div className="h-full flex flex-col bg-[#FBFBF9] min-h-0">
               <ChatHub
                 chats={chats}
                 inputValue={inputValue}
@@ -1560,218 +1534,64 @@ function Dashboard() {
                 onMicClick={async () => {
                   userChoseCenterViewRef.current = true;
                   const fresh = await refreshProfile();
-                  setRightPanelTab("profile");
+                  setRightPanelTab("voice");
                   setVoiceIntakeProfile(fresh);
-                  setCenterView("voice");
+                  setActiveTabPersisted("profile");
                 }}
               />
             </div>
-          ) : activeSidebarTab !== "jobs" ? (
-            activeSidebarTab === "billing" ? (
-              <BillingPage candidateId={candidateId} onUpgrade={() => setShowSubscriptionPlanPopup(true)} />
-            ) : (
-              <LivingProfile
-                activeTab={activeSidebarTab}
-                userProfile={userProfile}
-                jobs={availableJobs}
-                matchingJobsTotal={matchingJobsTotal}
-                documents={documents}
-                docsLoading={docsLoading}
-                candidateId={candidateId}
-                candidateToken={candidateToken}
-                selectedJob={selectedJob}
-                setSelectedJob={setSelectedJob}
-                onTrackJob={handleTrackJob}
-                onDismissJob={handleDismissJob}
-                onToggleOpenToMatches={handleToggleOpenToMatches}
-                onResumeReplaced={handleResumeReplaced}
-                onCertUploaded={handleCertUploaded}
-                onCertReplaced={handleCertReplaced}
-                onResumeDeleted={handleResumeDeleted}
-                onCertDeleted={handleCertDeleted}
-                onInterested={handleApplicationApplied}
-                onPhotoChange={handlePhotoChange}
-                onProfileUpdated={refreshProfile}
-                profileNavigationRequest={profileNavigationRequest}
-                onJobViewed={(jobId) => setAvailableJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, viewed: true } : j)))}
-                onLockedJobClick={() => setShowSubscriptionPopup(true)}
-              />
-            )
-          ) : <div className="h-full flex flex-col bg-[#FBFBF9] min-h-0">
-            {/* Toggle bar */}
-            <div className="shrink-0 flex items-center gap-1 px-4 pt-3 pb-2 border-b border-black/[0.05]">
-              <button
-                  data-testid="jobs-tab"
-                  aria-disabled={opportunityType !== "jobs"}
-                  disabled={opportunityType !== "jobs"}
-                  onClick={() => {
-                    userChoseCenterViewRef.current = true;
-                    setCenterView("swipe");
-                    setRightPanelTab("resume");
-                  }}
-                  className={`px-3 py-1.5 rounded-lg text-[12.5px] transition-colors ${
-                    isJobsTabActive
-                      ? "bg-black/[0.06] text-[#1F1F1F] font-semibold"
-                      : "text-[#9A9A98] hover:text-[#4A4A48]"
-                  } ${
-                    !isJobsTabActive && primaryCenterTab === "jobs"
-                      ? "font-semibold"
-                      : !isJobsTabActive ? "font-normal" : ""
-                  }`}
-                >
-                  New Jobs
-              </button>
-              <button
-                  data-testid="internships-tab"
-                  aria-disabled={opportunityType !== "intern"}
-                  disabled={opportunityType !== "intern"}
-                  onClick={() => {
-                    userChoseCenterViewRef.current = true;
-                    setCenterView("swipe");
-                    setRightPanelTab("resume");
-                  }}
-                  className={`px-3 py-1.5 rounded-lg text-[12.5px] transition-colors ${
-                    isInternshipsTabActive
-                      ? "bg-black/[0.06] text-[#1F1F1F] font-semibold"
-                      : opportunityType !== "intern"
-                        ? "text-[#B8B8B4] cursor-not-allowed"
-                        : "text-[#9A9A98] hover:text-[#4A4A48]"
-                  } ${
-                    !isInternshipsTabActive && primaryCenterTab === "internships"
-                      ? "font-semibold"
-                      : !isInternshipsTabActive ? "font-normal" : ""
-                  }`}
-                >
-                  Internships
-              </button>
-              <button
-                data-testid="chat-tab"
-                  onClick={() => {
-                    userChoseCenterViewRef.current = true;
-                    setCenterView("chat");
-                    setRightPanelTab("profile");
-                }}
-                className={`px-3 py-1.5 rounded-lg text-[12.5px] transition-colors ${
-                  isChatTabActive
-                    ? "bg-black/[0.06] text-[#1F1F1F] font-semibold"
-                    : "text-[#9A9A98] hover:text-[#4A4A48]"
-                } ${
-                  !isChatTabActive && primaryCenterTab === "chat"
-                    ? "font-semibold"
-                    : !isChatTabActive ? "font-normal" : ""
-                }`}
-              >
-                Chat with Eve
-              </button>
-            </div>
-
-            {centerView === "voice" ? (
-              <div className="flex-1 overflow-y-auto eve-scroll px-6 py-8">
-              <VoiceIntake
-                  firstName={(voiceIntakeProfile || userProfile).name?.split(" ")[0] || "there"}
-              candidateId={candidateId}
-              candidateProfile={voiceIntakeProfile || userProfile}
-              autoStart
-              onComplete={async (result) => {
-                if (result?.profile || result?.profile_updates) {
-                  const updatePayload = result.profile || result.profile_updates || {};
-                  setUserProfile((prev) => mergeProfileUpdatesForDisplay(prev, updatePayload));
-                }
-                // Keep the candidate in Chat while the backend confirms the
-                // outcome. A local Voice Intake result is not authoritative.
-                setCenterView("chat");
-                let latest = await refreshProfile();
-                // The voice transcript queues an analyst + writer run. Wait
-                // for it so the meter and the jobs gate reflect the call.
-                const voiceSeq = latest?.eve_ai?.status?.requested_seq;
-                if (voiceSeq) {
-                  latest = (await waitForProfileRefresh({ seq: voiceSeq, refresh: refreshProfile })) || latest;
-                }
-                const completed = isVoiceIntakeCompleteStatus(latest?.voice_intake_resume?.status);
-                const s = loadOnboardingState();
-                saveOnboardingState({ ...s, voiceIntakeCompleted: completed });
-                if (completed && profileRolesOpen(latest)) {
-                  // Voice Intake is the completed navigation action. Release
-                  // its temporary view override only after the persisted
-                  // profile confirms completion, then restore Jobs.
-                  userChoseCenterViewRef.current = false;
-                  setRightPanelTab("profile");
-                  setCenterView("swipe");
-                }
-              }}
-            />
-              </div>
-            ) : hasJobsAccess && centerView === "swipe" ? (
-              jobsLoading ? (
-                <div className="flex-1 flex items-center justify-center">
-                  <div className="flex items-center gap-2 text-[#9A9A98]">
-                    <span className="w-2 h-2 rounded-full bg-[#B5B5B3] animate-pulse" />
-                    <span className="w-2 h-2 rounded-full bg-[#B5B5B3] animate-pulse" style={{ animationDelay: "120ms" }} />
-                    <span className="w-2 h-2 rounded-full bg-[#B5B5B3] animate-pulse" style={{ animationDelay: "240ms" }} />
-                  </div>
-                </div>
-              ) : jobsError ? (
-                <div className="flex-1 flex flex-col items-center justify-center gap-3 px-8 text-center">
-                  <p className="text-[14px] text-[#1F1F1F]">Couldn't load recommendations</p>
-                  <button
-                    onClick={fetchJobs}
-                    className="text-[12.5px] text-[#4A4A48] underline underline-offset-2 hover:text-[#1F1F1F]"
-                  >
-                    Try again
-                  </button>
-                </div>
-              ) : (
-                <div className="flex-1 overflow-y-auto eve-scroll px-4 py-5">
-                  <JobsTab
-                    jobs={availableJobs}
-                    matchingJobsTotal={matchingJobsTotal}
-                    onTrack={handleTrackJob}
-                    onDismiss={handleDismissJob}
-                    selectedJob={selectedJob}
-                    setSelectedJob={setSelectedJob}
-                    candidateId={candidateId}
-                    onJobViewed={(jobId) =>
-                      setAvailableJobs((prev) =>
-                        prev.map((j) => (j.id === jobId ? { ...j, viewed: true } : j))
-                      )
-                    }
-                    onLockedJobClick={() => setShowSubscriptionPopup(true)}
-                    onApplied={handleApplicationApplied}
-                  />
-                </div>
-              )
-            ) : (
-              <ChatHub
-                chats={chats}
-                inputValue={inputValue}
-                setInputValue={setInputValue}
-                onSend={handleSendMessage}
-                sending={sending}
-                chatReady={chatRestored}
-                onPause={pauseChat}
-                composerFocusToken={composerFocusToken}
-                chatError={chatError || (openingFailed ? "Eve couldn't load the conversation. Refresh to try again." : null)}
-                onViewProfileEdit={showProfileEdit}
-                onUndoProfileEdits={undoProfileEdits}
-                progressLabel={chatProgress?.label}
-                pauseLocked={chatEditLocked}
-                onMicClick={async () => {
-                  userChoseCenterViewRef.current = true;
-                  const fresh = await refreshProfile();
-                  setRightPanelTab("profile");
-                  setVoiceIntakeProfile(fresh);
-                  setCenterView("voice");
-                }}
-              />
-            )}
-          </div>}
         </Panel>
 
         {!usesSingleContentPanel && <>
         <ResizeHandle testId="resize-handle-right" subtle />
 
         <Panel id="right-panel" order={3} defaultSize={50} minSize={40} className="h-full" data-testid="right-panel">
-          {displayedRightPanelTab === "resume" ? (
+          {displayedRightPanelTab === "jobs" ? (
+            <div className="h-full overflow-y-auto eve-scroll px-4 py-5">
+              {jobsLoading ? (
+                <div className="flex h-full items-center justify-center text-[#9A9A98]">Loading jobs…</div>
+              ) : jobsError ? (
+                <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
+                  <p className="text-[14px] text-[#1F1F1F]">Couldn&apos;t load recommendations</p>
+                  <button type="button" onClick={fetchJobs} className="text-[12.5px] text-[#4A4A48] underline underline-offset-2">Try again</button>
+                </div>
+              ) : (
+                <JobsTab
+                  jobs={availableJobs}
+                  matchingJobsTotal={matchingJobsTotal}
+                  onTrack={handleTrackJob}
+                  onDismiss={handleDismissJob}
+                  selectedJob={selectedJob}
+                  setSelectedJob={setSelectedJob}
+                  candidateId={candidateId}
+                  onJobViewed={(jobId) => setAvailableJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, viewed: true } : j)))}
+                  onLockedJobClick={() => setShowSubscriptionPopup(true)}
+                  onApplied={handleApplicationApplied}
+                />
+              )}
+            </div>
+          ) : displayedRightPanelTab === "voice" ? (
+            <div className="h-full overflow-y-auto eve-scroll px-6 py-8">
+              <VoiceIntake
+                firstName={(voiceIntakeProfile || userProfile).name?.split(" ")[0] || "there"}
+                candidateId={candidateId}
+                candidateProfile={voiceIntakeProfile || userProfile}
+                autoStart
+                onComplete={async (result) => {
+                  if (result?.profile || result?.profile_updates) {
+                    const updatePayload = result.profile || result.profile_updates || {};
+                    setUserProfile((prev) => mergeProfileUpdatesForDisplay(prev, updatePayload));
+                  }
+                  setRightPanelTab("profile");
+                  let latest = await refreshProfile();
+                  const voiceSeq = latest?.eve_ai?.status?.requested_seq;
+                  if (voiceSeq) latest = (await waitForProfileRefresh({ seq: voiceSeq, refresh: refreshProfile })) || latest;
+                  const completed = isVoiceIntakeCompleteStatus(latest?.voice_intake_resume?.status);
+                  saveOnboardingState({ ...loadOnboardingState(), voiceIntakeCompleted: completed });
+                }}
+              />
+            </div>
+          ) : displayedRightPanelTab === "resume" ? (
             <ResumeContextPanel candidateId={candidateId} candidateToken={candidateToken} documents={documents} docsLoading={docsLoading} />
           ) : displayedRightPanelTab === "billing" ? <BillingContextPanel candidateId={candidateId} />
             : ["tracked", "documents", "opportunities"].includes(displayedRightPanelTab) ? <SectionContextPanel tab={displayedRightPanelTab} selectedJob={selectedJob} documents={documents} opportunitiesCount={opportunitiesCount} /> : <LivingProfile
