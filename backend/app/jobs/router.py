@@ -18,6 +18,12 @@ from sqlalchemy import text
 from app.job_ingestion.lifecycle import candidate_visible_where
 from app.job_ingestion.normalize import normalize_opportunity_type as _normalize_opportunity_type
 from location_matching import country_eligible
+from recommendation_telemetry import (
+    GET_DIAGNOSTIC_EVENT,
+    diagnostic_event,
+    new_request_correlation_id,
+    pseudonymize_candidate_id,
+)
 from skill_normalization import canonical_skill_key
 from app.documents.renderer import DocxRenderError, render_docx_to_pdf
 from app.documents.pdf_extractor import extract_pdf
@@ -72,6 +78,25 @@ _claim_daily_job_access = None
 _product_current_date = None
 _attempt_delivery = None
 logger = logging.getLogger(__name__)
+
+
+def _emit_get_diagnostics(
+    candidate_id: str, request_id: str, fields: dict[str, Any]
+) -> None:
+    """Best-effort aggregate GET diagnostics; never affect the response."""
+    try:
+        event = diagnostic_event(
+            GET_DIAGNOSTIC_EVENT,
+            correlation_id=request_id,
+            candidate_key=pseudonymize_candidate_id(candidate_id),
+            fields=fields,
+        )
+        logger.info("%s", event)
+    except Exception as exc:
+        logger.warning(
+            "[jobs-telemetry] diagnostic emission failed error_type=%s",
+            type(exc).__name__,
+        )
 
 
 def configure_dependencies(dependencies: dict[str, Any]) -> None:
@@ -534,6 +559,18 @@ async def get_candidate_jobs(
     response: Response = None,
     authorization: str | None = Header(default=None),
 ):
+    request_correlation_id = new_request_correlation_id()
+    get_diagnostics: dict[str, Any] = {
+        "stored_recommendations_count": None,
+        "sql_excluded_count": None,
+        "loaded_visible_recommendations_count": None,
+        "revalidation_passed_count": None,
+        "revalidation_rejected_count": None,
+        "revalidation_rejection_reasons": {},
+        "final_returned_recommendations_count": None,
+        "response_recommendation_count": None,
+        "get_success": None,
+    }
     _authorize_candidate(candidate_id, authorization)
     """Return semantic job recommendations for this candidate, joined with job_descriptions."""
     candidate = await _get_candidate_row(candidate_id)
@@ -566,6 +603,9 @@ async def get_candidate_jobs(
     )
     profile_strength = await _effective_profile_strength_percent(candidate_id, candidate)
     if not _roles_are_open(candidate):
+        get_diagnostics["get_success"] = False
+        get_diagnostics["error_category"] = "profile_strength_required"
+        _emit_get_diagnostics(candidate_id, request_correlation_id, get_diagnostics)
         logger.warning(
             "[jobs-zero-diagnostics] candidate=%s blocked=profile_strength_below_70 "
             "profile_strength=%s opportunity_type=%s",
@@ -618,6 +658,10 @@ async def get_candidate_jobs(
             {"cid": candidate_id, "opportunity_type": opportunity_type},
         )
         stored_rows = rows.mappings().fetchall()
+        get_diagnostics["sql_excluded_count"] = max(
+            total_candidate_rows - len(stored_rows), 0
+        )
+        get_diagnostics["loaded_visible_recommendations_count"] = len(stored_rows)
         revalidation_counts: dict[str, int] = {}
         eligible = []
         # ``fetchall`` is supported by SQLAlchemy's MappingResult and keeps
@@ -670,6 +714,9 @@ async def get_candidate_jobs(
             len(eligible),
             sum(revalidation_counts.values()),
         )
+        get_diagnostics["revalidation_passed_count"] = len(eligible)
+        get_diagnostics["revalidation_rejected_count"] = sum(revalidation_counts.values())
+        get_diagnostics["revalidation_rejection_reasons"] = dict(revalidation_counts)
         for reason, count in sorted(revalidation_counts.items()):
             category = (
                 "experience_eligibility"
@@ -707,6 +754,7 @@ async def get_candidate_jobs(
             {"cid": candidate_id, "opportunity_type": opportunity_type},
         )
         stored_recommendation_count = stored_count_row.scalar() or 0
+    get_diagnostics["stored_recommendations_count"] = int(stored_recommendation_count)
 
     # A free candidate only needs a new match run after exhausting every visible
     # recommendation.  Historical daily-access rows deliberately make a
@@ -954,7 +1002,12 @@ async def get_candidate_jobs(
             "locked": False,
         }
 
-    return [serialize_job(r) for r in results]
+    serialized_results = [serialize_job(r) for r in results]
+    get_diagnostics["final_returned_recommendations_count"] = len(serialized_results)
+    get_diagnostics["response_recommendation_count"] = len(serialized_results)
+    get_diagnostics["get_success"] = True
+    _emit_get_diagnostics(candidate_id, request_correlation_id, get_diagnostics)
+    return serialized_results
 
 @router.get("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")
 async def get_job_match_improvement(

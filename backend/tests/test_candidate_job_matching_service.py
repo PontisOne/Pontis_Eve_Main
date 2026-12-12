@@ -1045,6 +1045,10 @@ class FakeSession:
     async def commit(self):
         commits = self.state.get("commits", 0) + 1
         self.state["commits"] = commits
+        if self.state.get("fail_commit_after_persistence") and self.state.get(
+            "last_full_recommendation_revision"
+        ) is not None:
+            raise RuntimeError("recommendation commit failed")
         if self.state.get("fail_commit_at") == commits:
             raise RuntimeError("recommendation commit failed")
 
@@ -1062,6 +1066,143 @@ class FakeSessionFactory:
 
 def _typed_session_factory(state: dict[str, Any]) -> async_sessionmaker[Any]:
     return cast(async_sessionmaker[Any], FakeSessionFactory(state))
+
+
+def _telemetry_refresh_state(*, fail_commit_at: int | None = None) -> dict[str, Any]:
+    return {
+        "matching_profile_revision": 7,
+        "candidate": {
+            "matching_profile_revision": 7,
+            "current_role": "Python Developer",
+            "skills": ["Python"],
+            "raw_data": {"voice_intake": {"status": "completed"}},
+        },
+        "jobs": {
+            "job-1": {
+                "title": "Python Engineer",
+                "description": "Build Python services.",
+                "skills": ["Python"],
+                "visible": True,
+            }
+        },
+        "existing": [
+            ("old-job", "old-rec", None, None),
+            ("job-1", "existing-rec", None, None),
+        ],
+        **({"fail_commit_at": fail_commit_at} if fail_commit_at is not None else {}),
+    }
+
+
+def _patch_telemetry_refresh(monkeypatch, events):
+    monkeypatch.setattr(matcher, "build_candidate_text", lambda _: "Python engineer")
+    monkeypatch.setattr(matcher, "generate_embedding", lambda _: [0.1])
+    monkeypatch.setattr(matcher, "search_job_chunks", lambda *_args, **_kwargs: [("job-1", 0.95)])
+    monkeypatch.setattr(matcher, "_get_candidate_intelligence", lambda _: {})
+    monkeypatch.setattr(
+        matcher,
+        "_emit_refresh_diagnostics",
+        lambda _candidate_id, _correlation_id, fields: events.append(fields),
+    )
+
+
+@pytest.mark.asyncio
+async def test_persistence_telemetry_records_commit_and_precommit_counts(monkeypatch):
+    events = []
+    state = _telemetry_refresh_state()
+    _patch_telemetry_refresh(monkeypatch, events)
+
+    result = await matcher.refresh_candidate_job_matches(
+        "candidate", state["candidate"], _typed_session_factory(state)
+    )
+
+    assert result.status == "completed"
+    persistence = events[-1]["persistence"]
+    assert persistence["persistence_committed"] is True
+    assert persistence["inserted_count_precommit"] == 0
+    assert persistence["updated_count_precommit"] == 1
+    assert persistence["hidden_count_precommit"] == 1
+    assert persistence["persistence_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_event_keeps_one_correlation_id_and_survives_telemetry_failure(
+    monkeypatch,
+):
+    state = _telemetry_refresh_state()
+    emitted = []
+    _patch_telemetry_refresh(monkeypatch, emitted)
+    original_emit = matcher._emit_refresh_diagnostics
+
+    def capture_emit(candidate_id, correlation_id, fields):
+        emitted.append((candidate_id, correlation_id, fields))
+
+    monkeypatch.setattr(matcher, "_emit_refresh_diagnostics", capture_emit)
+
+    result = await matcher.refresh_candidate_job_matches(
+        "candidate", state["candidate"], _typed_session_factory(state)
+    )
+
+    assert result.status == "completed"
+    assert len(emitted) == 1
+    assert emitted[0][2]["persistence"]["persistence_committed"] is True
+    assert emitted[0][1] == result.diagnostics["refresh_correlation_id"]
+
+    def fail_event(*_args, **_kwargs):
+        raise RuntimeError("telemetry sink unavailable")
+
+    monkeypatch.setattr(matcher, "diagnostic_event", fail_event)
+    monkeypatch.setattr(matcher, "_emit_refresh_diagnostics", original_emit)
+    result_after_telemetry_failure = await matcher.refresh_candidate_job_matches(
+        "candidate", state["candidate"], _typed_session_factory(state)
+    )
+
+    assert result_after_telemetry_failure.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_persistence_telemetry_marks_commit_failure_without_committed_result(
+    monkeypatch,
+):
+    events = []
+    state = _telemetry_refresh_state()
+    state["fail_commit_after_persistence"] = True
+    _patch_telemetry_refresh(monkeypatch, events)
+
+    result = await matcher.refresh_candidate_job_matches(
+        "candidate", state["candidate"], _typed_session_factory(state)
+    )
+
+    assert result.status == "persistence_failed"
+    persistence = events[-1]["persistence"]
+    assert persistence["persistence_committed"] is False
+    assert persistence["persistence_error"] == "commit_failed"
+    assert persistence["inserted_count_precommit"] == 0
+    assert persistence["updated_count_precommit"] == 1
+    assert state["rollbacks"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_failure_is_reported_before_commit(monkeypatch):
+    events = []
+    state = _telemetry_refresh_state()
+    _patch_telemetry_refresh(monkeypatch, events)
+
+    async def fail_chat_completion(*_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(matcher, "_mark_chat_matching_completed", fail_chat_completion)
+
+    result = await matcher.refresh_candidate_job_matches(
+        "candidate",
+        state["candidate"],
+        _typed_session_factory(state),
+        chat_request={"session_id": "s", "request_id": "r", "owner_token": "o"},
+    )
+
+    assert result.status == "persistence_failed"
+    persistence = events[-1]["persistence"]
+    assert persistence["persistence_committed"] is False
+    assert persistence["persistence_error"] == "chat_completion_failed"
 
 
 def test_empty_qdrant_retrieval_does_not_commit_candidate_freshness_marker(monkeypatch):

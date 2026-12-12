@@ -33,6 +33,12 @@ from recommendation_refresh_lease import (
     release_refresh_lease,
     renew_refresh_lease,
 )
+from recommendation_telemetry import (
+    REFRESH_DIAGNOSTIC_EVENT,
+    diagnostic_event,
+    new_refresh_correlation_id,
+    pseudonymize_candidate_id,
+)
 from role_family_matching import classify_role_relationship
 from skill_normalization import (
     canonical_skill,
@@ -122,6 +128,25 @@ def _healthy_empty_retrieval(*results: Any) -> bool:
         ):
             return False
     return True
+
+
+def _emit_refresh_diagnostics(
+    candidate_id: str, correlation_id: str, fields: dict[str, Any]
+) -> None:
+    """Best-effort aggregate diagnostics; telemetry must never affect matching."""
+    try:
+        event = diagnostic_event(
+            REFRESH_DIAGNOSTIC_EVENT,
+            correlation_id=correlation_id,
+            candidate_key=pseudonymize_candidate_id(candidate_id),
+            fields=fields,
+        )
+        logger.info("%s", event)
+    except Exception as exc:
+        logger.warning(
+            "[matching-telemetry] diagnostic emission failed error_type=%s",
+            type(exc).__name__,
+        )
 
 
 # Candidate-first ranking weights (must sum to 1.0).  Qdrant is deliberately
@@ -2695,6 +2720,7 @@ async def _persist_candidate_recommendations(
     snapshot_revision: int,
     ranked_jobs: list[tuple[str, float, dict]],
     experience_ineligible_job_ids: set[str],
+    persistence_telemetry: dict[str, Any] | None = None,
     chat_request: dict[str, str] | None = None,
 ) -> bool:
     """Persist one fenced refresh using the caller-owned transaction."""
@@ -2749,11 +2775,39 @@ async def _persist_candidate_recommendations(
         }
         for row in existing_rows.fetchall()
     }
+    selected_job_ids = {job_id for job_id, _, _ in ranked_jobs}
+    existing_visible_ids = {
+        job_id for job_id, row in existing.items() if row["hidden_at"] is None
+    }
+    if persistence_telemetry is not None:
+        persistence_telemetry.update(
+            {
+                "existing_visible_recommendations_count": len(existing_visible_ids),
+                "kept_visible_count": sum(
+                    1
+                    for job_id, row in existing.items()
+                    if job_id in selected_job_ids and row["hidden_reason"] is None
+                ),
+                "hidden_count": len(existing_visible_ids - selected_job_ids),
+            }
+        )
+
+    inserted_count: int | None = 0
+    updated_count: int | None = 0
+
+    def record_write_count(current: int | None, result: Any) -> int | None:
+        rowcount = getattr(result, "rowcount", None)
+        if not isinstance(rowcount, int) or rowcount < 0:
+            return None
+        if current is None:
+            return None
+        return current + rowcount
 
     import json as _json
 
+    hidden_count_precommit: int | None = 0
     for stale_job_id in experience_ineligible_job_ids:
-        await db.execute(
+        result = await db.execute(
             text("""
                 UPDATE candidate_job_recommendations
                 SET hidden_at = COALESCE(hidden_at, NOW()), generated_at = NOW()
@@ -2761,11 +2815,16 @@ async def _persist_candidate_recommendations(
             """),
             {"cid": candidate_id, "jid": stale_job_id},
         )
+        rowcount = getattr(result, "rowcount", None)
+        if isinstance(rowcount, int) and rowcount >= 0 and hidden_count_precommit is not None:
+            hidden_count_precommit += rowcount
+        else:
+            hidden_count_precommit = None
     for rank, (job_id, score, components) in enumerate(ranked_jobs, start=1):
         existing_row = existing.get(job_id)
         match_reason = _json.dumps({"type": "hybrid_match", **components})
         if existing_row:
-            await db.execute(
+            result = await db.execute(
                 text("""
                     UPDATE candidate_job_recommendations
                     SET match_score = :score,
@@ -2782,8 +2841,9 @@ async def _persist_candidate_recommendations(
                     "match_reason": match_reason,
                 },
             )
+            updated_count = record_write_count(updated_count, result)
         else:
-            await db.execute(
+            result = await db.execute(
                 text("""
                     INSERT INTO candidate_job_recommendations
                         (id, candidate_id, job_id, match_score, recommendation_rank,
@@ -2801,6 +2861,7 @@ async def _persist_candidate_recommendations(
                     "match_reason": match_reason,
                 },
             )
+            inserted_count = record_write_count(inserted_count, result)
 
     current_job_ids = [job_id for job_id, _, _ in ranked_jobs]
     if current_job_ids:
@@ -2808,7 +2869,7 @@ async def _persist_candidate_recommendations(
         params = {"cid": candidate_id, **{
             f"current_jid_{index}": job_id for index, job_id in enumerate(current_job_ids)
         }}
-        await db.execute(
+        result = await db.execute(
             text(f"""
                 UPDATE candidate_job_recommendations
                 SET hidden_at = COALESCE(hidden_at, NOW()), generated_at = NOW()
@@ -2818,7 +2879,7 @@ async def _persist_candidate_recommendations(
             params,
         )
     else:
-        await db.execute(
+        result = await db.execute(
             text("""
                 UPDATE candidate_job_recommendations
                 SET hidden_at = COALESCE(hidden_at, NOW()), generated_at = NOW()
@@ -2826,6 +2887,11 @@ async def _persist_candidate_recommendations(
             """),
             {"cid": candidate_id},
         )
+    rowcount = getattr(result, "rowcount", None)
+    if isinstance(rowcount, int) and rowcount >= 0 and hidden_count_precommit is not None:
+        hidden_count_precommit += rowcount
+    else:
+        hidden_count_precommit = None
 
     await db.execute(
         text("""
@@ -2838,7 +2904,53 @@ async def _persist_candidate_recommendations(
     )
     if chat_request:
         if not await _mark_chat_matching_completed(db, candidate_id, chat_request):
+            if persistence_telemetry is not None:
+                persistence_telemetry.update(
+                    {
+                        "persistence_success": False,
+                        "persistence_committed": False,
+                        "persistence_error": "chat_completion_failed",
+                    }
+                )
             return False
+    if persistence_telemetry is not None:
+        persistence_telemetry.update(
+            {
+                "inserted_count": inserted_count,
+                "updated_count": updated_count,
+                "inserted_count_precommit": inserted_count,
+                "updated_count_precommit": updated_count,
+                "hidden_count_precommit": hidden_count_precommit,
+                "kept_visible_count_precommit": sum(
+                    1
+                    for job_id, row in existing.items()
+                    if job_id in selected_job_ids and row["hidden_reason"] is None
+                ),
+                "persistence_success": True,
+                "persistence_committed": None,
+                "persistence_error": None,
+                "visible_recommendations_estimated": (
+                    None
+                    if inserted_count is None
+                    else sum(
+                        1
+                        for job_id, row in existing.items()
+                        if job_id in selected_job_ids and row["hidden_reason"] is None
+                    )
+                    + inserted_count
+                ),
+                "visible_recommendations_after_persistence": (
+                    None
+                    if inserted_count is None
+                    else sum(
+                        1
+                        for job_id, row in existing.items()
+                        if job_id in selected_job_ids and row["hidden_reason"] is None
+                    )
+                    + inserted_count
+                ),
+            }
+        )
     return True
 
 
@@ -2876,6 +2988,65 @@ async def refresh_candidate_job_matches(
     Build candidate embedding, search Qdrant, re-rank with hybrid scoring,
     and upsert into candidate_job_recommendations.
     """
+    refresh_correlation_id = new_refresh_correlation_id()
+    telemetry: dict[str, Any] = {
+        "refresh_status": "running",
+        "retrieval": {
+            "broad_raw_hits": 0,
+            "broad_unique_jobs": 0,
+            "broad_invalid_job_ids": 0,
+            "broad_duplicate_points": 0,
+            "target_role_requested": False,
+            "target_role_raw_hits": 0,
+            "target_role_unique_jobs": 0,
+            "target_role_invalid_job_ids": 0,
+            "target_role_duplicate_points": 0,
+            "merged_unique_jobs": 0,
+            "cross_channel_duplicates": 0,
+            "postgres_fallback_executed": False,
+            "postgres_fallback_reason": "not_evaluated",
+            "postgres_fallback_result_count": 0,
+        },
+        "database_validation": {
+            "retrieved_jobs_missing_from_postgres": None,
+            "lifecycle_ineligible_jobs": None,
+            "lifecycle_visible_jobs": None,
+            "opportunity_type_exclusions": None,
+        },
+        "eligibility": {
+            "experience_rejections": 0,
+            "preference_rejections": 0,
+            "mandatory_skill_rejections": None,
+            "role_evidence_rejections": None,
+            "other_rejections": None,
+            "eligible_before_target_role_narrowing": 0,
+        },
+        "ranking": {
+            "target_role_narrowing_applied": False,
+            "count_after_target_role_narrowing": 0,
+            "preferred_location_pool": 0,
+            "relocation_fallback_pool": 0,
+            "count_after_location_policy": 0,
+            "selected_for_persistence": 0,
+        },
+        "persistence": {
+            "selected_for_persistence_count": 0,
+            "existing_visible_recommendations_count": None,
+            "inserted_count": None,
+            "updated_count": None,
+            "kept_visible_count": None,
+            "hidden_count": None,
+            "persistence_success": None,
+            "persistence_committed": None,
+            "persistence_error": None,
+            "inserted_count_precommit": None,
+            "updated_count_precommit": None,
+            "hidden_count_precommit": None,
+            "kept_visible_count_precommit": None,
+            "visible_recommendations_estimated": None,
+            "visible_recommendations_after_persistence": None,
+        },
+    }
     owner_token = str(uuid.uuid4())
     lease_generation: int | None = None
     snapshot_revision: int | None = None
@@ -3015,12 +3186,26 @@ async def refresh_candidate_job_matches(
             )
             job_scores = search_job_chunks(generate_embedding(candidate_text), limit=QDRANT_TOP_K)
     except Exception as exc:
+        _emit_refresh_diagnostics(
+            candidate_id,
+            refresh_correlation_id,
+            {"refresh_status": "retrieval_failed", "failure_reason": type(exc).__name__, **telemetry},
+        )
         return MatchingRefreshResult(
             "retrieval_failed", candidate_id, snapshot_revision=snapshot_revision,
             lease_generation=lease_generation, failure_stage=type(exc).__name__,
             retryable=True, diagnostics={"exception_type": type(exc).__name__},
         )
     broad_retrieval = job_scores
+    broad_diag = getattr(broad_retrieval, "diagnostics", None)
+    telemetry["retrieval"].update(
+        {
+            "broad_raw_hits": getattr(broad_diag, "raw_hits", len(job_scores)),
+            "broad_unique_jobs": getattr(broad_diag, "unique_job_ids", len(job_scores)),
+            "broad_invalid_job_ids": getattr(broad_diag, "invalid_job_ids", None),
+            "broad_duplicate_points": getattr(broad_diag, "duplicate_points_removed", None),
+        }
+    )
     broad_retrieval_ids = {job_id for job_id, _ in job_scores}
     broad_job_scores = list(job_scores)
     logger.info(
@@ -3040,6 +3225,7 @@ async def refresh_candidate_job_matches(
     # career transition cannot be redirected by past experience before ranking.
     target_role_scores: list[tuple[str, float]] = []
     if signals["has_explicit_target_roles"]:
+        telemetry["retrieval"]["target_role_requested"] = True
         target_role_query = signals.get(
             "_target_role_query"
         ) or _build_target_role_retrieval_text(signals["target_roles"])
@@ -3053,6 +3239,15 @@ async def refresh_candidate_job_matches(
         target_role_scores = search_job_chunks(
             generate_embedding(target_role_query),
             limit=QDRANT_TOP_K,
+        )
+        target_diag = getattr(target_role_scores, "diagnostics", None)
+        telemetry["retrieval"].update(
+            {
+                "target_role_raw_hits": getattr(target_diag, "raw_hits", len(target_role_scores)),
+                "target_role_unique_jobs": getattr(target_diag, "unique_job_ids", len(target_role_scores)),
+                "target_role_invalid_job_ids": getattr(target_diag, "invalid_job_ids", None),
+                "target_role_duplicate_points": getattr(target_diag, "duplicate_points_removed", None),
+            }
         )
         logger.info(
             "[matching] candidate=%s target_role_qdrant_results=%d raw_hits=%d "
@@ -3092,6 +3287,12 @@ async def refresh_candidate_job_matches(
     job_scores, merged_retrieval_diagnostics = merge_search_results(
         broad_retrieval, target_role_retrieval
     )
+    telemetry["retrieval"].update(
+        {
+            "merged_unique_jobs": merged_retrieval_diagnostics.final_merged_unique_job_ids,
+            "cross_channel_duplicates": merged_retrieval_diagnostics.cross_channel_duplicate_job_ids,
+        }
+    )
     logger.info(
         "[matching] candidate=%s retrieval_diagnostics "
         "broad_raw_hits=%d broad_valid_job_ids=%d broad_invalid_job_ids=%d "
@@ -3115,6 +3316,8 @@ async def refresh_candidate_job_matches(
         merged_retrieval_diagnostics.final_merged_unique_job_ids,
     )
     if not job_scores:
+        telemetry["retrieval"]["postgres_fallback_executed"] = True
+        telemetry["retrieval"]["postgres_fallback_reason"] = "merged_retrieval_empty"
         # Qdrant is an accelerator, not the source of truth. A missing or
         # stale vector index must not make an otherwise populated job database
         # appear empty. Seed a bounded lexical/database candidate pool and let
@@ -3139,6 +3342,7 @@ async def refresh_candidate_job_matches(
             fallback_ids = [str(row[0]) for row in fallback_rows.fetchall()]
         if fallback_ids:
             job_scores = [(job_id, 0.0) for job_id in fallback_ids]
+            telemetry["retrieval"]["postgres_fallback_result_count"] = len(fallback_ids)
             logger.warning(
                 "[matching] candidate=%s using database fallback jobs=%d",
                 candidate_id,
@@ -3146,6 +3350,8 @@ async def refresh_candidate_job_matches(
             )
 
     if not job_scores:
+        telemetry["refresh_status"] = "retrieval_empty"
+        _emit_refresh_diagnostics(candidate_id, refresh_correlation_id, telemetry)
         logger.info(
             "[matching] candidate=%s refresh_diagnostics "
             "qdrant_broad_hits=%d qdrant_target_role_hits=%d "
@@ -3298,6 +3504,12 @@ async def refresh_candidate_job_matches(
         len(job_details),
         len(candidate_job_ids) - len(job_details),
     )
+    telemetry["database_validation"].update(
+        {
+            "retrieved_jobs_missing_from_postgres": len(candidate_job_ids) - len(job_details),
+            "lifecycle_visible_jobs": len(job_details),
+        }
+    )
     logger.info(
         "[matching] candidate=%s eligibility_input_jobs=%d",
         candidate_id,
@@ -3408,6 +3620,9 @@ async def refresh_candidate_job_matches(
         ]
         if intent_scored:
             scored = intent_scored
+            telemetry["ranking"]["target_role_narrowing_applied"] = True
+
+    telemetry["ranking"]["count_after_target_role_narrowing"] = len(scored)
 
     # Selection priority is deliberately separate from the match score shown
     # to candidates.  When explicit target-role matches exist, choose the
@@ -3417,8 +3632,24 @@ async def refresh_candidate_job_matches(
     _sort_scored_recommendations(scored, signals, job_details)
     # Explicit locations have a bounded primary pool. Relocation is a
     # secondary completion strategy, never a substitute for preferred jobs.
+    telemetry["ranking"]["preferred_location_pool"] = sum(
+        item[2].get("location_pool") == "preferred" for item in scored
+    )
+    telemetry["ranking"]["relocation_fallback_pool"] = sum(
+        item[2].get("location_pool") == "relocation_fallback" for item in scored
+    )
     scored = _apply_location_pool_policy(scored, signals)
+    telemetry["ranking"]["count_after_location_policy"] = len(scored)
     ranked_jobs = scored[:MAX_RECOMMENDATIONS]
+    telemetry["ranking"]["selected_for_persistence"] = len(ranked_jobs)
+    telemetry["persistence"]["selected_for_persistence_count"] = len(ranked_jobs)
+    telemetry["eligibility"].update(
+        {
+            "experience_rejections": rejected_experience,
+            "preference_rejections": rejected_preferences,
+            "combined_skill_role_rejections": rejected_skills_role,
+        }
+    )
     logger.info(
         "[matching] candidate=%s passing_eligibility=%d rejected_experience=%d "
         "rejected_skills_or_role=%d rejected_explicit_preferences=%d "
@@ -3451,6 +3682,8 @@ async def refresh_candidate_job_matches(
     )
 
     if not ranked_jobs:
+        telemetry["refresh_status"] = "eligibility_rejected"
+        _emit_refresh_diagnostics(candidate_id, refresh_correlation_id, telemetry)
         logger.warning(
             "[matching] Incomplete refresh for candidate %s: no eligible "
             "recommendations were produced; preserving existing recommendations",
@@ -3472,6 +3705,7 @@ async def refresh_candidate_job_matches(
             },
         )
 
+    commit_attempted = False
     try:
         async with SessionLocal() as db:
             persisted = await _persist_candidate_recommendations(
@@ -3482,17 +3716,34 @@ async def refresh_candidate_job_matches(
                 snapshot_revision=int(snapshot_revision or 0),
                 ranked_jobs=ranked_jobs,
                 experience_ineligible_job_ids=experience_ineligible_job_ids,
+                persistence_telemetry=telemetry["persistence"],
                 chat_request=chat_request,
             )
             if not persisted:
                 await db.rollback()
+                telemetry["refresh_status"] = "persistence_failed"
+                telemetry["persistence"]["persistence_success"] = False
+                telemetry["persistence"]["persistence_committed"] = False
+                if telemetry["persistence"].get("persistence_error") is None:
+                    telemetry["persistence"]["persistence_error"] = "persistence_fence"
+                _emit_refresh_diagnostics(candidate_id, refresh_correlation_id, telemetry)
                 return MatchingRefreshResult(
                     "persistence_failed", candidate_id, snapshot_revision=snapshot_revision,
                     lease_generation=lease_generation, failure_stage="persistence_fence",
                     retryable=True,
                 )
+            commit_attempted = True
             await db.commit()
+            telemetry["persistence"]["persistence_committed"] = True
     except Exception as exc:
+        telemetry["refresh_status"] = "persistence_failed"
+        telemetry["failure_reason"] = type(exc).__name__
+        telemetry["persistence"]["persistence_success"] = False
+        telemetry["persistence"]["persistence_committed"] = False
+        telemetry["persistence"]["persistence_error"] = (
+            "commit_failed" if commit_attempted else "sql_execution_failed"
+        )
+        _emit_refresh_diagnostics(candidate_id, refresh_correlation_id, telemetry)
         return MatchingRefreshResult(
             "persistence_failed", candidate_id, snapshot_revision=snapshot_revision,
             lease_generation=lease_generation, failure_stage=type(exc).__name__,
@@ -3502,10 +3753,14 @@ async def refresh_candidate_job_matches(
     await _release_refresh_lease_safely(
         SessionLocal, candidate_id, owner_token, lease_generation
     )
+    telemetry["refresh_status"] = "completed"
+    telemetry["refresh_correlation_id"] = refresh_correlation_id
+    _emit_refresh_diagnostics(candidate_id, refresh_correlation_id, telemetry)
     return MatchingRefreshResult(
         "completed", candidate_id, snapshot_revision=snapshot_revision,
         lease_generation=lease_generation, recommendations_persisted=len(ranked_jobs),
         retryable=False,
+        diagnostics={"refresh_correlation_id": refresh_correlation_id},
     )
 
 
