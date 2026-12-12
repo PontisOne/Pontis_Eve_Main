@@ -32,22 +32,31 @@ async def test_semantic_review_moves_off_answered_project(monkeypatch) -> None:
         {"role": "user", "content": "An AI interviewer."},
         {"role": "assistant", "content": "How many people used it?"},
     ]
-    calls = iter([
-        "Did that volume change how you tuned the model?", "YES",
-        "What roles would you like to explore next?", "NO",
-    ])
+    calls = iter(
+        [
+            "Did that volume change how you tuned the model?",
+            "YES",
+            "What roles would you like to explore next?",
+            "NO",
+        ]
+    )
 
     async def fake_complete(_messages, **_kwargs):
         return next(calls)
 
     monkeypatch.setattr(eve_v3, "_complete", fake_complete)
     context = eve_v3.ChatContext(
-        system_prompt="system", history=history, voice_transcript="",
+        system_prompt="system",
+        history=history,
+        voice_transcript="",
         known=eve_v3.KnownFacts(),
     )
     reply = await eve_v3._generate_checked(
-        context, [*history, {"role": "user", "content": "Around 700."}],
-        latest_message="Around 700.", candidate_id="candidate", session_id="session",
+        context,
+        [*history, {"role": "user", "content": "Around 700."}],
+        latest_message="Around 700.",
+        candidate_id="candidate",
+        session_id="session",
     )
     assert reply == "What roles would you like to explore next?"
 
@@ -83,7 +92,9 @@ async def test_chat_turn_applies_edit_before_claiming_saved(monkeypatch) -> None
 
     async def fake_context(_candidate_id):
         return eve_v3.ChatContext(
-            system_prompt="system", history=[], voice_transcript="",
+            system_prompt="system",
+            history=[],
+            voice_transcript="",
             known=eve_v3.KnownFacts(),
         )
 
@@ -101,10 +112,14 @@ async def test_chat_turn_applies_edit_before_claiming_saved(monkeypatch) -> None
     monkeypatch.setattr(eve_v3, "build_context", fake_context)
     monkeypatch.setattr(eve_v3, "_generate", fake_generate)
     monkeypatch.setattr(eve_runner, "request_profile_ai", fake_queue)
-    result = await eve_v3.chat_turn(SimpleNamespace(
-        candidate_id="candidate", session_id="session", request_id="request",
-        messages=[SimpleNamespace(role="user", content="Remove AWS DevOps intern")],
-    ))
+    result = await eve_v3.chat_turn(
+        SimpleNamespace(
+            candidate_id="candidate",
+            session_id="session",
+            request_id="request",
+            messages=[SimpleNamespace(role="user", content="Remove AWS DevOps intern")],
+        )
+    )
     assert result.profile_edits["status"] == "applied"
     assert result.profile_edits["changes"] == [change]
     assert result.profile_edits["sections"] == ["profile-certifications"]
@@ -133,7 +148,9 @@ async def test_chat_turn_without_edit_forbids_claiming_a_save(monkeypatch) -> No
 
     async def fake_context(_candidate_id):
         return eve_v3.ChatContext(
-            system_prompt="system", history=[], voice_transcript="",
+            system_prompt="system",
+            history=[],
+            voice_transcript="",
             known=eve_v3.KnownFacts(),
         )
 
@@ -151,10 +168,14 @@ async def test_chat_turn_without_edit_forbids_claiming_a_save(monkeypatch) -> No
     monkeypatch.setattr(eve_v3, "build_context", fake_context)
     monkeypatch.setattr(eve_v3, "_generate", fake_generate)
     monkeypatch.setattr(eve_runner, "request_profile_ai", fake_queue)
-    result = await eve_v3.chat_turn(SimpleNamespace(
-        candidate_id="candidate", session_id="session", request_id="request",
-        messages=[SimpleNamespace(role="user", content="What roles suit me?")],
-    ))
+    result = await eve_v3.chat_turn(
+        SimpleNamespace(
+            candidate_id="candidate",
+            session_id="session",
+            request_id="request",
+            messages=[SimpleNamespace(role="user", content="What roles suit me?")],
+        )
+    )
     assert "Never claim" in prompts[0]
     assert result.profile_edits is None
 
@@ -496,9 +517,9 @@ def test_preferences_ignore_unknown_values() -> None:
 
 
 def test_relocation_answer_maps_to_its_preference() -> None:
-    assert eve_runner.preferences_from_filters(
-        {"willing_to_relocate": False}
-    ) == {"willing_to_relocate": False}
+    assert eve_runner.preferences_from_filters({"willing_to_relocate": False}) == {
+        "willing_to_relocate": False
+    }
 
 
 class _Result:
@@ -673,7 +694,7 @@ async def test_run_profile_commands_calls_the_real_command_service(monkeypatch) 
         session_factory = object
         increment_matching_profile_revision = staticmethod(lambda *_a: None)
 
-    async def fake_plan(message, view, recent, complete_json):
+    async def fake_plan(message, view, recent, complete_json, **_kwargs):
         seen["planned"] = message
         return {
             "intent": "none",
@@ -695,3 +716,83 @@ async def test_run_profile_commands_calls_the_real_command_service(monkeypatch) 
     assert outcome.status == "none"
     assert seen["planned"] == "hello"
     assert seen["stages"]
+
+
+def test_undo_notes_never_claim_a_restore() -> None:
+    from app.profile.command_service import CommandOutcome
+
+    note = eve_v3.profile_command_note(
+        CommandOutcome(status="undo_options", undo_options=[{"id": "a"}])
+    )
+    assert "NOTHING UNDONE YET" in note
+    assert "tick" in note
+    assert "NOTHING TO UNDO" in eve_v3.profile_command_note(
+        CommandOutcome(status="undo_empty")
+    )
+
+
+def test_undo_reply_names_what_was_restored() -> None:
+    from app.profile.command_service import CommandOutcome
+
+    reply = eve_v3.undo_reply(
+        CommandOutcome(
+            status="applied",
+            changes=[{"label": "Undone: Backend Engineer at Pontis · title"}],
+        )
+    )
+    assert reply == "Done, I've undone: Backend Engineer at Pontis · title."
+    rebuilt = eve_v3.undo_reply(
+        CommandOutcome(
+            status="applied", changes=[{"label": "Undone: Role removed"}], rebuild=True
+        )
+    )
+    assert "from your resume" in rebuilt
+    failed = eve_v3.undo_reply(CommandOutcome(status="failed", problems=["Gone."]))
+    assert failed == "I couldn't undo that. Gone."
+
+
+@pytest.mark.asyncio
+async def test_undo_turn_saves_confirmation_and_refreshes_profile(monkeypatch) -> None:
+    from app.profile import command_service
+
+    saved: list[Any] = []
+    queued: list[str] = []
+
+    class Service:
+        _get_candidate_profile_payload = None
+
+        class profile_cache:  # noqa: N801
+            invalidate = None
+
+        @staticmethod
+        async def _load_chat_window(_candidate_id, _session_id):
+            return [{"role": "user", "content": "undo that"}]
+
+        @staticmethod
+        async def _save_chat_window(_candidate_id, _session_id, messages):
+            saved.append(messages)
+
+    class Deps:
+        session_factory = None
+        increment_matching_profile_revision = None
+
+    async def fake_undo(candidate_id, edit_ids, **_kwargs):
+        assert edit_ids == ["e1"]
+        return command_service.CommandOutcome(
+            status="applied", changes=[{"label": "Undone: Location", "section": None}]
+        )
+
+    async def fake_queue(candidate_id, **_kwargs):
+        queued.append(candidate_id)
+        return 7
+
+    monkeypatch.setattr(eve_v3, "_service", lambda: Service)
+    monkeypatch.setattr(eve_runner, "_deps", lambda: Deps)
+    monkeypatch.setattr(command_service, "undo_edits", fake_undo)
+    monkeypatch.setattr(eve_runner, "request_profile_ai", fake_queue)
+    result = await eve_v3.undo_profile_edits("cand-1", "sess-1", ["e1"])
+    assert result["reply"] == "Done, I've undone: Location."
+    assert result["profile_refresh_seq"] == 7
+    assert result["profile_edits"]["status"] == "applied"
+    assert saved[0][-1] == {"role": "assistant", "content": result["reply"]}
+    assert queued == ["cand-1"]

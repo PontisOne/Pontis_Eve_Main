@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Header, Query
+from pydantic import BaseModel, Field
 
 from app.chat import service
 
@@ -38,6 +39,22 @@ async def get_chat_request_progress(
 ):
     return await service.get_chat_request_progress(
         candidate_id, session_id, request_id, authorization
+    )
+
+
+class UndoProfileEditsRequest(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=160)
+    edit_ids: list[str] = Field(..., min_length=1, max_length=20)
+
+
+@router.post("/candidate/{candidate_id}/chat/profile-edits/undo")
+async def undo_profile_edits(
+    candidate_id: str,
+    body: UndoProfileEditsRequest,
+    authorization: str | None = Header(default=None),
+):
+    return await service.undo_profile_edits(
+        candidate_id, body.session_id, body.edit_ids, authorization
     )
 
 

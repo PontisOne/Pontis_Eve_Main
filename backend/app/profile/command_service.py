@@ -89,11 +89,15 @@ def _comparable(payload: dict[str, Any]) -> str:
 class CommandOutcome:
     """What happened to one chat message, in candidate-safe terms."""
 
-    status: str = "none"  # none | applied | partial | clarify | refused | failed
+    # none | applied | partial | clarify | refused | failed | undo_options
+    # | undo_empty
+    status: str = "none"
     changes: list[dict[str, Any]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     clarification: str | None = None
     refusal: str | None = None
+    undo_options: list[dict[str, Any]] = field(default_factory=list)
+    rebuild: bool = False
 
     @property
     def applied(self) -> bool:
@@ -111,12 +115,17 @@ class CommandOutcome:
                     commands.EDUCATION_SECTION,
                 ]
             )
-        return {
+        public: dict[str, Any] = {
             "status": self.status,
             "changes": self.changes,
             "sections": list(dict.fromkeys(sections)),
             "problems": self.problems,
         }
+        if self.undo_options:
+            public["undo_options"] = self.undo_options
+        if self.rebuild:
+            public["rebuild"] = True
+        return public
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -406,7 +415,19 @@ async def execute_chat_commands(
     try:
         payload = await get_profile_payload(candidate_id)
         view = commands.build_view(payload)
-        planned = await command_planner.plan(message, view, recent, complete_json)
+        try:
+            options = commands.undo_options(
+                await load_overrides(session_factory, candidate_id)
+            )
+        except Exception:  # undo needs them; a normal edit does not
+            logger.warning(
+                "[profile-commands] could not load past edits candidate=%s",
+                candidate_id,
+            )
+            options = []
+        planned = await command_planner.plan(
+            message, view, recent, complete_json, recent_edits=options
+        )
     except command_planner.PlannerUnavailable:
         return CommandOutcome(status="failed")
     except Exception:
@@ -415,6 +436,17 @@ async def execute_chat_commands(
         )
         return CommandOutcome(status="failed")
 
+    if planned["intent"] == "undo":
+        if not options:
+            return CommandOutcome(status="undo_empty")
+        await progress("found", "Found your recent edits")
+        meant = set(planned["undo_ids"])
+        return CommandOutcome(
+            status="undo_options",
+            undo_options=[
+                {**item, "selected": item["id"] in meant} for item in options
+            ],
+        )
     if planned["intent"] != "edit":
         return CommandOutcome(status="none")
     if planned["refusal"] and not planned["operations"]:
@@ -524,4 +556,161 @@ async def execute_chat_commands(
         changes=changes or unchanged,
         problems=problems,
         clarification=planned["clarification"] if problems else None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Undo
+# ---------------------------------------------------------------------------
+
+
+async def load_overrides(session_factory: Callable[[], Any], candidate_id: str) -> list:
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                "SELECT raw_data->'candidate_overrides' FROM candidates WHERE id = :cid"
+            ),
+            {"cid": candidate_id},
+        )
+        row = result.fetchone()
+    return _as_list(row[0]) if row else []
+
+
+def _undo_change(op: dict[str, Any], *, exact: bool) -> dict[str, Any]:
+    described = commands.describe_op(op)
+    restored = described["before"]
+    return {
+        "section": commands.edit_section(op),
+        "label": f"Undone: {described['label']}",
+        "before": described["after"],
+        "after": restored,
+        "highlight": restored if exact and isinstance(restored, str) else None,
+        "match": "substring",
+        **({} if exact else {"rebuild": True}),
+    }
+
+
+def _pins(op: dict[str, Any]) -> bool:
+    """Whether an undo operation is kept in force like any chat edit.
+
+    Putting an original value back is pinned, so a later model run cannot
+    re-apply the undone edit from the chat history. Restoring an empty field
+    is not pinned, so the field can still be filled in later.
+    """
+    return not (op["type"] == "set_field" and op.get("value") in ("", None))
+
+
+async def undo_edits(
+    candidate_id: str,
+    edit_ids: list[str],
+    *,
+    get_profile_payload: Callable[[str], Awaitable[dict[str, Any]]],
+    session_factory: Callable[[], Any],
+    increment_matching_profile_revision: Callable[[Any, str], Awaitable[None]],
+    invalidate_profile_cache: Callable[[str], Awaitable[Any]] | None = None,
+) -> CommandOutcome:
+    """Undo the selected chat edits, newest first, on every profile store.
+
+    An edit that recorded what it replaced is reversed exactly. An older edit
+    that did not is dropped from the overrides and ``rebuild`` is set, so the
+    caller rebuilds that part from the resume, voice call and chat.
+    """
+    wanted = {str(edit_id) for edit_id in edit_ids if edit_id}
+    if not wanted:
+        return CommandOutcome(
+            status="clarify", clarification="Pick at least one change to undo."
+        )
+    try:
+        async with session_factory() as db:
+            async with db.begin():
+                loaded = await _load(db, candidate_id)
+                if loaded is None:
+                    raise commands.CommandError("Your profile could not be found.")
+                before = _copy(loaded)
+                overrides = _as_list(loaded.legacy.raw.get("candidate_overrides"))
+                selected = [
+                    op
+                    for op in overrides
+                    if isinstance(op, dict)
+                    and op.get("id") in wanted
+                    and not op.get("undo_of")
+                ]
+                if not selected:
+                    return CommandOutcome(
+                        status="failed",
+                        problems=[
+                            "Those changes were already undone or replaced by a "
+                            "newer edit."
+                        ],
+                    )
+                remaining = [
+                    op
+                    for op in overrides
+                    if not (isinstance(op, dict) and op.get("id") in wanted)
+                ]
+                inverses: list[dict[str, Any]] = []
+                changes: list[dict[str, Any]] = []
+                rebuild = False
+                for op in reversed(selected):
+                    reverse = commands.inverse_ops(op)
+                    if reverse is None:
+                        rebuild = True
+                        changes.append(_undo_change(op, exact=False))
+                        continue
+                    for item in reverse:
+                        inverses.append(
+                            {
+                                **item,
+                                "id": commands.uuid.uuid4().hex,
+                                "at": commands._now(),
+                                "undo_of": op["id"],
+                            }
+                        )
+                    changes.append(_undo_change(op, exact=True))
+                for op in inverses:
+                    _apply(loaded, op)
+                loaded.legacy.raw["candidate_overrides"] = commands.merge_overrides(
+                    remaining, [op for op in inverses if _pins(op)]
+                )
+                await _write(db, candidate_id, loaded, before)
+                if any(_matching_relevant(op) for op in selected):
+                    await increment_matching_profile_revision(db, candidate_id)
+    except commands.CommandError as error:
+        return CommandOutcome(status="failed", problems=[str(error)])
+    except Exception:
+        logger.exception("[profile-commands] undo failed candidate=%s", candidate_id)
+        return CommandOutcome(status="failed")
+    if invalidate_profile_cache is not None:
+        try:
+            await invalidate_profile_cache(candidate_id)
+        except Exception:
+            logger.warning(
+                "[profile-commands] cache invalidation failed candidate=%s",
+                candidate_id,
+            )
+
+    problems: list[str] = []
+    try:
+        fresh = await get_profile_payload(candidate_id)
+        for op in inverses:
+            probe = copy.deepcopy(fresh)
+            holds = commands.apply_to_payload(probe, op)
+            if not holds or _comparable(probe) != _comparable(fresh):
+                problems.append(
+                    f"{commands.describe_op(op)['label']} could not be fully "
+                    "restored on your profile."
+                )
+    except Exception:
+        logger.exception("[profile-commands] undo verification failed")
+    logger.info(
+        "[profile-commands] undone candidate=%s edits=%d rebuild=%s",
+        candidate_id,
+        len(selected),
+        rebuild,
+    )
+    return CommandOutcome(
+        status="partial" if problems else "applied",
+        changes=changes,
+        problems=problems,
+        rebuild=rebuild,
     )

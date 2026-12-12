@@ -1225,7 +1225,13 @@ def resolve(planned: dict[str, Any], view: dict[str, Any]) -> ResolvedCommand:
             value = work_mode_label(value)
         before = view.get(name)
         return ResolvedCommand(
-            {**base, "type": "set_field", "field": name, "value": value},
+            {
+                **base,
+                "type": "set_field",
+                "field": name,
+                "value": value,
+                "before": before,
+            },
             {
                 "section": FIELD_SECTIONS[name],
                 "label": FIELD_LABELS[name],
@@ -1317,6 +1323,7 @@ def resolve(planned: dict[str, Any], view: dict[str, Any]) -> ResolvedCommand:
                 "role": ref,
                 "field": name,
                 "value": value,
+                "before": role.get(name) or "",
             },
             {
                 "section": EXPERIENCE_SECTION,
@@ -1382,7 +1389,13 @@ def resolve(planned: dict[str, Any], view: dict[str, Any]) -> ResolvedCommand:
         number = _line_number(role, planned.get("line"))
         old = role["lines"][number - 1]["text"]
         return ResolvedCommand(
-            {**base, "type": "remove_line", "role": ref, "text": old},
+            {
+                **base,
+                "type": "remove_line",
+                "role": ref,
+                "text": old,
+                "index": number - 1,
+            },
             {
                 "section": EXPERIENCE_SECTION,
                 "label": f"{_role_label(role)} · line {number} removed",
@@ -1424,7 +1437,19 @@ def resolve(planned: dict[str, Any], view: dict[str, Any]) -> ResolvedCommand:
     if op_type == "remove_role":
         role, ref = _role_from_view(view, planned.get("role_id"))
         return ResolvedCommand(
-            {**base, "type": "remove_role", "role": ref},
+            {
+                **base,
+                "type": "remove_role",
+                "role": ref,
+                "snapshot": {
+                    "title": role.get("title") or "",
+                    "company": role.get("company") or "",
+                    "start": role.get("start") or "",
+                    "end": role.get("end") or "",
+                    "location": role.get("location") or "",
+                    "lines": [line["text"] for line in role.get("lines") or []],
+                },
+            },
             {
                 "section": EXPERIENCE_SECTION,
                 "label": "Role removed",
@@ -1446,6 +1471,7 @@ def resolve(planned: dict[str, Any], view: dict[str, Any]) -> ResolvedCommand:
                 "entry": ref,
                 "field": name,
                 "value": value,
+                "before": entry.get(name) or "",
             },
             {
                 "section": EDUCATION_SECTION,
@@ -1483,7 +1509,16 @@ def resolve(planned: dict[str, Any], view: dict[str, Any]) -> ResolvedCommand:
     if op_type == "remove_education":
         entry, ref = _education_from_view(view, planned.get("education_id"))
         return ResolvedCommand(
-            {**base, "type": "remove_education", "entry": ref},
+            {
+                **base,
+                "type": "remove_education",
+                "entry": ref,
+                "snapshot": {
+                    "degree": entry.get("degree") or "",
+                    "institution": entry.get("institution") or "",
+                    "year": entry.get("year") or "",
+                },
+            },
             {
                 "section": EDUCATION_SECTION,
                 "label": "Education removed",
@@ -1506,7 +1541,8 @@ def check_allowed(op: dict[str, Any]) -> None:
     values = {
         item_key: item
         for item_key, item in op.items()
-        if item_key not in {"id", "at", "role", "entry", "old", "find"}
+        if item_key
+        not in {"id", "at", "role", "entry", "old", "find", "before", "snapshot"}
     }
     if contains_sensitive_data(values):
         raise CommandError(
@@ -1631,3 +1667,233 @@ def _supersedes(new: dict[str, Any], old: dict[str, Any]) -> bool:
             old_ref, ref
         )
     return False
+
+
+# ---------------------------------------------------------------------------
+# Undo
+# ---------------------------------------------------------------------------
+
+_ROLE_OPS = {
+    "set_role_field",
+    "set_line",
+    "add_line",
+    "remove_line",
+    "add_role",
+    "remove_role",
+}
+_EDUCATION_OPS = {"set_education_field", "add_education", "remove_education"}
+
+
+def _education_label(entry: dict) -> str:
+    return (
+        " · ".join(
+            part for part in (entry.get("degree"), entry.get("institution")) if part
+        )
+        or "that education entry"
+    )
+
+
+def edit_section(op: dict[str, Any]) -> str | None:
+    """The dashboard section an override changes (None: anywhere)."""
+    op_type = op.get("type")
+    if op_type in _ROLE_OPS:
+        return EXPERIENCE_SECTION
+    if op_type in _EDUCATION_OPS:
+        return EDUCATION_SECTION
+    if op_type in {"set_field", "add_item", "remove_item"}:
+        return FIELD_SECTIONS.get(str(op.get("field")))
+    return None
+
+
+def describe_op(op: dict[str, Any]) -> dict[str, Any]:
+    """A saved override as the candidate would recognise it: label, before, after."""
+    op_type = op.get("type")
+    field_name = str(op.get("field") or "")
+    if op_type == "set_field":
+        return {
+            "label": FIELD_LABELS.get(field_name, field_name),
+            "before": op.get("before"),
+            "after": op.get("value"),
+        }
+    if op_type in {"add_item", "remove_item"}:
+        label = FIELD_LABELS.get(field_name, field_name)
+        added = op_type == "add_item"
+        return {
+            "label": f"{label} · {'added' if added else 'removed'}",
+            "before": None if added else op.get("value"),
+            "after": op.get("value") if added else None,
+        }
+    if op_type == "replace_text":
+        return {
+            "label": "Everywhere on your profile",
+            "before": op.get("find"),
+            "after": op.get("replace"),
+        }
+    if op_type in _ROLE_OPS:
+        ref = _as_dict(op.get("role"))
+        if op_type == "set_role_field":
+            current = {**ref, field_name: op.get("value")}
+            return {
+                "label": f"{_role_label(current)} · {field_name}",
+                "before": op.get("before"),
+                "after": op.get("value"),
+            }
+        if op_type == "add_role":
+            return {
+                "label": "Role added",
+                "before": None,
+                "after": _role_label(_as_dict(op.get("value"))),
+            }
+        if op_type == "remove_role":
+            return {"label": "Role removed", "before": _role_label(ref), "after": None}
+        before = {
+            "set_line": op.get("old"),
+            "remove_line": op.get("text"),
+        }.get(str(op_type))
+        after = op.get("text") if op_type in {"set_line", "add_line"} else None
+        verb = {"set_line": "line", "add_line": "line added"}.get(
+            str(op_type), "line removed"
+        )
+        return {
+            "label": f"{_role_label(ref)} · {verb}",
+            "before": before,
+            "after": after,
+        }
+    if op_type in _EDUCATION_OPS:
+        ref = _as_dict(op.get("entry"))
+        if op_type == "set_education_field":
+            current = {**ref, field_name: op.get("value")}
+            return {
+                "label": f"{_education_label(current)} · {field_name}",
+                "before": op.get("before"),
+                "after": op.get("value"),
+            }
+        if op_type == "add_education":
+            return {
+                "label": "Education added",
+                "before": None,
+                "after": _education_label(_as_dict(op.get("value"))),
+            }
+        return {
+            "label": "Education removed",
+            "before": _education_label(ref),
+            "after": None,
+        }
+    return {"label": "Profile edit", "before": None, "after": None}
+
+
+def inverse_ops(op: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Operations that put back what ``op`` replaced, or None if unknown.
+
+    Edits saved before undo existed did not record what they replaced; for
+    those (and for a text deletion) this returns None and the caller rebuilds
+    the part from the candidate's resume, voice call and chat instead.
+    """
+    op_type = op.get("type")
+    field_name = op.get("field")
+    if op_type == "set_field":
+        if "before" not in op:
+            return None
+        before = op.get("before")
+        if field_name == "willing_to_relocate":
+            if before is None:
+                return None
+            return [{"type": "set_field", "field": field_name, "value": bool(before)}]
+        return [
+            {
+                "type": "set_field",
+                "field": field_name,
+                "value": text_value(before, 5000),
+            }
+        ]
+    if op_type == "add_item":
+        return [{"type": "remove_item", "field": field_name, "value": op.get("value")}]
+    if op_type == "remove_item":
+        return [{"type": "add_item", "field": field_name, "value": op.get("value")}]
+    if op_type == "replace_text":
+        if not text_value(op.get("replace")):
+            return None
+        return [
+            {"type": "replace_text", "find": op["replace"], "replace": op.get("find")}
+        ]
+    if op_type in {"set_role_field", "set_education_field"}:
+        ref_key = "role" if op_type == "set_role_field" else "entry"
+        before = text_value(op.get("before"), 300)
+        if "before" not in op or (field_name in {"title", "company"} and not before):
+            return None
+        ref = {**_as_dict(op.get(ref_key)), field_name: op.get("value")}
+        return [{"type": op_type, ref_key: ref, "field": field_name, "value": before}]
+    if op_type == "set_line":
+        return [
+            {
+                "type": "set_line",
+                "role": op.get("role"),
+                "index": op.get("index", -1),
+                "old": op.get("text"),
+                "text": op.get("old"),
+            }
+        ]
+    if op_type == "add_line":
+        return [{"type": "remove_line", "role": op.get("role"), "text": op.get("text")}]
+    if op_type == "remove_line":
+        return [
+            {
+                "type": "add_line",
+                "role": op.get("role"),
+                "position": op.get("index"),
+                "text": op.get("text"),
+            }
+        ]
+    if op_type == "add_role":
+        value = _as_dict(op.get("value"))
+        return [
+            {
+                "type": "remove_role",
+                "role": {
+                    "company": value.get("company"),
+                    "title": value.get("title"),
+                    "start": value.get("start"),
+                },
+            }
+        ]
+    if op_type == "remove_role":
+        snapshot = _as_dict(op.get("snapshot"))
+        return [{"type": "add_role", "value": snapshot}] if snapshot else None
+    if op_type == "add_education":
+        value = _as_dict(op.get("value"))
+        return [
+            {
+                "type": "remove_education",
+                "entry": {
+                    "institution": value.get("institution"),
+                    "degree": value.get("degree"),
+                },
+            }
+        ]
+    if op_type == "remove_education":
+        snapshot = _as_dict(op.get("snapshot"))
+        return [{"type": "add_education", "value": snapshot}] if snapshot else None
+    return None
+
+
+def undo_options(overrides: list[Any], limit: int = 12) -> list[dict[str, Any]]:
+    """The candidate's chat edits that can be undone, newest first."""
+    options = []
+    for op in reversed(overrides or []):
+        if not isinstance(op, dict) or not op.get("type") or op.get("undo_of"):
+            continue
+        if not op.get("id"):
+            continue
+        described = describe_op(op)
+        options.append(
+            {
+                "id": op["id"],
+                "at": op.get("at"),
+                "section": edit_section(op),
+                **described,
+                "exact": inverse_ops(op) is not None,
+            }
+        )
+        if len(options) >= limit:
+            break
+    return options

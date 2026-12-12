@@ -1,7 +1,7 @@
 import { act } from "react";
 import ReactDOM from "react-dom/client";
 
-import ChatHub, { ProfileEditCard } from "../ChatHub";
+import ChatHub, { ProfileEditCard, UndoOptionsCard } from "../ChatHub";
 import LivingProfile, { isProfileTextUpdated } from "../LivingProfile";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -322,6 +322,71 @@ describe("ChatHub while an edit is running", () => {
       "Eve is working on it…",
     );
     expect(view.container.querySelector('[data-testid="chat-pause-btn"]')).not.toBeNull();
+    view.unmount();
+  });
+});
+
+describe("UndoOptionsCard", () => {
+  const UNDO = {
+    status: "undo_options",
+    undo_options: [
+      { id: "a", label: "Workflow Developer at Viral Bug · title", before: "AI Automation Engineer", after: "Workflow Developer", selected: true, exact: true },
+      { id: "b", label: "Role removed", before: "Intern at TCS", after: null, selected: false, exact: false },
+    ],
+  };
+
+  it("pre-ticks the edits the candidate named and undoes only the ticked ones", async () => {
+    const onUndo = jest.fn().mockResolvedValue(true);
+    const view = mount(<UndoOptionsCard edit={UNDO} onUndo={onUndo} />);
+    const boxes = view.container.querySelectorAll('[data-testid="undo-option-checkbox"]');
+    expect(boxes).toHaveLength(2);
+    expect(boxes[0].checked).toBe(true);
+    expect(boxes[1].checked).toBe(false);
+    expect(view.container.textContent).toContain("Back to: AI Automation Engineer");
+    expect(view.container.textContent).toContain("Restored from your resume");
+    act(() => boxes[1].click());
+    expect(view.container.querySelector('[data-testid="undo-submit"]').textContent).toBe("Undo 2 changes");
+    await act(async () => {
+      view.container.querySelector('[data-testid="undo-submit"]').click();
+    });
+    expect(onUndo).toHaveBeenCalledWith(["a", "b"]);
+    expect(view.container.querySelector('[data-testid="undo-submit"]')).toBeNull();
+    expect(view.container.textContent).toContain("Undone");
+    view.unmount();
+  });
+
+  it("cannot be submitted with nothing ticked, and can retry after a failure", async () => {
+    const onUndo = jest.fn().mockResolvedValue(false);
+    const view = mount(<UndoOptionsCard edit={UNDO} onUndo={onUndo} />);
+    const first = view.container.querySelector('[data-testid="undo-option-checkbox"]');
+    act(() => first.click());
+    const submit = view.container.querySelector('[data-testid="undo-submit"]');
+    expect(submit.disabled).toBe(true);
+    act(() => first.click());
+    await act(async () => submit.click());
+    expect(onUndo).toHaveBeenCalledWith(["a"]);
+    expect(view.container.querySelector('[data-testid="undo-submit"]').disabled).toBe(false);
+    view.unmount();
+  });
+
+  it("is shown under Eve's reply instead of the edit card", () => {
+    const view = mount(
+      <ChatHub
+        chats={[{ id: "m1", sender: "eve", content: "Tick what to undo.", profileEdit: UNDO }]}
+        inputValue=""
+        setInputValue={() => {}}
+        onSend={() => {}}
+        onUndoProfileEdits={() => Promise.resolve(true)}
+      />,
+    );
+    expect(view.container.querySelector('[data-testid="undo-options-card"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-testid="profile-edit-card"]')).toBeNull();
+    view.unmount();
+  });
+
+  it("labels an undo confirmation as changes undone", () => {
+    const view = mount(<ProfileEditCard edit={{ ...EDIT, undone: true }} />);
+    expect(view.container.textContent).toContain("Changes undone");
     view.unmount();
   });
 });

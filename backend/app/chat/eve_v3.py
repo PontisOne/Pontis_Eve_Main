@@ -637,6 +637,21 @@ def profile_command_note(outcome: command_service.CommandOutcome) -> str:
             f"{outcome.clarification} Ask exactly this, briefly. Do not claim anything "
             "was saved."
         )
+    if outcome.status == "undo_options":
+        return (
+            "\nUNDO REQUESTED, NOTHING UNDONE YET. The candidate wants to undo "
+            "earlier profile edits. A list of their recent edits, with a tick box "
+            "for each, is shown right under your message. In one short sentence, "
+            "ask them to tick the changes to undo and press Undo. Do not list the "
+            "edits yourself, do not ask a question about anything else and never "
+            "say anything was restored or deleted."
+        )
+    if outcome.status == "undo_empty":
+        return (
+            "\nUNDO REQUESTED, BUT THERE IS NOTHING TO UNDO. The candidate has made "
+            "no profile edits in this chat that can be undone. Say so plainly in "
+            "one sentence and ask what they would like their profile to say."
+        )
     if outcome.status == "refused":
         return (
             "\nPROFILE EDIT REFUSED. Nothing was saved. Explain kindly, in one or two "
@@ -1149,6 +1164,61 @@ async def chat_turn(request: Any) -> Any:
         profile_refresh_seq=seq,
         profile_edits=outcome.public() if outcome.status != "none" else None,
     )
+
+
+MAX_UNDO_EDITS = 20
+
+
+def undo_reply(outcome: command_service.CommandOutcome) -> str:
+    """Eve's confirmation of an undo, built from what was actually restored."""
+    if not outcome.changes:
+        problem = " ".join(outcome.problems) or "Nothing was changed."
+        return f"I couldn't undo that. {problem}"
+    labels = [
+        str(change["label"]).removeprefix("Undone: ") for change in outcome.changes
+    ]
+    shown = ", ".join(labels[:3]) + (
+        f" and {len(labels) - 3} more" if len(labels) > 3 else ""
+    )
+    reply = f"Done, I've undone: {shown}."
+    if outcome.rebuild:
+        reply += " I'm restoring the original from your resume, give it a minute."
+    if outcome.problems:
+        reply += " " + " ".join(outcome.problems)
+    return reply
+
+
+async def undo_profile_edits(
+    candidate_id: str, session_id: str, edit_ids: list[str]
+) -> dict[str, Any]:
+    """Undo the chat edits the candidate ticked, then confirm it in the chat."""
+    service = _service()
+    runner = eve_runner._deps()
+    outcome = await command_service.undo_edits(
+        candidate_id,
+        list(edit_ids)[:MAX_UNDO_EDITS],
+        get_profile_payload=service._get_candidate_profile_payload,
+        session_factory=runner.session_factory,
+        increment_matching_profile_revision=runner.increment_matching_profile_revision,
+        invalidate_profile_cache=service.profile_cache.invalidate,
+    )
+    reply = undo_reply(outcome)
+    messages = await service._load_chat_window(candidate_id, session_id)
+    await service._save_chat_window(
+        candidate_id,
+        session_id,
+        [*messages, {"role": "assistant", "content": reply}],
+    )
+    seq = None
+    if outcome.applied:
+        # The writer reads the chat, including this confirmation, so it keeps
+        # the restored values; for older edits it rebuilds them from the resume.
+        seq = await eve_runner.request_profile_ai(candidate_id, source="chat")
+    return {
+        "reply": reply,
+        "profile_edits": outcome.public(),
+        "profile_refresh_seq": seq,
+    }
 
 
 async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:

@@ -24,6 +24,7 @@ export default function Sidebar({
   onLogout,
   onSettings,
   onGuidanceClick,
+  onEveClick,
   collapsed = false,
   onToggleCollapsed,
 }) {
@@ -72,9 +73,14 @@ export default function Sidebar({
       <div className="flex-1 overflow-y-auto eve-scroll">
         {/* Brand */}
         <div className={`flex items-center pt-5 pb-4 ${collapsed ? "justify-center px-2" : "justify-between px-4"}`}>
-          <span className={`text-[15px] font-medium tracking-tight text-[#1F1F1F] ${collapsed ? "hidden" : ""}`}>
+          <button
+            type="button"
+            data-testid="sidebar-eve-btn"
+            onClick={onEveClick}
+            className={`text-left text-[15px] font-medium tracking-tight text-[#1F1F1F] hover:text-[#62578F] ${collapsed ? "hidden" : ""}`}
+          >
             Eve
-          </span>
+          </button>
           <button
             type="button"
             data-testid="sidebar-collapse-btn"

@@ -2090,6 +2090,19 @@ async def get_chat_request_progress(
     }
 
 
+async def undo_profile_edits(
+    candidate_id: str,
+    session_id: str,
+    edit_ids: list[str],
+    authorization: str | None = None,
+) -> dict[str, Any]:
+    """Undo chat profile edits the candidate picked from Eve's list."""
+    _authorize_candidate(candidate_id, authorization)
+    from app.chat import eve_v3
+
+    return await eve_v3.undo_profile_edits(candidate_id, session_id, edit_ids)
+
+
 async def get_pending_confirmation(
     candidate_id: str, session_id: str, authorization: str | None = None
 ) -> dict[str, Any] | None:

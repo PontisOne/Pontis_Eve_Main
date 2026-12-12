@@ -17,12 +17,14 @@ logger = logging.getLogger(__name__)
 
 PLANNER_PROMPT = """You turn a job seeker's chat message into explicit edits to their Pontis profile. You never talk to the candidate. Return only one JSON object.
 
-You receive PROFILE (exactly what the candidate sees, with ids and numbered lines per role), RECENT_CONVERSATION (the last few chat turns, for context such as "yes, the second one") and MESSAGE (the newest candidate message).
+You receive PROFILE (exactly what the candidate sees, with ids and numbered lines per role), RECENT_EDITS (the edits the candidate already made in chat, newest first, each with id, label, before and after), RECENT_CONVERSATION (the last few chat turns, for context such as "yes, the second one") and MESSAGE (the newest candidate message).
+
+If MESSAGE asks to undo, revert, roll back or cancel an earlier edit, or to bring back, restore or go back to the original, old or previous version of something ("bring back my original experience", "undo that", "put it back how it was"), return intent "undo" with no operations. Never express an undo as remove, add or set operations: the system restores exactly what each edit replaced. Put in undo_ids the ids from RECENT_EDITS the candidate clearly means; leave it empty if they did not say which.
 
 Decide whether MESSAGE asks to change the profile: an instruction or correction such as change, update, edit, replace, rename, correct, fix, add, remove, delete, put, set, "should be", "make it", or an answer that completes an edit Eve just asked about. A plain statement that directly contradicts a value shown in PROFILE also counts as a correction: if PROFILE shows location "Pune" and MESSAGE says "I moved to Bangalore last month", set location to "Bangalore"; if it shows notice period "60 days" and MESSAGE says "my notice is 30 days now", set availability. Plain conversation, questions and new facts told in passing ("I also enjoy hiking") are not edits; return intent "none" for them.
 
 Output schema:
-{"intent": "edit" | "none", "operations": [ ... ], "clarification": string or null, "refusal": string or null}
+{"intent": "edit" | "undo" | "none", "operations": [ ... ], "undo_ids": [ ... ], "clarification": string or null, "refusal": string or null}
 
 Operations (use ids and line numbers exactly as in PROFILE; lines are 1-based):
 {"op":"set_field","field":F,"value":V}  F is one of name, headline, summary, location, availability, salary_expectation, additional_information, remote_preference (Remote, Hybrid, On-site or Flexible), willing_to_relocate (true/false)
@@ -86,7 +88,7 @@ def _parse(content: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError("not an object")
     intent = parsed.get("intent")
-    if intent not in {"edit", "none"}:
+    if intent not in {"edit", "undo", "none"}:
         raise ValueError("bad intent")
     operations = parsed.get("operations") or []
     if not isinstance(operations, list):
@@ -105,6 +107,11 @@ def _parse(content: str) -> dict[str, Any]:
         ),
         "clarification": str(parsed.get("clarification") or "").strip() or None,
         "refusal": str(parsed.get("refusal") or "").strip() or None,
+        "undo_ids": [
+            str(item) for item in parsed.get("undo_ids") or [] if isinstance(item, str)
+        ]
+        if isinstance(parsed.get("undo_ids"), list)
+        else [],
     }
 
 
@@ -113,11 +120,21 @@ async def plan(
     view: dict[str, Any],
     recent: list[dict[str, str]],
     complete_json: CompleteJson,
+    recent_edits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Return {"intent", "operations", "clarification", "refusal"}."""
+    """Return {"intent", "operations", "undo_ids", "clarification", "refusal"}."""
     user = json.dumps(
         {
             "PROFILE": view,
+            "RECENT_EDITS": [
+                {
+                    "id": item.get("id"),
+                    "label": item.get("label"),
+                    "before": item.get("before"),
+                    "after": item.get("after"),
+                }
+                for item in recent_edits or []
+            ],
             "RECENT_CONVERSATION": [
                 {
                     "role": item.get("role"),
