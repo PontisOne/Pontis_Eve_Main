@@ -95,6 +95,30 @@ describe("ChatHub composer", () => {
     expect(onPause).toHaveBeenCalledTimes(1);
   });
 
+  it("uses a phone control to talk to Eve", () => {
+    const onMicClick = jest.fn();
+    act(() => {
+      root.render(
+        <ChatHub
+          chats={[]}
+          inputValue=""
+          setInputValue={jest.fn()}
+          onSend={onSend}
+          onMicClick={onMicClick}
+          sending={false}
+        />
+      );
+    });
+
+    const voiceButton = container.querySelector('[data-testid="chat-voice-btn"]');
+    expect(voiceButton).not.toBeNull();
+    expect(voiceButton.getAttribute("aria-label")).toBe("Talk to Eve");
+    expect(voiceButton.getAttribute("title")).toBe("Talk to Eve");
+
+    act(() => voiceButton.click());
+    expect(onMicClick).toHaveBeenCalledTimes(1);
+  });
+
   it("repairs mojibake in chat content before rendering", () => {
     act(() => {
       root.render(

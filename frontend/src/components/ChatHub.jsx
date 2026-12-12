@@ -1,5 +1,5 @@
 import React from "react";
-import { Plus, Send, Pause, ChevronDown, Phone, Mic, CircleCheck, LoaderCircle } from "lucide-react";
+import { Plus, Send, Pause, ChevronDown, Phone, CircleCheck, LoaderCircle } from "lucide-react";
 import { repairMojibake } from "@/lib/textEncoding";
 
 function CallSummaryPill({ label, time }) {
@@ -301,13 +301,14 @@ export default function ChatHub({
           {onMicClick && (
             <button
               type="button"
-              data-testid="chat-mic-btn"
+              data-testid="chat-voice-btn"
               onClick={onMicClick}
               disabled={sending}
               className="w-8 h-8 rounded-full flex items-center justify-center text-[#9A9A98] hover:bg-black/[0.04] transition-colors"
-              aria-label="Voice intake"
+              aria-label="Talk to Eve"
+              title="Talk to Eve"
             >
-              <Mic className="w-4 h-4" strokeWidth={1.75} />
+              <Phone className="w-4 h-4" strokeWidth={1.75} />
             </button>
           )}
           {sending && pauseLocked ? (
