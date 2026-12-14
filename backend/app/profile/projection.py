@@ -382,6 +382,9 @@ def _as_sentence(value: Any) -> str:
     return text
 
 
+_LEGACY_DESCRIPTION_LINES = 4
+
+
 def _writer_role_description(role: dict) -> str:
     """Join the writer's scope line and bullets into the description field.
 
@@ -409,8 +412,18 @@ def _legacy_role_description(role: dict, legacy_experience: list[dict]) -> str:
     ]
     exact = [item for item in matches if _profile_key(item.get("title")) == title]
     chosen = exact or (matches if len(matches) == 1 else [])
-    # Older voice merges stored many rewordings of the same fact.
-    return dedupe_description(chosen[0]["description"]) if chosen else ""
+    if not chosen:
+        return ""
+    # Older voice merges stored many rewordings of the same fact. Show the
+    # first few distinct facts one per line, never as a long paragraph.
+    sentences = [
+        sentence.strip()
+        for sentence in re.split(
+            r"(?<=[.!?])\s+", dedupe_description(chosen[0]["description"])
+        )
+        if sentence.strip()
+    ]
+    return "\n".join(sentences[:_LEGACY_DESCRIPTION_LINES])
 
 
 def _visible_certifications(

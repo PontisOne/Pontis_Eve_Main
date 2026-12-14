@@ -24,7 +24,7 @@ from typing import Any
 
 from sqlalchemy import text
 
-from app.profile import command_service, eve_ai, eve_context
+from app.profile import command_service, eve_ai, eve_context, role_evidence
 from app.profile.role_evaluation import (
     evidence_fingerprint,
     resolve_primary_role,
@@ -366,6 +366,15 @@ async def run_latest(candidate_id: str) -> None:
     previous_writer = _as_dict(raw.get("profile_writer"))
 
     voice = await eve_context.load_voice_transcript(deps.session_factory, candidate_id)
+    # The writer keeps PREVIOUS_PROFILE wording unless something new arrives.
+    # A voice call is new input just like a chat message: when the transcript
+    # differs from the one the last saved profile absorbed, the writer rebuilds
+    # experience from the resume and the call together.
+    voice_fingerprint = role_evidence.voice_fingerprint(voice)
+    new_voice_call = bool(voice_fingerprint) and voice_fingerprint != _as_dict(
+        raw.get("eve_ai")
+    ).get("writer_voice_fingerprint")
+    evidence = role_evidence.build_role_evidence(candidate)
     chat_messages, _ = await eve_context.load_chat_history(
         deps.session_factory, candidate_id
     )
@@ -395,6 +404,8 @@ async def run_latest(candidate_id: str) -> None:
             eve_context.CHAT_TRANSCRIPT_BUDGET,
         ),
         "NEW_MESSAGES": new_messages,
+        "ROLE_EVIDENCE": role_evidence.format_role_evidence(evidence),
+        "NEW_VOICE_CALL": new_voice_call,
     }
     candidate_evidence = {
         key: candidate.get(key) or _as_dict(candidate.get("raw_data")).get(key) or []
@@ -456,7 +467,9 @@ async def run_latest(candidate_id: str) -> None:
             seq,
         )
     else:
-        writer = writer_result
+        writer = await _complete_writer(
+            deps, candidate_id, inputs, writer_result, evidence, new_voice_call
+        )
     if isinstance(role_evaluation, BaseException):
         role_evaluation = None
 
@@ -478,6 +491,7 @@ async def run_latest(candidate_id: str) -> None:
         previous_documents=previous_writer.get("semantic_documents"),
         previous_certifications=_writer_certification_names(previous_writer),
         new_messages_text="\n".join(item["content"] for item in new_messages),
+        voice_fingerprint=voice_fingerprint,
     )
     if not saved:
         return
@@ -489,6 +503,58 @@ async def run_latest(candidate_id: str) -> None:
                 "[eve-runner] profile cache invalidation failed candidate=%s",
                 candidate_id,
             )
+
+
+async def _complete_writer(
+    deps: EveRunnerDependencies,
+    candidate_id: str,
+    inputs: dict[str, Any],
+    writer: dict[str, Any],
+    evidence: list[dict[str, Any]],
+    new_voice_call: bool,
+) -> dict[str, Any]:
+    """Check a writer result against the resume and the call before saving.
+
+    After a new call, a role whose call details were left out entirely gets one
+    writer retry with feedback naming it; if the retry fails, the first result
+    is kept. Resume periods are then copied onto every matching role. Chat
+    commands are re-applied after the save, so explicit chat edits still win.
+    """
+    if new_voice_call:
+        missing = role_evidence.roles_missing_call_details(writer, evidence)
+        if missing:
+            logger.info(
+                "[eve-runner] writer left out call details "
+                "candidate=%s roles=%d; retrying",
+                candidate_id,
+                len(missing),
+            )
+            feedback = (
+                "Your previous attempt left out everything the candidate said on "
+                "the call about these roles: "
+                + "; ".join(missing)
+                + ". Rewrite their scope line and bullets so each combines its "
+                "resume points and call points (rule 10)."
+            )
+            try:
+                writer = await eve_ai.run_writer(
+                    deps.client, deps.model, {**inputs, "WRITER_FEEDBACK": feedback}
+                )
+            except Exception as error:
+                logger.warning(
+                    "[eve-runner] writer retry failed candidate=%s error=%s; "
+                    "keeping first result",
+                    candidate_id,
+                    type(error).__name__,
+                )
+    changed = role_evidence.enforce_resume_periods(writer, evidence)
+    if changed:
+        logger.info(
+            "[eve-runner] restored resume periods candidate=%s roles=%d",
+            candidate_id,
+            len(changed),
+        )
+    return writer
 
 
 async def _mark_failed(candidate_id: str, seq: int, error: str) -> None:
@@ -706,6 +772,7 @@ async def _save(
     previous_certifications: list[str] | None = None,
     new_messages_text: str = "",
     role_evaluation: dict[str, Any] | None = None,
+    voice_fingerprint: str = "",
 ) -> bool:
     deps = _deps()
     async with deps.session_factory() as db:
@@ -739,6 +806,9 @@ async def _save(
                     "years": dates["years"],
                     "months": dates["months"],
                 }
+                # Record which voice transcript this profile absorbed, so the
+                # next run knows whether a call is new.
+                eve_ai_patch["writer_voice_fingerprint"] = voice_fingerprint
             set_writer = (
                 "jsonb_set(base, '{profile_writer}', CAST(:writer AS jsonb), true)"
                 if writer is not None

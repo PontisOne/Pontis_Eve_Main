@@ -408,11 +408,24 @@ def format_writer_message(inputs: dict[str, Any]) -> str:
     previous_text = (
         json.dumps(previous, ensure_ascii=False, default=str) if previous else ""
     )
+    # Optional sections sit before NEW_MESSAGES so the documented order of the
+    # base template is unchanged. Each is sent only when it carries something.
+    optional = ""
+    if inputs.get("NEW_VOICE_CALL"):
+        optional += (
+            "NEW_VOICE_CALL:\nyes - the voice transcript has new content since "
+            "PREVIOUS_PROFILE was written. Rebuild experience per rule 3a.\n\n"
+        )
+    if _text(inputs.get("ROLE_EVIDENCE")):
+        optional += f"ROLE_EVIDENCE:\n{_text(inputs.get('ROLE_EVIDENCE'))}\n\n"
+    if _text(inputs.get("WRITER_FEEDBACK")):
+        optional += f"WRITER_FEEDBACK:\n{_text(inputs.get('WRITER_FEEDBACK'))}\n\n"
     return (
         f"RESUME:\n{_resume_text(inputs.get('RESUME'))}\n\n"
         f"PREVIOUS_PROFILE:\n{previous_text}\n\n"
         f"VOICE_TRANSCRIPT:\n{_text(inputs.get('VOICE_TRANSCRIPT'))}\n\n"
         f"CHAT_TRANSCRIPT:\n{_text(inputs.get('CHAT_TRANSCRIPT'))}\n\n"
+        f"{optional}"
         f"NEW_MESSAGES:\n{_new_messages_text(inputs.get('NEW_MESSAGES'))}"
     )
 
@@ -972,29 +985,60 @@ def _writing_key(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
 
 
-def _sanitize_experience_writing(experience: list[dict[str, Any]]) -> None:
-    """Remove repeated scope/bullet prose before the profile is persisted.
+MAX_ROLE_BULLETS = 3
+MAX_EXPERIENCE_LINE_WORDS = 30
+# A line longer than this keeps only its first sentence.
+MAX_EXPERIENCE_LINE_SOFT_WORDS = 22
 
-    The LLM is instructed to avoid repetition, but this boundary is also
-    deterministic so duplicated resume text cannot leak into the profile when
-    the model echoes its input.
+
+def _concise_line(value: Any) -> Any:
+    """Keep an experience line to one short sentence, never a paragraph.
+
+    The writer is asked for lines of at most 18 words. When it still returns a
+    paragraph (usually a copied resume block), keep its first sentence; if that
+    sentence is itself long, cut it at the last clause break inside the limit.
+    The line is never cut mid-clause.
+    """
+    if not isinstance(value, str):
+        return value
+    line = re.sub(r"\s+", " ", value).strip()
+    if len(line.split()) <= MAX_EXPERIENCE_LINE_SOFT_WORDS:
+        return line
+    first = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", line, maxsplit=1)[0]
+    if len(first.split()) <= MAX_EXPERIENCE_LINE_WORDS:
+        return first
+    words = first.split()
+    head = " ".join(words[:MAX_EXPERIENCE_LINE_WORDS])
+    cut = max(head.rfind(","), head.rfind(";"), head.rfind(" - "))
+    if cut > 0 and len(head[:cut].split()) >= 6:
+        return head[:cut].rstrip(" ,;-") + "."
+    return first
+
+
+def _sanitize_experience_writing(experience: list[dict[str, Any]]) -> None:
+    """Remove repeated or overlong scope/bullet prose before the profile is persisted.
+
+    The LLM is instructed to avoid repetition and long lines, but this boundary
+    is also deterministic so duplicated or paragraph-sized resume text cannot
+    leak into the profile when the model echoes its input.
     """
     for role in experience:
         if not isinstance(role, dict):
             continue
+        role["scope"] = _concise_line(role.get("scope"))
         scope_key = _writing_key(role.get("scope"))
         seen: set[str] = set()
         clean_bullets: list[dict[str, Any]] = []
         for bullet in role.get("bullets") or []:
             if not isinstance(bullet, dict):
                 continue
-            text = str(bullet.get("text") or "").strip()
+            text = _concise_line(str(bullet.get("text") or "").strip())
             key = _writing_key(text)
             if not key or key == scope_key or key in seen:
                 continue
             seen.add(key)
             clean_bullets.append({**bullet, "text": text})
-        role["bullets"] = clean_bullets
+        role["bullets"] = clean_bullets[:MAX_ROLE_BULLETS]
 
 
 def _fingerprint(text: str) -> str:
