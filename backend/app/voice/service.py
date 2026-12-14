@@ -1656,6 +1656,11 @@ async def _profile_update_transaction(db: Any):
         yield db
 
 
+# Each profile change pushes the refresh this far out, so a burst of chat
+# edits produces one re-match instead of several discarded ones.
+MATCHING_REFRESH_DEBOUNCE_SECONDS = 8
+
+
 async def _increment_matching_profile_revision(db: Any, candidate_id: str) -> None:
     """Atomically invalidate recommendation freshness for one profile change."""
     result = await db.execute(
@@ -1683,17 +1688,22 @@ async def _increment_matching_profile_revision(db: Any, candidate_id: str) -> No
             INSERT INTO candidate_recommendation_refresh_retries
                 (candidate_id, target_revision, status, attempt_count,
                  next_retry_at, last_error, updated_at)
-            VALUES (:cid, :revision, 'pending', 0, now(), NULL, now())
+            VALUES (:cid, :revision, 'pending', 0,
+                    now() + :debounce * interval '1 second', NULL, now())
             ON CONFLICT (candidate_id) DO UPDATE
             SET target_revision = EXCLUDED.target_revision,
                 status = 'pending', attempt_count = 0,
-                next_retry_at = now(), last_error = NULL,
+                next_retry_at = EXCLUDED.next_retry_at, last_error = NULL,
                 claim_token = NULL, claimed_at = NULL,
                 completed_at = NULL, updated_at = now()
             WHERE candidate_recommendation_refresh_retries.target_revision
                   < EXCLUDED.target_revision
         """),
-        {"cid": candidate_id, "revision": new_revision},
+        {
+            "cid": candidate_id,
+            "revision": new_revision,
+            "debounce": MATCHING_REFRESH_DEBOUNCE_SECONDS,
+        },
     )
 
 

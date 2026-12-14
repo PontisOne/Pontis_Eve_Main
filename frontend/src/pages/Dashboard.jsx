@@ -106,6 +106,15 @@ const PROFILE_UPDATE_SECTION_BY_FIELD = {
 
 // How long a chat edit stays marked on the profile.
 const PROFILE_EDIT_HIGHLIGHT_MS = 8000;
+// Profile sections whose changes can alter job matching.
+const MATCHING_PROFILE_SECTIONS = new Set([
+  "profile-summary", "profile-work-experience", "profile-skills",
+  "profile-preferred-roles", "profile-employment-types", "profile-relocation",
+]);
+// Freshness polling: backoff from 5s to 60s, give up after 5 minutes.
+const JOBS_POLL_INITIAL_MS = 5000;
+const JOBS_POLL_MAX_MS = 60000;
+const JOBS_POLL_GIVE_UP_MS = 300000;
 // How often the live progress of a chat turn is polled.
 const CHAT_PROGRESS_POLL_MS = 500;
 // Stages during which a profile edit is being written: the turn can't be
@@ -404,6 +413,7 @@ function Dashboard() {
   const [couponApplying, setCouponApplying] = React.useState(false);
   const [resumeFixCreditBalance, setResumeFixCreditBalance] = React.useState(null);
   const jobsRequestSequenceRef = React.useRef(0);
+  const [jobsResponseTick, setJobsResponseTick] = React.useState(0);
   const userProfileRef = React.useRef(userProfile);
   userProfileRef.current = userProfile;
 
@@ -782,10 +792,6 @@ function Dashboard() {
   // Load real job recommendations from backend
   const fetchJobs = React.useCallback((requestMore = false, profileOverride = null) => {
     const requestSequence = ++jobsRequestSequenceRef.current;
-    setAvailableJobs([]);
-    setMatchingJobsTotal(0);
-    setRecommendationFreshness(null);
-    setSelectedJob(null);
     setJobsLoading(true);
     const profileForRequest = profileOverride || userProfileRef.current;
     const canAccessJobs = profileRolesOpen(profileForRequest);
@@ -837,6 +843,7 @@ function Dashboard() {
           return nextJobs.find((job) => job.id === prev?.id) || nextJobs[0];
         });
         setJobsLoading(false);
+        setJobsResponseTick((tick) => tick + 1);
       })
       .catch((error) => {
         if (requestSequence !== jobsRequestSequenceRef.current) return;
@@ -900,9 +907,28 @@ function Dashboard() {
 
   React.useEffect(() => {
     fetchJobs();
-    const interval = setInterval(fetchJobs, 60000);
-    return () => clearInterval(interval);
   }, [fetchJobs, hasJobsAccess]);
+
+  // Each response (jobsResponseTick) schedules at most one follow-up poll
+  // while the backend reports a pending refresh, so a repeated header value
+  // keeps polling instead of stalling.
+  const jobsPollRef = React.useRef({ delay: JOBS_POLL_INITIAL_MS, startedAt: null });
+  React.useEffect(() => {
+    const pending = recommendationFreshness === "stale_refresh_pending"
+      || recommendationFreshness === "stale_refresh_in_progress";
+    const poll = jobsPollRef.current;
+    if (!pending || !hasJobsAccess) {
+      poll.delay = JOBS_POLL_INITIAL_MS;
+      poll.startedAt = null;
+      return undefined;
+    }
+    poll.startedAt ??= Date.now();
+    if (Date.now() - poll.startedAt > JOBS_POLL_GIVE_UP_MS) return undefined;
+    const delay = poll.delay;
+    poll.delay = Math.min(delay * 2, JOBS_POLL_MAX_MS);
+    const timer = setTimeout(() => fetchJobs(), delay);
+    return () => clearTimeout(timer);
+  }, [fetchJobs, hasJobsAccess, recommendationFreshness, jobsResponseTick]);
 
   const refreshDocuments = React.useCallback(() => {
     if (!candidateId) return Promise.resolve();
@@ -1081,7 +1107,9 @@ function Dashboard() {
           isCancelled: () => !mountedRef.current || profileRefreshSeqRef.current !== refreshSeq,
         });
         if (!mountedRef.current || profileRefreshSeqRef.current !== refreshSeq) return;
-        fetchJobs(false, refreshedProfile);
+        const matchingChanged = appliedEdits
+          || affectedSections.some((section) => MATCHING_PROFILE_SECTIONS.has(section));
+        if (matchingChanged) fetchJobs(false, refreshedProfile);
         if (refreshedProfile && affectedSections.length > 0 && !appliedEdits) {
           setProfileNavigationRequest({ sections: affectedSections, requestId: `${Date.now()}-${turnId}` });
         }

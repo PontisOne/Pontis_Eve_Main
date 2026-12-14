@@ -5961,6 +5961,7 @@ _JOBS_ROUTE_NAMES = (
     "apply_job",
 )
 _JOBS_DEFAULTS = {name: getattr(_jobs_service, name) for name in _JOBS_HELPER_NAMES}
+_force_recommendation_refresh = _jobs_service.force_recommendation_refresh
 
 
 def _configure_jobs_dependencies() -> None:
@@ -5982,6 +5983,7 @@ def _configure_jobs_dependencies() -> None:
         "_save_recommendation_resume_updates": _save_recommendation_resume_updates,
         "_get_job_match_improvement": globals().get("get_job_match_improvement"),
         "_trigger_matching": _trigger_matching,
+        "_force_recommendation_refresh": _force_recommendation_refresh,
         "_validate_resume_fix_credit_claim": _validate_resume_fix_credit_claim,
         "_voice_intake_completed_for_matching": _voice_intake_completed_for_matching,
         "_has_active_subscription": _has_active_subscription,

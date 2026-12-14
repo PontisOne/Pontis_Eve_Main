@@ -1475,4 +1475,5 @@ def test_router_stored_validation_query_preserves_metadata_fields():
     source = inspect.getsource(jobs_router.get_candidate_jobs)
     assert "jd.experience_level" in source
     assert "jd.responsibilities" in source
-    assert "stored_recommendation_relevance(candidate, job)" in source
+    # Read-time revalidation is limited to factual rules (experience/country).
+    assert "stored_recommendation_experience_eligibility(candidate, job)" in source

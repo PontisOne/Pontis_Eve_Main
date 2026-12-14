@@ -90,6 +90,7 @@ _save_resume_editor_updates = None
 _save_recommendation_resume_updates = None
 _get_job_match_improvement = None
 _trigger_matching = None
+_force_recommendation_refresh = None
 _validate_resume_fix_credit_claim = None
 _voice_intake_completed_for_matching = None
 _has_active_subscription = None
@@ -721,7 +722,6 @@ async def get_candidate_jobs(
         )
 
     from candidate_job_matching_service import (
-        stored_recommendation_relevance,
         stored_recommendation_experience_eligibility,
     )
 
@@ -822,11 +822,16 @@ async def get_candidate_jobs(
                 if hasattr(row, "keys")
                 else dict(zip(selected_job_fields, row))
             )
-            relevance = stored_recommendation_relevance(candidate, job)
-            if relevance["eligible"]:
+            experience = stored_recommendation_experience_eligibility(candidate, job)
+            country_ok = country_eligible(candidate, job)
+            if experience["eligible"] and country_ok:
                 eligible.append(str(job["id"]))
             else:
-                reason = str(relevance.get("reason") or "unknown_rejection")
+                reason = (
+                    "experience_outside_required_range"
+                    if not experience["eligible"]
+                    else "country_ineligible"
+                )
                 revalidation_counts[reason] = revalidation_counts.get(reason, 0) + 1
 
         logger.info(
@@ -850,10 +855,8 @@ async def get_candidate_jobs(
             category = (
                 "experience_eligibility"
                 if reason == "experience_outside_required_range"
-                else "preference_eligibility"
-                if reason.startswith(("job_", "workplace_", "salary_"))
-                else "role_or_skill_relevance"
-                if reason == "insufficient_relevance_evidence"
+                else "country_eligibility"
+                if reason == "country_ineligible"
                 else "other"
             )
             logger.info(
@@ -921,11 +924,22 @@ async def get_candidate_jobs(
         )
         unaccessed_visible_count = available_row.scalar() or 0
 
-    # Generate the initial recommendation set when none exists. For an
-    # existing set, preserve the established refresh behavior: only refresh a
-    # free candidate when all eligible recommendations have been accessed.
-    refresh_status = None
-    refresh_diagnostics = None
+    # A fresh batch can still have a forced re-match queued or running; keep
+    # the client polling until that new batch is committed.
+    if (
+        response is not None
+        and batch_state["state"] == "fresh"
+        and batch_state.get("retry_status") in {"pending", "running"}
+    ):
+        response.headers["X-Recommendation-Freshness"] = (
+            "stale_refresh_in_progress"
+            if batch_state.get("retry_status") == "running"
+            else "stale_refresh_pending"
+        )
+
+    # Refreshes are always background work. The committed batch above remains
+    # the response while the retry worker acquires its lease and rematches.
+    refresh_enqueued = False
     if (
         not _has_active_subscription(candidate)
         and (
@@ -934,20 +948,17 @@ async def get_candidate_jobs(
         )
     ):
         try:
-            refreshed = await _trigger_matching(candidate_id)
-            refresh_status = getattr(refreshed, "status", None)
-            refresh_diagnostics = getattr(refreshed, "diagnostics", None)
-            logger.info(
-                "[jobs-zero-diagnostics] candidate=%s on_demand_refresh_status=%s "
-                "refresh_diagnostics=%s",
-                candidate_id,
-                refresh_status,
-                refresh_diagnostics,
+            refresh_enqueued = bool(
+                await _force_recommendation_refresh(candidate_id, current_revision)
             )
-            if refreshed:
-                async with SessionLocal() as db:
-                    eligible_ids = await eligible_recommendation_ids(db)
-                eligible_params = {"eligible_ids": eligible_ids}
+            if refresh_enqueued and response is not None:
+                # Tell the client to poll until the background batch lands.
+                response.headers["X-Recommendation-Freshness"] = "stale_refresh_pending"
+            logger.info(
+                "[jobs-zero-diagnostics] candidate=%s background_refresh_enqueued=%s",
+                candidate_id,
+                refresh_enqueued,
+            )
         except Exception as e:
             logger.warning(
                 "[jobs-zero-diagnostics] candidate=%s on_demand_refresh_failed "
@@ -956,8 +967,7 @@ async def get_candidate_jobs(
                 type(e).__name__,
                 e,
             )
-            refresh_status = "exception"
-            refresh_diagnostics = {"exception_type": type(e).__name__}
+            refresh_enqueued = False
 
     # The free-plan allowance controls which recommendations may be opened,
     # not how many matches the candidate can see are available.
@@ -1054,7 +1064,7 @@ async def get_candidate_jobs(
             "request_more=%s active_subscription=%s current_revision=%s "
             "refreshed_revision=%s stored_recommendations=%s "
             "eligible_recommendations=%s "
-            "unaccessed_visible=%s refresh_status=%s refresh_diagnostics=%s "
+            "unaccessed_visible=%s refresh_enqueued=%s "
             "returned_rows=%s",
             candidate_id,
             profile_strength,
@@ -1066,8 +1076,7 @@ async def get_candidate_jobs(
             stored_recommendation_count,
             len(eligible_ids),
             unaccessed_visible_count,
-            refresh_status,
-            refresh_diagnostics,
+            refresh_enqueued,
             len(results),
         )
     if response is not None:
