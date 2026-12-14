@@ -666,3 +666,69 @@ describe("Dashboard chat flow regressions", () => {
     expect(axios.post.mock.calls.filter(([url]) => url.includes("/chat/opening"))).toHaveLength(1);
   });
 });
+
+describe("Dashboard welcome back", () => {
+  let renderResult;
+  const history = [
+    { role: "assistant", content: "What roles are you aiming for?" },
+    { role: "user", content: "Backend roles in Pune." },
+  ];
+
+  beforeEach(() => {
+    localStorage.clear();
+    jest.clearAllMocks();
+    jest.useFakeTimers();
+    saveOnboardingState({ candidateId: "cand-123", isOpenToMatches: true });
+  });
+
+  afterEach(() => {
+    renderResult?.unmount?.();
+    renderResult = null;
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  });
+
+  function mockHistory(returningAfterBreak) {
+    mockRequests([makeProfile()]);
+    const baseGet = axios.get.getMockImplementation();
+    axios.get.mockImplementation((url, config) => {
+      if (url.endsWith("/chat")) {
+        return Promise.resolve({ data: { messages: history, returning_after_break: returningAfterBreak } });
+      }
+      return baseGet(url, config);
+    });
+    axios.post.mockImplementation((url) => {
+      if (url.includes("/chat/opening")) {
+        return Promise.resolve({ data: { reply: "Welcome back! Has anything changed in what you want?", created: true } });
+      }
+      return Promise.resolve({ data: {} });
+    });
+  }
+
+  it("adds Eve's welcome back after the restored conversation when returning after a break", async () => {
+    mockHistory(true);
+    renderResult = render(<Dashboard />);
+    await waitForCondition(() => renderResult.container.textContent.includes("Welcome back!"));
+    const messages = [...renderResult.container.querySelectorAll('[data-testid="chat-transcript"] > div')]
+      .map((node) => node.textContent);
+    expect(messages).toEqual([
+      "What roles are you aiming for?",
+      "Backend roles in Pune.",
+      "Welcome back! Has anything changed in what you want?",
+    ]);
+    const [, body, config] = axios.post.mock.calls.find(([url]) => url.includes("/chat/opening"));
+    expect(body).toBeNull();
+    expect(config.__eveSilentError).toBe(true);
+  });
+
+  it("does not ask for a welcome back during an ongoing conversation", async () => {
+    mockHistory(false);
+    renderResult = render(<Dashboard />);
+    await waitForCondition(() => renderResult.container.textContent.includes("Backend roles in Pune."));
+    for (let i = 0; i < 5; i += 1) {
+      await act(async () => { await Promise.resolve(); });
+    }
+    expect(axios.post.mock.calls.filter(([url]) => url.includes("/chat/opening"))).toHaveLength(0);
+    expect(renderResult.container.textContent).not.toContain("Welcome back!");
+  });
+});

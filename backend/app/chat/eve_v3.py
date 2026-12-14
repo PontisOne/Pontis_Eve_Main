@@ -52,24 +52,36 @@ OPENING_INSTRUCTION = (
     "The candidate has just opened the chat on their dashboard and has not "
     "written anything yet. Write your first message."
 )
+WELCOME_BACK_INSTRUCTION = (
+    "The candidate has come back to the chat on their dashboard after a break "
+    "and has not written anything yet. Write your welcome-back message."
+)
 
 SEARCH_PLAN = (
-    "Before writing, privately compare the candidate's latest answer with the "
-    "resume, voice transcript, saved facts and every answered exchange. Treat "
-    "each specific detail as known if stated in any of those sources, even if "
-    "the profile writer has not saved it yet. Treat 'I don't know', refusal, "
-    "deflection and a changed subject as closed for this visit. Never ask the "
-    "same information again through a paraphrase or another angle. A missing "
-    "detail hint is stale if the conversation already answered or declined it. "
-    "Choose a question only if its answer would add a useful unknown job-search "
-    "fact. Prioritize next roles or concrete directions, locations and work "
-    "mode, work authorization where relevant, compensation, employment type, "
+    "Before writing, privately decide what the candidate needs from this "
+    "message. If they asked something or want help, answering it well is the "
+    "whole job for this message: be specific to their background and their "
+    "listed matches, and only then, if it fits, ask one useful question. "
+    "Otherwise, react to what they just shared first. Compare their latest "
+    "answer with the resume, voice transcript, saved facts and every answered "
+    "exchange. Treat each specific detail as known if stated in any of those "
+    "sources, even if the profile writer has not saved it yet. Treat 'I don't "
+    "know', refusal, deflection and a changed subject as closed for this "
+    "visit. Never ask the same information again through a paraphrase or "
+    "another angle. A missing detail hint is stale if the conversation "
+    "already answered or declined it. Ask a question only if its answer would "
+    "genuinely help their search. While they are still unknown, prioritize "
+    "next roles or concrete directions, locations and work mode, work "
+    "authorization where relevant, compensation, employment type, "
     "availability and deal-breakers. Do not turn one achievement into a chain "
-    "of implementation, tuning and metric questions. After one useful follow-up, "
-    "move to another unknown search detail. If the candidate wants something "
-    "new, explore their next direction. If they are unsure, offer grounded "
-    "directions once, then move on. If nothing useful remains unknown, respond "
-    "naturally without a question. Answer the candidate's own question first. "
+    "of implementation, tuning and metric questions; after one useful "
+    "follow-up, move on. Once their roles and where they want to work are "
+    "known, act mainly as a helping hand: respond to what they share, now and "
+    "then offer one concrete next step (a listed match worth a look, how to "
+    "pitch their background for it, interview preparation), and ask only "
+    "when it helps. If they want something new, explore their next direction. "
+    "If they are unsure, offer grounded directions once, then move on. If "
+    "nothing useful remains unknown, respond naturally without a question. "
     "Write only the conversational reply, never your analysis."
 )
 
@@ -222,6 +234,42 @@ _TOPICS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.I,
         ),
     ),
+    # The three topics below are usually answered by the resume itself, so a
+    # question that asks for them again is a repeat even before the profile
+    # writer has saved anything from the chat.
+    (
+        "key skills",
+        re.compile(
+            r"\b(what (are )?(your )?(key |main |core |top |technical )?skills"
+            r"|which (technologies|tools|programming languages|languages|frameworks)"
+            r" (do|have|are) you"
+            r"|what('s| is) your (tech |technology )?stack"
+            r"|what (technologies|tools|frameworks|programming languages) do you)\b",
+            re.I,
+        ),
+    ),
+    (
+        "education",
+        re.compile(
+            r"\b(what (did|do) you study"
+            r"|what('s| is) your (highest )?(degree|qualification|education)"
+            r"|which (college|university|degree)"
+            r"|where did you (study|graduate)"
+            r"|tell me about your (education|degree))\b",
+            re.I,
+        ),
+    ),
+    (
+        "current job",
+        re.compile(
+            r"\b(where do you (currently )?work"
+            r"|which company (do|are) you"
+            r"|what('s| is) your current (role|job|title|company|employer)"
+            r"|what do you (currently )?do (now |right now |currently )?"
+            r"for (work|a living))\b",
+            re.I,
+        ),
+    ),
 )
 
 
@@ -232,13 +280,22 @@ class KnownFacts:
     facts: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def build(cls, writer: dict[str, Any], preferences: dict[str, Any]) -> KnownFacts:
+    def build(
+        cls,
+        writer: dict[str, Any],
+        preferences: dict[str, Any],
+        candidate: dict[str, Any] | None = None,
+    ) -> KnownFacts:
         filters = eve_context._as_dict(writer.get("filters"))
         prefs = preferences or {}
+        resume = candidate or {}
         facts: dict[str, str] = {}
         base = eve_context._as_dict(filters.get("base_location"))
-        base_text = ", ".join(
-            str(base[key]) for key in ("city", "region", "country") if base.get(key)
+        base_text = (
+            ", ".join(
+                str(base[key]) for key in ("city", "region", "country") if base.get(key)
+            )
+            or str(resume.get("location") or "").strip()
         )
         if base_text:
             facts["where they are based"] = base_text
@@ -281,7 +338,53 @@ class KnownFacts:
         ]
         if certifications:
             facts["certifications"] = ", ".join(certifications)
+        skills = _names(display.get("skills"), "name") or _names(
+            resume.get("skills"), "name"
+        )
+        if skills:
+            facts["key skills"] = ", ".join(skills[:12])
+        education = _names(display.get("education"), "credential") or _names(
+            resume.get("education"), "degree"
+        )
+        if education:
+            facts["education"] = ", ".join(education[:3])
+        current = _current_job(display.get("experience"), resume)
+        if current:
+            facts["current job"] = current
         return cls(facts)
+
+
+def _names(items: Any, key: str) -> list[str]:
+    """Readable names from a list of strings or of objects holding ``key``."""
+    if isinstance(items, str):
+        try:
+            items = json.loads(items)
+        except (TypeError, ValueError):
+            items = [part.strip() for part in items.split(",")]
+    names: list[str] = []
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict):
+            value = item.get(key) or item.get("name") or item.get("title")
+        else:
+            value = item
+        text_value = str(value or "").strip()
+        if text_value and text_value not in names:
+            names.append(text_value)
+    return names
+
+
+def _current_job(experience: Any, candidate: dict[str, Any]) -> str:
+    """The most recent role from the profile writer, else the resume columns."""
+    for item in experience if isinstance(experience, list) else []:
+        if not isinstance(item, dict) or item.get("kind") not in {None, "job"}:
+            continue
+        title = str(item.get("title") or "").strip()
+        company = str(item.get("company") or "").strip()
+        if title or company:
+            return " at ".join(part for part in (title, company) if part)
+    title = str(candidate.get("current_role") or "").strip()
+    company = str(candidate.get("current_company") or "").strip()
+    return " at ".join(part for part in (title, company) if part)
 
 
 def _questions(reply: str) -> list[str]:
@@ -776,6 +879,133 @@ async def _load_certificates(candidate_id: str) -> list[dict[str, Any]]:
     return [{"id": str(row[0]), "file_name": row[1]} for row in rows]
 
 
+MAX_CONTEXT_JOBS = 8
+MAX_CONTEXT_PASSED_JOBS = 5
+_JOB_REASON_CHARS = 220
+
+
+def _has_active_subscription(candidate: dict[str, Any]) -> bool:
+    try:
+        from app.billing.service import _has_active_subscription as check
+
+        return bool(check(candidate))
+    except Exception:
+        return False
+
+
+def _job_line(row: dict[str, Any]) -> str:
+    title = str(row.get("title") or "").strip()
+    if not title:
+        return ""
+    parts = [title]
+    company = str(row.get("company_name") or "").strip()
+    if company:
+        parts[0] = f"{title} at {company}"
+    for key in ("location", "remote_policy", "employment_type", "salary_range"):
+        value = str(row.get(key) or "").strip()
+        if value:
+            parts.append(value)
+    reason = " ".join(str(row.get("match_reason") or "").split())[:_JOB_REASON_CHARS]
+    if reason:
+        parts.append(f"why it matched: {reason}")
+    status = (
+        "applied" if row.get("applied_at") else "saved" if row.get("tracked_at") else ""
+    )
+    if status:
+        parts.append(f"candidate has {status} it")
+    return "- " + "; ".join(parts)
+
+
+async def load_job_context(candidate_id: str, candidate: dict[str, Any]) -> str:
+    """The matches the candidate can already open on the New jobs tab.
+
+    Read-only. A free candidate sees only the matches they have unlocked,
+    saved or applied to, so Eve never reveals a locked match. Any failure
+    (an older schema, a slow query) leaves Eve without jobs, never without a
+    reply.
+    """
+    from app.job_ingestion.lifecycle import candidate_visible_where
+
+    service = _service()
+    subscribed = _has_active_subscription(candidate)
+    access_clause = (
+        ""
+        if subscribed
+        else """
+          AND (cjr.applied_at IS NOT NULL OR cjr.tracked_at IS NOT NULL
+               OR EXISTS (
+                   SELECT 1 FROM candidate_daily_job_access access
+                   WHERE access.candidate_id = cjr.candidate_id
+                     AND access.recommendation_id = cjr.id))"""
+    )
+    try:
+        async with service.SessionLocal() as db:
+            latest_batch = """
+                (SELECT id FROM candidate_recommendation_batches
+                 WHERE candidate_id = :cid
+                 ORDER BY generated_at DESC, id DESC LIMIT 1)
+            """
+            matches = await db.execute(
+                text(f"""
+                    SELECT jd.title, jd.company_name, jd.location, jd.remote_policy,
+                           jd.employment_type, jd.salary_range, cjr.match_reason,
+                           cjr.applied_at, cjr.tracked_at
+                    FROM candidate_job_recommendations cjr
+                    JOIN job_descriptions jd ON jd.id = cjr.job_id
+                    WHERE cjr.candidate_id = :cid
+                      AND cjr.hidden_at IS NULL
+                      AND cjr.batch_id = {latest_batch}
+                      AND {candidate_visible_where("jd")}
+                      AND COALESCE(jd.opportunity_type, 'jobs') = 'jobs'
+                      {access_clause}
+                    ORDER BY cjr.recommendation_rank ASC NULLS LAST,
+                             cjr.match_score DESC NULLS LAST
+                    LIMIT {MAX_CONTEXT_JOBS}
+                """),
+                {"cid": candidate_id},
+            )
+            match_rows = [dict(row) for row in matches.mappings().fetchall()]
+    except Exception:
+        logger.warning("[eve-chat] job context unavailable", exc_info=True)
+        match_rows = []
+    try:
+        async with service.SessionLocal() as db:
+            passed = await db.execute(
+                text(f"""
+                    SELECT jd.title, jd.company_name, cjr.hidden_reason
+                    FROM candidate_job_recommendations cjr
+                    JOIN job_descriptions jd ON jd.id = cjr.job_id
+                    WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NOT NULL
+                    ORDER BY cjr.hidden_at DESC
+                    LIMIT {MAX_CONTEXT_PASSED_JOBS}
+                """),
+                {"cid": candidate_id},
+            )
+            passed_rows = [dict(row) for row in passed.mappings().fetchall()]
+    except Exception:
+        logger.warning("[eve-chat] passed-job context unavailable", exc_info=True)
+        passed_rows = []
+    lines = [line for line in (_job_line(row) for row in match_rows) if line]
+    passed_lines = []
+    for row in passed_rows:
+        title = str(row.get("title") or "").strip()
+        if not title:
+            continue
+        company = str(row.get("company_name") or "").strip()
+        reason = " ".join(str(row.get("hidden_reason") or "").split())[:160]
+        passed_lines.append(
+            "- "
+            + (f"{title} at {company}" if company else title)
+            + (f"; their reason: {reason}" if reason else "")
+        )
+    sections = []
+    if lines:
+        sections.append("Matches they can open now:\n" + "\n".join(lines))
+    if passed_lines:
+        sections.append("Recently marked Not for me:\n" + "\n".join(passed_lines))
+    return "\n".join(sections)
+
+
 def _meter(
     candidate: dict[str, Any], raw: dict[str, Any], preferences: dict[str, Any]
 ) -> dict[str, Any]:
@@ -832,8 +1062,10 @@ async def build_context(candidate_id: str) -> ChatContext:
         if part
     )
     primary_role = resolve_primary_role(raw, preferences)
-    titles = [primary_role] if primary_role else (
-        filters.get("target_titles") or preferences.get("preferred_roles") or []
+    titles = (
+        [primary_role]
+        if primary_role
+        else (filters.get("target_titles") or preferences.get("preferred_roles") or [])
     )
     scoring_candidate = {
         **candidate,
@@ -841,8 +1073,9 @@ async def build_context(candidate_id: str) -> ChatContext:
     }
     meter = _meter(scoring_candidate, raw, preferences)
     percent, label = _strength(candidate, raw, preferences, meter)
-    known = KnownFacts.build(writer, preferences)
+    known = KnownFacts.build(writer, preferences, candidate)
     asked_before = previous_questions(history, voice)
+    job_matches = await load_job_context(candidate_id, candidate)
     notes = eve_context.build_system_notes(
         writer=writer,
         analyst=analyst,
@@ -890,6 +1123,7 @@ async def build_context(candidate_id: str) -> ChatContext:
             strength=str(percent),
             label=label,
             system_notes=notes,
+            job_matches=job_matches,
         )
         + "\n\n# Current conversation plan\n"
         + SEARCH_PLAN
@@ -933,25 +1167,107 @@ BREVITY_CORRECTION = (
 )
 
 
+# Help style: the candidate asked Eve something or wants advice. A real answer
+# needs room, so the two-line limit is lifted to a short paragraph; there is
+# still at most one question, and it must still fit on one line.
+CHAT_STYLE = "chat"
+HELP_STYLE = "help"
+MAX_HELP_REPLY_CHARS = 650
+MAX_HELP_REPLY_SENTENCES = 6
+HELP_BREVITY_CORRECTION = (
+    "Your draft is too long. Rewrite it as a short paragraph of at most five "
+    f"sentences (under {MAX_HELP_REPLY_CHARS} characters in total), plain text "
+    "with no lists or headings. Keep the most useful, specific advice, answer "
+    "fully before any question, and ask at most one short optional question."
+)
+_HELP_REQUEST = re.compile(
+    r"\b(help|advice|advise|suggest\w*|recommend\w*|tips?|guide me|explain"
+    r"|should i|how (do|can|should|would) i|what should i|prepare|prep"
+    r"|interview\w*|negotiat\w*|compare|improve my|stand out|pitch myself"
+    r"|cover letter|which (one|job|role|of these))\b",
+    re.I,
+)
+
+STYLE_NOTES = {
+    CHAT_STYLE: (
+        "\n\n# Reply style for this message: conversation\n"
+        "Two short lines at most (under 180 characters): a brief reaction, then "
+        "at most one simple question of one line."
+    ),
+    HELP_STYLE: (
+        "\n\n# Reply style for this message: help\n"
+        "The candidate asked you something or wants help. Give a real, specific "
+        "answer grounded in their resume, profile, conversation and listed "
+        "matches, the way a sharp career coach would. Use as many sentences as "
+        f"the answer needs, up to five (under {MAX_HELP_REPLY_CHARS} characters), "
+        "plain text, no lists or headings. A short answer is best when a short "
+        "answer is enough. Finish the answer first; a follow-up question is "
+        "optional and only if it helps them."
+    ),
+}
+
+
+def reply_style(message: str) -> str:
+    """Help style when the candidate asks a question or asks for advice."""
+    from app.chat.planner import _is_direct_candidate_question
+
+    text_value = (message or "").strip()
+    if not text_value:
+        return CHAT_STYLE
+    if _is_direct_candidate_question(text_value) or _HELP_REQUEST.search(text_value):
+        return HELP_STYLE
+    return CHAT_STYLE
+
+
 def _sentences(reply: str) -> list[str]:
     return [part for part in re.split(r"(?<=[.!?])\s+", reply.strip()) if part]
 
 
-def is_too_long(reply: str) -> bool:
+def is_too_long(reply: str, style: str = CHAT_STYLE) -> bool:
     questions = _questions(reply)
+    max_chars, max_sentences = (
+        (MAX_HELP_REPLY_CHARS, MAX_HELP_REPLY_SENTENCES)
+        if style == HELP_STYLE
+        else (MAX_REPLY_CHARS, MAX_REPLY_SENTENCES)
+    )
     return (
-        len(reply) > MAX_REPLY_CHARS
-        or len(_sentences(reply)) > MAX_REPLY_SENTENCES
+        len(reply) > max_chars
+        or len(_sentences(reply)) > max_sentences
         or len(questions) > 1
         or any(len(question) > MAX_QUESTION_CHARS for question in questions)
     )
 
 
-def shorten_reply(reply: str) -> str:
+def _shorten_help_reply(reply: str) -> str:
+    """Keep the answer's sentences in order, then at most one closing question."""
+    sentences = _sentences(reply)
+    questions = [s for s in sentences if s.rstrip().endswith("?")]
+    question = next(
+        (q for q in reversed(questions) if len(q) <= MAX_QUESTION_CHARS), ""
+    )
+    budget_chars = MAX_HELP_REPLY_CHARS - (len(question) + 1 if question else 0)
+    budget_sentences = MAX_HELP_REPLY_SENTENCES - (1 if question else 0)
+    kept: list[str] = []
+    for sentence in sentences:
+        if sentence.rstrip().endswith("?"):
+            continue
+        if len(kept) >= budget_sentences:
+            break
+        if len(" ".join([*kept, sentence])) > budget_chars:
+            break
+        kept.append(sentence)
+    if question:
+        kept.append(question)
+    return " ".join(kept) or sentences[0][:MAX_HELP_REPLY_CHARS]
+
+
+def shorten_reply(reply: str, style: str = CHAT_STYLE) -> str:
     """Last-resort trim: one short lead sentence and one question, in order."""
     sentences = _sentences(reply)
     if not sentences:
         return reply
+    if style == HELP_STYLE:
+        return _shorten_help_reply(reply)
     questions = [s for s in sentences if s.rstrip().endswith("?")]
     question = (
         min(questions, key=len)
@@ -979,8 +1295,13 @@ async def _generate(
     latest_message: str,
     candidate_id: str,
     session_id: str,
+    style: str = CHAT_STYLE,
 ) -> str:
-    """Generate a reply, then make sure it is at most two short lines."""
+    """Generate a reply, then make sure it fits its reply style.
+
+    Conversation style is at most two short lines; help style, used when the
+    candidate asks something or wants advice, is a short paragraph.
+    """
     reply = await _generate_checked(
         context,
         conversation,
@@ -988,25 +1309,29 @@ async def _generate(
         candidate_id=candidate_id,
         session_id=session_id,
     )
-    if not is_too_long(reply):
+    if not is_too_long(reply, style):
         return reply
     logger.info(
-        "[eve-chat] brevity_check fired candidate=%s chars=%d", candidate_id, len(reply)
+        "[eve-chat] brevity_check fired candidate=%s style=%s chars=%d",
+        candidate_id,
+        style,
+        len(reply),
     )
+    correction = HELP_BREVITY_CORRECTION if style == HELP_STYLE else BREVITY_CORRECTION
     try:
         rewritten = await _complete(
             [
                 {"role": "system", "content": context.system_prompt},
                 *conversation,
                 {"role": "assistant", "content": reply},
-                {"role": "system", "content": BREVITY_CORRECTION},
+                {"role": "system", "content": correction},
             ],
             candidate_id=candidate_id,
             session_id=session_id,
         )
     except HTTPException:
         # The draft is already a valid reply; never fail the turn over length.
-        return shorten_reply(reply)
+        return shorten_reply(reply, style)
     # The draft passed the repeat check; the rewrite must not undo that.
     asked = previous_questions(
         [*context.history, {"role": "user", "content": latest_message}],
@@ -1018,10 +1343,10 @@ async def _generate(
         asked_before=asked,
         latest_message=latest_message,
     ):
-        return shorten_reply(reply)
-    if not is_too_long(rewritten):
+        return shorten_reply(reply, style)
+    if not is_too_long(rewritten, style):
         return rewritten
-    return shorten_reply(rewritten)
+    return shorten_reply(rewritten, style)
 
 
 async def _generate_checked(
@@ -1132,6 +1457,8 @@ async def chat_turn(request: Any) -> Any:
 
     context = await build_context(candidate_id)
     context.system_prompt += profile_command_note(outcome)
+    style = reply_style(message)
+    context.system_prompt += STYLE_NOTES[style]
     conversation = context.history[-eve_context.CHAT_HISTORY_MESSAGES :]
     already_saved = bool(
         session_messages
@@ -1146,6 +1473,7 @@ async def chat_turn(request: Any) -> Any:
         latest_message=message,
         candidate_id=candidate_id,
         session_id=request.session_id,
+        style=style,
     )
 
     updated = list(session_messages)
@@ -1221,13 +1549,114 @@ async def undo_profile_edits(
     }
 
 
-async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
-    """Return Eve's first message, generated once for a candidate with no chat."""
+WELCOME_BACK_KIND = "welcome_back"
+
+
+async def _latest_message_kind(db: Any, candidate_id: str) -> str:
+    """The ``kind`` marker of the newest stored chat message, if any."""
+    result = await db.execute(
+        text("""
+            SELECT messages -> -1 ->> 'kind'
+            FROM candidate_chat_sessions
+            WHERE candidate_id = :cid AND jsonb_array_length(messages) > 0
+            ORDER BY updated_at DESC
+            LIMIT 1
+        """),
+        {"cid": candidate_id},
+    )
+    row = result.fetchone()
+    return str(row[0] or "") if row else ""
+
+
+async def welcome_back_message(
+    candidate_id: str, session_id: str, last_chat_at: datetime | None
+) -> dict[str, Any]:
+    """Greet a candidate who returns after a break, before they type.
+
+    Written at most once per break: the message is stored with a marker, and
+    storing it moves the chat's last activity to now, so it is not repeated
+    until the candidate has been away for another full break.
+    """
     service = _service()
-    history, _ = await eve_context.load_chat_history(service.SessionLocal, candidate_id)
-    if history:
+    if not eve_context.is_returning_after_break(last_chat_at):
         return {"reply": None, "created": False}
+    async with service.SessionLocal() as db:
+        if await _latest_message_kind(db, candidate_id) == WELCOME_BACK_KIND:
+            return {"reply": None, "created": False}
     context = await build_context(candidate_id)
+    context.system_prompt += STYLE_NOTES[CHAT_STYLE]
+    reply = await _generate(
+        context,
+        [
+            *context.history[-eve_context.CHAT_HISTORY_MESSAGES :],
+            {"role": "user", "content": WELCOME_BACK_INSTRUCTION},
+        ],
+        latest_message="",
+        candidate_id=candidate_id,
+        session_id=session_id,
+    )
+    message = {"role": "assistant", "content": reply, "kind": WELCOME_BACK_KIND}
+    async with service.SessionLocal() as db:
+        async with db.begin():
+            # Same lock order as the first message, then the session lock the
+            # chat turn uses, so a welcome and a reply never overwrite each other.
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"eve-chat-opening:{candidate_id}"},
+            )
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"eve-chat:{candidate_id}:{session_id}"},
+            )
+            latest = await db.execute(
+                text(
+                    "SELECT max(updated_at) FROM candidate_chat_sessions "
+                    "WHERE candidate_id = :cid"
+                ),
+                {"cid": candidate_id},
+            )
+            latest_at = latest.scalar()
+            if not eve_context.is_returning_after_break(latest_at) or (
+                await _latest_message_kind(db, candidate_id) == WELCOME_BACK_KIND
+            ):
+                return {"reply": None, "created": False}
+            payload = json.dumps([message], ensure_ascii=False)
+            updated = await db.execute(
+                text("""
+                    UPDATE candidate_chat_sessions
+                    SET messages = COALESCE(messages, '[]'::jsonb)
+                                   || CAST(:message AS jsonb),
+                        updated_at = now()
+                    WHERE candidate_id = :cid AND session_id = :sid
+                """),
+                {"cid": candidate_id, "sid": session_id, "message": payload},
+            )
+            if getattr(updated, "rowcount", 0) == 0:
+                await db.execute(
+                    text("""
+                        INSERT INTO candidate_chat_sessions
+                            (id, candidate_id, session_id, messages)
+                        VALUES (gen_random_uuid(), :cid, :sid, CAST(:message AS jsonb))
+                    """),
+                    {"cid": candidate_id, "sid": session_id, "message": payload},
+                )
+    return {"reply": reply, "created": True, "kind": WELCOME_BACK_KIND}
+
+
+async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
+    """Return Eve's first message, or a welcome back after a break.
+
+    A candidate with no chat gets a first message, generated once. A
+    candidate returning after a break gets one welcome-back message.
+    """
+    service = _service()
+    history, last_chat_at = await eve_context.load_chat_history(
+        service.SessionLocal, candidate_id
+    )
+    if history:
+        return await welcome_back_message(candidate_id, session_id, last_chat_at)
+    context = await build_context(candidate_id)
+    context.system_prompt += STYLE_NOTES[CHAT_STYLE]
     reply = await _generate(
         context,
         [{"role": "user", "content": OPENING_INSTRUCTION}],
