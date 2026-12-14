@@ -183,6 +183,28 @@ describe("Dashboard three-panel context", () => {
     expect(view.container.querySelector("[data-testid=resume-context-empty]")).toBeTruthy(); view.unmount();
   });
 
+  it("renders the resume View button beside the dashboard document summary", async () => {
+    saveOnboardingState({ candidateId: "cand-123", candidateToken: "token-abc", isOpenToMatches: true, activeTab: "documents" });
+    setupAxios(); const view = renderDashboard(); await flush();
+    const summary = view.container.querySelector("[data-testid=right-documents-context]");
+    expect(summary.textContent).toContain("Current resume: uploaded-resume.pdf");
+    const viewButton = [...summary.querySelectorAll("button")].find((button) => button.textContent === "View");
+    expect(viewButton).toBeTruthy();
+
+    const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit() {
+      expect(this.action).toContain("/candidate/cand-123/resume/view");
+      expect(this.target).toBe("eve-dashboard-resume-viewer");
+      expect(this.querySelector("input[name='candidate_token']").value).toBe("token-abc");
+    });
+    act(() => viewButton.click());
+    expect(view.container.querySelector("[data-testid=dashboard-resume-viewer]")).toBeTruthy();
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    act(() => view.container.querySelector("[aria-label='Close resume viewer']").click());
+    expect(view.container.querySelector("[data-testid=dashboard-resume-viewer]")).toBeNull();
+    submitSpy.mockRestore();
+    view.unmount();
+  });
+
   it("shows internships with the same resume context", async () => {
     setupAxios({ profiles: [profile({ opportunity_type: "intern" })], resume: { filename: "intern-resume.pdf" } }); const view = renderDashboard(); await flush();
     click(view.container, "internships-tab"); await flush();
