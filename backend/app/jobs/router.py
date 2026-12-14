@@ -745,6 +745,24 @@ async def get_candidate_jobs(
         batch_state["state"] != "fresh" and batch_state["batch_id"] is not None
     )
     get_diagnostics["serving_previous_batch"] = serving_previous_batch
+    # A failed refresh is never retried by the worker on its own; without
+    # this a candidate with no committed batch stays at zero jobs until the
+    # profile changes.  The force path is rate-limited per candidate.
+    if batch_state["state"] == "refresh_failed":
+        try:
+            retried = bool(
+                await _force_recommendation_refresh(candidate_id, current_revision)
+            )
+        except Exception as exc:
+            logger.warning(
+                "[jobs-zero-diagnostics] candidate=%s failed_refresh_retry_error=%s",
+                candidate_id,
+                type(exc).__name__,
+            )
+            retried = False
+        get_diagnostics["failed_refresh_retried"] = retried
+        if retried:
+            batch_state = {**batch_state, "state": "stale_refresh_pending"}
     if serving_previous_batch and response is not None:
         response.headers["X-Recommendation-Freshness"] = batch_state["state"]
     if batch_state["state"] != "fresh" and not serving_previous_batch:

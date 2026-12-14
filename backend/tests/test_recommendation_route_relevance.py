@@ -470,3 +470,35 @@ async def test_candidate_jobs_route_keeps_previous_batch_while_refresh_is_pendin
         "refresh_failed",
         "legacy_unverified",
     }
+
+
+@pytest.mark.asyncio
+async def test_failed_refresh_without_batch_is_retried(monkeypatch):
+    """A candidate whose only refresh failed must not stay at zero jobs."""
+    from fastapi import Response
+
+    from app.jobs import router as jobs_router
+
+    _patch_common(monkeypatch, _jobs())
+    forced = []
+
+    async def failed_state(*_args, **_kwargs):
+        return {"state": "refresh_failed", "batch_id": None, "legacy_row_count": 0}
+
+    async def force(candidate_id, revision):
+        forced.append((candidate_id, revision))
+        return True
+
+    monkeypatch.setattr(jobs_router, "get_current_recommendation_batch_state", failed_state)
+    monkeypatch.setattr(server, "_force_recommendation_refresh", force)
+    response = Response()
+
+    result = await server.get_candidate_jobs(
+        "candidate-1",
+        authorization=f"Bearer {server._issue_candidate_session_token('candidate-1')}",
+        response=response,
+    )
+
+    assert result == []
+    assert forced == [("candidate-1", 0)]
+    assert response.headers["X-Recommendation-Freshness"] == "stale_refresh_pending"
