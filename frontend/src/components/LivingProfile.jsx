@@ -1974,6 +1974,7 @@ function DocumentsTab({
   const [busy, setBusy] = React.useState(false);
   const [deleteError, setDeleteError] = React.useState(null);
   const [confirmDelete, setConfirmDelete] = React.useState(null); // { type: 'resume' } | { type: 'cert', id, filename }
+  const [resumeViewerOpen, setResumeViewerOpen] = React.useState(false);
 
   const authHeaders = candidateToken ? { Authorization: `Bearer ${candidateToken}` } : {};
   const postDocument = (path, formData) =>
@@ -2006,6 +2007,14 @@ function DocumentsTab({
     document.body.appendChild(form);
     form.submit();
     form.remove();
+  };
+
+  const openResumeViewer = () => {
+    if (!candidateToken) {
+      setDeleteError("Document could not be opened. Please try again.");
+      return;
+    }
+    setResumeViewerOpen(true);
   };
 
   const handleResumeReplace = async (file) => {
@@ -2139,6 +2148,55 @@ function DocumentsTab({
         </div>
       )}
 
+      {resumeViewerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4 py-6"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="resume-viewer-title"
+          data-testid="resume-viewer"
+        >
+          <div className="flex h-full w-full max-w-5xl flex-col overflow-hidden rounded-2xl bg-white shadow-xl">
+            <div className="flex items-center justify-between gap-3 border-b border-black/[.06] px-5 py-4">
+              <h2 id="resume-viewer-title" className="truncate text-[14px] font-medium text-[#1F1F1F]">
+                {documents.resume?.filename}
+              </h2>
+              <button
+                type="button"
+                aria-label="Close resume viewer"
+                onClick={() => setResumeViewerOpen(false)}
+                className="shrink-0 rounded-full px-3 py-1.5 text-[12px] text-[#4A4A48] hover:bg-black/[0.05]"
+              >
+                Close
+              </button>
+            </div>
+            <iframe
+              title="Uploaded resume"
+              name="eve-resume-viewer"
+              className="min-h-0 flex-1"
+              src="about:blank"
+            />
+            <form
+              method="post"
+              action={`${API}/candidate/${candidateId}/resume/view`}
+              target="eve-resume-viewer"
+              className="hidden"
+              ref={(form) => {
+                if (form && resumeViewerOpen && form.dataset.submitted !== "true") {
+                  const tokenField = document.createElement("input");
+                  tokenField.type = "hidden";
+                  tokenField.name = "candidate_token";
+                  tokenField.value = candidateToken;
+                  form.appendChild(tokenField);
+                  form.dataset.submitted = "true";
+                  form.submit();
+                }
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Resume */}
       <div>
         <h3 className="text-[13px] font-medium text-[#1F1F1F] mb-3">Resume</h3>
@@ -2154,15 +2212,13 @@ function DocumentsTab({
               {documents.resume.filename}
             </a>
             <div className="flex items-center gap-2 shrink-0">
-              <a
-                href={`${API}/candidate/${candidateId}/resume/view`}
-                onClick={(event) => openDocument(event, `/candidate/${candidateId}/resume/view`)}
-                target="_blank"
-                rel="noreferrer"
+              <button
+                type="button"
+                onClick={openResumeViewer}
                 className="text-[12px] font-normal text-[#4A4A48] bg-black/[0.03] hover:bg-black/[0.06] rounded-full px-3 py-1.5 transition-colors"
               >
                 View
-              </a>
+              </button>
               <input
                 ref={resumeInputRef}
                 type="file"
