@@ -744,6 +744,111 @@ async def retry_pending_metadata_extraction() -> int:
     return completed
 
 
+SKILL_SPLIT_BACKFILL_BATCH_SIZE = int(
+    os.getenv("JOB_SKILL_SPLIT_BACKFILL_BATCH_SIZE", "20")
+)
+
+
+async def backfill_job_skill_split(
+    batch_size: int | None = None, after_id: str | None = None
+) -> tuple[int, int, str | None]:
+    """Re-extract must-have skills for active jobs stored before the split.
+
+    Older rows keep preferred and soft skills in ``skills_required``, which
+    the matcher treats as mandatory.  Each pass re-runs Sarvam extraction on a
+    small batch and persists only successful, marked results.  Returns
+    ``(updated, scanned, last_id)``; pass ``last_id`` back as ``after_id`` to
+    walk the table once without retrying failures in the same run.
+    """
+    from app.job_ingestion.job_ingestion_service import upsert_ats_job
+    from app.job_ingestion.job_skill_extraction import (
+        SKILL_SPLIT_BACKFILL_FLAG,
+        SKILL_SPLIT_VERSION,
+        extract_missing_job_skills,
+    )
+    from app.job_ingestion.lifecycle import candidate_visible_where
+
+    SessionLocal = _get_session_local()
+    updated = 0
+    async with SessionLocal() as db:
+        result = await db.execute(
+            text(f"""
+            SELECT id, ats_type, ats_job_id, title, company_name, department,
+                   location, responsibilities, city, state, country, remote,
+                   company_website_url, company_logo_url, industry, valid_through,
+                   employment_type, experience_required, salary_range, description,
+                   requirements, skills_required, skills, experience_level,
+                   structured_data, remote_policy, job_url
+            FROM job_descriptions
+            WHERE {candidate_visible_where("job_descriptions")}
+              AND COALESCE(structured_data->>'skill_split_version', '')
+                  <> :version
+              AND json_array_length(COALESCE(skills_required, '[]'::json)) > 0
+              AND COALESCE(description, '') <> ''
+              AND (CAST(:after_id AS TEXT) IS NULL OR id::text > :after_id)
+            ORDER BY id::text
+            LIMIT :batch_size
+        """),
+            {
+                "version": str(SKILL_SPLIT_VERSION),
+                "after_id": after_id,
+                "batch_size": batch_size or SKILL_SPLIT_BACKFILL_BATCH_SIZE,
+            },
+        )
+        rows = result.mappings().all()
+        for row in rows:
+            job = dict(row)
+            structured = job.get("structured_data")
+            structured = dict(structured) if isinstance(structured, dict) else {}
+            # Force a real extraction; a stored "complete" status predates
+            # the split and must not short-circuit it.
+            structured["metadata_extraction_status"] = "pending_retry"
+            job["structured_data"] = structured
+            job[SKILL_SPLIT_BACKFILL_FLAG] = True
+            try:
+                job = await extract_missing_job_skills(job)
+                result_data = job.get("structured_data") or {}
+                if (
+                    result_data.get("skill_split_version") != SKILL_SPLIT_VERSION
+                    or result_data.get("metadata_extraction_status") != "complete"
+                ):
+                    continue
+                job.pop(SKILL_SPLIT_BACKFILL_FLAG, None)
+                await upsert_ats_job(db, job)
+                await db.commit()
+                updated += 1
+            except Exception as exc:
+                logger.warning(
+                    "[job-scheduler] skill split backfill failed id=%s: %s",
+                    row.get("id"),
+                    type(exc).__name__,
+                )
+                await db.rollback()
+    last_id = str(rows[-1]["id"]) if rows else None
+    logger.info(
+        "[job-scheduler] skill split backfill updated=%d scanned=%d",
+        updated,
+        len(rows),
+    )
+    return updated, len(rows), last_id
+
+
+_skill_split_cursor: str | None = None
+
+
+async def _skill_split_backfill_tick() -> None:
+    # Walk forward through the table so a row that keeps failing cannot
+    # block the rest; wrap around once the end is reached.
+    global _skill_split_cursor
+    try:
+        _updated, scanned, last_id = await backfill_job_skill_split(
+            after_id=_skill_split_cursor
+        )
+        _skill_split_cursor = last_id if scanned else None
+    except Exception:
+        logger.exception("[job-scheduler] skill split backfill tick failed")
+
+
 async def sync_fantastic_jobs() -> dict:
     """Sync both bounded Fantastic active feeds through the shared persistence path."""
     from app.job_ingestion.connectors.fantastic import FantasticClient
@@ -1150,6 +1255,18 @@ def start_scheduler() -> None:
             trigger="interval",
             seconds=10,
             id="job_indexing_worker",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+    if os.getenv("JOB_SKILL_SPLIT_BACKFILL_ENABLED", "true").lower() == "true":
+        # Small batches every 10 minutes keep Sarvam usage bounded; the
+        # filter stops selecting rows once they carry the split marker.
+        _scheduler.add_job(
+            _skill_split_backfill_tick,
+            trigger="interval",
+            minutes=10,
+            id="job_skill_split_backfill",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
