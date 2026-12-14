@@ -124,6 +124,7 @@ export default function ResumeEditor() {
   const [remainingCredits] = React.useState(initialRemainingCredits === null ? null : Number(initialRemainingCredits));
   const [confirmedSkills, setConfirmedSkills] = React.useState(selectedSkills);
   const [skillConfirmations, setSkillConfirmations] = React.useState({});
+  const [originalMissing, setOriginalMissing] = React.useState(false);
   const [rejectedChangeIds, setRejectedChangeIds] = React.useState(() => {
     try { return new Set(JSON.parse(window.localStorage.getItem(`${chatStorageKey}:interaction`) || "{}").rejected || []); } catch { return new Set(); }
   });
@@ -435,7 +436,7 @@ export default function ResumeEditor() {
     }}
     className="mt-2 leading-6 outline-none rounded hover:bg-slate-50 focus:bg-amber-50 focus:ring-1 focus:ring-amber-300"
   />;
-  const hasOriginal = Boolean(guidance?.original_resume_mime_type);
+  const hasOriginal = Boolean(guidance?.original_resume_mime_type) && !originalMissing;
   const unsavedChanges = list(resume.document_changes).filter((item) => item?.change_id && !appliedChangeIds.has(item.change_id));
   const download = async () => {
     if (!result?.resume_download_url) return;
@@ -449,7 +450,8 @@ export default function ResumeEditor() {
     <div className="mx-auto grid max-w-[1500px] gap-6 lg:grid-cols-[minmax(320px,40%)_minmax(0,60%)]">
       <article className={`order-2 bg-white shadow-lg transition-shadow ${hasOriginal ? "p-4 md:p-6" : "min-h-[1056px] px-8 py-12 md:px-16"} ${applyingSuggestion ? "ring-2 ring-[#70659A] shadow-xl" : ""}`} data-testid="resume-document">
         {applyingSuggestion && <div className="mb-4 flex items-center gap-2 rounded-lg bg-violet-50 px-3 py-2 text-xs text-violet-800" role="status"><span className="inline-block h-2 w-2 animate-pulse rounded-full bg-violet-600" /> Eve is placing the approved update in the correct section…</div>}
-        {hasOriginal && <ResumeCanvas candidateId={candidateId} recommendationId={recommendationId} changes={unsavedChanges} savedChanges={appliedDocumentChanges} refreshKey={result} onEditLine={editLine} />}
+        {hasOriginal && <ResumeCanvas candidateId={candidateId} recommendationId={recommendationId} changes={unsavedChanges} savedChanges={appliedDocumentChanges} refreshKey={result} onEditLine={editLine} onUnavailable={() => setOriginalMissing(true)} />}
+        {originalMissing && <p className="mb-4 rounded bg-amber-50 p-3 text-sm text-amber-800" data-testid="resume-original-missing">We couldn't find your uploaded resume file, so it can't be edited directly. Upload your resume again from your profile to edit it here; until then you can edit the text below.</p>}
         <details open={!hasOriginal} className={hasOriginal ? "mt-6 rounded-lg border bg-slate-50 p-4" : ""} data-testid="resume-text-editor">
         <summary className={hasOriginal ? "cursor-pointer text-sm font-medium text-slate-700" : "sr-only"}>Edit as text (used for job matching)</summary>
         <header className="border-b-2 border-slate-800 pb-5 text-center"><Editable value={resume.name} onChange={(v) => update("name", v)} className="text-3xl font-bold tracking-wide" testId="resume-name" /><Editable value={resume.headline} onChange={(v) => update("headline", v)} className="mt-1 text-lg text-slate-600" testId="resume-headline" /><Editable value={[resume.location, resume.email, resume.phone].filter(Boolean).join(" | ")} onChange={(v) => { const [location, email, phone] = v.split("|").map((x) => x.trim()); setResume((old) => ({ ...old, location, email, phone })); }} className="mt-2 text-sm text-slate-600" testId="resume-contact" /></header>

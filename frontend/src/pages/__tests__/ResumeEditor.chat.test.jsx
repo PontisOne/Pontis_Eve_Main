@@ -147,6 +147,24 @@ describe("ResumeEditor Fix My Resume chat", () => {
     await unmount();
   });
 
+  it("opens the text editor when the uploaded file is missing on the server", async () => {
+    axios.get.mockImplementation(async (url) => {
+      if (url.endsWith("/resume-chat")) return { data: chatPayload };
+      return { data: { resume, match_score: 50, missing_skills: [], original_resume_mime_type: "application/pdf" } };
+    });
+    axios.post.mockImplementation(async (url) => {
+      if (url.endsWith("/resume/draft")) throw { response: { status: 404, data: { detail: "Your uploaded resume file was not found. Upload it again to edit it." } } };
+      return { data: {} };
+    });
+    const { container, unmount } = await renderEditor();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
+
+    expect(byTestId(container, "resume-original-missing").textContent).toMatch(/Upload your resume again/);
+    expect(byTestId(container, "resume-canvas")).toBeNull();
+    expect(byTestId(container, "resume-text-editor").open).toBe(true);
+    await unmount();
+  });
+
   it("shows the candidate's own resume and saves a line edited on the page", async () => {
     axios.get.mockImplementation(async (url) => {
       if (url.endsWith("/resume-chat")) return { data: chatPayload };

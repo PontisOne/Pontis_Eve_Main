@@ -70,6 +70,7 @@ export default function ResumeCanvas({
   savedChanges,
   refreshKey,
   onEditLine,
+  onUnavailable,
 }) {
   const [draft, setDraft] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
@@ -102,6 +103,8 @@ export default function ResumeCanvas({
           if (!active) return;
           const detail = failure?.response?.data?.detail;
           setError(typeof detail === "string" ? detail : "Your resume could not be rendered right now.");
+          // No stored upload to edit: the page offers the text editor instead.
+          if (failure?.response?.status === 404) onUnavailable?.();
         })
         .finally(() => {
           if (active) setBusy(false);

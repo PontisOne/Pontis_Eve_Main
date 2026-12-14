@@ -1461,7 +1461,8 @@ async def render_resume_draft(
     )
     if not original or not original.is_file():
         raise HTTPException(
-            status_code=404, detail="The uploaded resume was not found."
+            status_code=404,
+            detail="Your uploaded resume file was not found. Upload it again to edit it.",
         )
     suffix = original.suffix.casefold()
     mime = _DOCX_MIME if suffix == ".docx" else "application/pdf"
