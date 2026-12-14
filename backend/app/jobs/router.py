@@ -737,7 +737,17 @@ async def get_candidate_jobs(
         )
     get_diagnostics["batch_state"] = batch_state["state"]
     get_diagnostics["batch_id"] = batch_state["batch_id"]
-    if batch_state["state"] != "fresh":
+    # A newer profile revision (every chat turn bumps it) must not blank the
+    # list while its refresh is pending: keep serving the latest committed
+    # batch.  Its rows are still revalidated below against the current
+    # profile and job metadata, and the header tells the client it is stale.
+    serving_previous_batch = (
+        batch_state["state"] != "fresh" and batch_state["batch_id"] is not None
+    )
+    get_diagnostics["serving_previous_batch"] = serving_previous_batch
+    if serving_previous_batch and response is not None:
+        response.headers["X-Recommendation-Freshness"] = batch_state["state"]
+    if batch_state["state"] != "fresh" and not serving_previous_batch:
         get_diagnostics["get_success"] = True
         get_diagnostics["stale_recommendation_rows"] = batch_state["legacy_row_count"]
         if response is not None:

@@ -441,3 +441,29 @@ async def test_api_and_chat_route_eligibility_ids_match(monkeypatch):
     assert api_ids == {"job-relevant"}
     assert "Python Backend Engineer" in captured[0]
     assert "Python Backend Engineer" in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_candidate_jobs_route_keeps_previous_batch_while_refresh_is_pending(
+    monkeypatch,
+):
+    """A newer profile revision must not blank the list before its refresh."""
+    from fastapi import Response
+
+    candidate = {**_candidate(), "matching_profile_revision": 1}
+    _patch_common(monkeypatch, _jobs(), candidate=candidate)
+    response = Response()
+
+    result = await server.get_candidate_jobs(
+        "candidate-1",
+        authorization=f"Bearer {server._issue_candidate_session_token('candidate-1')}",
+        response=response,
+    )
+
+    assert [item["title"] for item in result] == ["Python Backend Engineer"]
+    assert response.headers["X-Recommendation-Freshness"] in {
+        "stale_refresh_pending",
+        "stale_refresh_in_progress",
+        "refresh_failed",
+        "legacy_unverified",
+    }

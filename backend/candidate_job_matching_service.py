@@ -1,5 +1,6 @@
-import html
+import asyncio
 import hashlib
+import html
 import json
 import logging
 import re
@@ -23,12 +24,18 @@ from embedding_service import (
     generate_embedding,
 )
 from location_matching import (
+    candidate_location,
     country_eligible,
     job_location,
     location_preference_matches,
     location_preference_score,
 )
-from qdrant_service import merge_search_results, search_job_chunks
+from qdrant_service import (
+    RetrievalDiagnostics,
+    SearchResults,
+    merge_search_results,
+    search_job_chunks,
+)
 from recommendation_refresh_lease import (
     acquire_refresh_lease,
     release_refresh_lease,
@@ -87,6 +94,8 @@ class MatchingRefreshResult:
 timezone = UTC
 
 QDRANT_TOP_K = 150
+# Upper bound on the merged semantic-document pool before eligibility.
+RETRIEVAL_POOL_LIMIT = 300
 MAX_RECOMMENDATIONS = 50
 REFRESH_LEASE_SECONDS = 120
 _refresh_lease_context: ContextVar[tuple[Any, str, str, int] | None] = ContextVar(
@@ -435,6 +444,10 @@ def _check_hard_constraints(
 
 
 EXPERIENCE_EPSILON_YEARS = 1e-6
+# A candidate may be shown a job whose stated minimum is at most this many
+# years above their own experience (product decision, 2026-12-14): someone
+# with 2.9 years still qualifies for a "3+" or "3.5+ years" role.
+EXPERIENCE_STRETCH_YEARS = 1.0
 _EXPERIENCE_MONTHS = {
     "jan": 1,
     "january": 1,
@@ -645,8 +658,39 @@ def _role_tokens(role: str) -> set:
     return {t for t in _phrase_set(role) if t not in _GENERIC_ROLE_WORDS}
 
 
+_ROLE_NOUN_WORDS = {
+    "developer",
+    "engineer",
+    "programmer",
+    "specialist",
+    "consultant",
+    "architect",
+    "manager",
+    "analyst",
+    "designer",
+    "administrator",
+    "director",
+    "officer",
+    "head",
+    "expert",
+    "professional",
+    "lead",
+    "scientist",
+    "intern",
+    "trainee",
+    "tester",
+}
+
+
 def _is_technology_only_role(role: str) -> bool:
-    """Return whether a preference contains technology but no role intent."""
+    """Return whether a preference names a technology but no job at all.
+
+    "Python" or "React" carries no role intent, but "Python Developer" is a
+    real role: the job noun makes it one even though "python" is its only
+    distinguishing token.
+    """
+    if _phrase_set(role) & _ROLE_NOUN_WORDS:
+        return False
     tokens = _role_tokens(role)
     return bool(tokens) and tokens.issubset(_ROLE_TECHNOLOGY_TOKENS)
 
@@ -1586,7 +1630,8 @@ def experience_eligibility(
     if (
         candidate_years is not None
         and min_years is not None
-        and candidate_years + EXPERIENCE_EPSILON_YEARS < min_years
+        and candidate_years + EXPERIENCE_STRETCH_YEARS + EXPERIENCE_EPSILON_YEARS
+        < min_years
     ):
         reason = "candidate_below_job_minimum"
     elif (
@@ -2336,6 +2381,15 @@ def _preference_signal_guard(
             backfill = [str(value).strip() for value in backfill if str(value).strip()]
             if backfill:
                 signals["target_roles"] = backfill
+                # The restored roles are the candidate's explicit direction, so
+                # they must drive target-role retrieval and ranking as well.
+                signals["has_explicit_target_roles"] = True
+                signals["_target_role_query"] = _build_target_role_retrieval_text(
+                    backfill,
+                    current_role=str(candidate.get("current_role") or "").strip(),
+                    past_roles=signals.get("past_roles") or [],
+                    skills=signals.get("skills") or [],
+                )
                 logger.info(
                     "[matching] backfilled missing target role signals "
                     "candidate=%s roles=%s",
@@ -3220,6 +3274,133 @@ async def _mark_chat_matching_completed(
     return result.rowcount == 1
 
 
+def _union_search_results(primary: Any, extra: Any) -> Any:
+    """Union two result sets by job id, keeping the best score and metadata.
+
+    Plain lists (legacy adapters) stay plain lists so their lexical-only
+    compatibility handling is unchanged.
+    """
+    combined: dict[str, float] = {}
+    for job_id, score in [*primary, *extra]:
+        combined[job_id] = max(combined.get(job_id, float("-inf")), score)
+    merged = sorted(combined.items(), key=lambda item: item[1], reverse=True)
+    if not hasattr(primary, "metadata_by_job_id") and not hasattr(
+        extra, "metadata_by_job_id"
+    ):
+        return merged
+    metadata: dict[str, Any] = {}
+    for results in (extra, primary):
+        metadata.update(getattr(results, "metadata_by_job_id", None) or {})
+
+    def diag(results: Any) -> RetrievalDiagnostics:
+        value = getattr(results, "diagnostics", None)
+        if isinstance(value, RetrievalDiagnostics):
+            return value
+        return RetrievalDiagnostics(len(results), len(results), 0, len(results), 0)
+
+    first, second = diag(primary), diag(extra)
+    valid = first.valid_job_ids + second.valid_job_ids
+    diagnostics = RetrievalDiagnostics(
+        raw_hits=first.raw_hits + second.raw_hits,
+        valid_job_ids=valid,
+        invalid_job_ids=first.invalid_job_ids + second.invalid_job_ids,
+        unique_job_ids=len(merged),
+        duplicate_points_removed=max(0, valid - len(merged)),
+    )
+    return SearchResults(merged, diagnostics, metadata)
+
+
+def _embed_and_search(text_value: str, country_code: str | None = None) -> Any:
+    """Embed ``text_value`` and search Qdrant; CPU/network bound and blocking.
+
+    The unfiltered search always runs: a job's indexed country can be stale,
+    and location eligibility is decided later from Postgres.  When the
+    candidate's country is known, a second search scoped to that country is
+    unioned in so local jobs are not crowded out of the global top-K by
+    foreign jobs that country eligibility would reject anyway.
+    """
+    vector = generate_embedding(text_value)
+    results = search_job_chunks(vector, limit=QDRANT_TOP_K)
+    if country_code:
+        local = search_job_chunks(
+            vector, limit=QDRANT_TOP_K, country_code=country_code
+        )
+        results = _union_search_results(results, local)
+    return results
+
+
+async def _search_by_text(text_value: str, country_code: str | None = None) -> Any:
+    """Run embedding + Qdrant search off the event loop.
+
+    Encoding takes 1-2s per query on the production CPU; running it inline
+    stalled the loop long enough for APScheduler ticks to be missed.
+    """
+    return await asyncio.to_thread(_embed_and_search, text_value, country_code)
+
+
+def _retrieval_country_code(candidate: dict[str, Any]) -> str | None:
+    try:
+        code = candidate_location(candidate).get("country_code")
+    except Exception:
+        return None
+    return str(code).upper() if code else None
+
+
+TITLE_RETRIEVAL_LIMIT = 200
+
+
+async def _title_matched_job_ids(
+    SessionLocal: Any, target_roles: list[str], opportunity_types: list[str]
+) -> list[str]:
+    """Postgres retrieval of visible jobs whose title names a target role.
+
+    Qdrant is an accelerator and its index can lag Postgres; a job titled
+    "Python Developer" must reach eligibility for a candidate who asked for
+    that role even when it is not in the semantic top-K.  Every meaningful
+    role token must appear in the title, so "Python Developer" never pulls
+    in a generic "Developer" job.
+    """
+    clauses: list[str] = []
+    params: dict[str, Any] = {"opportunity_types": opportunity_types}
+    for role_index, role in enumerate(target_roles[:5]):
+        tokens = sorted(
+            token
+            for token in _role_tokens(role)
+            if re.fullmatch(r"[a-z0-9][a-z0-9#.+]*", token) and len(token) > 1
+        )
+        if not tokens:
+            continue
+        token_clauses = []
+        for token_index, token in enumerate(tokens[:4]):
+            key = f"title_{role_index}_{token_index}"
+            # Whole-word match so "java" never matches "javascript".
+            params[key] = rf"\m{re.escape(token)}\M"
+            token_clauses.append(f"title ~* :{key}")
+        clauses.append("(" + " AND ".join(token_clauses) + ")")
+    if not clauses:
+        return []
+    async with SessionLocal() as db:
+        rows = await db.execute(
+            text(
+                """
+                SELECT id
+                FROM job_descriptions
+                WHERE {visible_where}
+                  AND COALESCE(opportunity_type, 'jobs') = ANY(:opportunity_types)
+                  AND ({title_match})
+                ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST
+                LIMIT {limit}
+            """.format(
+                    visible_where=candidate_visible_where("job_descriptions"),
+                    title_match=" OR ".join(clauses),
+                    limit=TITLE_RETRIEVAL_LIMIT,
+                )
+            ),
+            params,
+        )
+        return [str(row[0]) for row in rows.fetchall()]
+
+
 @_lease_safe_refresh
 async def refresh_candidate_job_matches(
     candidate_id: str,
@@ -3397,6 +3578,7 @@ async def refresh_candidate_job_matches(
             diagnostics={"fields": propagation_failures},
         )
     opportunity_type = signals.get("opportunity_type", "jobs")
+    retrieval_country = _retrieval_country_code(signals.get("_candidate") or candidate)
     candidate_text = build_candidate_text(candidate)
     if not candidate_text.strip():
         logger.info(
@@ -3437,33 +3619,29 @@ async def refresh_candidate_job_matches(
                 text_value = str(document.get("text") or "").strip()
                 if not text_value:
                     continue
-                for job_id, score in search_job_chunks(
-                    generate_embedding(text_value), limit=QDRANT_TOP_K
+                for job_id, score in await _search_by_text(
+                    text_value, retrieval_country
                 ):
                     score_by_job[job_id] = max(
                         score_by_job.get(job_id, float("-inf")), score
                     )
             job_scores = sorted(
                 score_by_job.items(), key=lambda item: item[1], reverse=True
-            )[:QDRANT_TOP_K]
+            )[:RETRIEVAL_POOL_LIMIT]
             if not job_scores:
                 logger.warning(
                     "[matching] semantic_documents_empty_results "
                     "candidate=%s fallback=aggregate",
                     candidate_id,
                 )
-                job_scores = search_job_chunks(
-                    generate_embedding(candidate_text), limit=QDRANT_TOP_K
-                )
+                job_scores = await _search_by_text(candidate_text, retrieval_country)
         else:
             logger.info(
                 "[matching] semantic_document_retrieval_unavailable "
                 "candidate=%s fallback=aggregate",
                 candidate_id,
             )
-            job_scores = search_job_chunks(
-                generate_embedding(candidate_text), limit=QDRANT_TOP_K
-            )
+            job_scores = await _search_by_text(candidate_text, retrieval_country)
     except Exception as exc:
         _emit_refresh_diagnostics(
             candidate_id,
@@ -3525,9 +3703,8 @@ async def refresh_candidate_job_matches(
             target_role_query,
             signals["target_roles"],
         )
-        target_role_scores = search_job_chunks(
-            generate_embedding(target_role_query),
-            limit=QDRANT_TOP_K,
+        target_role_scores = await _search_by_text(
+            target_role_query, retrieval_country
         )
         target_diag = getattr(target_role_scores, "diagnostics", None)
         telemetry["retrieval"].update(
@@ -3584,6 +3761,36 @@ async def refresh_candidate_job_matches(
     job_scores, merged_retrieval_diagnostics = merge_search_results(
         broad_retrieval, target_role_retrieval
     )
+    # Explicit target roles also retrieve straight from Postgres by title, so
+    # a lagging vector index cannot hide jobs named after the candidate's role.
+    telemetry["retrieval"]["title_match_jobs"] = 0
+    if signals.get("has_explicit_target_roles"):
+        try:
+            title_ids = await _title_matched_job_ids(
+                SessionLocal,
+                list(signals.get("target_roles") or []),
+                [opportunity_type, "job"]
+                if opportunity_type == "jobs"
+                else [opportunity_type],
+            )
+        except Exception as exc:
+            logger.warning(
+                "[matching] candidate=%s title_retrieval_failed error=%s",
+                candidate_id,
+                type(exc).__name__,
+            )
+            title_ids = []
+        known_ids = {job_id for job_id, _ in job_scores}
+        added = [job_id for job_id in title_ids if job_id not in known_ids]
+        job_scores = [*job_scores, *((job_id, 0.0) for job_id in added)]
+        telemetry["retrieval"]["title_match_jobs"] = len(title_ids)
+        telemetry["retrieval"]["title_match_added"] = len(added)
+        logger.info(
+            "[matching] candidate=%s title_retrieval matched=%d added=%d",
+            candidate_id,
+            len(title_ids),
+            len(added),
+        )
     telemetry["retrieval"].update(
         {
             "merged_unique_jobs": (
@@ -3848,6 +4055,7 @@ async def refresh_candidate_job_matches(
     rejected_role_evidence = 0
     rejected_insufficient_evidence = 0
     rejected_preferences = 0
+    preference_rejection_reasons: dict[str, int] = {}
     for index, (job_id, job_data) in enumerate(job_details.items(), start=1):
         if index == 1 or index % 25 == 0:
             async with SessionLocal() as lease_db:
@@ -3875,6 +4083,10 @@ async def refresh_candidate_job_matches(
             signals, job_data, candidate_years
         )
         if not preference_eligible:
+            for reason in ineligibility:
+                preference_rejection_reasons[reason] = (
+                    preference_rejection_reasons.get(reason, 0) + 1
+                )
             if "experience_outside_required_range" in ineligibility:
                 rejected_experience += 1
                 experience_ineligible_job_ids.add(job_id)
@@ -3976,6 +4188,7 @@ async def refresh_candidate_job_matches(
         {
             "experience_rejections": rejected_experience,
             "preference_rejections": rejected_preferences,
+            "rejection_reasons": dict(sorted(preference_rejection_reasons.items())),
             "combined_skill_role_rejections": rejected_skills_role,
             "mandatory_skill_rejections": rejected_mandatory_skills,
             "role_evidence_rejections": rejected_role_evidence,
@@ -3995,6 +4208,11 @@ async def refresh_candidate_job_matches(
         rejected_preferences,
         retrieved_job_ids_not_returned_by_database_query,
         len(ranked_jobs),
+    )
+    logger.info(
+        "[matching] candidate=%s eligibility_rejection_reasons=%s",
+        candidate_id,
+        dict(sorted(preference_rejection_reasons.items())),
     )
 
     logger.info(

@@ -2898,3 +2898,133 @@ def test_ten_preferred_jobs_exclude_relocation_fallbacks():
     )
     assert len(result) == 10
     assert all(item[2]["location_pool"] == "preferred" for item in result)
+
+
+def test_language_qualified_titles_are_roles_not_technologies():
+    assert not matcher._is_technology_only_role("Python Developer")
+    assert not matcher._is_technology_only_role("Java Engineer")
+    assert not matcher._is_technology_only_role("React Developer")
+    assert matcher._is_technology_only_role("Python")
+    assert matcher._is_technology_only_role("React")
+
+
+def test_python_developer_preference_drives_target_role_retrieval():
+    signals = matcher._build_candidate_signals(
+        {
+            "current_role": "Software Engineer",
+            "skills": ["Python"],
+            "raw_data": {"preferred_roles": ["Python Developer"]},
+        }
+    )
+
+    assert signals["target_roles"] == ["Python Developer"]
+    assert signals["has_explicit_target_roles"] is True
+
+
+def test_backfilled_target_roles_enable_target_role_retrieval():
+    candidate = {
+        "id": "candidate-1",
+        "current_role": "Software Engineer",
+        "preferred_roles": ["Platform Engineer"],
+        "_prefs_row": {"preferred_roles": ["Platform Engineer"]},
+    }
+    signals = {
+        "target_roles": ["Software Engineer"],
+        "has_explicit_target_roles": False,
+        "skills": ["Python"],
+        "past_roles": [],
+        "preferred_locations": [],
+    }
+
+    matcher._preference_signal_guard(candidate, signals)
+
+    assert signals["target_roles"] == ["Platform Engineer"]
+    assert signals["has_explicit_target_roles"] is True
+    assert "Platform Engineer" in signals["_target_role_query"]
+
+
+def test_experience_gate_allows_jobs_up_to_one_year_above_candidate():
+    assert matcher.experience_eligibility(2.87, "3+ years of experience")["eligible"]
+    assert matcher.experience_eligibility(2.87, "3.5+ years of experience")[
+        "eligible"
+    ]
+    rejected = matcher.experience_eligibility(2.87, "4+ years of experience")
+    assert not rejected["eligible"]
+    assert rejected["rejection_reason"] == "candidate_below_job_minimum"
+
+
+def test_country_scoped_search_is_unioned_with_unfiltered_search(monkeypatch):
+    calls = []
+
+    def search(vector, limit, country_code=None):
+        calls.append(country_code)
+        if country_code == "IN":
+            return SearchResults(
+                [("local-job", 0.5), ("shared-job", 0.4)],
+                RetrievalDiagnostics(2, 2, 0, 2, 0),
+                {"local-job": {}, "shared-job": {}},
+            )
+        return SearchResults(
+            [("global-job", 0.9), ("shared-job", 0.7)],
+            RetrievalDiagnostics(2, 2, 0, 2, 0),
+            {"global-job": {}, "shared-job": {}},
+        )
+
+    monkeypatch.setattr(matcher, "generate_embedding", lambda _text: [0.1])
+    monkeypatch.setattr(matcher, "search_job_chunks", search)
+
+    results = matcher._embed_and_search("python developer", "IN")
+
+    assert calls == [None, "IN"]
+    assert list(results) == [
+        ("global-job", 0.9),
+        ("shared-job", 0.7),
+        ("local-job", 0.5),
+    ]
+    assert set(results.metadata_by_job_id) == {"global-job", "shared-job", "local-job"}
+    assert results.diagnostics.unique_job_ids == 3
+
+    calls.clear()
+    matcher._embed_and_search("python developer", None)
+    assert calls == [None]
+
+
+@pytest.mark.asyncio
+async def test_title_retrieval_requires_every_role_token_as_a_whole_word():
+    captured = {}
+
+    class _Rows:
+        def fetchall(self):
+            return [("job-1",), ("job-2",)]
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def execute(self, statement, params=None):
+            captured["sql"] = str(statement)
+            captured["params"] = params
+            return _Rows()
+
+    ids = await matcher._title_matched_job_ids(
+        lambda: _Session(), ["Python Developer", "Senior Developer"], ["jobs", "job"]
+    )
+
+    assert ids == ["job-1", "job-2"]
+    patterns = [
+        value for key, value in captured["params"].items() if key.startswith("title_")
+    ]
+    # "Senior Developer" has no meaningful token and must not match every job.
+    assert patterns == [r"\mpython\M"]
+    assert "title ~* :title_0_0" in captured["sql"]
+
+
+@pytest.mark.asyncio
+async def test_title_retrieval_skips_query_without_meaningful_role_tokens():
+    def factory():
+        raise AssertionError("no query expected")
+
+    assert await matcher._title_matched_job_ids(factory, ["Developer"], ["jobs"]) == []

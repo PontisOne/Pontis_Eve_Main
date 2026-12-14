@@ -75,6 +75,9 @@ def test_refresh_does_not_filter_qdrant_by_country_before_location_validation(
         def fetchone(self):
             return self.mapping
 
+        def fetchall(self):
+            return []
+
     class Session:
         async def __aenter__(self):
             return self
@@ -87,6 +90,8 @@ def test_refresh_does_not_filter_qdrant_by_country_before_location_validation(
             if "SELECT * FROM candidates" in sql:
                 return Result(candidate)
             if "FROM candidate_preferences" in sql:
+                return Result(None)
+            if "FROM job_descriptions" in sql:
                 return Result(None)
             raise AssertionError(f"Unexpected SQL: {sql}")
 
@@ -106,7 +111,7 @@ def test_refresh_does_not_filter_qdrant_by_country_before_location_validation(
         return True
 
     def search(_vector, limit=None, country_code=None):
-        captured["country_code"] = country_code
+        captured.setdefault("country_codes", []).append(country_code)
         return []
 
     monkeypatch.setattr(matcher, "acquire_refresh_lease", acquire)
@@ -124,5 +129,8 @@ def test_refresh_does_not_filter_qdrant_by_country_before_location_validation(
         )
     )
 
-    assert result is False
-    assert captured["country_code"] is None
+    assert not getattr(result, "recommendations_persisted", 0)
+    # The unfiltered search always runs, so a stale indexed country can never
+    # hide a job; the candidate's country only adds a supplementary search.
+    assert captured["country_codes"][0] is None
+    assert set(captured["country_codes"]) <= {None, "IN"}
