@@ -17,10 +17,16 @@ logger = logging.getLogger(__name__)
 
 _SYSTEM = (
     "Extract job metadata and return exactly one JSON object with these keys: "
-    "skills (array of strings), experience_required (string or null), "
-    "salary_range (string or null), employment_type (string or null). "
-    "Extract only concise candidate-relevant skills or capabilities explicitly required or preferred. "
-    "Include technologies, tools, methodologies, professional capabilities, and genuine soft skills. "
+    "must_have_skills (array of strings), nice_to_have_skills (array of strings), "
+    "experience_required (string or null), salary_range (string or null), "
+    "employment_type (string or null). "
+    "must_have_skills: at most 8 hard skills the posting states a candidate MUST "
+    "already have (technologies, tools, platforms, certifications, core domain "
+    "methods), taken from required/must-have/minimum qualifications. Never put "
+    "soft skills, personality traits, or anything marked preferred, plus, bonus, "
+    "or nice to have in must_have_skills. When unsure, use nice_to_have_skills. "
+    "nice_to_have_skills: other candidate-relevant skills the posting mentions, "
+    "including preferred skills and genuine soft skills. "
     "Never return company names, job titles, salary, location, benefits, employment type, years of "
     "experience, marketing language, business outcomes, or generic industry/domain labels. "
     "A product is valid only when a candidate can use it as a tool or platform. Return canonical names "
@@ -57,6 +63,40 @@ _DOMAIN_ONLY = {
     "financial",
 }
 _DETERMINISTIC_ATS_PROVIDERS = {"greenhouse", "lever", "ashby"}
+# Bumped when skills_required started holding only must-have skills.  Rows
+# without this marker may carry a padded required list from older runs.
+SKILL_SPLIT_VERSION = 2
+# Transient (never persisted) flag set by the backfill on stored rows whose
+# required list may be padded and must be rebuilt from the model output.
+SKILL_SPLIT_BACKFILL_FLAG = "_skill_split_backfill"
+MAX_MUST_HAVE_SKILLS = 10
+# Soft skills never gate eligibility, whatever the posting or model says.
+_SOFT_SKILL_KEYS = {
+    canonical_skill_key(value)
+    for value in (
+        "communication", "communication skills", "verbal communication",
+        "written communication", "teamwork", "team player", "collaboration",
+        "leadership", "problem solving", "problem-solving", "critical thinking",
+        "time management", "attention to detail", "interpersonal skills",
+        "adaptability", "creativity", "work ethic", "self-motivated",
+        "multitasking", "organizational skills", "analytical skills",
+        "stakeholder management", "customer service", "presentation skills",
+        "negotiation", "decision making", "ownership", "fast learner",
+    )
+}
+
+
+def _must_have_only(values: list[str]) -> list[str]:
+    hard = [
+        value for value in values if canonical_skill_key(value) not in _SOFT_SKILL_KEYS
+    ]
+    return hard[:MAX_MUST_HAVE_SKILLS]
+
+
+def _mark_skill_split(job: dict[str, Any]) -> None:
+    structured = job.get("structured_data")
+    if isinstance(structured, dict):
+        structured["skill_split_version"] = SKILL_SPLIT_VERSION
 
 
 def _clean_extracted_skills(values: Any, job: dict[str, Any]) -> list[str]:
@@ -160,7 +200,22 @@ def has_sufficient_global_provider_metadata(job: dict[str, Any]) -> bool:
 
 
 async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
-    """Monotonically enrich provider skills with optional semantic extraction."""
+    """Enrich provider skills, keeping must-have apart from nice-to-have.
+
+    ``skills_required`` holds only must-have hard skills (a matching gate);
+    ``skills`` holds every relevant skill (ranking and search only).
+    """
+    structured_in = job.get("structured_data")
+    split_current = (
+        isinstance(structured_in, dict)
+        and structured_in.get("skill_split_version") == SKILL_SPLIT_VERSION
+    )
+    # A pre-split required list may be padded with preferred/soft skills, so
+    # it is only trusted as must-have once it carries the current marker or
+    # came from the provider/normalizer in this run.
+    original_required = _must_have_only(
+        _clean_extracted_skills(job.get("skills_required"), job)
+    )
     original = _clean_extracted_skills(
         merge_skills(job.get("skills_required"), job.get("skills")), job
     )
@@ -193,6 +248,7 @@ async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
         # or unusable canonical skills.
         (
             status == "complete"
+            and split_current
             and job.get("ats_type") not in {"fantastic", "theirstack"}
         )
         or (
@@ -212,6 +268,13 @@ async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
             and not job.get("skills_required")
         )
     ):
+        # Provider/normalizer required lists are explicit requirements; only
+        # strip soft skills and cap them.  A pre-split stored list is left as
+        # is here and re-extracted by the skill-split backfill instead.
+        if split_current or status != "complete":
+            if job.get("skills_required"):
+                job["skills_required"] = original_required
+            _mark_skill_split(job)
         return job
     try:
         # LEGACY GROQ IMPLEMENTATION - INACTIVE
@@ -244,10 +307,31 @@ async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
         payload = json.loads(response.choices[0].message.content or "{}")
         if not isinstance(payload, dict):
             raise ValueError("LLM returned non-object JSON")
-        llm_skills = _clean_extracted_skills(payload.get("skills"), job)
-        skills = merge_skills(original, llm_skills, canonical_display=True)
+        # A response without the split keys uses the pre-split "skills" key.
+        split_response = "must_have_skills" in payload
+        llm_must = _must_have_only(
+            _clean_extracted_skills(
+                payload.get("must_have_skills" if split_response else "skills"), job
+            )
+        )
+        llm_nice = _clean_extracted_skills(payload.get("nice_to_have_skills"), job)
+        llm_skills = merge_skills(llm_must, llm_nice)
+        # Only a completed pre-split extraction can have padded the stored
+        # list (the backfill re-runs exactly those rows); provider lists and
+        # failed/pending attempts are explicit requirements and are kept.
+        trust_original_required = split_current or (
+            status != "complete" and not job.get(SKILL_SPLIT_BACKFILL_FLAG)
+        )
+        required = _must_have_only(
+            merge_skills(
+                original_required if trust_original_required else [],
+                llm_must,
+                canonical_display=True,
+            )
+        )
+        skills = merge_skills(original, llm_must, llm_nice, canonical_display=True)
+        job["skills_required"] = required
         if skills:
-            job["skills_required"] = skills
             job["skills"] = skills
         exp = payload.get("experience_required")
         if isinstance(exp, str) and exp.strip():
@@ -282,9 +366,11 @@ async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
             job["structured_data"]["skill_extraction"] = {
                 "provider_skills": original,
                 "llm_skills": llm_skills,
+                "must_have_skills": required,
                 "final_skills": skills,
                 "provenance": provenance,
             }
+            _mark_skill_split(job)
             job["structured_data"]["metadata_extraction_status"] = "complete"
     except (AllKeysRateLimitedError, RuntimeError) as exc:
         # This is retryable, not an empty extraction. Keep every provider value
@@ -304,6 +390,6 @@ async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
             exc,
         )
         if original:
-            job["skills_required"] = original
+            job["skills_required"] = original_required
             job["skills"] = original
     return job

@@ -481,8 +481,21 @@ async def _upsert_ats_job_body(
         job["skills"] = merge_skills(
             existing_skills, job.get("skills"), canonical_display=True
         )
-        job["skills_required"] = merge_skills(
-            existing_required, job.get("skills_required"), canonical_display=True
+        from app.job_ingestion.job_skill_extraction import SKILL_SPLIT_VERSION
+
+        structured_in = job.get("structured_data")
+        # A current must-have split replaces the stored list outright: older
+        # rows may hold preferred/soft skills that must stop gating matches.
+        replace_skills_required = (
+            isinstance(structured_in, dict)
+            and structured_in.get("skill_split_version") == SKILL_SPLIT_VERSION
+        )
+        job["skills_required"] = (
+            merge_skills(job.get("skills_required"), canonical_display=True)
+            if replace_skills_required
+            else merge_skills(
+                existing_required, job.get("skills_required"), canonical_display=True
+            )
         )
         incoming_job_url = _valid_http_url(job.get("job_url"))
         incoming_description = str(job.get("description") or "").strip()
@@ -519,7 +532,11 @@ async def _upsert_ats_job_body(
                     experience_level = COALESCE(CAST(:experience_level AS VARCHAR), experience_level),
                     experience_required = COALESCE(CAST(:experience_required AS TEXT), experience_required),
                     salary_range = COALESCE(CAST(:salary_range AS TEXT), salary_range),
-                    skills_required = CASE WHEN CAST(:skills_required AS jsonb) <> CAST('[]' AS jsonb) THEN CAST(:skills_required AS json) ELSE skills_required END,
+                    skills_required = CASE
+                        WHEN CAST(:replace_skills_required AS BOOLEAN)
+                          OR CAST(:skills_required AS jsonb) <> CAST('[]' AS jsonb)
+                        THEN CAST(:skills_required AS json)
+                        ELSE skills_required END,
                     skills = CASE WHEN CAST(:skills AS jsonb) <> CAST('[]' AS jsonb) THEN CAST(:skills AS json) ELSE skills END,
                     structured_data = CASE WHEN CAST(:structured_data AS json) IS NOT NULL THEN CAST(:structured_data AS json) ELSE structured_data END,
                     created_at = COALESCE(CAST(:created_at AS TIMESTAMPTZ), created_at),
@@ -534,6 +551,7 @@ async def _upsert_ats_job_body(
                 "description": incoming_description,
                 "is_global_provider": ats_type in {"fantastic", "theirstack"},
                 "refresh_description": refresh_description,
+                "replace_skills_required": replace_skills_required,
                 **update_params,
             },
         )

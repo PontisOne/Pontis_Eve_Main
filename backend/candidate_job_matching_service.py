@@ -168,6 +168,62 @@ def _matching_snapshot_hash(candidate: dict[str, Any]) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+async def matching_inputs_differ_from_latest_batch(db, candidate_id: str) -> bool:
+    """True when structured matching inputs differ from the latest batch.
+
+    Runs inside the caller's transaction, so uncommitted profile writes are
+    included.  Prose-only rewrites (profile-writer documents) keep the same
+    hash and therefore do not force a re-match.  Fails open (True).
+    """
+    begin_nested = getattr(db, "begin_nested", None)
+    try:
+        if begin_nested is None:
+            return await _matching_inputs_differ(db, candidate_id)
+        # A savepoint keeps a failed lookup from aborting the caller's
+        # profile-write transaction.
+        async with begin_nested():
+            return await _matching_inputs_differ(db, candidate_id)
+    except Exception:
+        logger.warning(
+            "[matching] snapshot comparison failed candidate=%s", candidate_id,
+            exc_info=True,
+        )
+        return True
+
+
+async def _matching_inputs_differ(db, candidate_id: str) -> bool:
+    candidate_row = (
+        await db.execute(
+            text("SELECT * FROM candidates WHERE id = :cid LIMIT 1"),
+            {"cid": candidate_id},
+        )
+    ).mappings().fetchone()
+    if not candidate_row:
+        return True
+    candidate = dict(candidate_row)
+    prefs = (
+        await db.execute(
+            text(
+                "SELECT * FROM candidate_preferences "
+                "WHERE candidate_id = :cid LIMIT 1"
+            ),
+            {"cid": candidate_id},
+        )
+    ).mappings().fetchone()
+    candidate["_prefs_row"] = dict(prefs) if prefs else None
+    latest = (
+        await db.execute(
+            text(
+                "SELECT snapshot_hash FROM candidate_recommendation_batches "
+                "WHERE candidate_id = :cid "
+                "ORDER BY generated_at DESC, id DESC LIMIT 1"
+            ),
+            {"cid": candidate_id},
+        )
+    ).scalar()
+    return latest is None or _matching_snapshot_hash(candidate) != str(latest).strip()
+
+
 def _lease_safe_refresh(func):
     @wraps(func)
     async def wrapped(candidate_id, candidate, SessionLocal, *args, **kwargs):
@@ -3859,6 +3915,32 @@ async def refresh_candidate_job_matches(
                 len(fallback_ids),
             )
 
+    # v2: a skills-only query finds jobs whose titles and prose differ from
+    # the profile but whose requirements match the candidate's skills.
+    import job_matching_v2 as _v2
+
+    # Jobs found only by the skills query feed v2 alone, so shadow mode
+    # never changes what v1 persists.
+    v2_only_job_ids: set[str] = set()
+    if _v2.mode() != "off" and signals.get("skills"):
+        try:
+            skill_query = "Required skills: " + ", ".join(
+                str(skill) for skill in list(signals["skills"])[:20]
+            )
+            skill_scores = await _search_by_text(skill_query, retrieval_country)
+            known_ids = {job_id for job_id, _ in job_scores}
+            skill_added = [
+                job_id for job_id, _ in skill_scores if job_id not in known_ids
+            ]
+            job_scores = [*job_scores, *((job_id, 0.0) for job_id in skill_added)]
+            v2_only_job_ids = set(skill_added)
+            telemetry["retrieval"]["skill_query_added"] = len(skill_added)
+        except Exception as exc:
+            logger.warning(
+                "[matching] candidate=%s skill_retrieval_failed error=%s",
+                candidate_id,
+                type(exc).__name__,
+            )
     if not job_scores:
         telemetry["refresh_status"] = "retrieval_empty"
         _emit_refresh_diagnostics(candidate_id, refresh_correlation_id, telemetry)
@@ -4056,6 +4138,11 @@ async def refresh_candidate_job_matches(
     rejected_insufficient_evidence = 0
     rejected_preferences = 0
     preference_rejection_reasons: dict[str, int] = {}
+    import job_matching_v2 as v2
+
+    v2_mode = v2.mode()
+    v2_scored: list[tuple[str, float, dict]] = []
+    v2_rejections: dict[str, int] = {}
     for index, (job_id, job_data) in enumerate(job_details.items(), start=1):
         if index == 1 or index % 25 == 0:
             async with SessionLocal() as lease_db:
@@ -4079,6 +4166,51 @@ async def refresh_candidate_job_matches(
             job_data["requirements"],
             job_data["skills"],
         )
+        if v2_mode != "off":
+            v2_required = _normalize_structured_required_skills(
+                job_data["skills_required"]
+            )
+            if job_data["skills_required"] in (None, []):
+                v2_required = _extract_job_required_skills(job_text)
+            v2_role_semantic = signals.get("_target_role_semantic_scores", {}).get(
+                job_id
+            )
+            _, v2_hybrid = _hybrid_score(
+                signals,
+                job_data["title"],
+                job_data["description"],
+                job_data["requirements"],
+                job_data["skills"],
+                semantic_map.get(job_id),
+                intelligence=intelligence,
+                job_metadata=job_data,
+                candidate_years=candidate_years,
+                semantic_role_score=v2_role_semantic,
+            )
+            v2_ok, v2_reason, v2_score, v2_components = v2.score_job(
+                signals=signals,
+                job=job_data,
+                job_text=job_text,
+                required_skills=v2_required,
+                semantic_score=semantic_map.get(job_id),
+                role_semantic_score=v2_role_semantic,
+                responsibility_relevance=_responsibility_score(
+                    signals.get("responsibilities") or [],
+                    _job_responsibilities(job_data),
+                ),
+                hybrid_components=v2_hybrid,
+                candidate_years=candidate_years,
+            )
+            if v2_ok:
+                v2_components["location_pool"] = _location_pool(job_data, signals)
+                v2_scored.append((job_id, v2_score, v2_components))
+            else:
+                reason_key = v2_reason or "unknown"
+                v2_rejections[reason_key] = v2_rejections.get(reason_key, 0) + 1
+                if v2_mode == "on" and v2_reason == "experience_outside_required_range":
+                    experience_ineligible_job_ids.add(job_id)
+        if job_id in v2_only_job_ids:
+            continue
         preference_eligible, ineligibility = _preference_eligibility(
             signals, job_data, candidate_years
         )
@@ -4182,6 +4314,23 @@ async def refresh_candidate_job_matches(
     scored = _apply_location_pool_policy(scored, signals)
     telemetry["ranking"]["count_after_location_policy"] = len(scored)
     ranked_jobs = scored[:MAX_RECOMMENDATIONS]
+    if v2_mode != "off":
+        v2_scored.sort(key=lambda item: item[1], reverse=True)
+        # Preferred locations first; relocation results only fill in after.
+        v2_scored.sort(
+            key=lambda item: item[2].get("location_pool") == "relocation_fallback"
+        )
+        v2_ranked = v2.diversify(v2_scored, job_details)[:MAX_RECOMMENDATIONS]
+        telemetry["ranking"]["v2_mode"] = v2_mode
+        telemetry["ranking"]["v2_count"] = len(v2_ranked)
+        telemetry["eligibility"]["v2_rejection_reasons"] = dict(
+            sorted(v2_rejections.items())
+        )
+        v2.log_shadow_comparison(
+            candidate_id, ranked_jobs, v2_ranked, v2_rejections, job_details
+        )
+        if v2_mode == "on":
+            ranked_jobs = v2_ranked
     telemetry["ranking"]["selected_for_persistence"] = len(ranked_jobs)
     telemetry["persistence"]["selected_for_persistence_count"] = len(ranked_jobs)
     telemetry["eligibility"].update(

@@ -1266,6 +1266,64 @@ async def _claim_due_recommendation_refreshes(limit: int = 20) -> list[dict[str,
         await db.commit()
         return rows
 
+# New jobs arrive with the 00/06/12/18 IST ingestion runs, so re-matching an
+# unchanged profile more often than this cannot find anything new.
+FORCED_REFRESH_INTERVAL_HOURS = 6
+
+
+_FORCE_REFRESH_SQL = text("""
+    INSERT INTO candidate_recommendation_refresh_retries
+        (candidate_id, target_revision, status, attempt_count,
+         next_retry_at, last_error, last_forced_at, updated_at)
+    VALUES
+        (:cid, :revision, 'pending', 0, now(), 'forced_read_refresh', now(), now())
+    ON CONFLICT (candidate_id) DO UPDATE
+    SET target_revision = EXCLUDED.target_revision,
+        status = 'pending', attempt_count = 0, next_retry_at = now(),
+        last_error = 'forced_read_refresh', claim_token = NULL,
+        claimed_at = NULL, completed_at = NULL,
+        last_forced_at = now(), updated_at = now()
+    WHERE candidate_recommendation_refresh_retries.status <> 'running'
+      AND candidate_recommendation_refresh_retries.target_revision
+          <= EXCLUDED.target_revision
+      AND (
+        candidate_recommendation_refresh_retries.last_forced_at IS NULL
+        OR candidate_recommendation_refresh_retries.last_forced_at
+           < now() - :hours * interval '1 hour'
+      )
+    RETURNING candidate_id
+""")
+
+
+async def force_recommendation_refresh(candidate_id: str, target_revision: int) -> bool:
+    """Queue a re-match of an unchanged profile at most once per interval.
+
+    Used when a free candidate has opened every recommendation.  Returns True
+    only when a refresh was actually queued; a running refresh, a newer target
+    revision, or a recent forced refresh leaves the row untouched.
+    """
+    params = {
+        "cid": candidate_id,
+        "revision": int(target_revision),
+        "hours": FORCED_REFRESH_INTERVAL_HOURS,
+    }
+    async with SessionLocal() as db:
+        try:
+            result = await db.execute(_FORCE_REFRESH_SQL, params)
+        except Exception as exc:
+            # A missing 20261214 migration must not break GET /jobs.
+            await db.rollback()
+            logger.warning(
+                "forced_refresh_unavailable candidate_id=%s error=%s",
+                candidate_id,
+                type(exc).__name__,
+            )
+            return False
+        queued = result.first() is not None
+        await db.commit()
+    return queued
+
+
 async def _complete_recommendation_refresh_retry(
     candidate_id: str,
     target_revision: int,

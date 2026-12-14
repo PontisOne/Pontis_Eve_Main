@@ -294,8 +294,8 @@ async def _fresh(*_args, **_kwargs):
 
 
 @pytest.mark.asyncio
-async def test_candidate_jobs_route_uses_real_relevance_and_filters_stored_rows(monkeypatch):
-    """Mocked route-level test; not PostgreSQL integration coverage."""
+async def test_candidate_jobs_route_revalidates_only_factual_rules(monkeypatch):
+    """Read-time validation does not repeat role or skill relevance scoring."""
     jobs = _jobs()
     _patch_common(monkeypatch, jobs)
 
@@ -304,8 +304,9 @@ async def test_candidate_jobs_route_uses_real_relevance_and_filters_stored_rows(
         authorization=f"Bearer {server._issue_candidate_session_token('candidate-1')}",
     )
 
-    assert [item["title"] for item in result] == ["Python Backend Engineer"]
-    assert result[0]["job_id"] == "job-relevant"
+    assert {item["job_id"] for item in result} == {
+        "job-relevant", "job-irrelevant", "job-missing-java",
+    }
     assert "job-invalid-url" not in {item["job_id"] for item in result}
 
 
@@ -438,7 +439,7 @@ async def test_api_and_chat_route_eligibility_ids_match(monkeypatch):
         )
     )
 
-    assert api_ids == {"job-relevant"}
+    assert api_ids == {"job-relevant", "job-irrelevant", "job-missing-java"}
     assert "Python Backend Engineer" in captured[0]
     assert "Python Backend Engineer" in captured[0]
 
@@ -460,7 +461,9 @@ async def test_candidate_jobs_route_keeps_previous_batch_while_refresh_is_pendin
         response=response,
     )
 
-    assert [item["title"] for item in result] == ["Python Backend Engineer"]
+    assert {item["job_id"] for item in result} == {
+        "job-relevant", "job-irrelevant", "job-missing-java",
+    }
     assert response.headers["X-Recommendation-Freshness"] in {
         "stale_refresh_pending",
         "stale_refresh_in_progress",

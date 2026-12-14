@@ -86,24 +86,23 @@ class _SessionFactory:
         return _Session(self.state)
 
 
-def test_jobs_router_uses_trigger_matching_for_required_refresh(monkeypatch):
+def test_jobs_router_queues_background_refresh_when_all_opened(monkeypatch):
     state = {
         "recommendations": [("old", False)],
         "access": {("candidate", "old", date(2026, 9, 16))},
     }
-    triggered = []
+    enqueued = []
     direct_refreshes = []
 
-    async def trigger(candidate_id):
-        triggered.append(candidate_id)
-        state["recommendations"].extend([("new-1", False), ("new-2", False)])
+    async def enqueue(candidate_id, *_args, **_kwargs):
+        enqueued.append(candidate_id)
         return True
 
     async def direct_refresh(*_args, **_kwargs):
         direct_refreshes.append(True)
         raise AssertionError("router called refresh_candidate_job_matches directly")
 
-    monkeypatch.setattr(server, "_trigger_matching", trigger)
+    monkeypatch.setattr(server, "_force_recommendation_refresh", enqueue)
 
     monkeypatch.setattr(server, "_get_candidate_row", lambda _id: _candidate())
     monkeypatch.setattr(server, "_effective_profile_strength_percent", lambda *_args: _strength())
@@ -130,8 +129,17 @@ def test_jobs_router_uses_trigger_matching_for_required_refresh(monkeypatch):
     async def _strength():
         return 90
 
-    jobs = asyncio.run(server.get_candidate_jobs("candidate", authorization="Bearer test"))
+    from fastapi import Response
 
-    assert triggered == ["candidate"]
+    response = Response()
+    jobs = asyncio.run(
+        server.get_candidate_jobs(
+            "candidate", authorization="Bearer test", response=response
+        )
+    )
+
+    assert enqueued == ["candidate"]
     assert direct_refreshes == []
-    assert [job["id"] for job in jobs] == ["old", "new-1", "new-2"]
+    # The committed batch is served unchanged; the client is told to poll.
+    assert [job["id"] for job in jobs] == ["old"]
+    assert response.headers["X-Recommendation-Freshness"] == "stale_refresh_pending"

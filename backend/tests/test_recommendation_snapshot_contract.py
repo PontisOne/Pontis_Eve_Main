@@ -57,7 +57,7 @@ async def test_matching_revision_invalidation_is_one_atomic_update_and_retry_sch
     assert "last_full_recommendation_refresh_at = NULL" in invalidation_sql
     assert "last_full_recommendation_revision = NULL" in invalidation_sql
     assert "INSERT INTO candidate_recommendation_refresh_retries" in retry_sql
-    assert retry_params == {"cid": "candidate-1", "revision": 5}
+    assert retry_params == {"cid": "candidate-1", "revision": 5, "debounce": 8}
 
 
 def test_refresh_captures_revision_after_authoritative_candidate_and_preferences():

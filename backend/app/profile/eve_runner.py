@@ -889,7 +889,16 @@ async def _save(
                     db, candidate_id, writer["filters"]
                 )
                 documents_changed = writer["semantic_documents"] != previous_documents
-                matching_changed = preferences_changed or documents_changed
+                if preferences_changed or documents_changed:
+                    # The writer rewrites prose on most turns; only re-match
+                    # when structured matching inputs actually moved.
+                    from candidate_job_matching_service import (
+                        matching_inputs_differ_from_latest_batch,
+                    )
+
+                    matching_changed = await matching_inputs_differ_from_latest_batch(
+                        db, candidate_id
+                    )
             # Explicit candidate edits (chat commands) outrank the writer: put
             # back anything this run changed, in the same transaction.
             if await command_service.reapply_overrides(db, candidate_id):
