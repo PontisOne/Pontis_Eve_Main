@@ -30,6 +30,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from starlette.requests import Request as StarletteRequest
 
+from app.profile.availability import is_start_timing
+from app.profile.experience_text import dedupe_description
+
 logger = logging.getLogger(__name__)
 
 
@@ -329,7 +332,60 @@ VOICE_EXTRACT_SYSTEM = (
     " technologies. Do not infer projects from general role duties,"
     " and do not create a title when none was stated.\nReturn only t"
     "he JSON object."
+    "\n\nThese rules override anything above when they conflict:"
+    '\n- "availability" means ONLY when the candidate can start work: a notice'
+    ' period ("30 days notice", "2 months"), "Immediately", or a start date.'
+    " Job-search status, offers in hand, openness to roles, and employment"
+    ' types are NOT availability; put employment types in "employment_types"'
+    ' and omit "availability" if no start timing was stated.'
+    '\n- "expected_salary": copy the amount AND the period exactly as stated'
+    ' ("1 lakh per month", "12 LPA"). Never convert monthly to annual or'
+    " guess a period that was not said."
+    "\n- work_experience: the user message may list the candidate's EXISTING"
+    " RESUME ROLES. The conversation usually retells those same jobs. When the"
+    " candidate talks about a job that is already listed, reuse its exact"
+    " title and company so it merges instead of duplicating. Return a new"
+    " role only for a distinct job the resume does not contain, and only"
+    " when the candidate gave its employer (or said it was freelance) and"
+    " when it started. One job is one entry: never split one job's story into"
+    " several entries, and never repeat the same fact in different words."
+    ' Keep each description to at most 3 short sentences of new facts.'
 )
+
+
+def _resume_roles_context(candidate: Any) -> str:
+    """Summarize the saved roles so extraction can merge into them."""
+    if not isinstance(candidate, dict):
+        return ""
+    lines = []
+    for item in candidate.get("work_experience") or []:
+        if not isinstance(item, dict):
+            continue
+        title = _normalize_profile_text(item.get("title") or item.get("role"))
+        company = _normalize_profile_text(
+            item.get("company") or item.get("company_name")
+        )
+        start = _normalize_profile_text(item.get("start_date") or item.get("startDate"))
+        end = _normalize_profile_text(item.get("end_date") or item.get("endDate"))
+        if not (title or company):
+            continue
+        period = " - ".join(part for part in (start, end) if part)
+        lines.append(
+            "- " + " | ".join(part for part in (title, company, period) if part)
+        )
+    return "\n".join(lines[:15])
+
+
+def _clean_voice_availability(voice_data: dict) -> dict:
+    """Drop an availability value that describes job search, not start timing."""
+    if not isinstance(voice_data, dict):
+        return voice_data
+    value = _normalize_profile_text(voice_data.get("availability"))
+    if not value or is_start_timing(value):
+        return voice_data
+    cleaned = dict(voice_data)
+    cleaned.pop("availability", None)
+    return cleaned
 
 
 async def _extract_voice_info(
@@ -338,14 +394,21 @@ async def _extract_voice_info(
     vapi_call_id: str | None = None,
     endpoint: str = "/api/voice/candidate-intake",
     request_id: str | None = None,
+    resume_roles: str = "",
 ) -> dict:
     """Use LLM to extract structured candidate info from voice transcript."""
+    user_content = transcript[:8000]
+    if resume_roles:
+        user_content = (
+            f"EXISTING RESUME ROLES:\n{resume_roles}\n\n"
+            f"VOICE INTAKE TRANSCRIPT:\n{user_content}"
+        )
     try:
         resp = await openai_client.chat.completions.create(
             model=SARVAM_MODEL,
             messages=[
                 {"role": "system", "content": VOICE_EXTRACT_SYSTEM},
-                {"role": "user", "content": transcript[:8000]},
+                {"role": "user", "content": user_content},
             ],
             temperature=0,
             response_format={"type": "json_object"},
@@ -1068,25 +1131,8 @@ def _synthesized_experience_dates(entry: dict) -> str:
 
 
 def _dedupe_experience_description(value: Any) -> str:
-    """Normalize whitespace and retain each repeated description fragment once."""
-    text_value = _normalize_profile_text(value)
-    if not text_value:
-        return ""
-
-    deduped: list[str] = []
-    seen: set[str] = set()
-    # Accept both normal prose and parser/LLM concatenation without whitespace
-    # after the sentence terminator.  Newline bullets are handled separately so
-    # distinct responsibilities remain distinct while repeats are removed.
-    for fragment in re.split(r"(?<=[.!?;])\s*|\n+|(?:^|\s)[•*-]\s+", text_value):
-        cleaned = re.sub(r"\s+([.!?])", r"\1", _normalize_profile_text(fragment))
-        key = re.sub(r"[^\w\s]+", " ", cleaned.lower())
-        key = re.sub(r"\s+", " ", key).strip()
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        deduped.append(cleaned)
-    return " ".join(deduped)
+    """Keep each fact once, treating reworded repeats as the same fact."""
+    return dedupe_description(value)
 
 
 def _merge_experience_field(target: dict, source: dict, field: str) -> None:
@@ -1678,7 +1724,7 @@ async def _persist_voice_intake_profile_state(
     # A missing profile payload means there is nothing canonical to merge yet.
     # Keep the save path valid and let the voice data establish the profile.
     candidate = candidate if isinstance(candidate, dict) else {}
-    voice_data = _sanitize_profile_field_mapping(voice_data)
+    voice_data = _clean_voice_availability(_sanitize_profile_field_mapping(voice_data))
     correction_updates = voice_data.pop("_correction_updates", {})
     merged = _merge_voice_into_profile(candidate, voice_data)
     for field, value in correction_updates.items():
@@ -2108,6 +2154,7 @@ async def _candidate_voice_intake(
         timing_vapi_call_id,
         endpoint,
         request_id,
+        _resume_roles_context(existing_candidate),
     )
     _voice_intake_timing(
         "extraction_finished",
@@ -2398,6 +2445,34 @@ async def _candidate_voice_intake_progress(
     if request.termination_reason:
         resume["termination_reason"] = request.termination_reason
     await _save_voice_intake_resume(request.candidate_id, resume)
+    if resume.get("status") != "completed":
+        # Mid-call snapshots only advance the conversation state. Extracting a
+        # profile from a partial transcript every few seconds and merging each
+        # copy rewrote the same story many times (descriptions grew with every
+        # paraphrase, half-told roles became separate "Present" jobs, and every
+        # tick bumped the matching revision). The profile is built once, from
+        # the complete conversation, when the intake finishes.
+        await _sync_voice_ledger(request.candidate_id, resume)
+        logger.info(
+            "[voice-intake] persisted progress status=%s; profile merge deferred",
+            resume.get("status"),
+        )
+        _voice_intake_timing(
+            "request_finished",
+            request_id=request_id,
+            vapi_call_id=timing_vapi_call_id,
+            transcript_revision=timing_revision,
+            endpoint=endpoint,
+            duration_ms=(time.monotonic() - started) * 1000,
+            intake_status=resume.get("status"),
+        )
+        return {
+            "status": "saved",
+            "accepted": True,
+            "candidate_id": request.candidate_id,
+            "transcript_revision": resume.get("transcript_revision"),
+            "voice_intake_resume": resume,
+        }
     voice_data_source = _voice_intake_turns_to_transcript(
         resume.get("completed_turns") or []
     )
@@ -2411,6 +2486,7 @@ async def _candidate_voice_intake_progress(
             timing_vapi_call_id,
             endpoint,
             request_id,
+            _resume_roles_context(candidate),
         )
         if (voice_data_source or transcript)
         else {}

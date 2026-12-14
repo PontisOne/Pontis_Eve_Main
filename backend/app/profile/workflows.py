@@ -1499,6 +1499,72 @@ def _merge_work_experience(existing: list, new_items: list) -> list:
     return merged
 
 
+_GENERIC_EMPLOYERS = frozenset(
+    {
+        "freelance",
+        "freelancer",
+        "freelancing",
+        "self",
+        "self employed",
+        "self-employed",
+        "independent",
+        "independent contractor",
+        "contract",
+        "contractor",
+        "client",
+        "clients",
+        "various",
+        "various clients",
+        "a company",
+        "company",
+        "startup",
+        "a startup",
+    }
+)
+# Company or title agreement in _experience_match_score scores at least 5.
+_CLEAR_ROLE_MATCH = 5
+
+
+def _voice_roles_to_merge(existing: Any, items: Any) -> list[dict]:
+    """Keep voice-reported roles that can be placed in the work history.
+
+    Voice answers retell jobs as stories, and each retelling can come back as
+    a separate role with only "Present" as its date. A role without a start
+    date is kept only to enrich a saved role it clearly matches (same company
+    or title), or as a new role when it names a real employer. Otherwise it
+    is a fragment of a job already listed, and the profile writer captures it
+    from the transcript.
+    """
+    saved = [item for item in existing or [] if isinstance(item, dict)]
+    kept: list[dict] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        start, _end, _open = _parse_experience_window(
+            {
+                key: value
+                for key, value in item.items()
+                if key not in {"end_date", "endDate"}
+            }
+        )
+        if start is not None:
+            kept.append(item)
+            continue
+        if any(
+            _experience_match_score(role, item) >= _CLEAR_ROLE_MATCH
+            for role in [*saved, *kept]
+        ):
+            kept.append(item)
+            continue
+        company = _normalize_profile_key(
+            item.get("company") or item.get("company_name")
+        )
+        company = re.sub(r"[^\w\s-]+", "", company).strip()
+        if company and company not in _GENERIC_EMPLOYERS:
+            kept.append(item)
+    return kept
+
+
 def _normalize_projects(items: Any) -> list[dict]:
     """Keep explicitly supplied project records in one durable profile shape.
 
@@ -1912,7 +1978,10 @@ def _merge_voice_into_profile(existing: dict, voice: dict) -> dict:
         certifications=raw_data.get("certifications") or [],
     )
     merged["work_experience"] = _merge_work_experience(
-        merged.get("work_experience") or [], voice.get("work_experience") or []
+        merged.get("work_experience") or [],
+        _voice_roles_to_merge(
+            merged.get("work_experience") or [], voice.get("work_experience") or []
+        ),
     )
     merged["education"] = _merge_education(
         merged.get("education") or [], voice.get("education") or []

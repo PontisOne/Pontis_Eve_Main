@@ -837,9 +837,10 @@ class TestVoiceIntakePersistenceRegression:
         assert response["status"] == "saved"
         assert response["candidate_id"] == candidate_id
         assert saved["resume_candidate_id"] == candidate_id
-        assert saved["persist_candidate_id"] == candidate_id
-        assert saved["persist_candidate"] is candidate
-        assert saved["persisted_resume"] == response["voice_intake_resume"]
+        assert saved["resume"] == response["voice_intake_resume"]
+        # The intake is still in progress: the profile is built once at the
+        # end of the call, not merged from every partial snapshot.
+        assert "persist_candidate_id" not in saved
 
     def test_persistence_helper_writes_preferences_and_voice_intake_state(
         self, monkeypatch

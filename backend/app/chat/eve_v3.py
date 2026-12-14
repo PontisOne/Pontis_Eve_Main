@@ -846,6 +846,9 @@ class ChatContext:
     history: list[dict[str, str]]
     voice_transcript: str
     known: KnownFacts
+    # What the latest message is doing: "" (ordinary), CONFUSED_TURN or
+    # CONTINUE_TURN. Set per turn by chat_turn.
+    turn: str = ""
 
 
 async def _load_preferences(candidate_id: str) -> dict[str, Any]:
@@ -1191,8 +1194,11 @@ _HELP_REQUEST = re.compile(
 STYLE_NOTES = {
     CHAT_STYLE: (
         "\n\n# Reply style for this message: conversation\n"
-        "Two short lines at most (under 180 characters): a brief reaction, then "
-        "at most one simple question of one line."
+        "Two short lines at most (under 180 characters). React in a few natural "
+        "words only when it adds something; never use a stock opener such as "
+        "Got it, Noted, Good to know, Nice to know or Sounds good, and never "
+        "restate an answer they already gave. End with one simple question of "
+        "one line that moves the conversation forward."
     ),
     HELP_STYLE: (
         "\n\n# Reply style for this message: help\n"
@@ -1217,6 +1223,123 @@ def reply_style(message: str) -> str:
     if _is_direct_candidate_question(text_value) or _HELP_REQUEST.search(text_value):
         return HELP_STYLE
     return CHAT_STYLE
+
+
+# ---------------------------------------------------------------------------
+# Turn type: confusion and "move on" messages need a different reply
+# ---------------------------------------------------------------------------
+
+CONFUSED_TURN = "confused"
+CONTINUE_TURN = "continue"
+_CONFUSED = re.compile(
+    r"\b(?:did\s*n[o']?t|didnt|do\s*n[o']?t|dont|not|can'?t|cannot)\s+"
+    r"(?:get|understand|follow|catch)\b"
+    r"|\bwhat\s+do\s+you\s+mean\b|\bmeaning\s*\?|\bconfus\w*|\bhuh\b"
+    r"|\bcome\s+again\b|\bnot\s+clear\b|\bunclear\b|\bsay\s+(?:that\s+)?again\b"
+    r"|^\s*\?+\s*$",
+    re.I,
+)
+_CONTINUE_WORD = (
+    r"(?:ok(?:ay)?|k|yes|yeah|yep|yup|ya|sure|done|fine|cool|alright|all right"
+    r"|great|nice|go on|go ahead|continue|next|proceed|move on|ready"
+    r"|anything(?: is fine| works| is ok(?:ay)?)?|whatever|no preference"
+    r"|up to you|let'?s (?:go|continue|move on)|what'?s next|whats next"
+    r"|what next|what now|now what|now)"
+)
+_CONTINUE = re.compile(
+    rf"^\s*{_CONTINUE_WORD}(?:[\s,.!]+{_CONTINUE_WORD})*[\s.!?]*$", re.I
+)
+TURN_NOTES = {
+    CONFUSED_TURN: (
+        "\n\n# About this message\n"
+        "They did not understand your last message. Ask the same thing again "
+        "in simpler, everyday words, with a short example of the kind of answer "
+        "you mean. Keep any apology to one word and do not change the topic."
+    ),
+    CONTINUE_TURN: (
+        "\n\n# About this message\n"
+        "They have nothing to add and want to move on. Do not thank, "
+        "acknowledge, summarise or restate earlier answers. Go straight to the "
+        "next step: one new question about the most useful detail that is still "
+        "unclear, or, if nothing important is missing, one concrete next step "
+        "such as a listed match worth a look."
+    ),
+}
+
+
+def turn_type(message: str) -> str:
+    """Classify the latest message as confused, move-on, or ordinary ("")."""
+    text_value = (message or "").strip()
+    if not text_value:
+        return ""
+    if _CONFUSED.search(text_value):
+        return CONFUSED_TURN
+    if _CONTINUE.match(text_value):
+        return CONTINUE_TURN
+    return ""
+
+
+# Forward steps when a conversation reply would otherwise end the exchange.
+# Ordered by how much each detail matters for the search; each key is a
+# KnownFacts topic, so a fact already on file is never asked for again.
+_NEXT_STEP_QUESTIONS = (
+    ("target roles", "What kind of role do you want next?"),
+    ("where they are based", "Which city are you based in right now?"),
+    ("work mode", "What work setup suits you best?"),
+    ("availability", "How soon could you start a new role?"),
+    ("pay expectation", "What pay are you aiming for in your next role?"),
+)
+_NEXT_STEP_JOBS = "Want to look through the roles on your New jobs tab together?"
+
+
+def next_step_question(context: ChatContext, latest_message: str) -> str:
+    """The most useful question not yet answered or asked, else a jobs nudge."""
+    asked = previous_questions(
+        [*context.history, {"role": "user", "content": latest_message}],
+        context.voice_transcript,
+    )
+    for topic, question in _NEXT_STEP_QUESTIONS:
+        if topic in context.known.facts:
+            continue
+        if not find_repeats(
+            question,
+            known=context.known,
+            asked_before=asked,
+            latest_message=latest_message,
+        ):
+            return question
+    return _NEXT_STEP_JOBS
+
+
+_STOCK_ACKNOWLEDGEMENT = re.compile(
+    r"^\s*(?:got it|noted|good to know|nice to know|sounds good|okay|ok|sure"
+    r"|understood|makes sense|great|perfect|cool|alright)\b",
+    re.I,
+)
+
+
+def ensure_next_step(reply: str, context: ChatContext, latest_message: str) -> str:
+    """Never let a conversation reply end the exchange with nowhere to go.
+
+    After "yes", "done" or "anything is fine", or when the repeat check has
+    removed a question and left only "Got it, ...", a reply without a
+    question gives the candidate nothing to answer and the chat stalls.
+    Other replies without a question (an edit confirmation, an answer) stand.
+    """
+    text_value = (reply or "").strip()
+    if _questions(text_value):
+        return reply
+    if not text_value:
+        return next_step_question(context, latest_message)
+    if len(text_value) > 90:
+        return reply  # a real answer, including one accepting "yes" to an offer
+    if context.turn == CONTINUE_TURN:
+        # Restating "Got it, anything works for you." adds nothing; move on.
+        return next_step_question(context, latest_message)
+    if _STOCK_ACKNOWLEDGEMENT.match(text_value) and "profile" not in text_value.lower():
+        # Keep the reaction to what they said, but give them somewhere to go.
+        return f"{text_value} {next_step_question(context, latest_message)}"
+    return reply
 
 
 def _sentences(reply: str) -> list[str]:
@@ -1337,7 +1460,7 @@ async def _generate(
         [*context.history, {"role": "user", "content": latest_message}],
         context.voice_transcript,
     )
-    if find_repeats(
+    if context.turn != CONFUSED_TURN and find_repeats(
         rewritten,
         known=context.known,
         asked_before=asked,
@@ -1359,6 +1482,10 @@ async def _generate_checked(
 ) -> str:
     messages = [{"role": "system", "content": context.system_prompt}, *conversation]
     reply = await _complete(messages, candidate_id=candidate_id, session_id=session_id)
+    if context.turn == CONFUSED_TURN:
+        # They did not understand the last question, so asking it again in
+        # simpler words is the right reply, not a repeat.
+        return reply
     # The latest message answers Eve's previous question, but history was
     # loaded before it was saved; add it so that question counts as answered.
     answered_history = [
@@ -1457,7 +1584,10 @@ async def chat_turn(request: Any) -> Any:
 
     context = await build_context(candidate_id)
     context.system_prompt += profile_command_note(outcome)
-    style = reply_style(message)
+    context.turn = turn_type(message)
+    # "what's next" or "I didn't get you" is conversation, not a help request.
+    style = CHAT_STYLE if context.turn else reply_style(message)
+    context.system_prompt += TURN_NOTES.get(context.turn, "")
     context.system_prompt += STYLE_NOTES[style]
     conversation = context.history[-eve_context.CHAT_HISTORY_MESSAGES :]
     already_saved = bool(
@@ -1475,6 +1605,8 @@ async def chat_turn(request: Any) -> Any:
         session_id=request.session_id,
         style=style,
     )
+    if style == CHAT_STYLE and not outcome.applied:
+        reply = ensure_next_step(reply, context, message)
 
     updated = list(session_messages)
     if not already_saved:

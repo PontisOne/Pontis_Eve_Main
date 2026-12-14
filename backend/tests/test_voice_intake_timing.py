@@ -200,7 +200,8 @@ def test_invalid_client_metadata_is_omitted_from_endpoint_timing_logs(monkeypatc
         assert "transcript_revision" not in fields
 
 
-def test_valid_request_id_is_shared_by_analysis_and_extraction_telemetry(monkeypatch):
+def test_in_progress_snapshot_records_analysis_without_profile_extraction(monkeypatch):
+    """Mid-call snapshots advance the conversation only; the profile is built once."""
     captured = {}
     request_id = "44444444-4444-4444-8444-444444444444"
     candidate = {"id": CANDIDATE_ID, "raw_data": {"voice_intake": {}}}
@@ -242,4 +243,4 @@ def test_valid_request_id_is_shared_by_analysis_and_extraction_telemetry(monkeyp
         )
     )
 
-    assert captured == {"analysis": request_id, "extraction": request_id}
+    assert captured == {"analysis": request_id}

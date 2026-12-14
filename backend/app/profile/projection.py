@@ -9,6 +9,9 @@ from datetime import UTC, datetime
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from app.profile.availability import is_start_timing
+from app.profile.experience_text import dedupe_description
+
 
 _EXPERIENCE_OPEN_ENDED_MARKERS = {"present", "current", "ongoing", "now"}
 
@@ -406,7 +409,8 @@ def _legacy_role_description(role: dict, legacy_experience: list[dict]) -> str:
     ]
     exact = [item for item in matches if _profile_key(item.get("title")) == title]
     chosen = exact or (matches if len(matches) == 1 else [])
-    return _profile_text(chosen[0]["description"]) if chosen else ""
+    # Older voice merges stored many rewordings of the same fact.
+    return dedupe_description(chosen[0]["description"]) if chosen else ""
 
 
 def _visible_certifications(
@@ -570,6 +574,15 @@ def normalize_for_frontend(
     location = candidate.get("location", "")
     if not dependencies.is_actual_location(location):
         location = raw_data.get("location", "")
+    # Older voice extractions stored job-search status as availability.
+    stated_availability = next(
+        (
+            value
+            for value in (raw_data.get("availability"), raw_data.get("notice_period"))
+            if is_start_timing(value)
+        ),
+        "",
+    )
     profile = {
         "candidate_id": str(candidate.get("id") or candidate.get("candidate_id") or ""),
         "name": candidate.get("name", ""),
@@ -588,10 +601,16 @@ def normalize_for_frontend(
         "keySkills": key_skills,
         "experience": experience,
         "education": education,
-        "availability": dependencies.normalize_availability(
-            raw_data.get("availability") or raw_data.get("notice_period", "")
-        ) or raw_data.get("availability") or raw_data.get("notice_period", ""),
-        "notice_period": raw_data.get("notice_period") or raw_data.get("availability", ""),
+        "availability": dependencies.normalize_availability(stated_availability)
+        or stated_availability,
+        "notice_period": next(
+            (
+                value
+                for value in (raw_data.get("notice_period"), raw_data.get("availability"))
+                if is_start_timing(value)
+            ),
+            "",
+        ),
         "salary_expectation": salary_expectation,
         "preferred_roles": preference_view.get("preferred_roles", []),
         "preferred_locations": preferred_locations,
