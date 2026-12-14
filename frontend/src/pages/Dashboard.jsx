@@ -266,7 +266,27 @@ function ResumeContextPanel({ candidateId, candidateToken, documents, docsLoadin
   );
 }
 
-function SectionContextPanel({ tab, selectedJob, documents, opportunitiesCount }) {
+function SectionContextPanel({ tab, selectedJob, documents, opportunitiesCount, candidateId, candidateToken }) {
+  const [resumeViewerOpen, setResumeViewerOpen] = React.useState(false);
+  const resumeViewerFrameName = "eve-dashboard-resume-viewer";
+  React.useEffect(() => {
+    if (!resumeViewerOpen || !candidateToken) return undefined;
+    const form = document.createElement("form");
+    form.method = "post";
+    form.action = `${API}/candidate/${candidateId}/resume/view`;
+    form.target = resumeViewerFrameName;
+    form.style.display = "none";
+    const tokenField = document.createElement("input");
+    tokenField.type = "hidden";
+    tokenField.name = "candidate_token";
+    tokenField.value = candidateToken;
+    form.appendChild(tokenField);
+    document.body.appendChild(form);
+    form.submit();
+    form.remove();
+    return undefined;
+  }, [candidateId, candidateToken, resumeViewerOpen]);
+
   const content = tab === "tracked"
     ? { heading: "Tracked job details", body: selectedJob ? `${selectedJob.title || "Job"}${selectedJob.company ? ` at ${selectedJob.company}` : ""}` : "Select a tracked job to see its details." }
     : tab === "documents"
@@ -275,7 +295,31 @@ function SectionContextPanel({ tab, selectedJob, documents, opportunitiesCount }
   return <aside data-testid={`right-${tab}-context`} className="h-full overflow-y-auto eve-scroll bg-[#FDFDFC] px-8 py-6">
     <p className="text-[12px] font-semibold uppercase tracking-[.12em] text-[#7B6FB8]">Context</p>
     <h2 className="mt-1 text-[16px] font-medium text-[#1F1F1F]">{content.heading}</h2>
-    <p className="mt-5 rounded-xl border border-black/[0.07] bg-white p-4 text-[13px] leading-6 text-[#777571]">{content.body}</p>
+    {tab === "documents" && documents?.resume ? (
+      <div className="mt-5 flex items-center justify-between gap-3 rounded-xl border border-black/[0.07] bg-white p-4 text-[13px] leading-6 text-[#777571]">
+        <span className="min-w-0 truncate">Current resume: {documents.resume.filename}</span>
+        <button
+          type="button"
+          onClick={() => setResumeViewerOpen(true)}
+          className="shrink-0 rounded-full bg-black/[0.03] px-3 py-1.5 text-[12px] font-normal text-[#4A4A48] transition-colors hover:bg-black/[0.06]"
+        >
+          View
+        </button>
+      </div>
+    ) : (
+      <p className="mt-5 rounded-xl border border-black/[0.07] bg-white p-4 text-[13px] leading-6 text-[#777571]">{content.body}</p>
+    )}
+    {resumeViewerOpen && tab === "documents" && (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4 py-6" role="dialog" aria-modal="true" data-testid="dashboard-resume-viewer">
+        <div className="flex h-full w-full max-w-5xl flex-col overflow-hidden rounded-2xl bg-white shadow-xl">
+          <div className="flex items-center justify-between gap-3 border-b border-black/[.06] px-5 py-4">
+            <h2 className="truncate text-[14px] font-medium text-[#1F1F1F]">{documents.resume.filename}</h2>
+            <button type="button" aria-label="Close resume viewer" onClick={() => setResumeViewerOpen(false)} className="shrink-0 rounded-full px-3 py-1.5 text-[12px] text-[#4A4A48] hover:bg-black/[0.05]">Close</button>
+          </div>
+          <iframe title="Uploaded resume" name={resumeViewerFrameName} className="min-h-0 flex-1" src="about:blank" />
+        </div>
+      </div>
+    )}
   </aside>;
 }
 
@@ -1626,7 +1670,7 @@ function Dashboard() {
               <BillingPage candidateId={candidateId} onUpgrade={() => setShowSubscriptionPlanPopup(true)} />
             </div>
           )
-            : ["tracked", "documents", "opportunities"].includes(displayedRightPanelTab) ? <SectionContextPanel tab={displayedRightPanelTab} selectedJob={selectedJob} documents={documents} opportunitiesCount={opportunitiesCount} /> : <LivingProfile
+            : ["tracked", "documents", "opportunities"].includes(displayedRightPanelTab) ? <SectionContextPanel tab={displayedRightPanelTab} selectedJob={selectedJob} documents={documents} opportunitiesCount={opportunitiesCount} candidateId={candidateId} candidateToken={candidateToken} /> : <LivingProfile
             activeTab={displayedRightPanelTab}
             userProfile={userProfile}
             jobs={availableJobs}

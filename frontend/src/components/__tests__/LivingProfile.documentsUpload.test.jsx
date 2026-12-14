@@ -201,14 +201,12 @@ describe("Resume empty state", () => {
 });
 
 describe("Document viewing", () => {
-  it("opens the real resume endpoint in a new tab with a form POST and no token in the URL", () => {
-    const openedWindow = { opener: "parent", close: jest.fn() };
-    const openSpy = jest.spyOn(window, "open").mockReturnValue(openedWindow);
+  it("opens the real resume endpoint in the PDF viewer modal with a form POST", () => {
     const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit() {
       expect(this.method.toLowerCase()).toBe("post");
       expect(this.action).toContain("/candidate/cand-1/resume/view");
       expect(this.action).not.toContain("token-abc");
-      expect(this.target).toContain("eve-document-");
+      expect(this.target).toBe("eve-resume-viewer");
       expect(this.querySelector("input[name='candidate_token']").value).toBe("token-abc");
     });
     const { container, unmount } = render(
@@ -217,15 +215,15 @@ describe("Document viewing", () => {
     );
 
     act(() => {
-      [...container.querySelectorAll("a")].find((link) => link.textContent === "View").click();
+      [...container.querySelectorAll("button")].find((button) => button.textContent === "View").click();
     });
 
-    expect(openSpy).toHaveBeenCalledWith("", expect.stringContaining("eve-document-"));
-    expect(openedWindow.opener).toBeNull();
+    expect(container.querySelector("[data-testid='resume-viewer']")).not.toBeNull();
     expect(submitSpy).toHaveBeenCalledTimes(1);
+    act(() => container.querySelector("[aria-label='Close resume viewer']").click());
+    expect(container.querySelector("[data-testid='resume-viewer']")).toBeNull();
     expect(axios.get).not.toHaveBeenCalled();
     submitSpy.mockRestore();
-    openSpy.mockRestore();
     unmount();
   });
 });

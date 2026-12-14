@@ -119,6 +119,8 @@ class _JobsEndpointSession:
 
     async def execute(self, statement, params=None):
         query, params = str(statement), params or {}
+        if "FROM candidate_preferences" in query:
+            return _EndpointResult()
         if "FROM candidates" in query and "last_full_recommendation_refresh_at" in query:
             return _EndpointResult(
                 rows=[
@@ -128,6 +130,14 @@ class _JobsEndpointSession:
                         "last_full_recommendation_revision": 0,
                     }
                 ]
+            )
+        if (
+            "FROM candidate_job_recommendations" in query
+            and "candidate_job_recommendations cjr" not in query
+            and "SELECT COUNT(*)" in query
+        ):
+            return _EndpointResult(
+                scalar_value=len(self.state["recommendations"])
             )
         if (
             "FROM candidate_job_recommendations cjr" in query
@@ -447,6 +457,25 @@ def _get_jobs(monkeypatch, state, day, refresh, candidate=None, response=None):
 
     monkeypatch.setattr(server, "_get_candidate_row", candidate_row)
     monkeypatch.setattr(server, "_effective_profile_strength_percent", strength)
+    import app.jobs.router as jobs_router
+
+    monkeypatch.setattr(jobs_router, "_roles_are_open", lambda *_args: True)
+
+    async def current_batch(*_args):
+        return {
+            "state": "fresh",
+            "batch_id": "00000000-0000-0000-0000-000000000001",
+            "candidate_revision": 0,
+            "batch_revision": 0,
+            "snapshot_hash": None,
+            "refresh_correlation_id": None,
+            "generated_at": None,
+            "legacy_row_count": 0,
+            "retry_status": None,
+            "retry_error": None,
+        }
+
+    monkeypatch.setattr(jobs_router, "get_current_recommendation_batch_state", current_batch)
     monkeypatch.setattr(server, "_product_current_date", lambda: day)
     monkeypatch.setattr(server, "SessionLocal", _JobsEndpointSessionFactory(state))
     monkeypatch.setattr(server, "_trigger_matching", refresh)
