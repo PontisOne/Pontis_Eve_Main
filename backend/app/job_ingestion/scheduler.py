@@ -889,6 +889,7 @@ async def sync_fantastic_jobs() -> dict:
 
 async def sync_theirstack_jobs() -> dict[str, int]:
     from app.job_ingestion.connectors.theirstack import TheirStackClient
+    from app.job_ingestion.connectors.theirstack import is_it_job_title
     from app.job_ingestion.job_ingestion_service import (
         find_existing_ats_job_by_id_or_url,
         upsert_ats_job,
@@ -923,6 +924,7 @@ async def sync_theirstack_jobs() -> dict[str, int]:
                 or not job["title"]
                 or not job["job_url"]
                 or str(job.get("country") or "").casefold() not in {"india", "in"}
+                or not is_it_job_title(job["title"])
             ):
                 stats["skipped"] += 1
                 continue

@@ -31,7 +31,7 @@ async def test_theirstack_sync_calls_job_skill_extractor(monkeypatch):
             return [
                 {
                     "id": "ts-1",
-                    "title": "Engineer",
+                    "title": "Software Engineer",
                     "url": "https://example.test/ts-1",
                     "location": "Bengaluru",
                     "job_country": "India",
@@ -69,6 +69,42 @@ async def test_theirstack_sync_calls_job_skill_extractor(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_theirstack_sync_rejects_non_it_title_before_upsert(monkeypatch):
+    monkeypatch.setenv("THEIRSTACK_ENABLED", "true")
+
+    class _Client:
+        async def fetch_jobs(self):
+            return [
+                {
+                    "id": "ts-non-it",
+                    "title": "Retail Sales Agent",
+                    "url": "https://example.test/ts-non-it",
+                    "location": "Bengaluru",
+                    "job_country": "India",
+                }
+            ]
+
+    persisted = []
+
+    async def upsert(_db, job, **_kwargs):
+        persisted.append(job)
+
+    monkeypatch.setattr(
+        "app.job_ingestion.connectors.theirstack.TheirStackClient", _Client
+    )
+    monkeypatch.setattr(scheduler, "_get_session_local", lambda: _Session)
+    monkeypatch.setattr(
+        "app.job_ingestion.job_ingestion_service.upsert_ats_job", upsert
+    )
+
+    result = await scheduler.sync_theirstack_jobs()
+
+    assert result["skipped"] == 1
+    assert result["inserted"] == 0
+    assert persisted == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("existing_type", "existing_id", "expected_updated", "expected_skipped"),
     [
@@ -92,7 +128,7 @@ async def test_theirstack_url_match_never_overrides_provider_stable_identity(
             return [
                 {
                     "id": "ts-1",
-                    "title": "Engineer",
+                    "title": "Software Engineer",
                     "url": "https://example.test/shared",
                     "location": "Bengaluru",
                     "job_country": "India",

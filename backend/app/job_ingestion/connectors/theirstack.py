@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -53,6 +54,34 @@ NON_TECHNICAL_JOB_TITLE_PATTERNS = (
     "customer support",
     "business development",
 )
+
+# These explicit phrases cover common technical titles that are not represented
+# by the API allowlist above.  Do not accept a bare "engineer": titles such as
+# procurement engineer must not pass merely because they contain that word.
+ADDITIONAL_IT_JOB_TITLE_PATTERNS = (
+    "fullstack developer",
+    "backend engineer",
+    "rag developer",
+    "server administrator",
+    "support engineer",
+    "technical support engineer",
+    "service delivery engineer",
+)
+
+
+def is_it_job_title(title: Any) -> bool:
+    """Return whether a title contains an approved technical role phrase."""
+    normalized_title = re.sub(r"[^a-z0-9]+", " ", str(title or "").casefold()).strip()
+    if not normalized_title:
+        return False
+    patterns = (*IT_JOB_TITLE_PATTERNS, *ADDITIONAL_IT_JOB_TITLE_PATTERNS)
+    return any(
+        re.search(
+            rf"(?<![a-z0-9]){re.escape(pattern)}(?![a-z0-9])",
+            normalized_title,
+        )
+        for pattern in patterns
+    )
 
 
 class TheirStackAPIError(RuntimeError):

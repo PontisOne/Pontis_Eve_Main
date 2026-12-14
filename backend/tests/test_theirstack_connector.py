@@ -7,6 +7,7 @@ from app.job_ingestion.connectors.theirstack import (
     TheirStackAPIError,
     TheirStackClient,
     TheirStackConfig,
+    is_it_job_title,
 )
 
 
@@ -38,6 +39,71 @@ def _client(mock):
         TheirStackConfig(api_key="secret", limit=2, max_pages=2, max_jobs_per_run=3),
         client=mock,
     )
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Python Developer",
+        "Backend Developer",
+        "Backend Engineer",
+        "Senior Backend Engineer",
+        "Backend Engineer - Remote",
+        "Fullstack Developer",
+        "Software Engineer",
+        "Java Developer",
+        "AI Engineer",
+        "Machine Learning Engineer",
+        "Data Engineer",
+        "DevOps Engineer",
+        "Cloud Engineer",
+        "Windows & Linux Server Administrator",
+        "QA Automation Engineer",
+        "LLM Engineer",
+        "RAG Engineer",
+        "RAG Developer",
+        "Senior RAG Developer",
+        "RAG Developer - Remote",
+        "Support Engineer",
+        "Technical Support Engineer",
+        "Service Delivery Engineer",
+    ],
+)
+def test_is_it_job_title_accepts_technical_titles(title):
+    assert is_it_job_title(title)
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "bAcKeNd EnGiNeEr",
+        "rAg DeVeLoPeR",
+    ],
+)
+def test_is_it_job_title_is_case_insensitive_for_added_patterns(title):
+    assert is_it_job_title(title)
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "L1 Support",
+        "Deputy Manager Marine Underwriting",
+        "Advocate Lawyer",
+        "Retail Sales Agent",
+        "Procurement & Sourcing Engineer",
+        "Customer Service / Sales Executive",
+        "E-Commerce Manager",
+        "Senior Interior Designer",
+        "Marketing Manager",
+        "HR Recruiter",
+        "Engineer",
+        "Procurement Engineer",
+        "Sales Engineer",
+    ],
+)
+def test_is_it_job_title_rejects_non_technical_titles(title):
+    assert not is_it_job_title(title)
 
 
 @pytest.mark.asyncio
