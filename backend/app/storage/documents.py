@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 MAX_RESUME_PAGES = 12
 MAX_UPLOAD_READ_CHUNK = 1024 * 1024
 CERTIFICATE_EXTENSIONS = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg")
+MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024
 
 
 def store_certificate_file(

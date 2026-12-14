@@ -2009,6 +2009,32 @@ function DocumentsTab({
     form.remove();
   };
 
+  const openCertificate = async (event, certId) => {
+    event.preventDefault();
+    const certificateWindow = window.open("about:blank", "eve-certificate-viewer");
+    if (!certificateWindow) {
+      setDeleteError("Please allow pop-ups to view the certificate.");
+      return;
+    }
+    try {
+      const response = await axios.get(`${API}/candidate/${candidateId}/certificates/${certId}/view`, {
+        responseType: "blob",
+        headers: candidateToken ? { Authorization: `Bearer ${candidateToken}` } : {},
+        validateStatus: (status) => status >= 200 && status < 300,
+      });
+      const contentType = response.headers?.["content-type"] || response.data?.type;
+      if (!contentType?.toLowerCase().startsWith("application/pdf") && !contentType?.toLowerCase().startsWith("image/")) {
+        throw new Error("Certificate response was not viewable.");
+      }
+      const objectUrl = URL.createObjectURL(new Blob([response.data], { type: contentType }));
+      certificateWindow.location.href = objectUrl;
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+    } catch {
+      certificateWindow.close();
+      setDeleteError("We couldn't open the certificate. Please try again.");
+    }
+  };
+
   const openResumeViewer = () => {
     if (!candidateToken) {
       setDeleteError("Document could not be opened. Please try again.");
@@ -2318,9 +2344,7 @@ function DocumentsTab({
               >
                 <a
                   href={`${API}/candidate/${candidateId}/certificates/${cert.id}/view`}
-                  onClick={(event) =>
-                    openDocument(event, `/candidate/${candidateId}/certificates/${cert.id}/view`)
-                  }
+                  onClick={(event) => openCertificate(event, cert.id)}
                   target="_blank"
                   rel="noreferrer"
                   className="text-[13px] font-medium text-[#1F1F1F] truncate hover:underline min-w-0"
@@ -2330,9 +2354,7 @@ function DocumentsTab({
                 <div className="flex items-center gap-2 shrink-0">
                   <a
                     href={`${API}/candidate/${candidateId}/certificates/${cert.id}/view`}
-                    onClick={(event) =>
-                      openDocument(event, `/candidate/${candidateId}/certificates/${cert.id}/view`)
-                    }
+                    onClick={(event) => openCertificate(event, cert.id)}
                     target="_blank"
                     rel="noreferrer"
                     className="text-[12px] font-normal text-[#4A4A48] bg-black/[0.03] hover:bg-black/[0.06] rounded-full px-3 py-1.5 transition-colors"

@@ -20,6 +20,7 @@ from sqlalchemy import text
 
 from app.storage.documents import (
     CERTIFICATE_EXTENSIONS,
+    MAX_CERTIFICATE_BYTES,
     read_upload_limited,
     store_certificate_file,
 )
@@ -411,7 +412,9 @@ async def upload_certificate(
     ):
         raise HTTPException(status_code=400, detail="Unsupported file type.")
 
-    file_bytes = await file.read()
+    file_bytes = await read_upload_limited(file, MAX_CERTIFICATE_BYTES)
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Certificate file is empty.")
     dest_path = store_certificate_file(
         deps.docs_dir, candidate_id, file.filename or "cert", file_bytes
     )
@@ -543,7 +546,9 @@ async def replace_certificate(
     )
     if old_path and old_path.exists():
         old_path.unlink(missing_ok=True)
-    file_bytes = await file.read()
+    file_bytes = await read_upload_limited(file, MAX_CERTIFICATE_BYTES)
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Certificate file is empty.")
     dest_path = store_certificate_file(
         deps.docs_dir, candidate_id, file.filename or "cert", file_bytes
     )

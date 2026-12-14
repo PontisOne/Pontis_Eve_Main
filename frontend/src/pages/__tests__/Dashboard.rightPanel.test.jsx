@@ -191,17 +191,22 @@ describe("Dashboard three-panel context", () => {
     const viewButton = [...summary.querySelectorAll("button")].find((button) => button.textContent === "View");
     expect(viewButton).toBeTruthy();
 
-    const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit() {
-      expect(this.action).toContain("/candidate/cand-123/resume/view");
-      expect(this.target).toBe("eve-dashboard-resume-viewer");
-      expect(this.querySelector("input[name='candidate_token']").value).toBe("token-abc");
-    });
+    const openedWindow = { location: { href: "about:blank" }, close: jest.fn() };
+    const openSpy = jest.spyOn(window, "open").mockReturnValue(openedWindow);
+    const createObjectURLSpy = jest.spyOn(URL, "createObjectURL").mockReturnValue("blob:resume");
+    const blobResponse = { data: new Blob(["%PDF-1.4"], { type: "application/pdf" }), headers: { "content-type": "application/pdf" } };
+    axios.get.mockResolvedValueOnce(blobResponse);
     act(() => viewButton.click());
-    expect(view.container.querySelector("[data-testid=dashboard-resume-viewer]")).toBeTruthy();
-    expect(submitSpy).toHaveBeenCalledTimes(1);
-    act(() => view.container.querySelector("[aria-label='Close resume viewer']").click());
-    expect(view.container.querySelector("[data-testid=dashboard-resume-viewer]")).toBeNull();
-    submitSpy.mockRestore();
+    await flush();
+    expect(openSpy).toHaveBeenCalledWith("about:blank", "eve-resume-viewer");
+    expect(axios.get).toHaveBeenCalledWith(expect.stringContaining("/candidate/cand-123/resume/view"), expect.objectContaining({
+      responseType: "blob",
+      headers: { Authorization: "Bearer token-abc" },
+    }));
+    expect(createObjectURLSpy).toHaveBeenCalled();
+    expect(openedWindow.location.href).toBe("blob:resume");
+    openSpy.mockRestore();
+    createObjectURLSpy.mockRestore();
     view.unmount();
   });
 
