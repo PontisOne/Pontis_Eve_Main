@@ -1075,7 +1075,9 @@ async def run_analyst(
 
 # Sarvam pads strict-schema JSON with a lot of whitespace, so a full profile
 # can pass 4500 tokens; only the tokens actually generated are billed.
-WRITER_MAX_TOKENS = (8000, 12000)
+# Production profiles regularly hit 8000 (finish_reason=length at ~19k chars)
+# and only succeeded on the retry, so the first attempt starts at 12000.
+WRITER_MAX_TOKENS = (12000, 16000)
 
 ROLE_EVALUATION_SCHEMA = {
     "type": "json_schema",

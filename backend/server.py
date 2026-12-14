@@ -5798,6 +5798,7 @@ async def _ensure_schema() -> None:
             CREATE_CHAT_REQUESTS_IDX,
             ALTER_CHAT_REQUESTS_STAGE,
             ALTER_CHAT_REQUESTS_EDIT_PROGRESS,
+            *_jobs_service.RECOMMENDATION_BATCHES_SCHEMA_STATEMENTS,
         ),
     )
 

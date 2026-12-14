@@ -55,6 +55,54 @@ _RECOMMENDATION_RETRY_MAX_ATTEMPTS = len(_RECOMMENDATION_RETRY_DELAYS)
 _RECOMMENDATION_RETRY_CLAIM_TIMEOUT_SECONDS = 300
 
 
+# Idempotent mirror of migrations/20261213_recommendation_batches.sql, run by
+# startup schema bootstrap so a deploy whose preDeploy migrations did not run
+# still gets the table the recommendation read/write paths require.
+RECOMMENDATION_BATCHES_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+CREATE TABLE IF NOT EXISTS candidate_recommendation_batches (
+    id UUID PRIMARY KEY,
+    candidate_id UUID NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
+    snapshot_revision BIGINT NOT NULL,
+    snapshot_hash CHAR(64) NOT NULL,
+    refresh_correlation_id TEXT NULL,
+    status TEXT NOT NULL DEFAULT 'committed',
+    generated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT candidate_recommendation_batches_status_check
+        CHECK (status IN ('committed'))
+)
+""",
+    """
+CREATE INDEX IF NOT EXISTS idx_candidate_recommendation_batches_candidate
+    ON candidate_recommendation_batches (candidate_id, generated_at DESC)
+""",
+    """
+ALTER TABLE candidate_job_recommendations
+    ADD COLUMN IF NOT EXISTS batch_id UUID NULL
+        REFERENCES candidate_recommendation_batches(id) ON DELETE SET NULL
+""",
+    """
+CREATE INDEX IF NOT EXISTS idx_candidate_job_recommendations_batch
+    ON candidate_job_recommendations (batch_id)
+""",
+)
+
+
+def _is_undefined_table_error(exc: BaseException) -> bool:
+    """True when ``exc`` (or its DBAPI cause) is Postgres SQLSTATE 42P01."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        codes = {getattr(current, "sqlstate", None), getattr(current, "pgcode", None)}
+        if "42P01" in codes:
+            return True
+        if type(current).__name__ == "UndefinedTableError":
+            return True
+        current = getattr(current, "orig", None) or current.__cause__
+    return False
+
+
 async def get_current_recommendation_batch_state(
     db: Any, candidate_id: str, current_revision: int
 ) -> dict[str, Any]:
@@ -63,7 +111,47 @@ async def get_current_recommendation_batch_state(
     Legacy rows remain queryable, but a NULL batch_id is never considered
     current.  This helper is read-only; refresh scheduling remains owned by
     the existing retry/refresh orchestration.
+
+    When the batch schema has not been deployed yet, the candidate is reported
+    as ``schema_unavailable`` instead of failing the request with a 500.
     """
+    try:
+        return await _read_recommendation_batch_state(
+            db, candidate_id, current_revision
+        )
+    except Exception as exc:
+        if not _is_undefined_table_error(exc):
+            raise
+        logger.error(
+            "recommendation_batch_schema_missing candidate_id=%s; apply "
+            "migrations/20261213_recommendation_batches.sql",
+            candidate_id,
+        )
+        rollback = getattr(db, "rollback", None)
+        if rollback is not None:
+            try:
+                await rollback()
+            except Exception:
+                logger.debug(
+                    "rollback after missing batch schema failed", exc_info=True
+                )
+        return {
+            "state": "schema_unavailable",
+            "candidate_revision": int(current_revision),
+            "batch_id": None,
+            "batch_revision": None,
+            "snapshot_hash": None,
+            "refresh_correlation_id": None,
+            "generated_at": None,
+            "legacy_row_count": 0,
+            "retry_status": None,
+            "retry_error": None,
+        }
+
+
+async def _read_recommendation_batch_state(
+    db: Any, candidate_id: str, current_revision: int
+) -> dict[str, Any]:
     batch_result = await db.execute(
         text("""
             SELECT id, candidate_id, snapshot_revision, snapshot_hash,

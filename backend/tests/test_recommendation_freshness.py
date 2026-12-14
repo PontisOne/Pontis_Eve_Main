@@ -352,3 +352,68 @@ async def test_voice_profile_and_preferences_change_increment_once(voice_persist
 
     assert voice_persistence.revision == 1
     assert voice_persistence.preferences["employment_types"] == ["Full-time"]
+
+
+class _MissingBatchTableDatabase:
+    def __init__(self):
+        self.rolled_back = False
+
+    async def execute(self, statement, params=None):
+        from sqlalchemy.exc import ProgrammingError
+
+        class UndefinedTableError(Exception):
+            sqlstate = "42P01"
+
+        raise ProgrammingError(
+            str(statement),
+            params,
+            UndefinedTableError(
+                'relation "candidate_recommendation_batches" does not exist'
+            ),
+        )
+
+    async def rollback(self):
+        self.rolled_back = True
+
+
+@pytest.mark.asyncio
+async def test_missing_batch_table_degrades_instead_of_failing_the_request():
+    db = _MissingBatchTableDatabase()
+
+    state = await get_current_recommendation_batch_state(db, "candidate-1", 4)
+
+    assert state["state"] == "schema_unavailable"
+    assert state["batch_id"] is None
+    assert state["candidate_revision"] == 4
+    assert db.rolled_back
+
+
+@pytest.mark.asyncio
+async def test_other_database_errors_still_propagate():
+    class _BrokenDatabase:
+        async def execute(self, statement, params=None):
+            raise RuntimeError("connection lost")
+
+    with pytest.raises(RuntimeError):
+        await get_current_recommendation_batch_state(
+            _BrokenDatabase(), "candidate-1", 4
+        )
+
+
+def test_startup_schema_bootstrap_creates_recommendation_batches():
+    from app.jobs.service import RECOMMENDATION_BATCHES_SCHEMA_STATEMENTS
+
+    migration = (
+        Path(__file__).parents[1] / "migrations" / "20261213_recommendation_batches.sql"
+    ).read_text(encoding="utf-8")
+    joined = "\n".join(RECOMMENDATION_BATCHES_SCHEMA_STATEMENTS)
+    assert "CREATE TABLE IF NOT EXISTS candidate_recommendation_batches" in joined
+    assert "ADD COLUMN IF NOT EXISTS batch_id UUID NULL" in joined
+    for index_name in (
+        "idx_candidate_recommendation_batches_candidate",
+        "idx_candidate_job_recommendations_batch",
+    ):
+        assert index_name in joined and index_name in migration
+
+    server_source = Path(server.__file__).read_text(encoding="utf-8")
+    assert "*_jobs_service.RECOMMENDATION_BATCHES_SCHEMA_STATEMENTS" in server_source
