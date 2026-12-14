@@ -650,7 +650,25 @@ function Dashboard() {
       })
       .then((res) => {
         const msgs = res.data?.messages;
-        if (applyRestoredChat(msgs)) return undefined;
+        if (applyRestoredChat(msgs)) {
+          if (!res.data?.returning_after_break) return undefined;
+          // Back after a break: Eve greets them before they type. Best-effort;
+          // the restored conversation stays usable if this fails.
+          return axios
+            .post(`${API}/candidate/${candidateId}/chat/opening`, null, {
+              params: { session_id: chatSessionId },
+              __eveSilentError: true,
+            })
+            .then((welcome) => {
+              const reply = welcome.data?.reply;
+              if (!welcome.data?.created || !reply) return;
+              setChats((prev) => [
+                ...prev,
+                { id: `wb-${Date.now()}`, sender: "eve", content: repairMojibake(reply), reveal: true },
+              ]);
+            })
+            .catch(() => undefined);
+        }
         // No conversation yet: Eve writes her own first message from the
         // resume, voice call and profile instead of a fixed questionnaire.
         return axios
@@ -661,7 +679,7 @@ function Dashboard() {
           .then((opening) => {
             const reply = opening.data?.reply;
             if (reply) {
-              setChats((prev) => (prev.length === 0 ? [{ id: "msg-1", sender: "eve", content: repairMojibake(reply) }] : prev));
+              setChats((prev) => (prev.length === 0 ? [{ id: "msg-1", sender: "eve", content: repairMojibake(reply), reveal: true }] : prev));
               setChatRestored(true);
               return undefined;
             }
@@ -984,6 +1002,7 @@ function Dashboard() {
             id: `e-${Date.now()}-${++chatMessageSequenceRef.current}`,
             sender: "eve",
             content: repairMojibake(reply),
+            reveal: true,
             ...(cardEdit ? { profileEdit: cardEdit } : {}),
           },
         ]);

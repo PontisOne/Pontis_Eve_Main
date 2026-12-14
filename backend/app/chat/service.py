@@ -1466,8 +1466,15 @@ async def get_candidate_chat(
     if eve_v3.prompt_first_chat_enabled():
         from app.profile import eve_context
 
-        messages, _ = await eve_context.load_chat_history(SessionLocal, candidate_id)
-        return {"messages": messages}
+        messages, last_chat_at = await eve_context.load_chat_history(
+            SessionLocal, candidate_id
+        )
+        # Tells the client to ask for Eve's welcome back (chat/opening).
+        return {
+            "messages": messages,
+            "returning_after_break": bool(messages)
+            and eve_context.is_returning_after_break(last_chat_at),
+        }
     messages = await _load_chat_window(candidate_id, session_id)
     return {"messages": messages}
 
@@ -1477,7 +1484,7 @@ async def get_chat_opening(
     session_id: str,
     authorization: str | None = None,
 ) -> dict[str, Any]:
-    """Return Eve's generated first message for a candidate with no chat yet."""
+    """Return Eve's first message, or her welcome back after a break."""
     _authorize_candidate(candidate_id, authorization)
     await _get_candidate_row(candidate_id)
     from app.chat import eve_v3

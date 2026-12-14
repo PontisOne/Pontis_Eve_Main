@@ -199,11 +199,65 @@ export function UndoOptionsCard({ edit, onUndo, disabled = false }) {
   );
 }
 
-function EveMessage({ content }) {
+// Eve's new replies appear word by word, like someone typing. The reply is
+// already complete and checked on the server; this only paces how it shows.
+// Each message is revealed once per page load, never on a re-render, and
+// never for people who prefer reduced motion.
+const revealedMessageIds = new Set();
+const REVEAL_TOTAL_MS = 1400;
+const REVEAL_MIN_STEP_MS = 18;
+const REVEAL_MAX_STEP_MS = 45;
+
+function prefersReducedMotion() {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return true;
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+export function revealStepMs(wordCount) {
+  if (wordCount <= 0) return REVEAL_MIN_STEP_MS;
+  return Math.min(REVEAL_MAX_STEP_MS, Math.max(REVEAL_MIN_STEP_MS, Math.round(REVEAL_TOTAL_MS / wordCount)));
+}
+
+export function EveMessage({ id, content, reveal = false, onReveal }) {
+  const text = repairMojibake(content);
+  const words = React.useMemo(() => text.match(/\S+\s*/g) || [text], [text]);
+  const [shown, setShown] = React.useState(() =>
+    reveal && id && !revealedMessageIds.has(id) && !prefersReducedMotion() ? 0 : null,
+  );
+  const revealing = shown !== null;
+
+  React.useEffect(() => {
+    if (!revealing) return undefined;
+    revealedMessageIds.add(id);
+    const timer = window.setInterval(() => {
+      setShown((count) => {
+        if (count === null || count + 1 >= words.length) {
+          window.clearInterval(timer);
+          return null;
+        }
+        return count + 1;
+      });
+    }, revealStepMs(words.length));
+    return () => window.clearInterval(timer);
+  }, [id, revealing, words.length]);
+
+  React.useEffect(() => {
+    if (onReveal) onReveal();
+  }, [shown, onReveal]);
+
   return (
-    <div className="max-w-[92%] pr-2">
+    <div className="max-w-[92%] pr-2" data-testid="eve-message">
       <p className="text-[13.5px] leading-[1.65] text-[#1F1F1F] whitespace-pre-wrap font-normal">
-        {repairMojibake(content)}
+        {revealing ? (
+          <>
+            <span className="sr-only">{text}</span>
+            <span aria-hidden="true" data-testid="eve-message-revealing">
+              {words.slice(0, shown + 1).join("")}
+            </span>
+          </>
+        ) : (
+          text
+        )}
       </p>
     </div>
   );
@@ -259,11 +313,15 @@ export default function ChatHub({
     input.style.overflowY = input.scrollHeight > maxHeight ? "auto" : "hidden";
   }, []);
 
-  React.useEffect(() => {
+  const scrollToBottom = React.useCallback(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [chats, sending, progressLabel]);
+  }, []);
+
+  React.useEffect(() => {
+    scrollToBottom();
+  }, [chats, sending, progressLabel, scrollToBottom]);
 
   React.useEffect(() => {
     resizeInput();
@@ -341,7 +399,7 @@ export default function ChatHub({
           if (c.sender === "user") return <UserMessage key={c.id} content={c.content} />;
           return (
             <div key={c.id}>
-              <EveMessage content={c.content} />
+              <EveMessage id={c.id} content={c.content} reveal={Boolean(c.reveal)} onReveal={scrollToBottom} />
               {c.profileEdit?.status === "undo_options" ? (
                 <UndoOptionsCard edit={c.profileEdit} onUndo={onUndoProfileEdits} disabled={sending} />
               ) : (
