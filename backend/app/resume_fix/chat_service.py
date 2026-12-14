@@ -66,11 +66,12 @@ DETAIL_FIELDS = ("description", "responsibilities", "details", "bullets")
 
 START_INSTRUCTION = "Start the Fix My Resume session for this job."
 OPENING_INSTRUCTION = (
-    "This is the start of the session. Greet the candidate (by first name if "
-    "known), give the current match score for this job if it is available, "
-    "explain the two to four most important gaps between their resume and this "
-    "job and why each matters, mention honestly anything that editing cannot "
-    "fix, and ask one focused first question. Do not propose document changes yet."
+    "This is the start of the session. In under 80 words: greet the candidate "
+    "(by first name if known) in a few words, give the current match score for "
+    "this job if it is available, list the top two or three gaps as short "
+    "bullets (a few words each, no explanations), note in one short line "
+    "anything editing cannot fix, and end with one short question about the "
+    "first gap. Do not propose document changes yet."
 )
 
 SYSTEM_PROMPT = (
@@ -333,12 +334,9 @@ def fallback_opening_message(
             "I can help you sharpen your summary or experience bullets for this job. "
             "What would you like to improve?"
         )
-    lines = [f"Hi! I compared your resume with {role}. Here is what stands out:"]
-    lines.extend(f"- {gap['label']}: {gap['detail']}" for gap in gap_report[:6])
-    lines.append(
-        "Tell me about any of these you have real experience with, "
-        "and I'll suggest how to show it."
-    )
+    lines = [f"Hi! I compared your resume with {role}. Top gaps:"]
+    lines.extend(f"- {gap['label']}: {gap['detail']}" for gap in gap_report[:3])
+    lines.append("Have you worked with any of these?")
     return "\n".join(lines)
 
 

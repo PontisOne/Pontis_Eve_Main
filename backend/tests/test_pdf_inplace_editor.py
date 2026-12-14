@@ -194,6 +194,72 @@ def test_skill_is_appended_on_the_same_line_in_the_same_style():
     assert_no_duplicates(pdf)
 
 
+def test_skill_is_added_in_place_to_a_resume_that_was_edited_before():
+    # A re-uploaded Eve copy already uses the editor's font name inside its
+    # content; the new text must still be readable by ATS-style parsers
+    # instead of falling back to a continuation page.
+    edited = edit_pdf_in_place(
+        single_column(),
+        [change(section="skills", action="add_skill", content="Kubernetes")],
+    ).pdf
+    result = edit_pdf_in_place(
+        edited, [change(section="skills", action="add_skill", content="Docker")]
+    )
+    assert result.fallback_ids == []
+    pdf = result.pdf
+    assert fitz.open(stream=pdf, filetype="pdf").page_count == 1
+    assert "Docker" in " ".join(parsed_lines(pdf))
+    assert abs(line_at(pdf, "Docker").y0 - line_at(edited, "Kubernetes").y0) < 0.5
+
+
+def categorised_skills():
+    buffer = io.BytesIO()
+    c = canvas.Canvas(buffer, pagesize=A4)
+    y = H - 60
+    _heading(c, 50, y, "TECHNICAL SKILLS", 495)
+    for label, values in (
+        ("Programming Languages:", "Python"),
+        ("Databases:", "PostgreSQL, SQL"),
+        ("Version Control:", "Git, GitHub"),
+    ):
+        y -= 14
+        _body(c, 50, y, label, font="Helvetica-Bold")
+        _body(c, 50 + c.stringWidth(label, "Helvetica-Bold", 10) + 3, y, values)
+    y -= 26
+    _heading(c, 50, y, "EDUCATION", 495)
+    y -= 18
+    _body(c, 50, y, "B.Tech Computer Science, VTU")
+    c.save()
+    return buffer.getvalue()
+
+
+def test_skill_joins_the_category_line_it_names():
+    source = categorised_skills()
+    result = edit_pdf_in_place(
+        source,
+        [
+            change(
+                section="skills",
+                action="add_skill",
+                content="Redis",
+                target_entry_identifier="Databases",
+            ),
+            change(
+                section="skills",
+                action="add_skill",
+                content="Go",
+                target_entry_identifier="Programming Languages",
+            ),
+        ],
+    )
+    assert result.fallback_ids == []
+    pdf = result.pdf
+    assert abs(line_at(pdf, "Redis").y0 - line_at(source, "PostgreSQL").y0) < 0.5
+    assert abs(line_at(pdf, ", Go").y0 - line_at(source, "Python").y0) < 0.5
+    assert abs(line_at(pdf, "EDUCATION").y0 - line_at(source, "EDUCATION").y0) < 0.5
+    assert_no_duplicates(pdf)
+
+
 def test_rewrite_replaces_wording_without_leaving_the_old_text():
     source = single_column()
     result = edit_pdf_in_place(

@@ -624,6 +624,13 @@ def _norm(text: str) -> str:
     )
 
 
+def _skill_label(line: Line) -> str | None:
+    """The category of a "Databases: PostgreSQL, SQL" style skills line."""
+    head, colon, _rest = line.text[line.text_start() :].partition(":")
+    head = _norm(head)
+    return head if colon and head and len(head) <= 40 else None
+
+
 @dataclass
 class _Op:
     kind: str
@@ -737,8 +744,10 @@ class _Resolver:
         lines = self.model.section_lines("skills")
         if not lines:
             return self._new_section(change, "skills")
-        last = lines[-1]
+        last = self._skill_line(lines, change.get("target_entry_identifier"))
         self._check_page(last)
+        if _skill_label(last) is not None:
+            return _Op("append", change, anchor=last)
         if last.has_text_bullet() and not any(
             sep.strip() and sep.strip() in last.text[1:]
             for sep in SKILL_SEPARATORS
@@ -748,6 +757,29 @@ class _Resolver:
         if any(sep.strip() in last.text for sep in SKILL_SEPARATORS):
             return _Op("append", change, anchor=last)
         return _Op("insert", change, anchor=last, style_line=last)
+
+    @staticmethod
+    def _skill_line(lines: list[Line], category: Any) -> Line:
+        """The line a skill joins: the end of its category, else the last line.
+
+        Categorised lists ("Databases: PostgreSQL, SQL") put a skill on the
+        category the change names; a category that wraps continues on the
+        following lines that carry no label of their own.
+        """
+        wanted = _norm(category or "").rstrip(":").strip()
+        if wanted:
+            for index, line in enumerate(lines):
+                if _skill_label(line) != wanted:
+                    continue
+                end = index
+                while (
+                    end + 1 < len(lines)
+                    and _skill_label(lines[end + 1]) is None
+                    and not lines[end + 1].has_text_bullet()
+                ):
+                    end += 1
+                return lines[end]
+        return lines[-1]
 
     def _body_style(self, lines: list[Line]) -> Style | None:
         counts: Counter[Style] = Counter()
@@ -1445,6 +1477,39 @@ _TEXT_ONLY = {
 }
 
 
+def _page_font(page: fitz.Page, slot: int, font: _Font) -> str:
+    """Register ``font`` in the page's own /Resources/Font; return its name.
+
+    PyMuPDF's ``insert_font`` counts fonts inside the page's form XObjects
+    (the copied original) as already present and then skips adding them to
+    the page itself. MuPDF still renders that text, but stricter parsers
+    (pypdf, ATS) cannot decode it. This happens whenever the source already
+    uses the name, e.g. a resume that is itself an earlier edited copy.
+    """
+    doc = page.parent
+    used = {entry[4] for entry in page.get_fonts(full=True)}
+    if font.buffer is not None:
+        name, suffix = f"{font.name}P{slot}", 0
+        while name in used:
+            suffix += 1
+            name = f"{font.name}P{slot}V{suffix}"
+        page.insert_font(fontname=name, fontbuffer=font.buffer)
+        return name
+    name = font.name
+    xref = page.insert_font(fontname=name)
+    # xref_set_key cannot follow indirect objects: walk to the font dictionary.
+    target, path = page.xref, "Resources"
+    for key in ("Font", name):
+        kind, value = doc.xref_get_key(target, path)
+        if kind == "xref":
+            target, path = int(value.split()[0]), key
+        else:
+            path = f"{path}/{key}"
+    if doc.xref_get_key(target, path)[0] == "null":
+        doc.xref_set_key(target, path, f"{xref} 0 R")
+    return name
+
+
 def _render(
     composer: _Composer,
     slots: list[tuple[str, int]],
@@ -1593,13 +1658,10 @@ def _render(
         page: fitz.Page, slot: int, x: float, baseline: float, text: str, style: Style
     ) -> float:
         font = composer.fonts.resolve(style, text)
-        name = font.name
-        if font.buffer is not None:
-            name = aliases.get((slot, font.name), "")
-            if not name:
-                name = f"{font.name}P{slot}"
-                page.insert_font(fontname=name, fontbuffer=font.buffer)
-                aliases[(slot, font.name)] = name
+        name = aliases.get((slot, font.name), "")
+        if not name:
+            name = _page_font(page, slot, font)
+            aliases[(slot, font.name)] = name
         page.insert_text(
             (x, baseline), text, fontname=name, fontsize=style.size, color=style.color
         )
