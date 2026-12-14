@@ -155,7 +155,7 @@ function Shell({ step, children, actions, hideActions = false, backButton }) {
 
 /* ---------- Step 1: Phone with country dropdown ---------- */
 
-function StepPhone({ phone }) {
+function StepPhone({ phone, error }) {
   return (
     <div>
       <h1 className="text-[26px] font-medium tracking-tight leading-tight mb-8">
@@ -171,6 +171,9 @@ function StepPhone({ phone }) {
       <p className="text-[12.5px] text-[#9A9A98] mt-3 leading-relaxed">
         Where Eve sends your interview requests. (Kept completely private.)
       </p>
+      {error && (
+        <p className="mt-3 text-[12px] text-[#E11D48]" data-testid="onboarding-phone-error">{error}</p>
+      )}
     </div>
   );
 }
@@ -951,6 +954,8 @@ export default function Onboarding() {
   );
   const [jobSearchStatusSaving, setJobSearchStatusSaving] = React.useState(false);
   const [jobSearchStatusError, setJobSearchStatusError] = React.useState(null);
+  const [phoneSaving, setPhoneSaving] = React.useState(false);
+  const [phoneSaveError, setPhoneSaveError] = React.useState(null);
 
   // Guard: must have gone through authentication.
   React.useEffect(() => {
@@ -1297,8 +1302,10 @@ export default function Onboarding() {
     if (step === 1) {
       return (
         <PrimaryButton
-          disabled={!phone.isValid}
-          onClick={() => {
+          disabled={!phone.isValid || phoneSaving}
+          onClick={async () => {
+            const saved = await saveCandidatePhone();
+            if (!saved) return;
             if (jobSearchStatus) {
               setStep(2);
               return;
@@ -1378,6 +1385,31 @@ export default function Onboarding() {
     setStep(4);
   };
 
+  // The number entered here is the account's identity phone; the backend
+  // rejects any resume whose mobile number differs from it.
+  const saveCandidatePhone = async () => {
+    const state = loadOnboardingState();
+    if (!state.candidateId) {
+      setPhoneSaveError("Your account is still being set up. Please sign in again and try once more.");
+      return false;
+    }
+    setPhoneSaving(true);
+    setPhoneSaveError(null);
+    try {
+      await axios.put(`${API}/candidate/${state.candidateId}/phone`,
+        { phone: phone.e164 },
+        { withCredentials: true, headers: state.candidateToken ? { Authorization: `Bearer ${state.candidateToken}` } : {} });
+      setVerificationErrors((current) => current.filter((error) => error !== "phone"));
+      return true;
+    } catch (error) {
+      const detail = error?.response?.data?.detail;
+      setPhoneSaveError(typeof detail === "string" ? detail : "Couldn’t save your mobile number. Please try again.");
+      return false;
+    } finally {
+      setPhoneSaving(false);
+    }
+  };
+
   const saveJobSearchStatus = async () => {
     const state = loadOnboardingState();
     if (!state.candidateId) {
@@ -1451,7 +1483,7 @@ export default function Onboarding() {
     <Shell step={step} actions={actions} hideActions={step === 3 || step === 4} backButton={uploadBackButton}>
       <AnimatePresence mode="wait">
         <motion.div key={step} {...stepMotion}>
-          {step === 1 && <StepPhone phone={phone} />}
+          {step === 1 && <StepPhone phone={phone} error={phoneSaveError} />}
           {step === 2 && (
             <StepUpload
               resumeFile={resumeFile}

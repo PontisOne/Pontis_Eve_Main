@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
+from app.profile.persistence import (
+    ProfilePersistenceDependencies,
+    get_candidate_profile_payload,
+    get_candidate_row,
+)
+from app.profile.service import (
+    ProfileStrengthDependencies,
+    ProfileUpdateDependencies,
+    get_profile_strength,
+    update_profile,
+)
 from fastapi import APIRouter, Header
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
-
-from app.profile.persistence import ProfilePersistenceDependencies, get_candidate_row, get_candidate_profile_payload
-from app.profile.service import ProfileStrengthDependencies, ProfileUpdateDependencies, get_profile_strength, update_profile
+from sqlalchemy import text
 
 
 class ManualProfileUpdateRequest(BaseModel):
@@ -29,6 +39,11 @@ class ManualProfileUpdateRequest(BaseModel):
     primary_target_role: str | None = None
     additional_information: str = ""
     hobbies: list[str] = Field(default_factory=list)
+
+
+class CandidatePhoneRequest(BaseModel):
+    # E.164 as produced by libphonenumber on the client, e.g. "+919876543210".
+    phone: str = Field(pattern=r"^\+[1-9]\d{6,14}$")
 
 
 @dataclass(frozen=True)
@@ -74,6 +89,36 @@ async def update_candidate_profile(
     return await update_profile(candidate_id, body, deps.update)
 
 
+async def update_candidate_phone(
+    candidate_id: str,
+    body: CandidatePhoneRequest,
+    authorization: str | None = Header(default=None),
+):
+    """Store the mobile number the candidate entered during onboarding.
+
+    This number is the account's identity phone: the background resume parser
+    compares the resume's phone against it and rejects mismatching resumes.
+    """
+    deps = _deps()
+    deps.authorize_candidate(candidate_id, authorization)
+    persistence = deps.persistence
+    async with persistence.session_local() as db:
+        result = await db.execute(
+            text(
+                "UPDATE candidates SET phone = :phone, updated_at = now() "
+                "WHERE id = :cid"
+            ),
+            {"cid": candidate_id, "phone": body.phone},
+        )
+        if not result.rowcount:
+            raise persistence.http_exception(
+                status_code=404, detail="Candidate was not found."
+            )
+        await db.commit()
+    await persistence.profile_cache.invalidate(candidate_id)
+    return {"success": True, "candidate_id": candidate_id, "phone": body.phone}
+
+
 async def get_candidate_profile_strength(
     candidate_id: str, authorization: str | None = Header(default=None)
 ):
@@ -90,7 +135,9 @@ async def download_candidate_profile(
     profile = await get_candidate_profile_payload(candidate_id, deps.persistence)
     candidate_row = await get_candidate_row(candidate_id, deps.persistence)
     profile["raw_data"] = deps.persistence.parse_raw_data(candidate_row.get("raw_data"))
-    candidate_name = deps.pdf_safe_text(profile.get("name")) or f"candidate_{candidate_id}"
+    candidate_name = (
+        deps.pdf_safe_text(profile.get("name")) or f"candidate_{candidate_id}"
+    )
     filename = deps.pdf_filename(candidate_name, candidate_id)
     pdf_bytes = deps.build_candidate_profile_pdf(profile)
     return Response(
@@ -102,10 +149,25 @@ async def download_candidate_profile(
 
 def create_router() -> APIRouter:
     router = APIRouter()
-    router.add_api_route("/candidate/{candidate_id}/profile", get_candidate_profile, methods=["GET"])
-    router.add_api_route("/candidate/{candidate_id}/profile", update_candidate_profile, methods=["PUT"])
-    router.add_api_route("/candidate/{candidate_id}/profile/strength", get_candidate_profile_strength, methods=["GET"])
-    router.add_api_route("/candidate/{candidate_id}/profile/download", download_candidate_profile, methods=["GET"])
+    router.add_api_route(
+        "/candidate/{candidate_id}/profile", get_candidate_profile, methods=["GET"]
+    )
+    router.add_api_route(
+        "/candidate/{candidate_id}/profile", update_candidate_profile, methods=["PUT"]
+    )
+    router.add_api_route(
+        "/candidate/{candidate_id}/phone", update_candidate_phone, methods=["PUT"]
+    )
+    router.add_api_route(
+        "/candidate/{candidate_id}/profile/strength",
+        get_candidate_profile_strength,
+        methods=["GET"],
+    )
+    router.add_api_route(
+        "/candidate/{candidate_id}/profile/download",
+        download_candidate_profile,
+        methods=["GET"],
+    )
     return router
 
 

@@ -54,7 +54,18 @@ export function useCountryPhone({ initialCountry = "US", initialDigits = "" } = 
     }
   }, [digits, country.code]);
 
-  return { country, setCountry, digits, setDigits, formatted, isValid };
+  // Canonical E.164 form ("+919876543210") sent to the backend as the
+  // candidate's identity phone. Empty until the number is valid.
+  const e164 = React.useMemo(() => {
+    if (!isValid) return "";
+    try {
+      return parsePhoneNumberFromString(digits, country.code)?.number || "";
+    } catch {
+      return "";
+    }
+  }, [digits, country.code, isValid]);
+
+  return { country, setCountry, digits, setDigits, formatted, isValid, e164 };
 }
 
 export default function PhoneInput({

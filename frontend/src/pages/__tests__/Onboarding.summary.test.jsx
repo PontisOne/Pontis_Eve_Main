@@ -136,10 +136,79 @@ describe("Onboarding Step 2 resume upload regression", () => {
   });
 
   it("renders Step 2 after a valid mobile number is submitted", async () => {
+    localStorage.clear();
+    saveOnboardingState({
+      step: 1, countryCode: "US", phoneDigits: "4155552671",
+      candidateId: "cand-1", candidateToken: "tok-1", jobSearchStatus: "actively_looking",
+    });
+    axios.put.mockResolvedValue({ data: { success: true } });
     const { container, unmount } = renderOnboarding();
-    act(() => container.querySelector('[data-testid="onboarding-continue-phone"]').click());
+    await act(async () => container.querySelector('[data-testid="onboarding-continue-phone"]').click());
 
+    await waitForElement(container, '[data-testid="onboarding-step-2"]');
+    unmount();
+  });
+
+  it("saves the entered mobile number in E.164 before leaving Step 1", async () => {
+    localStorage.clear();
+    saveOnboardingState({
+      step: 1, countryCode: "IN", phoneDigits: "9876543210",
+      candidateId: "cand-1", candidateToken: "tok-1", jobSearchStatus: "actively_looking",
+    });
+    axios.put.mockResolvedValue({ data: { success: true } });
+    const { container, unmount } = renderOnboarding();
+    await act(async () => container.querySelector('[data-testid="onboarding-continue-phone"]').click());
+    await waitForElement(container, '[data-testid="onboarding-step-2"]');
+
+    expect(axios.put).toHaveBeenCalledWith(
+      expect.stringMatching(/\/candidate\/cand-1\/phone$/),
+      { phone: "+919876543210" },
+      expect.objectContaining({ headers: { Authorization: "Bearer tok-1" } }),
+    );
+    unmount();
+  });
+
+  it("stays on Step 1 and shows an error when the mobile number cannot be saved", async () => {
+    localStorage.clear();
+    saveOnboardingState({
+      step: 1, countryCode: "US", phoneDigits: "4155552671",
+      candidateId: "cand-1", candidateToken: "tok-1", jobSearchStatus: "actively_looking",
+    });
+    axios.put.mockRejectedValue({ response: { status: 500, data: {} } });
+    const { container, unmount } = renderOnboarding();
+    await act(async () => container.querySelector('[data-testid="onboarding-continue-phone"]').click());
+
+    const error = await waitForElement(container, '[data-testid="onboarding-phone-error"]');
+    expect(error.textContent).toContain("mobile number");
+    expect(container.querySelector('[data-testid="onboarding-step-1"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="onboarding-step-2"]')).toBeFalsy();
+    unmount();
+  });
+
+  it("returns to Step 2 with the mobile mismatch error when background parsing rejects the resume", async () => {
+    localStorage.clear();
+    saveOnboardingState({
+      step: 3, authenticated: true, countryCode: "IN", phoneDigits: "9999900000",
+      candidateId: "cand-1", candidateToken: "tok-1", resumeProcessingStatus: "pending",
+    });
+    axios.get.mockResolvedValue({
+      data: {
+        parsing_status: "failed",
+        last_error: "The mobile number on your resume does not match the mobile number on your account. "
+          + "Please upload a resume with the matching number or update your account details.",
+      },
+    });
+    const { container, unmount } = renderOnboarding();
+
+    // The 3 -> 2 transition waits for the step exit animation (~0.42s).
+    let phoneError = null;
+    for (let i = 0; i < 40 && !phoneError; i += 1) {
+      await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+      phoneError = container.querySelector('[data-testid="verification-error-phone"]');
+    }
+    expect(phoneError).toBeTruthy();
     expect(container.querySelector('[data-testid="onboarding-step-2"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="onboarding-continue-upload"]')).toBeTruthy();
     unmount();
   });
 
