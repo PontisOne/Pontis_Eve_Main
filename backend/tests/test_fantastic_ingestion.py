@@ -11,6 +11,8 @@ from app.job_ingestion.connectors.fantastic import (
     FantasticAPIError,
     FantasticClient,
     FantasticConfig,
+    _is_indian_job,
+    IT_TITLE_SEARCH,
 )
 from app.job_ingestion.job_ingestion_service import _metadata_params, upsert_ats_job
 from app.job_ingestion.job_skill_extraction import extract_missing_job_skills
@@ -159,6 +161,8 @@ def test_client_paginates_with_caps():
     assert len(asyncio.run(run())) == 3 and len(calls) == 2
     assert [int(call.url.params["offset"]) for call in calls] == [0, 2]
     assert all(call.url.params["location"] == "India" for call in calls)
+    assert all(call.url.params["title_advanced"] == IT_TITLE_SEARCH for call in calls)
+    assert all("Bengaluru" not in call.url.params["location"] for call in calls)
 
 
 def test_active_job_boards_uses_india_filter_and_shared_pagination():
@@ -184,7 +188,49 @@ def test_active_job_boards_uses_india_filter_and_shared_pagination():
     assert len(asyncio.run(run())) == 2
     assert all(call.url.path.endswith("/v1/active-jb") for call in calls)
     assert all(call.url.params["location"] == "India" for call in calls)
+    assert all(call.url.params["title_advanced"] == IT_TITLE_SEARCH for call in calls)
     assert [int(call.url.params["offset"]) for call in calls] == [0, 1]
+
+
+def test_fantastic_title_query_contains_it_roles_and_exclusions():
+    assert "python" in IT_TITLE_SEARCH
+    assert "'machine learning'" in IT_TITLE_SEARCH
+    assert "'rag engineer'" in IT_TITLE_SEARCH
+    assert "!" in IT_TITLE_SEARCH and "sales" in IT_TITLE_SEARCH and "manager" in IT_TITLE_SEARCH
+
+
+def test_fantastic_location_filter_is_conservative():
+    assert _is_indian_job(_record())
+    assert _is_indian_job(_record(locations_normalized=["Bengaluru, Karnataka, India"]))
+    assert _is_indian_job(_record(locations_normalized_structured=[{"country_code": "IN", "country": "India"}]))
+    assert not _is_indian_job(_record(locations_derived=["New York", "United States"]))
+    assert not _is_indian_job(_record(locations_derived=["London", "United Kingdom"]))
+    assert not _is_indian_job(_record(locations_derived=["Toronto", "Canada"]))
+    assert not _is_indian_job(_record(locations_derived=["Berlin", "Germany"]))
+    assert _is_indian_job(_record(countries_derived=["IN"], locations_derived=["Bengaluru"]))
+    assert not _is_indian_job(_record(locations_derived=["Remote"]))
+    assert not _is_indian_job(_record(locations_normalized=["Bengaluru, Karnataka, United States"]))
+    assert not _is_indian_job(_record(locations_derived=None, countries_derived=None))
+
+
+def test_client_relies_on_api_title_filter_without_mutating_records():
+    accepted = _record(id="accepted", title="Python Developer")
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        assert "sales" in request.url.params["title_advanced"]
+        return httpx.Response(200, json={"jobs": [accepted]})
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as client:
+            return await FantasticClient(FantasticConfig("key"), client).fetch_active_ats()
+
+    result = asyncio.run(run())
+    assert result == [accepted]
+    assert len(calls) == 1
 
 
 def test_fantastic_country_is_normalized_from_structured_country():

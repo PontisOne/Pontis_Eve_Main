@@ -10,6 +10,50 @@ import httpx
 logger = logging.getLogger(__name__)
 BASE_URL = "https://api.theirstack.com"
 
+IT_JOB_TITLE_PATTERNS = (
+    "python developer",
+    "backend developer",
+    "software engineer",
+    "software developer",
+    "java developer",
+    "full stack developer",
+    "frontend developer",
+    "api developer",
+    "ai engineer",
+    "machine learning engineer",
+    "data engineer",
+    "data scientist",
+    "devops engineer",
+    "cloud engineer",
+    "aws engineer",
+    "azure engineer",
+    "qa automation engineer",
+    "test automation engineer",
+    "cybersecurity engineer",
+    "site reliability engineer",
+    "platform engineer",
+    "database administrator",
+    "software architect",
+    "technical lead",
+    "mobile developer",
+    "android developer",
+    "ios developer",
+    "generative ai engineer",
+    "llm engineer",
+    "rag engineer",
+)
+
+NON_TECHNICAL_JOB_TITLE_PATTERNS = (
+    "sales",
+    "marketing",
+    "human resources",
+    "recruitment",
+    "finance",
+    "accounting",
+    "customer support",
+    "business development",
+)
+
 
 class TheirStackAPIError(RuntimeError):
     pass
@@ -65,6 +109,8 @@ class TheirStackClient:
                     "page": page,
                     "posted_at_max_age_days": 30,
                     "job_country_code_or": ["IN"],
+                    "job_title_or": list(IT_JOB_TITLE_PATTERNS),
+                    "job_title_not": list(NON_TECHNICAL_JOB_TITLE_PATTERNS),
                 }
                 try:
                     response = await client.post(

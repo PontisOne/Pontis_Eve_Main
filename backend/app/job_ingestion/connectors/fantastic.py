@@ -11,6 +11,20 @@ import httpx
 logger = logging.getLogger(__name__)
 BASE_URL = "https://data.fantastic.jobs/v1"
 
+IT_TITLE_SEARCH = (
+    "(python | java | javascript | typescript | backend | 'back end' | frontend | "
+    "'front end' | 'full stack' | developer | programmer | 'software engineer' | "
+    "'software developer' | 'api developer' | 'ai engineer' | 'machine learning' | "
+    "'data engineer' | 'data scientist' | devops | 'cloud engineer' | aws | azure | "
+    "gcp | 'qa automation' | 'test automation' | cybersecurity | 'cyber security' | "
+    "'security engineer' | sre | 'site reliability' | 'database administrator' | "
+    "'technical lead' | 'software architect' | 'generative ai' | llm | 'rag engineer' | "
+    "'platform engineer' | 'mobile developer' | 'android developer' | 'ios developer') "
+    "& !(sales | marketing | accountant | accounting | 'human resources' | "
+    "'business development' | operations | 'customer support' | 'customer service' | "
+    "finance | recruiter | recruitment | 'talent acquisition' | manager)"
+)
+
 
 class FantasticAPIError(RuntimeError):
     """A Fantastic response that should stop the current conservative sync."""
@@ -25,6 +39,7 @@ class FantasticConfig:
     max_jobs_per_run: int = 25
     max_requests_per_run: int = 2
     timeout: float = 20.0
+    allowed_country: str = "India"
 
     @classmethod
     def from_env(cls) -> "FantasticConfig":
@@ -46,6 +61,7 @@ class FantasticConfig:
             max_jobs_per_run=integer("FANTASTIC_MAX_JOBS_PER_RUN", 25),
             max_requests_per_run=integer("FANTASTIC_MAX_REQUESTS_PER_RUN", 2),
             timeout=timeout,
+            allowed_country=os.getenv("FANTASTIC_ALLOWED_COUNTRY", "India").strip() or "India",
         )
 
 
@@ -60,6 +76,59 @@ def _jobs_from_payload(payload: Any) -> list[dict[str, Any]]:
     return (
         [job for job in jobs if isinstance(job, dict)] if isinstance(jobs, list) else []
     )
+
+
+def _text_values(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set)):
+        return [item for item in value if isinstance(item, str)]
+    if isinstance(value, dict):
+        return [item for item in value.values() if isinstance(item, str)]
+    return []
+
+
+def _is_indian_job(job: dict[str, Any], allowed_country: str = "India") -> bool:
+    """Require exact country evidence and reject missing or conflicting locations."""
+    allowed = allowed_country.casefold().strip()
+    structured = job.get("locations_normalized_structured")
+    if isinstance(structured, list):
+        countries = {
+            str(item.get("country_code") or item.get("country") or "").casefold().strip()
+            for item in structured
+            if isinstance(item, dict)
+        }
+        countries.discard("")
+        return bool(countries) and countries <= {"in", "ind", allowed, "india"} and bool(
+            countries & {"in", "ind", allowed, "india"}
+        )
+
+    country_values = []
+    for key in ("country", "country_code", "countries", "countries_derived"):
+        country_values.extend(_text_values(job.get(key)))
+    normalized_countries = {value.casefold().strip() for value in country_values if value.strip()}
+    if normalized_countries:
+        accepted = {"in", "ind", allowed, "india"}
+        return normalized_countries <= accepted and bool(normalized_countries & accepted)
+
+    normalized_locations = []
+    for key in ("locations_normalized", "location", "locations", "locations_derived", "locations_alt"):
+        normalized_locations.extend(_text_values(job.get(key)))
+    if not normalized_locations:
+        return False
+    for location in normalized_locations:
+        parts = [part.strip().casefold() for part in location.split(",") if part.strip()]
+        if len(parts) > 1 and parts[-1] != allowed and parts[-1] not in {"india", "in", "ind"}:
+            return False
+    return any(
+        value.strip().casefold() in {allowed, "india", "in", "ind"}
+        or value.split(",")[-1].strip().casefold() in {allowed, "india", "in", "ind"}
+        for value in normalized_locations
+    )
+
+
+def _eligible_jobs(jobs: list[dict[str, Any]], allowed_country: str) -> list[dict[str, Any]]:
+    return [job for job in jobs if _is_indian_job(job, allowed_country)]
 
 
 class FantasticClient:
@@ -93,11 +162,8 @@ class FantasticClient:
                     "limit": min(self.config.limit, remaining),
                     "offset": page * self.config.limit,
                     "description_format": "text",
-                    "location": '"India" OR '
-                                '"United States" OR '
-                                '"Canada" OR '
-                                '"United Kingdom" OR '
-                                '"Germany"',
+                    "location": self.config.allowed_country,
+                    "title_advanced": IT_TITLE_SEARCH,
                 }
                 logger.info(
                     "[fantastic] requesting %s page=%d request=%d",
@@ -167,7 +233,7 @@ class FantasticClient:
                     raise FantasticAPIError(
                         "Fantastic returned a malformed response"
                     ) from exc
-                jobs.extend(batch)
+                jobs.extend(_eligible_jobs(batch, self.config.allowed_country))
                 logger.info(
                     "[fantastic] fetched %d jobs (total=%d)", len(batch), len(jobs)
                 )
