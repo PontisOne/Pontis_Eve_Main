@@ -547,6 +547,21 @@ async def _complete_writer(
                     candidate_id,
                     type(error).__name__,
                 )
+        # Whatever the writer still dropped goes in as a short bullet, so the
+        # call is never silently lost (the call fingerprint is saved after
+        # this run and the call is not offered to the writer as new again).
+        filled = role_evidence.add_missing_call_points(
+            writer,
+            evidence,
+            shorten=eve_ai.concise_line,
+            max_bullets=eve_ai.MAX_ROLE_BULLETS,
+        )
+        if filled:
+            logger.info(
+                "[eve-runner] added call details candidate=%s roles=%d",
+                candidate_id,
+                len(filled),
+            )
     changed = role_evidence.enforce_resume_periods(writer, evidence)
     if changed:
         logger.info(

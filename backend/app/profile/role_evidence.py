@@ -384,6 +384,87 @@ def _tokens(text_value: str) -> set[str]:
     }
 
 
+def _written_role(
+    item: dict[str, Any], roles: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    return next(
+        (
+            role
+            for role in roles
+            if _same_role(
+                item,
+                {
+                    "title": _text(role.get("title")),
+                    "company": _text(role.get("company")),
+                },
+            )
+        ),
+        None,
+    )
+
+
+def _written_text(role: dict[str, Any]) -> str:
+    return " ".join(
+        [_text(role.get("scope"))]
+        + [
+            _text(bullet.get("text") if isinstance(bullet, dict) else bullet)
+            for bullet in role.get("bullets") or []
+        ]
+    )
+
+
+def add_missing_call_points(
+    writer: dict[str, Any],
+    evidence: list[dict[str, Any]],
+    *,
+    shorten: Any = None,
+    max_bullets: int = 3,
+) -> list[str]:
+    """Put call details into roles the writer left them out of; return those roles.
+
+    The writer is asked to merge resume and call points itself. When it still
+    drops everything the call added for a role, the first call point that adds
+    something new becomes a bullet of that role, so the call is never lost.
+    A full role swaps its last bullet for it, keeping the bullet cap.
+    """
+    display = writer.get("display") if isinstance(writer, dict) else None
+    roles = [
+        role
+        for role in (display or {}).get("experience") or []
+        if isinstance(role, dict)
+    ]
+    filled: list[str] = []
+    for item in evidence:
+        if item.get("source") != "resume" or not item.get("call_points"):
+            continue
+        written = _written_role(item, roles)
+        if written is None:
+            continue
+        resume_words = _tokens(" ".join(item.get("resume_points") or []))
+        call_words = _tokens(" ".join(item["call_points"])) - resume_words
+        if not call_words or call_words & _tokens(_written_text(written)):
+            continue
+        point = next(
+            (p for p in item["call_points"] if _tokens(p) - resume_words), None
+        )
+        if point is None:
+            continue
+        text_value = shorten(point) if callable(shorten) else point
+        bullet = {
+            "text": text_value,
+            "number_status": "stated" if re.search(r"\d", text_value) else "none",
+        }
+        bullets = [b for b in written.get("bullets") or [] if isinstance(b, dict)]
+        if len(bullets) >= max_bullets:
+            bullets = bullets[: max_bullets - 1]
+        bullets.append(bullet)
+        written["bullets"] = bullets
+        filled.append(
+            " at ".join(part for part in (item["title"], item["company"]) if part)
+        )
+    return filled
+
+
 def roles_missing_call_details(
     writer: dict[str, Any], evidence: list[dict[str, Any]]
 ) -> list[str]:
@@ -407,30 +488,10 @@ def roles_missing_call_details(
         call_words = _tokens(" ".join(item["call_points"])) - resume_words
         if not call_words:
             continue
-        written = next(
-            (
-                role
-                for role in roles
-                if _same_role(
-                    item,
-                    {
-                        "title": _text(role.get("title")),
-                        "company": _text(role.get("company")),
-                    },
-                )
-            ),
-            None,
-        )
+        written = _written_role(item, roles)
         if written is None:
             continue
-        text_value = " ".join(
-            [_text(written.get("scope"))]
-            + [
-                _text(bullet.get("text") if isinstance(bullet, dict) else bullet)
-                for bullet in written.get("bullets") or []
-            ]
-        )
-        if not (_tokens(text_value) & call_words):
+        if not (_tokens(_written_text(written)) & call_words):
             missing.append(
                 " at ".join(part for part in (item["title"], item["company"]) if part)
             )

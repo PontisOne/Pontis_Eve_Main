@@ -1015,6 +1015,9 @@ def _concise_line(value: Any) -> Any:
     return first
 
 
+concise_line = _concise_line
+
+
 def _sanitize_experience_writing(experience: list[dict[str, Any]]) -> None:
     """Remove repeated or overlong scope/bullet prose before the profile is persisted.
 
@@ -1262,10 +1265,12 @@ async def run_writer(client: Any, model: str, inputs: dict[str, Any]) -> dict[st
                 if isinstance(payload, dict)
                 else {},
             )
-            # A cut-off strict answer only needs more room; any other failure
-            # may be the provider refusing the strict schema.
-            if finish_reason != "length":
-                response_format = {"type": "json_object"}
+            # Sarvam pads strict-schema output with whitespace, so a cut-off
+            # strict answer often runs out of room again even with more tokens
+            # (seen at 35-45k chars). The retry uses plain JSON mode, which is
+            # compact, plus our own validation; any other failure may be the
+            # provider refusing the strict schema, which needs the same switch.
+            response_format = {"type": "json_object"}
             continue
         logger.info(
             "[eve-ai] writer_success experience=%d skills=%d documents=%d confirmations=%d changes=%d",

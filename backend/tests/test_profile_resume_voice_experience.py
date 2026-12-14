@@ -397,7 +397,48 @@ async def test_failed_retry_keeps_the_first_writer_result(monkeypatch) -> None:
     await eve_runner.run_latest("c1")
 
     assert calls["count"] == 2
-    assert seen["saved"]["writer"]["display"]["experience"][0]["start"] == "2022-01"
+    role = seen["saved"]["writer"]["display"]["experience"][0]
+    assert role["start"] == "2022-01"
+    # The call is never lost: its first new point is added as a bullet.
+    assert [b["text"] for b in role["bullets"]] == [
+        "Built REST APIs in Python.",
+        "Migrated the billing service to Kubernetes.",
+    ]
+
+
+def test_missing_call_point_is_added_as_a_short_bullet() -> None:
+    evidence = role_evidence.build_role_evidence(_candidate())
+    writer = _writer(_writer_role())
+    filled = role_evidence.add_missing_call_points(writer, evidence)
+    assert filled == ["Software Engineer at Acme Technologies Pvt Ltd"]
+    bullets = writer["display"]["experience"][0]["bullets"]
+    assert bullets[-1] == {
+        "text": "Migrated the billing service to Kubernetes.",
+        "number_status": "none",
+    }
+
+
+def test_full_role_swaps_its_last_bullet_for_the_call_point() -> None:
+    evidence = role_evidence.build_role_evidence(_candidate())
+    bullets = [{"text": f"Resume line {n}.", "number_status": "none"} for n in range(3)]
+    writer = _writer(_writer_role(bullets=bullets))
+    role_evidence.add_missing_call_points(writer, evidence, max_bullets=3)
+    texts = [b["text"] for b in writer["display"]["experience"][0]["bullets"]]
+    assert texts == [
+        "Resume line 0.",
+        "Resume line 1.",
+        "Migrated the billing service to Kubernetes.",
+    ]
+
+
+def test_role_already_carrying_the_call_is_left_alone() -> None:
+    evidence = role_evidence.build_role_evidence(_candidate())
+    role = _writer_role(
+        bullets=[{"text": "Led four engineers.", "number_status": "none"}]
+    )
+    writer = _writer(role)
+    assert role_evidence.add_missing_call_points(writer, evidence) == []
+    assert len(writer["display"]["experience"][0]["bullets"]) == 1
 
 
 # ---------------------------------------------------------------------------

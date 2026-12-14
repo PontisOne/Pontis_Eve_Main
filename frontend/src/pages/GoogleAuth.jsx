@@ -48,7 +48,11 @@ export default function GoogleAuth() {
           clearOnboardingState(); saveOnboardingState(state); navigate("/onboarding", { replace: true });
         } else {
           saveOnboardingState(state);
-          navigate(state.voiceIntakeCompleted ? "/dashboard" : "/onboarding", { replace: true });
+          // The backend is authoritative about whether this identity needs
+          // onboarding. Logout clears the local onboarding progress, so using
+          // state.voiceIntakeCompleted here incorrectly sends returning users
+          // through onboarding again.
+          navigate("/dashboard", { replace: true });
         }
       }).catch((requestError) => setError(
         requestError?.message === "google_registration_blocked"

@@ -449,6 +449,38 @@ def conversation_evidence(messages: list[dict[str, str]]) -> str:
     return "\n".join(pairs[-12:])
 
 
+def voice_evidence(voice_transcript: str, limit: int = 20) -> str:
+    """Questions Eve asked on the voice call with the caller's answers."""
+    lines = [line for line in (voice_transcript or "").splitlines() if line.strip()]
+    pairs: list[str] = []
+    for index, line in enumerate(lines):
+        if not line.startswith("Eve:"):
+            continue
+        question = _questions(line[4:].strip())
+        if not question:
+            continue
+        answer = next(
+            (
+                later[len("Caller:") :].strip()
+                for later in lines[index + 1 :]
+                if later.startswith("Caller:")
+            ),
+            "",
+        )
+        if answer:
+            pairs.append(f"Asked on call: {question[-1]} Answered: {answer[:300]}")
+    return "\n".join(pairs[-limit:])
+
+
+def answered_evidence(messages: list[dict[str, str]], voice_transcript: str) -> str:
+    """Everything already asked and answered, on the call first, then in chat."""
+    return "\n".join(
+        part
+        for part in (voice_evidence(voice_transcript), conversation_evidence(messages))
+        if part
+    )
+
+
 def find_repeats(
     reply: str,
     *,
@@ -467,12 +499,16 @@ def find_repeats(
     for question in _questions(reply):
         reason = ""
         for topic, pattern in _TOPICS:
-            if (
-                topic in known.facts
-                and pattern.search(question)
-                and not pattern.search(latest_message)
-            ):
+            if not pattern.search(question) or pattern.search(latest_message):
+                continue
+            if topic in known.facts:
                 reason = f"{topic}, already known: {known.facts[topic]}"
+                break
+            # The saved profile can lag the call: a topic Eve already asked
+            # about and the candidate answered (on the voice call or in chat)
+            # is a repeat even when the wording differs.
+            if any(pattern.search(earlier) for earlier in asked_before):
+                reason = f"{topic}, already asked and answered"
                 break
         if not reason:
             for earlier in asked_before:
@@ -530,6 +566,11 @@ def detail_already_covered(
         _similarity(detail, question) >= DETAIL_COVERED_SIMILARITY
         for question in asked_before
     )
+
+
+NO_REPEAT_FALLBACK = (
+    "Got it, thanks. Is there anything you'd like to add or change on your profile?"
+)
 
 
 def remove_questions(reply: str, questions: list[str]) -> str:
@@ -1143,7 +1184,7 @@ async def build_context(candidate_id: str) -> ChatContext:
         "in the resume, voice call, or conversation. Read those before asking. "
         "A refusal, uncertainty, or change of subject is a reason to move on, "
         "not to repeat the question.\n# Questions already discussed\n"
-        + (conversation_evidence(history) or "None yet.")
+        + (answered_evidence(history, voice) or "None yet.")
     )
     return ChatContext(
         system_prompt=system_prompt,
@@ -1499,7 +1540,7 @@ async def _generate_checked(
     if not repeats and _questions(reply) and len(asked) >= 2:
         if await _revisits_answered_topic(
             _questions(reply)[0],
-            conversation_evidence(answered_history),
+            answered_evidence(answered_history, context.voice_transcript),
             latest_message,
             candidate_id=candidate_id,
             session_id=session_id,
@@ -1533,7 +1574,7 @@ async def _generate_checked(
     if not still and _questions(second) and len(asked) >= 2:
         if await _revisits_answered_topic(
             _questions(second)[0],
-            conversation_evidence(answered_history),
+            answered_evidence(answered_history, context.voice_transcript),
             latest_message,
             candidate_id=candidate_id,
             session_id=session_id,
@@ -1547,7 +1588,8 @@ async def _generate_checked(
         candidate_id,
         len(trimmed),
     )
-    return trimmed or second
+    # Never send the repeated question back when removing it leaves nothing.
+    return trimmed or NO_REPEAT_FALLBACK
 
 
 # ---------------------------------------------------------------------------

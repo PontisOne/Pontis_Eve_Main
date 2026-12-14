@@ -157,3 +157,72 @@ async def test_chat_turn_adds_turn_note_and_moves_on(monkeypatch) -> None:
     assert seen["prompt"].endswith(eve_v3.STYLE_NOTES[eve_v3.CHAT_STYLE])
     assert response.reply.endswith("?")
     assert "Good to know" not in response.reply
+
+
+VOICE = (
+    "Eve: Are you open to remote, hybrid or on-site roles?\n"
+    "Caller: Remote only, please.\n"
+    "Eve: What salary are you expecting?\n"
+    "Caller: Around 12 LPA."
+)
+
+
+def test_topic_answered_on_the_call_is_a_repeat_before_the_profile_saves() -> None:
+    asked = eve_v3.previous_questions([], VOICE)
+    repeats = eve_v3.find_repeats(
+        "Nice. Would you prefer a hybrid setup or fully remote?",
+        known=eve_v3.KnownFacts({}),
+        asked_before=asked,
+        latest_message="I built an n8n workflow last month",
+    )
+    assert repeats and repeats[0][1].startswith("work mode")
+
+
+def test_topic_the_candidate_raises_again_is_not_a_repeat() -> None:
+    asked = eve_v3.previous_questions([], VOICE)
+    assert not eve_v3.find_repeats(
+        "Should I switch you to hybrid roles then?",
+        known=eve_v3.KnownFacts({}),
+        asked_before=asked,
+        latest_message="actually I'm fine with hybrid now",
+    )
+
+
+def test_answered_evidence_includes_the_voice_call() -> None:
+    evidence = eve_v3.answered_evidence(
+        [
+            {"role": "assistant", "content": "Which city are you based in?"},
+            {"role": "user", "content": "Pune"},
+            {"role": "user", "content": "next"},
+        ],
+        VOICE,
+    )
+    lines = evidence.splitlines()
+    assert lines[0] == (
+        "Asked on call: Are you open to remote, hybrid or on-site roles? "
+        "Answered: Remote only, please."
+    )
+    assert (
+        "Asked on call: What salary are you expecting? Answered: Around 12 LPA."
+        in lines
+    )
+    assert lines[-1] == "Asked: Which city are you based in? Answered: Pune"
+
+
+@pytest.mark.asyncio
+async def test_repeat_that_leaves_nothing_is_never_sent_back(monkeypatch) -> None:
+    repeated = "What salary are you expecting?"
+
+    async def fake_complete(messages, **_kwargs):
+        return repeated
+
+    monkeypatch.setattr(eve_v3, "_complete", fake_complete)
+    context = eve_v3.ChatContext("base", [], VOICE, eve_v3.KnownFacts({}))
+    reply = await eve_v3._generate_checked(
+        context,
+        [{"role": "user", "content": "ok"}],
+        latest_message="ok",
+        candidate_id="c",
+        session_id="s",
+    )
+    assert reply == eve_v3.NO_REPEAT_FALLBACK

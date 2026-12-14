@@ -289,7 +289,7 @@ async def test_writer_drops_stray_top_level_keys():
 
 
 @pytest.mark.asyncio
-async def test_writer_retries_a_cut_off_answer_with_the_schema_and_more_room():
+async def test_writer_retries_a_cut_off_answer_as_compact_json_with_more_room():
     calls: list[dict] = []
     outputs = iter(
         [
@@ -313,6 +313,9 @@ async def test_writer_retries_a_cut_off_answer_with_the_schema_and_more_room():
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
     await eve_ai.run_writer(client, "sarvam-105b", {"RESUME": "r"})
-    assert calls[1]["response_format"]["type"] == "json_schema"
+    # Strict-schema output is whitespace-padded and ran out of room twice in
+    # production, so the retry switches to compact JSON mode.
+    assert calls[0]["response_format"]["type"] == "json_schema"
+    assert calls[1]["response_format"]["type"] == "json_object"
     assert calls[1]["max_tokens"] > calls[0]["max_tokens"]
 
