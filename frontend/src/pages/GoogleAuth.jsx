@@ -74,6 +74,9 @@ export default function GoogleAuth() {
     try {
       const response = await fetch(`${API}/auth/local-development`, {
         method: "POST",
+        // The session arrives as an HttpOnly cookie from the API origin; a
+        // cross-origin fetch only stores it when credentials are included.
+        credentials: "include",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ email: localEmail }),
       });
