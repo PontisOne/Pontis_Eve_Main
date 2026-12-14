@@ -42,6 +42,7 @@ export default function GoogleAuth() {
           candidateId: session.candidate_id || null, candidateToken: null,
           googleRegistrationToken: null,
           isFirstTime: session.is_first_time === true,
+          voiceIntakeCompleted: session.needs_onboarding !== true && Boolean(session.candidate_id),
           profile: session.profile || session.linkedin_profile || null };
         state.jobSearchStatus = state.profile?.job_search_status || null;
         if (session.needs_onboarding || !session.candidate_id) {
@@ -92,6 +93,7 @@ export default function GoogleAuth() {
         candidateId: session.candidate_id || null,
         candidateToken: null,
         isFirstTime: session.is_first_time === true,
+        voiceIntakeCompleted: session.needs_onboarding !== true && Boolean(session.candidate_id),
         profile: session.profile || null,
       };
       state.jobSearchStatus = state.profile?.job_search_status || null;
