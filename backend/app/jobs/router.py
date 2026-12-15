@@ -1202,6 +1202,9 @@ async def get_candidate_jobs(
             return {
                 "id": str(r["rec_id"]),
                 "locked": True,
+                "match_score": float(r["match_score"])
+                if r["match_score"] is not None
+                else None,
                 "recommendation_rank": r["recommendation_rank"],
             }
         return {
