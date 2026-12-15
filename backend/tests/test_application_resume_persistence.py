@@ -43,7 +43,7 @@ class _Session:
                     [
                         (
                             "application-1",
-                            "pontis_sai_vignesh.pdf",
+                    "Pontis_SaiVignesh.pdf",
                             "Pontis",
                             "rec-pontis",
                         )
@@ -114,13 +114,13 @@ def test_fix_my_resume_download_persists_exact_pdf_with_job_company_and_is_viewa
         / candidate_id
         / "application_resumes"
         / "name_legacy_pontis"
-        / "pontis_sai_vignesh.pdf"
+            / "current_resume.pdf"
     )
     assert response.path == str(persisted)
     assert persisted.read_bytes() == generated_pdf
     assert (
         response.headers["content-disposition"]
-        == 'attachment; filename="pontis_sai_vignesh.pdf"'
+            == 'attachment; filename="Pontis_SaiVignesh.pdf"'
     )
     assert state["committed"] is True
     upsert_params = state["params"][-1]
@@ -130,8 +130,8 @@ def test_fix_my_resume_download_persists_exact_pdf_with_job_company_and_is_viewa
         "jid": "job-pontis",
         "company": "Pontis",
         "company_identity": "name:legacy:pontis",
-        "filename": "pontis_sai_vignesh.pdf",
-        "path": "application_resumes/name_legacy_pontis/pontis_sai_vignesh.pdf",
+            "filename": "Pontis_SaiVignesh.pdf",
+            "path": "application_resumes/name_legacy_pontis/current_resume.pdf",
     }
     assert any(
         "ON CONFLICT (candidate_id, company_identity) DO UPDATE" in sql
@@ -146,8 +146,8 @@ def test_fix_my_resume_download_persists_exact_pdf_with_job_company_and_is_viewa
         lambda: _Session(
             {},
             (
-                "pontis_sai_vignesh.pdf",
-                "name_legacy_pontis/pontis_sai_vignesh.pdf",
+                    "Pontis_SaiVignesh.pdf",
+                    "name_legacy_pontis/current_resume.pdf",
                 recommendation_id,
             ),
             documents=True,
@@ -166,7 +166,7 @@ def test_fix_my_resume_download_persists_exact_pdf_with_job_company_and_is_viewa
     assert documents.json()["application_resumes"] == [
         {
             "id": "application-1",
-            "filename": "pontis_sai_vignesh.pdf",
+                "filename": "Pontis_SaiVignesh.pdf",
             "company": "Pontis",
             "recommendation_id": recommendation_id,
         }
@@ -180,7 +180,7 @@ def test_fix_my_resume_download_persists_exact_pdf_with_job_company_and_is_viewa
     assert view.headers["content-type"] == "application/pdf"
     assert (
         view.headers["content-disposition"]
-        == 'inline; filename="pontis_sai_vignesh.pdf"'
+            == 'inline; filename="Pontis_SaiVignesh.pdf"'
     )
 
 
@@ -266,7 +266,7 @@ def test_application_resume_uses_generic_company_only_when_authoritative_company
     )
 
     assert state["params"][-1]["company"] == "Company"
-    assert state["params"][-1]["filename"] == "company_sai_vignesh.pdf"
+    assert state["params"][-1]["filename"] == "Company_SaiVignesh.pdf"
 
 
 def test_application_resume_view_does_not_select_another_recommendations_file(

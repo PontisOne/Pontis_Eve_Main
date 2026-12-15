@@ -426,11 +426,15 @@ async def _persist_application_resume(
     company_name = str(job.get("company_name") or "").strip() or "Company"
     edited_mime = scoped_state.get("edited_resume_mime_type") if scoped_state else raw_data.get("original_resume_mime_type") or "application/pdf"
     edited_suffix = ".docx" if edited_mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" else ".pdf"
-    filename = (scoped_state or {}).get("edited_resume_filename") or _application_resume_filename(company_name, str(candidate.get("name") or "Candidate"))
+    filename = _application_resume_filename(company_name, str(candidate.get("name") or "Candidate"))
     filename = f"{Path(filename).stem}{edited_suffix}"
+    storage_filename = f"current_resume{edited_suffix}"
+    internal_key = (scoped_state or {}).get("edited_resume_storage_key")
+    if internal_key:
+        storage_filename = Path(str(internal_key)).name
     company_identity = _application_resume_company_identity(job)
-    storage_key = _application_resume_storage_key(company_identity, filename)
-    destination = _application_resume_path(candidate_id, company_identity, filename)
+    storage_key = _application_resume_storage_key(company_identity, storage_filename)
+    destination = _application_resume_path(candidate_id, company_identity, storage_filename)
     destination.parent.mkdir(parents=True, exist_ok=True)
     # Persist the exact generated artifact before returning its download.  A
     # same-volume replace prevents View from ever observing a partial PDF.

@@ -946,6 +946,16 @@ function Dashboard() {
     refreshDocuments();
   }, [refreshDocuments]);
 
+  React.useEffect(() => {
+    let ready = false;
+    const refreshOnReturn = () => {
+      if (ready && document.visibilityState === "visible") refreshDocuments();
+      ready = true;
+    };
+    window.addEventListener("pageshow", refreshOnReturn);
+    return () => window.removeEventListener("pageshow", refreshOnReturn);
+  }, [refreshDocuments]);
+
   // Ignore a late response from an older request if a newer chat turn was
   // submitted before it completed. This prevents an old Eve reply being shown
   // under the newest candidate message.

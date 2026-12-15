@@ -248,7 +248,7 @@ def _application_resume_filename(company_name: str, candidate_name: str) -> str:
     """Human-readable, filesystem-safe name for a company-specific resume."""
 
     def part(value: str) -> str:
-        value = re.sub(r"[^a-z0-9]+", "_", str(value or "").lower()).strip("_")
+        value = re.sub(r"[^A-Za-z0-9]+", "", str(value or "")).strip()
         return value or "unknown"
 
     return f"{part(company_name)}_{part(candidate_name)}.pdf"
