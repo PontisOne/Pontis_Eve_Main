@@ -253,9 +253,32 @@ def _application_resume_filename(company_name: str, candidate_name: str) -> str:
 
     return f"{part(company_name)}_{part(candidate_name)}.pdf"
 
-def _application_resume_storage_key(recommendation_id: str, filename: str) -> str:
+def _application_resume_company_identity(company: dict[str, Any]) -> str:
+    """Return the stable identity shared by a company's job cards."""
+    registry_id = str(company.get("company_registry_id") or "").strip()
+    if registry_id:
+        return f"registry:{registry_id}"
+    # Legacy/externally-created jobs may not have registry linkage. Keep this
+    # fallback explicit and deterministic rather than using recommendation IDs.
+    name = re.sub(
+        r"\s+", " ", str(company.get("company_name") or "").strip()
+    ).casefold()
+    provider = (
+        re.sub(
+            r"[^a-z0-9]+", "_", str(company.get("ats_type") or "legacy").casefold()
+        ).strip("_")
+        or "legacy"
+    )
+    return f"name:{provider}:{name or 'company'}"
+
+
+def _application_resume_storage_key(company_identity: str, filename: str) -> str:
     """Return the DB value, relative to the candidate document root."""
-    return f"application_resumes/{recommendation_id}/{filename}"
+    safe_identity = (
+        re.sub(r"[^a-zA-Z0-9._-]+", "_", company_identity).strip("._")
+        or "company"
+    )
+    return f"application_resumes/{safe_identity}/{filename}"
 
 def _resolve_application_resume_storage_key(
     candidate_id: str, storage_key: Any

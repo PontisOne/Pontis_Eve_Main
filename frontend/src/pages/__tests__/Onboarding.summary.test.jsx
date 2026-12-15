@@ -557,6 +557,56 @@ describe("buildSummary", () => {
     expect(summary.find((item) => item.label === "Skills")?.value).toBe("Python");
     expect(summary.find((item) => item.label === "Current role")?.detail).toBeUndefined();
   });
+
+  it("renders dynamic Voice Intake sections without empty headings", () => {
+    const summary = buildSummary({
+      experience_years: 6,
+      current_role: "Backend Engineer",
+      current_company: "Acme",
+      preferred_roles: ["Platform Engineer", "Developer Experience Engineer"],
+      preferred_locations: ["Bengaluru", "Remote"],
+      salary_expectation: "18 LPA",
+      employment_types: ["Full-time"],
+      remote_preference: "Hybrid",
+      notice_period: "30 days",
+      willing_to_relocate: true,
+      education: [{ degree: "B.Tech", institution: "Example University" }],
+      projects: [{ title: "Payments platform" }],
+      voice_intake_summary_source: {
+        skills: ["Python", "python", "FastAPI"],
+        certifications: ["AWS", "aws"],
+        role_preference_bio: "Grow into platform engineering leadership.",
+      },
+    });
+    const byLabel = Object.fromEntries(summary.map((item) => [item.label, item.value]));
+
+    expect(byLabel["Current role"]).toContain("6 years of experience");
+    expect(byLabel["Looking for"]).toContain("Platform Engineer");
+    expect(byLabel["Skills"]).toBe("Python, FastAPI");
+    expect(byLabel["Certifications"]).toBe("AWS");
+    expect(byLabel["Preferred locations"]).toBe("Bengaluru, Remote");
+    expect(byLabel["Salary expectations"]).toBe("18 LPA");
+    expect(byLabel["Job preferences"]).toContain("Full-time");
+    expect(byLabel["Job preferences"]).toContain("Hybrid");
+    expect(byLabel["Relocation preference"]).toBe("Open to relocation");
+    expect(byLabel["Education & projects"]).toContain("B.Tech at Example University");
+    expect(byLabel["Education & projects"]).toContain("Payments platform");
+    expect(byLabel["Career goals"]).toBe("Grow into platform engineering leadership.");
+    expect(summary).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: "Previous experience" }),
+      expect.objectContaining({ label: "Additional information" }),
+    ]));
+  });
+
+  it("keeps current location separate from preferred locations", () => {
+    const summary = buildSummary({
+      location: "Mumbai",
+      current_role: "Engineer",
+      preferred_locations: ["Bengaluru"],
+    });
+    expect(summary.find((item) => item.label === "Preferred locations")?.value).toBe("Bengaluru");
+    expect(summary.find((item) => item.label === "Preferred locations")?.value).not.toContain("Mumbai");
+  });
 });
 
 describe("Upload page Back button", () => {

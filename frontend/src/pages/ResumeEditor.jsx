@@ -612,15 +612,17 @@ export default function ResumeEditor() {
     />;
   const unsavedChanges = list(resume.document_changes).filter((item) => item?.change_id && !appliedChangeIds.has(item.change_id));
   const downloadUrl = result?.resume_download_url || `/candidate/${candidateId}/jobs/${recommendationId}/resume/download`;
-  const canDownload = Boolean(result || guidance?.recommendation_resume?.exists);
+  const canDownload = Boolean(result || guidance?.recommendation_resume?.exists) && !saving && saveState !== "pending" && saveState !== "saving";
   const download = async () => {
-    if (!canDownload) return;
+    if (!canDownload || saving || saveState === "pending" || saveState === "saving") return;
     try {
       const response = await axios.get(`${API}${downloadUrl}`, { responseType: "blob" });
       // A Word resume stays a Word file.
       const extension = String(response.data?.type || "").includes("wordprocessingml") ? "docx" : "pdf";
       const url = URL.createObjectURL(response.data);
-      const anchor = document.createElement("a"); anchor.href = url; anchor.download = `updated-resume.${extension}`;
+      const disposition = response.headers?.["content-disposition"] || "";
+      const matchedFilename = disposition.match(/filename="?([^";]+)"?/i)?.[1];
+      const anchor = document.createElement("a"); anchor.href = url; anchor.download = matchedFilename || `updated-resume.${extension}`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {

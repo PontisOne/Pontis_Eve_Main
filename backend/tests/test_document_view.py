@@ -164,7 +164,7 @@ def test_document_listing_metadata_is_unchanged(monkeypatch):
                 "SELECT id, file_name FROM candidate_certificates": FakeResult(
                     [("cert-1", "certificate.pdf")]
                 ),
-                "SELECT id, file_name, company_name, recommendation_id FROM candidate_application_resumes": FakeResult(
+                    "SELECT id, file_name, company_name, recommendation_id, created_at FROM candidate_application_resumes": FakeResult(
                     [("app-1", "pontis_sai_vignesh.pdf", "Pontis", "rec-1")]
                 ),
             }

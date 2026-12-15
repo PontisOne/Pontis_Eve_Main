@@ -58,6 +58,46 @@ _RESULT_WORDS = re.compile(
 )
 _HAS_NUMBER = re.compile(r"\d")
 
+_GENERIC_TEXT = {
+    "n a",
+    "na",
+    "none",
+    "not applicable",
+    "not available",
+    "unknown",
+    "tbd",
+    "to be decided",
+    "any",
+    "anything",
+    "open to anything",
+}
+_GENERIC_ROLE_WORDS = {"professional", "employee", "worker"}
+
+
+def _meaningful_text(value: Any, minimum: int = 1) -> bool:
+    text = _text(value)
+    return len(text) >= minimum and _key(text) not in _GENERIC_TEXT
+
+
+def _specific_role(value: Any) -> bool:
+    words = _key(value).split()
+    return _meaningful_text(value, 4) and not (
+        len(words) == 1 and words[0] in _GENERIC_ROLE_WORDS
+    )
+
+
+def _valid_role(value: Any) -> bool:
+    return _meaningful_text(value, 2)
+
+
+def _meaningful_collection(values: Any) -> list[str]:
+    """Return unique, non-placeholder values for quality checks."""
+    return [
+        value
+        for value in _names(values, "name", "title", "value")
+        if _meaningful_text(value)
+    ]
+
 
 # ---------------------------------------------------------------------------
 # Small value helpers
@@ -487,9 +527,16 @@ def _dimension(checks: list[_Check], weight: int) -> dict[str, Any]:
 
 
 def _target_direction(v: MeterView) -> list[_Check]:
+    target_roles = [_role for _role in v.target_roles if _valid_role(_role)]
+    specific_roles = [_role for _role in target_roles if _specific_role(_role)]
     return [
         _Check(
-            9, bool(v.target_roles), "the job titles or kinds of role they want next"
+            6, bool(target_roles), "the job titles or kinds of role they want next"
+        ),
+        _Check(
+            3,
+            bool(specific_roles),
+            "a specific target role rather than only a broad job family",
         ),
         _Check(
             3,
@@ -531,7 +578,11 @@ def _recent_impact(v: MeterView) -> list[_Check]:
     detail_count = len(recent.bullets) if recent else 0
     return [
         _Check(4, recent is not None, "their most recent role, with title and company"),
-        _Check(4, len(body) >= 40, "what they own in their most recent role"),
+        _Check(
+            4,
+            len(body) >= 40 and len(set(_key(body).split())) >= 8,
+            "what they own in their most recent role",
+        ),
         _Check(
             3,
             detail_count >= 2 or len(body) >= 160,
@@ -546,12 +597,13 @@ def _recent_impact(v: MeterView) -> list[_Check]:
 
 
 def _skills_depth(v: MeterView) -> list[_Check]:
-    count = len(v.skills)
+    skills = _meaningful_collection(v.skills)
+    count = len(skills)
     evidenced = (
         v.writer_skill_count > 0 and v.skills_with_evidence * 2 >= v.writer_skill_count
     )
     applied = any(r.skills_used for r in v.roles) or (
-        count > 0 and any(_key(s) in _key(r.body) for s in v.skills for r in v.roles)
+        count > 0 and any(_key(s) in _key(r.body) for s in skills for r in v.roles)
     )
     return [
         _Check(4, count >= 3, "their main skills and tools"),
@@ -576,7 +628,11 @@ def _location_auth(v: MeterView) -> list[_Check]:
         v.base_location or v.authorizations
     )
     return [
-        _Check(4, bool(v.base_location), "the city and country they are based in"),
+        _Check(
+            4,
+            _meaningful_text(v.base_location),
+            "the city and country they are based in",
+        ),
         _Check(
             3, bool(v.work_modes), "whether they want remote, hybrid or on-site work"
         ),
@@ -591,8 +647,14 @@ def _location_auth(v: MeterView) -> list[_Check]:
 
 def _comp_logistics(v: MeterView) -> list[_Check]:
     return [
-        _Check(4, bool(v.salary), "the pay they are looking for"),
-        _Check(4, bool(v.availability), "when they can start or their notice period"),
+        _Check(
+            4, _meaningful_text(v.salary, 2), "the pay they are looking for"
+        ),
+        _Check(
+            4,
+            _meaningful_text(v.availability, 3),
+            "when they can start or their notice period",
+        ),
         _Check(
             4,
             bool(v.employment_types),
@@ -603,7 +665,11 @@ def _comp_logistics(v: MeterView) -> list[_Check]:
 
 def _domain_scope(v: MeterView) -> list[_Check]:
     industry = bool(v.industries or any(r.industry for r in v.roles))
-    level = bool(v.current_level or v.experience_years is not None or v.is_fresher)
+    level = bool(
+        _meaningful_text(v.current_level, 3)
+        or v.experience_years is not None
+        or v.is_fresher
+    )
     dated = any(r.start for r in v.roles) or (v.is_fresher and bool(v.education))
     return [
         _Check(4, industry, "the industry or domain they work in"),
@@ -616,24 +682,39 @@ def _education_credentials(v: MeterView) -> list[_Check]:
     return [
         _Check(
             5,
-            any(e["credential"] for e in v.education),
+            any(_meaningful_text(e["credential"], 3) for e in v.education),
             "their highest degree or qualification",
         ),
-        _Check(2, any(e["institution"] for e in v.education), "where they studied"),
-        _Check(3, bool(v.certifications), "any certifications or licences they hold"),
+        _Check(
+            2,
+            any(_meaningful_text(e["institution"], 2) for e in v.education),
+            "where they studied",
+        ),
+        _Check(
+            3,
+            any(_meaningful_text(c, 3) for c in v.certifications),
+            "any certifications or licences they hold",
+        ),
     ]
 
 
 def _story_motivation(v: MeterView) -> list[_Check]:
     return [
-        _Check(4, len(v.summary) >= 60, "a short summary of their background"),
+        _Check(
+            4,
+            len(v.summary) >= 60 and len(set(_key(v.summary).split())) >= 10,
+            "a short summary of their background",
+        ),
         _Check(
             3,
             bool(v.highlights) or len(v.summary) >= 200,
             "the achievement they are proudest of",
         ),
         _Check(
-            4, bool(v.motivation), "why they are looking now and what they want next"
+            4,
+            _meaningful_text(v.motivation, 20)
+            and len(set(_key(v.motivation).split())) >= 4,
+            "why they are looking now and what they want next",
         ),
     ]
 

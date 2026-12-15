@@ -65,6 +65,12 @@ class _Result:
     def fetchall(self):
         return self.rows
 
+    def mappings(self):
+        return self
+
+    def first(self):
+        return self.rows[0] if self.rows else None
+
 
 def test_fix_my_resume_download_persists_exact_pdf_with_job_company_and_is_viewable(
     tmp_path, monkeypatch
@@ -90,6 +96,7 @@ def test_fix_my_resume_download_persists_exact_pdf_with_job_company_and_is_viewa
 
     monkeypatch.setattr(server, "DOCS_DIR", tmp_path)
     monkeypatch.setattr(server, "_updated_resume_pdf_path", lambda _cid: source)
+    monkeypatch.setattr(server._jobs_router_module, "_scoped_resume_path", lambda *_args: source)
     monkeypatch.setattr(server, "_get_candidate_row", candidate)
     monkeypatch.setattr(server, "_get_job_match_improvement_row", selected_job)
     monkeypatch.setattr(server, "SessionLocal", lambda: _Session(state))
@@ -106,7 +113,7 @@ def test_fix_my_resume_download_persists_exact_pdf_with_job_company_and_is_viewa
         tmp_path
         / candidate_id
         / "application_resumes"
-        / recommendation_id
+        / "name_legacy_pontis"
         / "pontis_sai_vignesh.pdf"
     )
     assert response.path == str(persisted)
@@ -122,11 +129,12 @@ def test_fix_my_resume_download_persists_exact_pdf_with_job_company_and_is_viewa
         "rid": recommendation_id,
         "jid": "job-pontis",
         "company": "Pontis",
+        "company_identity": "name:legacy:pontis",
         "filename": "pontis_sai_vignesh.pdf",
-        "path": f"application_resumes/{recommendation_id}/pontis_sai_vignesh.pdf",
+        "path": "application_resumes/name_legacy_pontis/pontis_sai_vignesh.pdf",
     }
     assert any(
-        "ON CONFLICT (candidate_id, recommendation_id) DO UPDATE" in sql
+        "ON CONFLICT (candidate_id, company_identity) DO UPDATE" in sql
         for sql in state["sql"]
     )
 
@@ -139,12 +147,15 @@ def test_fix_my_resume_download_persists_exact_pdf_with_job_company_and_is_viewa
             {},
             (
                 "pontis_sai_vignesh.pdf",
-                f"{recommendation_id}/pontis_sai_vignesh.pdf",
+                "name_legacy_pontis/pontis_sai_vignesh.pdf",
                 recommendation_id,
             ),
             documents=True,
         ),
     )
+    # The mounted storage router owns this URL directly; refresh its
+    # dependency snapshot after replacing server collaborators in the test.
+    server._configure_storage_route_dependencies()
     token = server._issue_candidate_session_token(candidate_id)
     client = TestClient(server.app)
     documents = client.get(
@@ -189,6 +200,37 @@ def test_application_resume_storage_key_isolated_per_recommendation(
     assert second.as_posix().endswith("rec-other-pontis-role/pontis_sai_vignesh.pdf")
 
 
+def test_company_identity_uses_registry_id_across_job_cards_and_provider_fallback_isolated():
+    assert server._application_resume_company_identity(
+        {"company_registry_id": "company-openai", "company_name": "OpenAI", "ats_type": "greenhouse"}
+    ) == "registry:company-openai"
+    assert server._application_resume_company_identity(
+        {"company_registry_id": "company-openai", "company_name": "Different display name", "ats_type": "greenhouse"}
+    ) == "registry:company-openai"
+    assert server._application_resume_company_identity(
+        {"company_name": "Acme", "ats_type": "greenhouse"}
+    ) != server._application_resume_company_identity(
+        {"company_name": "Acme", "ats_type": "theirstack"}
+    )
+
+
+def test_company_storage_paths_are_separate_from_original_resume_and_each_other(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "DOCS_DIR", tmp_path)
+    openai = server._application_resume_path(
+        "candidate-1", "registry:openai", "openai_sai_vignesh.pdf"
+    )
+    google = server._application_resume_path(
+        "candidate-1", "registry:google", "google_sai_vignesh.pdf"
+    )
+    other_candidate = server._application_resume_path(
+        "candidate-2", "registry:openai", "openai_sai_vignesh.pdf"
+    )
+    assert openai != google
+    assert openai != other_candidate
+    assert "resume" not in openai.parts
+    assert openai.parent.name == "registry_openai"
+
+
 def test_application_resume_uses_generic_company_only_when_authoritative_company_is_blank(
     tmp_path, monkeypatch
 ):
@@ -210,6 +252,7 @@ def test_application_resume_uses_generic_company_only_when_authoritative_company
 
     monkeypatch.setattr(server, "DOCS_DIR", tmp_path)
     monkeypatch.setattr(server, "_updated_resume_pdf_path", lambda _cid: source)
+    monkeypatch.setattr(server._jobs_router_module, "_scoped_resume_path", lambda *_args: source)
     monkeypatch.setattr(server, "_get_candidate_row", candidate)
     monkeypatch.setattr(server, "_get_job_match_improvement_row", selected_job)
     monkeypatch.setattr(server, "SessionLocal", lambda: _Session(state))

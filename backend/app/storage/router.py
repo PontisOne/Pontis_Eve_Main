@@ -230,7 +230,7 @@ async def get_candidate_documents(
         certs = certs_rows.fetchall()
         application_rows = await db.execute(
             text(
-                "SELECT id, file_name, company_name, recommendation_id FROM "
+                "SELECT id, file_name, company_name, recommendation_id, created_at FROM "
                 "candidate_application_resumes WHERE candidate_id = :cid ORDER BY "
                 "created_at DESC"
             ),
@@ -246,6 +246,14 @@ async def get_candidate_documents(
                 "filename": r[1],
                 "company": r[2],
                 "recommendation_id": str(r[3]),
+                **(
+                    {
+                        "created_at": r[4].isoformat() if r[4] else None,
+                        "document_type": "company_resume",
+                    }
+                    if len(r) > 4
+                    else {}
+                ),
             }
             for r in application_resumes
         ],

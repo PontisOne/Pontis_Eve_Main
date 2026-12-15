@@ -253,6 +253,65 @@ def test_empty_profile_is_building_with_gaps() -> None:
     assert result["ninety_percent_guidance"]["items"]
 
 
+def test_generic_profile_text_does_not_receive_full_quality_credit() -> None:
+    writer = _writer(
+        display__summary="I am a professional with experience and skills.",
+        filters__target_titles=["professional"],
+        filters__search_context="I am looking for anything.",
+    )
+    result = _meter(_candidate(writer, skills=["coding", "technology", "work"]))
+
+    assert result["dimensions"]["target_direction"]["earned_points"] < 15
+    assert result["dimensions"]["story_motivation"]["earned_points"] < 11
+
+
+def test_duplicate_skills_do_not_create_additional_skill_credit() -> None:
+    writer = _writer(display__skills=[{"name": "Python"}] * 10)
+    result = _meter(_candidate(writer))
+
+    assert result["dimensions"]["skills_depth"]["score"] < 100
+
+
+@pytest.mark.parametrize(
+    ("role", "minimum_score"),
+    [
+        ("Engineer", 6),
+        ("Developer", 6),
+        ("Python Developer", 9),
+        ("Senior Python Backend Developer", 9),
+        ("N/A", 0),
+        ("Unknown", 0),
+    ],
+)
+def test_target_role_quality_distinguishes_broad_valid_and_placeholder_roles(
+    role: str, minimum_score: int
+) -> None:
+    writer = _writer(filters__target_titles=[role])
+    result = _meter(_candidate(writer))
+
+    assert result["dimensions"]["target_direction"]["earned_points"] >= minimum_score
+    if role in {"N/A", "Unknown"}:
+        assert result["dimensions"]["target_direction"]["earned_points"] < 15
+
+
+@pytest.mark.parametrize("location", ["London", "Hyderabad", "Singapore", "New York"])
+def test_single_and_multi_word_locations_are_valid(location: str) -> None:
+    writer = _writer(filters__base_location={"city": location, "country": None})
+    result = _meter(_candidate(writer))
+
+    assert result["dimensions"]["location_auth"]["earned_points"] >= 4
+
+
+@pytest.mark.parametrize("location", ["N/A", "Unknown"])
+def test_placeholder_locations_do_not_receive_base_location_credit(
+    location: str,
+) -> None:
+    writer = _writer(filters__base_location={"city": location, "country": None})
+    result = _meter(_candidate(writer))
+
+    assert result["dimensions"]["location_auth"]["earned_points"] < 12
+
+
 def test_legacy_candidates_without_eve_state_keep_legacy_scoring() -> None:
     result = calculate_profile_strength_v2({"id": "x", "raw_data": {}})
     assert result.get("scoring") != "profile_rubric_v1"

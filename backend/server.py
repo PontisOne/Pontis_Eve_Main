@@ -4043,10 +4043,10 @@ CREATE_APPLICATION_RESUMES_TABLE = (
     "\n    recommendation_id UUID NOT NULL REFERENCES candidate_job_"
     "recommendations(id) ON DELETE CASCADE,\n    job_id UUID REFEREN"
     "CES job_descriptions(id) ON DELETE SET NULL,\n    company_name "
-    "TEXT NOT NULL,\n    file_name TEXT NOT NULL,\n    file_path TEXT"
+    "TEXT NOT NULL,\n    company_identity TEXT NOT NULL,\n    file_name TEXT NOT NULL,\n    file_path TEXT"
     " NOT NULL,\n    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),\n"
     "    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),\n    UNIQUE "
-    "(candidate_id, recommendation_id)\n)\n"
+    "(candidate_id, company_identity)\n)\n"
 )
 
 CREATE_APPLICATION_RESUMES_INDEX = (
@@ -6038,6 +6038,7 @@ _configure_outbound_events_dependencies()
 
 
 _JOBS_HELPER_NAMES = (
+    "_application_resume_company_identity",
     "_application_resume_filename",
     "_application_resume_storage_key",
     "_resolve_application_resume_storage_key",

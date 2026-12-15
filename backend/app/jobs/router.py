@@ -33,6 +33,7 @@ from app.documents.renderer import DocxRenderError, render_docx_to_pdf
 from app.documents.resume_pages import render_pages
 from app.documents.pdf_extractor import extract_pdf
 from .service import (
+    _application_resume_company_identity,
     _application_resume_filename,
     _application_resume_path,
     _application_resume_storage_key,
@@ -425,10 +426,11 @@ async def _persist_application_resume(
     company_name = str(job.get("company_name") or "").strip() or "Company"
     edited_mime = scoped_state.get("edited_resume_mime_type") if scoped_state else raw_data.get("original_resume_mime_type") or "application/pdf"
     edited_suffix = ".docx" if edited_mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" else ".pdf"
-    filename = scoped_state.get("edited_resume_filename") or _application_resume_filename(company_name, str(candidate.get("name") or "Candidate"))
+    filename = (scoped_state or {}).get("edited_resume_filename") or _application_resume_filename(company_name, str(candidate.get("name") or "Candidate"))
     filename = f"{Path(filename).stem}{edited_suffix}"
-    storage_key = _application_resume_storage_key(rec_id, filename)
-    destination = _application_resume_path(candidate_id, rec_id, filename)
+    company_identity = _application_resume_company_identity(job)
+    storage_key = _application_resume_storage_key(company_identity, filename)
+    destination = _application_resume_path(candidate_id, company_identity, filename)
     destination.parent.mkdir(parents=True, exist_ok=True)
     # Persist the exact generated artifact before returning its download.  A
     # same-volume replace prevents View from ever observing a partial PDF.
@@ -462,9 +464,8 @@ async def _persist_application_resume(
             text(
                 "\n            INSERT INTO candidate_application_resumes\n       "
                 "         (candidate_id, recommendation_id, job_id, company_nam"
-                "e, file_name, file_path)\n            VALUES (:cid, :rid, :jid,"
-                " :company, :filename, :path)\n            ON CONFLICT (candidat"
-                "e_id, recommendation_id) DO UPDATE SET\n                company"
+                "e, company_identity, file_name, file_path)\n            VALUES (:cid, :rid, :jid,"
+                " :company, :company_identity, :filename, :path)\n            ON CONFLICT (candidate_id, company_identity) DO UPDATE SET\n                recommendation_id=EXCLUDED.recommendation_id, job_id=EXCLUDED.job_id, company"
                 "_name=EXCLUDED.company_name, file_name=EXCLUDED.file_name,\n   "
                 "             file_path=EXCLUDED.file_path, updated_at=now()\n  "
                 "      "
@@ -474,6 +475,7 @@ async def _persist_application_resume(
                 "rid": rec_id,
                 "jid": str(job.get("job_id") or "") or None,
                 "company": company_name,
+                "company_identity": company_identity,
                 "filename": filename,
                 "path": storage_key,
             },

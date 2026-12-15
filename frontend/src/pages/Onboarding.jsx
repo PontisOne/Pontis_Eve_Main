@@ -718,15 +718,26 @@ function listValue(value) {
     : nonEmptyText(value);
 }
 
+function uniqueList(value) {
+  const values = Array.isArray(value) ? value : [value];
+  const seen = new Set();
+  return values
+    .map((item) => nonEmptyText(typeof item === "object" ? item?.name : item))
+    .filter((item) => {
+      const key = item.toLowerCase();
+      if (!item || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
 function voiceSummarySource(profile) {
   const source = profile?.voice_intake_summary_source || profile?.raw_data?.voice_intake_summary;
   return source && typeof source === "object" ? source : {};
 }
 
 function summarySkills(value) {
-  const values = Array.isArray(value) ? value : [value];
-  return values
-    .map((skill) => nonEmptyText(typeof skill === "object" ? skill?.name : skill))
+  return uniqueList(value)
     // The intake parser can occasionally return a whole responsibility clause
     // as one "skill". Do not split it: the individual terms are ambiguous and
     // must stay with the current-work answer instead.
@@ -772,6 +783,10 @@ export function buildSummary(profile = {}) {
     current?.company,
   );
   const roleAndCompany = [role, company].filter(Boolean).join(" at ");
+  const experienceYearsValue = voice.experience_years ?? profile.experience_years ?? profile.total_experience_years;
+  const experienceYears = experienceYearsValue === null || experienceYearsValue === undefined || experienceYearsValue === ""
+    ? ""
+    : nonEmptyText(String(experienceYearsValue));
   const responsibilities = firstNonEmpty(
     hasVoiceSource ? currentWorkSummary(voice).trim() : "",
     currentWorkSummary(profile),
@@ -786,11 +801,24 @@ export function buildSummary(profile = {}) {
       ? (voice.keySkills || voice.skills)
       : (profile.keySkills || profile.skills),
   );
-  const certifications = listValue(
+  const certifications = uniqueList(
     voice.certifications?.length ? voice.certifications : voice.raw_data?.certifications?.length
       ? voice.raw_data.certifications
       : (profile.certifications || profile.raw_data?.certifications),
-  );
+  ).join(", ");
+  const preferredLocations = uniqueList(voice.preferred_locations?.length ? voice.preferred_locations : profile.preferred_locations || profile.raw_data?.preferred_locations);
+  const salary = firstNonEmpty(voice.expected_salary, voice.salary_expectation, profile.salary_expectation, profile.expected_salary);
+  const employmentTypes = uniqueList(voice.employment_types?.length ? voice.employment_types : profile.employment_types || profile.raw_data?.employment_types);
+  const workArrangement = firstNonEmpty(voice.remote_preference, profile.remote_preference, profile.raw_data?.remote_preference);
+  const availability = firstNonEmpty(voice.availability, voice.notice_period, profile.availability, profile.notice_period);
+  const relocation = voice.willing_to_relocate ?? profile.willing_to_relocate;
+  const careerGoals = firstNonEmpty(voice.role_preference_bio, voice.career_goals, profile.career_goals);
+  const education = Array.isArray(voice.education) && voice.education.length ? voice.education : profile.education;
+  const projects = Array.isArray(voice.projects) && voice.projects.length ? voice.projects : profile.projects;
+  const previousExperience = (Array.isArray(voice.work_experience) && voice.work_experience.length ? voice.work_experience : profile.experience || [])
+    .filter((item) => nonEmptyText(item?.title || item?.role).toLowerCase() !== nonEmptyText(role).toLowerCase())
+    .map((item) => [nonEmptyText(item?.title || item?.role), nonEmptyText(item?.company)].filter(Boolean).join(" at "))
+    .filter((item, index, items) => item && items.findIndex((candidate) => candidate.toLowerCase() === item.toLowerCase()) === index);
   const additionalInformation = firstNonEmpty(
     voice.additional_information,
     voice.raw_data?.additional_information,
@@ -806,13 +834,23 @@ export function buildSummary(profile = {}) {
   if (roleAndCompany) {
     items.push({
       label: "Current role",
-      value: roleAndCompany,
+      value: [roleAndCompany, experienceYears && `${experienceYears} years of experience`].filter(Boolean).join(" · "),
     });
   }
 
   if (lookingFor) items.push({ label: "Looking for", value: lookingFor });
   if (skills.length) items.push({ label: "Skills", value: skills.join(", ") });
   if (certifications) items.push({ label: "Certifications", value: certifications });
+  if (previousExperience.length) items.push({ label: "Previous experience", value: previousExperience.join(", ") });
+  if (preferredLocations.length) items.push({ label: "Preferred locations", value: preferredLocations.join(", ") });
+  if (salary) items.push({ label: "Salary expectations", value: salary });
+  const preferences = [employmentTypes.length && `Employment: ${employmentTypes.join(", ")}`, workArrangement && `Work arrangement: ${workArrangement}`, availability && `Availability: ${availability}`].filter(Boolean).join(" · ");
+  if (preferences) items.push({ label: "Job preferences", value: preferences });
+  if (typeof relocation === "boolean") items.push({ label: "Relocation preference", value: relocation ? "Open to relocation" : "Not open to relocation" });
+  if (careerGoals && careerGoals.toLowerCase() !== lookingFor.toLowerCase()) items.push({ label: "Career goals", value: careerGoals });
+  const educationText = (Array.isArray(education) ? education : []).map((item) => [nonEmptyText(item?.degree), nonEmptyText(item?.institution)].filter(Boolean).join(" at ")).filter(Boolean).join(", ");
+  const projectText = (Array.isArray(projects) ? projects : []).map((item) => nonEmptyText(item?.title || item?.name)).filter(Boolean).join(", ");
+  if (educationText || projectText) items.push({ label: "Education & projects", value: [educationText && `Education: ${educationText}`, projectText && `Projects: ${projectText}`].filter(Boolean).join(" · ") });
   if (additionalInformation) items.push({ label: "Additional information", value: additionalInformation });
   return items;
 }

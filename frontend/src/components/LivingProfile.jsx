@@ -2310,7 +2310,12 @@ function DocumentsTab({
                 <span className="text-[13px] font-medium text-[#1F1F1F] truncate min-w-0">
                   {resume.filename}
                 </span>
-                <a
+                <div className="flex shrink-0 items-center gap-2">
+                  <div className="text-right">
+                    <p className="text-[11px] text-[#777774]">{resume.company || "Company-specific resume"}</p>
+                    {resume.created_at && <p className="text-[11px] text-[#9A9A98]">Updated {new Date(resume.created_at).toLocaleDateString()}</p>}
+                  </div>
+                  <a
                   href={`${API}/candidate/${candidateId}/application-resumes/${resume.id}/view`}
                   onClick={(event) =>
                     openDocument(
@@ -2323,7 +2328,22 @@ function DocumentsTab({
                   className="shrink-0 text-[12px] font-normal text-[#4A4A48] bg-black/[0.03] hover:bg-black/[0.06] rounded-full px-3 py-1.5 transition-colors"
                 >
                   View
-                </a>
+                  </a>
+                  <a
+                  href={`${API}/candidate/${candidateId}/application-resumes/${resume.id}/view?download=true`}
+                  onClick={(event) =>
+                    openDocument(
+                      event,
+                      `/candidate/${candidateId}/application-resumes/${resume.id}/view?download=true`,
+                    )
+                  }
+                  target="_blank"
+                  rel="noreferrer"
+                  className="shrink-0 text-[12px] font-normal text-[#4A4A48] bg-black/[0.03] hover:bg-black/[0.06] rounded-full px-3 py-1.5 transition-colors"
+                >
+                  Download
+                  </a>
+                </div>
               </div>
             ))}
           </div>
