@@ -58,32 +58,72 @@ function LineEditor({ line, page, error, onSave, onCancel }) {
   );
 }
 
+function PageSkeleton() {
+  return (
+    <div
+      className="relative w-full animate-pulse rounded border bg-white p-[8%] shadow"
+      style={{ aspectRatio: "595 / 842" }}
+      data-testid="resume-canvas-skeleton"
+      role="status"
+      aria-label="Loading your resume"
+    >
+      <div className="mx-auto h-5 w-1/2 rounded bg-slate-200" />
+      <div className="mx-auto mt-3 h-3 w-2/3 rounded bg-slate-100" />
+      {[0, 1, 2, 3].map((block) => (
+        <div key={block} className="mt-8 space-y-2">
+          <div className="h-3 w-1/4 rounded bg-slate-200" />
+          <div className="h-2.5 w-full rounded bg-slate-100" />
+          <div className="h-2.5 w-11/12 rounded bg-slate-100" />
+          <div className="h-2.5 w-4/5 rounded bg-slate-100" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /**
  * The candidate's own uploaded resume, rendered by the server with this
- * job's approved changes. Changed lines are highlighted; any line can be
+ * job's changes. Applied changes are green; Eve's open suggestions are
+ * previewed with a dashed outline. Clicking a highlight shows what changed
+ * (with Undo, or Accept/Reject for a suggestion); any other line can be
  * clicked and rewritten, which becomes an approved page edit.
  */
 export default function ResumeCanvas({
   candidateId,
   recommendationId,
   changes,
+  previewChanges,
+  removedIds,
   savedChanges,
   refreshKey,
   onEditLine,
   onUnavailable,
+  onUndo,
+  onAcceptPreview,
+  onRejectPreview,
+  onRendered,
 }) {
   const [draft, setDraft] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const [editing, setEditing] = React.useState(null);
   const [editError, setEditError] = React.useState("");
+  const [attempt, setAttempt] = React.useState(0);
+  const [selectedMark, setSelectedMark] = React.useState(null);
   const unsaved = list(changes);
-  const unsavedRef = React.useRef(unsaved);
-  unsavedRef.current = unsaved;
+  const preview = list(previewChanges);
+  const removed = list(removedIds);
+  const requestRef = React.useRef(null);
+  requestRef.current = { document_changes: [...unsaved, ...preview], removed_change_ids: removed };
+  const renderedRef = React.useRef(onRendered);
+  renderedRef.current = onRendered;
   // Re-render only when the changes themselves differ, not on every parent render.
-  const signature = JSON.stringify(unsaved.map((change) => [change.change_id, change.content, change.original_text]));
+  const signature = JSON.stringify([
+    [...unsaved, ...preview].map((change) => [change.change_id, change.content, change.original_text]),
+    removed,
+  ]);
 
-  // `signature` and `refreshKey` trigger a re-render; the changes are read from a ref.
+  // `signature`, `refreshKey` and `attempt` trigger a render; the request is read from a ref.
   React.useEffect(() => {
     if (!candidateId || !recommendationId) return undefined;
     let active = true;
@@ -93,17 +133,20 @@ export default function ResumeCanvas({
       axios
         .post(
           `${API}/candidate/${candidateId}/jobs/${recommendationId}/resume/draft`,
-          { document_changes: unsavedRef.current },
+          requestRef.current,
           { __eveSilentError: true },
         )
         .then(({ data }) => {
-          if (active) setDraft(data);
+          if (!active) return;
+          setDraft(data);
+          setSelectedMark(null);
+          renderedRef.current?.(data);
         })
         .catch((failure) => {
           if (!active) return;
           const detail = failure?.response?.data?.detail;
           setError(typeof detail === "string" ? detail : "Your resume could not be rendered right now.");
-          // No stored upload to edit: the page offers the text editor instead.
+          // No stored upload to edit: the page offers the text view instead.
           if (failure?.response?.status === 404) onUnavailable?.();
         })
         .finally(() => {
@@ -114,22 +157,22 @@ export default function ResumeCanvas({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [candidateId, recommendationId, signature, refreshKey]);
+  }, [candidateId, recommendationId, signature, refreshKey, attempt]);
 
   const unsavedIds = new Set(unsaved.map((change) => change.change_id));
-  const fallbackCount = list(draft?.fallback_change_ids).length;
+  const previewIds = new Set(preview.map((change) => change.change_id));
+  // A suggestion that does not fit is shown on its card, not as a lost change.
+  const unplacedCount = list(draft?.unplaced_change_ids).filter((id) => !previewIds.has(id)).length;
+  const known = new Map([...list(savedChanges), ...unsaved, ...preview].map((change) => [change.change_id, change]));
+  const hasHighlights = list(draft?.pages).some((page) => list(page.highlights).length > 0);
 
-  const known = new Map([...list(savedChanges), ...unsaved].map((change) => [change.change_id, change]));
   const openEditor = (pageIndex, index) => {
     setEditError("");
+    setSelectedMark(null);
     setEditing({ pageIndex, index });
   };
   const saveLine = (page, line, text) => {
-    const touching = list(page.highlights).filter((item) => overlaps(item.bbox, line.bbox));
-    if (touching.some((item) => String(item.change_id).endsWith(":heading"))) {
-      setEditError("Section headings added for this job cannot be edited here.");
-      return;
-    }
+    const touching = list(page.highlights).filter((item) => overlaps(item.bbox, line.bbox) && !previewIds.has(item.change_id));
     const marks = [...new Set(touching.map((item) => item.change_id))]
       .map((id) => known.get(id))
       .filter(Boolean)
@@ -143,26 +186,79 @@ export default function ResumeCanvas({
     if (plan.kind !== "none") onEditLine?.(plan);
   };
 
+  const markPopover = (page, pageIndex, mark) => {
+    const change = known.get(mark.change_id);
+    const isPreview = previewIds.has(mark.change_id);
+    const lineIndex = list(page.lines).findIndex((line) => overlaps(line.bbox, mark.bbox));
+    const [x0, , , y1] = mark.bbox;
+    const close = () => setSelectedMark(null);
+    return (
+      <div
+        className="absolute z-30 w-[min(340px,90%)] rounded-lg border border-slate-200 bg-white p-3 text-xs shadow-xl"
+        style={{ left: percent(Math.min(x0, page.width * 0.5), page.width), top: percent(y1 + 2, page.height) }}
+        data-testid="resume-canvas-mark-popover"
+      >
+        <p className="font-semibold text-slate-700">{isPreview ? "Eve's suggestion (not applied yet)" : "Added for this job"}</p>
+        {change?.content && <p className="mt-1 text-slate-900">{change.content}</p>}
+        <div className="mt-2 flex flex-wrap gap-2">
+          {isPreview ? (
+            <>
+              <button type="button" onClick={() => { close(); onAcceptPreview?.(mark.change_id); }} className="rounded bg-slate-900 px-3 py-1 text-white" data-testid="resume-canvas-accept">Accept</button>
+              <button type="button" onClick={() => { close(); onRejectPreview?.(mark.change_id); }} className="rounded bg-black/[.05] px-3 py-1" data-testid="resume-canvas-reject">Reject</button>
+            </>
+          ) : (
+            <>
+              {onUndo && <button type="button" onClick={() => { close(); onUndo([mark.change_id]); }} className="rounded bg-slate-900 px-3 py-1 text-white" data-testid="resume-canvas-undo">Undo this change</button>}
+              {lineIndex >= 0 && <button type="button" onClick={() => openEditor(pageIndex, lineIndex)} className="rounded bg-black/[.05] px-3 py-1" data-testid="resume-canvas-edit-marked">Edit this line</button>}
+            </>
+          )}
+          <button type="button" onClick={close} className="rounded px-2 py-1 text-slate-500">Close</button>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div data-testid="resume-canvas">
-      <div className="mb-2 flex items-center justify-between">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Your resume</p>
         <p className="text-xs text-slate-500">
-          {busy ? "Updating…" : "Green lines are changes for this job. Click any line to edit it."}
+          {busy ? "Updating…" : "Click a highlight to see or undo a change. Click any other line to edit it."}
         </p>
       </div>
+      {hasHighlights && (
+        <div className="mb-2 flex flex-wrap gap-4 text-[11px] text-slate-600" data-testid="resume-canvas-legend">
+          <span className="inline-flex items-center gap-1.5"><span className="inline-block h-3 w-5 rounded-sm bg-green-400/40 ring-1 ring-green-500/50" />Added for this job</span>
+          {preview.length > 0 && <span className="inline-flex items-center gap-1.5"><span className="inline-block h-3 w-5 rounded-sm border-2 border-dashed border-violet-500 bg-violet-300/20" />Eve's suggestion, not applied yet</span>}
+        </div>
+      )}
       {error && (
-        <p className="mb-3 rounded bg-amber-50 p-3 text-sm text-amber-800" data-testid="resume-canvas-error">
-          {error}
+        <div className="mb-3 flex items-center justify-between gap-3 rounded bg-amber-50 p-3 text-sm text-amber-800" data-testid="resume-canvas-error">
+          <p>{error}{draft ? " Showing the last version that loaded." : ""}</p>
+          <button
+            type="button"
+            onClick={() => setAttempt((value) => value + 1)}
+            disabled={busy}
+            className="shrink-0 rounded bg-white px-3 py-1 text-xs font-medium ring-1 ring-amber-300 disabled:opacity-50"
+            data-testid="resume-canvas-retry"
+          >
+            Try again
+          </button>
+        </div>
+      )}
+      {!error && draft?.warning && (
+        <p className="mb-3 rounded bg-amber-50 p-3 text-xs text-amber-800" data-testid="resume-canvas-warning">
+          {draft.warning}
         </p>
       )}
-      {fallbackCount > 0 && (
-        <p className="mb-3 rounded bg-sky-50 p-3 text-xs text-sky-900" data-testid="resume-canvas-fallback">
-          {fallbackCount === 1 ? "1 change" : `${fallbackCount} changes`} could not fit into your resume's
-          layout, so {fallbackCount === 1 ? "it is" : "they are"} added on an extra page at the end.
+      {unplacedCount > 0 && (
+        <p className="mb-3 rounded bg-amber-50 p-3 text-xs text-amber-900" data-testid="resume-canvas-unplaced">
+          {unplacedCount === 1 ? "1 change doesn't" : `${unplacedCount} changes don't`} fit into an existing
+          section of your resume, so {unplacedCount === 1 ? "it is" : "they are"} left out. No new section is
+          added.
         </p>
       )}
-      {!draft && busy && <p className="rounded bg-slate-100 p-3 text-sm text-slate-600">Loading your resume…</p>}
+      {!draft && busy && <PageSkeleton />}
       <div className={`space-y-4 transition-opacity ${busy && draft ? "opacity-70" : ""}`}>
         {list(draft?.pages).map((page, pageIndex) => (
           <div
@@ -177,14 +273,6 @@ export default function ResumeCanvas({
               className="absolute inset-0 h-full w-full select-none"
               draggable={false}
             />
-            {list(page.highlights).map((mark, index) => (
-              <div
-                key={`${mark.change_id}-${index}`}
-                className="pointer-events-none absolute rounded-sm bg-green-400/30 ring-1 ring-green-500/40"
-                style={boxStyle(mark.bbox, page)}
-                data-testid="resume-canvas-highlight"
-              />
-            ))}
             {list(page.lines).map((line, index) => (
               <button
                 key={index}
@@ -197,6 +285,24 @@ export default function ResumeCanvas({
                 data-testid="resume-canvas-line"
               />
             ))}
+            {list(page.highlights).map((mark, index) => {
+              const isPreview = previewIds.has(mark.change_id);
+              const content = known.get(mark.change_id)?.content || "";
+              return (
+                <button
+                  key={`${mark.change_id}-${index}`}
+                  type="button"
+                  title={isPreview ? "Eve's suggestion" : "Added for this job"}
+                  aria-label={isPreview ? `Eve's suggestion: ${content}` : `Change for this job: ${content}`}
+                  onClick={() => { setEditing(null); setSelectedMark({ pageIndex, index }); }}
+                  className={`absolute z-10 rounded-sm ${isPreview ? "border-2 border-dashed border-violet-500 bg-violet-300/20" : "bg-green-400/30 ring-1 ring-green-500/40"}`}
+                  style={boxStyle(mark.bbox, page)}
+                  data-testid={isPreview ? "resume-canvas-preview" : "resume-canvas-highlight"}
+                />
+              );
+            })}
+            {selectedMark?.pageIndex === pageIndex && page.highlights?.[selectedMark.index]
+              && markPopover(page, pageIndex, page.highlights[selectedMark.index])}
             {editing?.pageIndex === pageIndex && page.lines[editing.index] && (
               <LineEditor
                 line={page.lines[editing.index]}

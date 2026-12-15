@@ -5,6 +5,7 @@
  */
 import React from "react";
 import Vapi from "@vapi-ai/web";
+import useScreenWakeLock from "@/hooks/useScreenWakeLock";
 
 export const VAPI_STATES = {
   IDLE: "idle",
@@ -30,6 +31,60 @@ export function buildTranscriptText(turns) {
     .join("\n");
 }
 
+function joinSpeech(...parts) {
+  return parts
+    .map((part) => (part || "").trim())
+    .filter(Boolean)
+    .join(" ");
+}
+
+/**
+ * Add one Vapi transcript message to the turn list.
+ *
+ * Vapi finalizes speech in short chunks (sometimes word by word), so one
+ * speaker's consecutive chunks are joined into a single turn and the
+ * transcript reads as whole sentences. `committed` holds the finalized
+ * text of the turn; a partial chunk is shown after it until it is final.
+ * `segments` counts finalized chunks, so the transcript revision keeps
+ * growing even though the number of turns does not.
+ */
+export function mergeTranscriptChunk(turns, role, text, isFinal) {
+  const chunk = (text || "").trim();
+  const last = turns[turns.length - 1];
+  if (!last || last.role !== role) {
+    if (!chunk) return turns;
+    return [
+      ...turns,
+      {
+        role,
+        text: chunk,
+        final: isFinal,
+        committed: isFinal ? chunk : "",
+        segments: 1,
+      },
+    ];
+  }
+  // A new chunk follows a finalized one: it starts a new segment.
+  const committed = last.final ? last.text : (last.committed ?? "");
+  const segments = (last.segments || 1) + (last.final ? 1 : 0);
+  const merged = joinSpeech(committed, chunk);
+  return [
+    ...turns.slice(0, -1),
+    {
+      role,
+      text: merged,
+      final: isFinal,
+      committed: isFinal ? merged : committed,
+      segments,
+    },
+  ];
+}
+
+/** A revision that grows with every new speech chunk, for progress saves. */
+export function transcriptRevision(turns) {
+  return turns.reduce((total, turn) => total + (turn.segments || 1), 0);
+}
+
 export function getVapiErrorMessage(error) {
   const detail = error?.error;
   if (typeof detail === "string" && detail.trim()) return detail;
@@ -53,17 +108,18 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
   const assistantOverridesRef = React.useRef(assistantOverrides);
   React.useEffect(() => { assistantOverridesRef.current = assistantOverrides; }, [assistantOverrides]);
 
-  // Deduplicate / merge partial transcript turns
+  // Keep the screen on from connecting until the intake is saved, so the
+  // device does not sleep mid-call. Processing is included so a dropped
+  // call that resumes keeps the lock across the reconnect.
+  useScreenWakeLock(
+    callState === VAPI_STATES.CONNECTING ||
+      callState === VAPI_STATES.LISTENING ||
+      callState === VAPI_STATES.SPEAKING ||
+      callState === VAPI_STATES.PROCESSING,
+  );
+
   const upsertTurn = React.useCallback((role, text, isFinal) => {
-    setTranscript((prev) => {
-      const last = prev[prev.length - 1];
-      // Replace last partial turn for same speaker
-      if (last && last.role === role && !last.final) {
-        const updated = [...prev.slice(0, -1), { role, text, final: isFinal }];
-        return updated;
-      }
-      return [...prev, { role, text, final: isFinal }];   
-    });
+    setTranscript((prev) => mergeTranscriptChunk(prev, role, text, isFinal));
   }, []);
 
   const startCall = React.useCallback(async (callOverrides = null) => {
@@ -77,6 +133,7 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
       setCallState(VAPI_STATES.CONNECTING);
       setError(null);
       setTranscript([]);
+      callIdRef.current = null;
       callEndedRef.current = false;
       setIsMuted(false);
       isMutedRef.current = false;
@@ -91,8 +148,15 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
       const vapi = new Vapi(publicKey);
       vapiRef.current = vapi;
 
+      // The call id ties every progress snapshot to its call, so the backend
+      // can ignore an out-of-order snapshot and match Vapi's end-of-call
+      // report to the browser's save. Vapi can emit "call-start" after
+      // start() has resolved, so the id is never cleared here.
+      vapi.on("call-start-success", (event) => {
+        if (event?.callId && event.callId !== "unknown") callIdRef.current = event.callId;
+      });
+
       vapi.on("call-start", () => {
-        callIdRef.current = null;
         setCallState(VAPI_STATES.LISTENING);
         setTerminationReason(null);
       });
@@ -126,8 +190,8 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
       });
 
       const overrides = callOverrides || assistantOverridesRef.current;
-      const vv = overrides?.variableValues || {};
-      await vapi.start(assistantId, overrides);
+      const call = await vapi.start(assistantId, overrides);
+      if (call?.id && vapiRef.current === vapi) callIdRef.current = call.id;
     } catch (err) {
       setError(getVapiErrorMessage(err));
       setCallState(VAPI_STATES.ERROR);

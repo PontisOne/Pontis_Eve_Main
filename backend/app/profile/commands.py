@@ -23,6 +23,7 @@ owns persistence.
 from __future__ import annotations
 
 import copy
+import hashlib
 import re
 import uuid
 from collections.abc import Callable
@@ -260,6 +261,46 @@ def _replace_pattern(find: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![\w]){escaped}(?![\w])", re.I)
 
 
+def replace_with_spans(
+    value: str, pattern: re.Pattern[str], replacement: str
+) -> tuple[str, list[list[Any]]]:
+    """Replace whole-word matches in one string and say where each landed.
+
+    Returns ``(new_text, spans)``; each span is ``[offset, original]``: the
+    offset of an inserted ``replacement`` in ``new_text`` and the exact text
+    it replaced. A revert uses the spans to put back only what this
+    replacement changed.
+    """
+    # When the new text contains the old ("Bug" -> "Bug Labs"), leave text
+    # that already reads as the replacement alone, so replays are idempotent
+    # instead of growing "Bug Labs Labs".
+    pieces = (
+        re.split(f"({re.escape(replacement)})", value, flags=re.I)
+        if replacement and pattern.search(replacement)
+        else [value]
+    )
+    out: list[str] = []
+    spans: list[list[Any]] = []
+    position = 0
+    for index, piece in enumerate(pieces):
+        if index % 2:
+            out.append(piece)
+            position += len(piece)
+            continue
+        last = 0
+        for match in pattern.finditer(piece):
+            segment = piece[last : match.start()]
+            out.append(segment)
+            position += len(segment)
+            spans.append([position, match.group(0)])
+            out.append(replacement)
+            position += len(replacement)
+            last = match.end()
+        out.append(piece[last:])
+        position += len(piece) - last
+    return "".join(out), spans
+
+
 def replace_in(
     value: Any, pattern: re.Pattern[str], replacement: str
 ) -> tuple[Any, int]:
@@ -268,20 +309,8 @@ def replace_in(
     Returns ``(new_value, replacement_count)``.
     """
     if isinstance(value, str):
-        if replacement and pattern.search(replacement):
-            # The new text contains the old ("Bug" -> "Bug Labs"): leave text
-            # that already reads as the replacement alone, so replays are
-            # idempotent instead of growing "Bug Labs Labs".
-            pieces = re.split(f"({re.escape(replacement)})", value, flags=re.I)
-            total = 0
-            for index in range(0, len(pieces), 2):
-                pieces[index], count = pattern.subn(
-                    lambda _match: replacement, pieces[index]
-                )
-                total += count
-            return "".join(pieces), total
-        updated, count = pattern.subn(lambda _match: replacement, value)
-        return updated, count
+        updated, spans = replace_with_spans(value, pattern, replacement)
+        return updated, len(spans)
     if isinstance(value, list):
         total = 0
         items = []
@@ -306,6 +335,116 @@ def replace_in(
 
 def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# Exact reverts of a rename
+# ---------------------------------------------------------------------------
+
+MAX_RECORDED_TEXTS = 400
+
+
+def text_fingerprint(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def string_changes(
+    before: Any, after: Any, path: tuple[Any, ...] = ()
+) -> list[tuple[list[Any], str, str]]:
+    """Every string that differs between two same-shaped structures.
+
+    Returns ``(path, before_text, after_text)`` triples. A rename changes
+    strings only, never the shape, so the walk follows both in step.
+    """
+    if isinstance(before, str) and isinstance(after, str):
+        return [(list(path), before, after)] if before != after else []
+    changes: list[tuple[list[Any], str, str]] = []
+    if isinstance(before, dict) and isinstance(after, dict):
+        for item_key in before:
+            if item_key in after:
+                changes.extend(
+                    string_changes(before[item_key], after[item_key], (*path, item_key))
+                )
+    elif isinstance(before, list) and isinstance(after, list):
+        for index, (old, new) in enumerate(zip(before, after, strict=False)):
+            changes.extend(string_changes(old, new, (*path, index)))
+    return changes
+
+
+def set_at_path(root: Any, path: list[Any], value: Any) -> None:
+    target = root
+    for step in path[:-1]:
+        target = target[step]
+    target[path[-1]] = value
+
+
+def record_replacement(
+    changed: list[tuple[list[Any], str, str]],
+    containing_new: list[tuple[list[Any], str, str]],
+    op: dict[str, Any],
+) -> list[list[Any]]:
+    """What a rename did, compactly, so an exact revert can undo only that.
+
+    ``changed`` are the strings the rename changed; ``containing_new`` are
+    the strings that already held the new text before it ran. Each entry is
+    ``[path, fingerprint_after, spans]``; empty spans mark text that already
+    said the new value and must be left alone by a revert.
+    """
+    pattern = _replace_pattern(op["find"])
+    entries: list[list[Any]] = []
+    changed_paths = []
+    for path, old, new in changed:
+        rebuilt, spans = replace_with_spans(old, pattern, op["replace"])
+        if rebuilt == new and spans:
+            entries.append([path, text_fingerprint(new), spans])
+            changed_paths.append(path)
+    for path, old, _ in containing_new:
+        if path not in changed_paths:
+            entries.append([path, text_fingerprint(old), []])
+    return entries[:MAX_RECORDED_TEXTS]
+
+
+def recorded_spans(
+    recorded: Any, path: list[Any], current: str
+) -> list[list[Any]] | None:
+    """The spans a rename recorded for ``current`` at ``path``, if known.
+
+    The text must still be exactly what the rename left there. A record that
+    moved (another edit reordered the list) is still found by its text when
+    every record with that text agrees on the spans.
+    """
+    entries = [
+        entry
+        for entry in (recorded or [])
+        if isinstance(entry, list) and len(entry) == 3
+    ]
+    fingerprint = text_fingerprint(current)
+    for entry_path, entry_print, spans in entries:
+        if list(entry_path) == list(path) and entry_print == fingerprint:
+            return spans
+    same_text = [
+        spans
+        for entry_path, entry_print, spans in entries
+        if entry_print == fingerprint and list(entry_path)[:1] == list(path)[:1]
+    ]
+    if same_text and all(spans == same_text[0] for spans in same_text):
+        return same_text[0]
+    return None
+
+
+def undo_spans(current: str, spans: list[list[Any]], inserted: str) -> str | None:
+    """Put back the original text at each span; None if a span no longer fits."""
+    result = current
+    try:
+        ordered = sorted(spans, key=lambda span: int(span[0]), reverse=True)
+    except (TypeError, ValueError, IndexError):
+        return None
+    for offset, original in ordered:
+        end = int(offset) + len(inserted)
+        if result[int(offset) : end].casefold() != inserted.casefold():
+            return None
+        result = result[: int(offset)] + str(original) + result[end:]
+    return result
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -785,6 +924,10 @@ def apply_to_payload(payload: dict[str, Any], op: dict[str, Any]) -> bool:
                 if op_type == "add_item"
                 else _list_remove(values, op["field"], value)
             )
+        return True
+    if op_type == "restore_text":
+        # Applied to the stores only, and never kept as an override: the
+        # payload is rebuilt from the restored stores.
         return True
     if op_type == "replace_text":
         pattern = _replace_pattern(op["find"])
@@ -1581,7 +1724,7 @@ def _rebase(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
         pattern = _replace_pattern(new["find"])
         rebased: dict[str, Any] = {}
         for item_key, item in old.items():
-            if item_key in {"type", "id", "at", "field", "find"}:
+            if item_key in {"type", "id", "at", "field", "find", "changed"}:
                 rebased[item_key] = item
             else:
                 rebased[item_key], _ = replace_in(item, pattern, new["replace"])
@@ -1723,7 +1866,7 @@ def describe_op(op: dict[str, Any]) -> dict[str, Any]:
             "before": None if added else op.get("value"),
             "after": op.get("value") if added else None,
         }
-    if op_type == "replace_text":
+    if op_type in {"replace_text", "restore_text"}:
         return {
             "label": "Everywhere on your profile",
             "before": op.get("find"),
@@ -1813,9 +1956,7 @@ def inverse_ops(op: dict[str, Any]) -> list[dict[str, Any]] | None:
     if op_type == "replace_text":
         if not text_value(op.get("replace")):
             return None
-        return [
-            {"type": "replace_text", "find": op["replace"], "replace": op.get("find")}
-        ]
+        return [restore_op(op)]
     if op_type in {"set_role_field", "set_education_field"}:
         ref_key = "role" if op_type == "set_role_field" else "entry"
         before = text_value(op.get("before"), 300)
@@ -1874,6 +2015,67 @@ def inverse_ops(op: dict[str, Any]) -> list[dict[str, Any]] | None:
         snapshot = _as_dict(op.get("snapshot"))
         return [{"type": "add_education", "value": snapshot}] if snapshot else None
     return None
+
+
+def restore_op(rename: dict[str, Any]) -> dict[str, Any]:
+    """The operation that reverts ``rename`` exactly, where it recorded how.
+
+    It puts back only the text the rename changed. Text that already said the
+    new value before the rename stays as it is; text the rename did not
+    record (a later writer run) falls back to a plain replacement.
+    """
+    return {
+        "type": "restore_text",
+        "find": rename["replace"],
+        "replace": rename.get("find"),
+        "changed": rename.get("changed") or [],
+        "reverts": rename.get("id"),
+    }
+
+
+def reverted_rename(overrides: list[Any], op: dict[str, Any]) -> dict[str, Any] | None:
+    """The saved rename that ``op`` exactly reverses ("X -> Y", then "Y -> X")."""
+    if op.get("type") != "replace_text":
+        return None
+    for saved in reversed(overrides or []):
+        if (
+            isinstance(saved, dict)
+            and saved.get("type") == "replace_text"
+            and saved.get("id")
+            and not saved.get("undo_of")
+            and key(saved.get("replace")) == key(op.get("find"))
+            and key(saved.get("find")) == key(op.get("replace"))
+        ):
+            return saved
+    return None
+
+
+def drop_reverted(overrides: list[Any], rename: dict[str, Any]) -> list[Any]:
+    """Remove a reverted rename and move the edits saved after it back.
+
+    Edits saved after the rename name records by the renamed text (or were
+    rebased onto it), so they are rebased onto the original text.
+    """
+    index = next(
+        (
+            position
+            for position, saved in enumerate(overrides)
+            if isinstance(saved, dict) and saved.get("id") == rename.get("id")
+        ),
+        None,
+    )
+    if index is None:
+        return list(overrides)
+    back = {
+        "type": "replace_text",
+        "find": rename["replace"],
+        "replace": rename["find"],
+    }
+    later = [
+        _rebase(saved, back) if isinstance(saved, dict) and saved.get("type") else saved
+        for saved in overrides[index + 1 :]
+    ]
+    return [*overrides[:index], *later]
 
 
 def undo_options(overrides: list[Any], limit: int = 12) -> list[dict[str, Any]]:

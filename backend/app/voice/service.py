@@ -2132,7 +2132,50 @@ async def _candidate_voice_intake(
         and voice_intake_state.get("completed_turns")
         != existing_vi.get("completed_turns")
     )
-    if genuinely_new_completed_transcript:
+    # Vapi sends its end-of-call report for every call, including one cut
+    # short by a power cut, a closed tab or a refresh. That report says
+    # nothing about whether the candidate chose to finish, so it must not
+    # close an open intake (the candidate resumes from the open question)
+    # and must not reopen one the candidate already finished.
+    from_provider_report = bool(request.provider_event_id)
+    if (
+        from_provider_report
+        and str(existing_vi.get("status") or "").lower() == "completed"
+    ):
+        voice_intake_state["status"] = "completed"
+        voice_intake_state["current_question"] = None
+        voice_intake_state["next_question"] = None
+        voice_intake_state["has_open_question"] = False
+    # Vapi retries a failed report for up to 30 minutes, and failed reports
+    # are retried here too, so a report can arrive after the candidate has
+    # rejoined and moved on in a newer call. Such a report still adds its
+    # answers, but the newer call owns the open question: taking the old
+    # call's last question would make the next call ask it again.
+    stored_call_id = _clean_str(existing_vi.get("vapi_call_id"))
+    report_from_older_call = (
+        from_provider_report
+        and bool(call_id)
+        and bool(stored_call_id)
+        and stored_call_id != call_id
+        and str(existing_vi.get("status") or "").lower() != "completed"
+    )
+    if report_from_older_call:
+        for key in (
+            "status",
+            "current_question",
+            "next_question",
+            "has_open_question",
+        ):
+            if key in existing_vi:
+                voice_intake_state[key] = existing_vi.get(key)
+        voice_intake_state["vapi_call_id"] = stored_call_id
+        if existing_vi.get("transcript_revision") is not None:
+            voice_intake_state["transcript_revision"] = existing_vi[
+                "transcript_revision"
+            ]
+    elif call_id:
+        voice_intake_state["vapi_call_id"] = call_id
+    if genuinely_new_completed_transcript and not from_provider_report:
         # Turn merging is intentionally cumulative, but it is not transcript
         # identity.  Once the exact raw-transcript duplicate check above has
         # accepted this request as new, a completed LLM result with changed

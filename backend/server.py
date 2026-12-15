@@ -24,6 +24,9 @@ from zoneinfo import ZoneInfo
 from app.documents.docx_editor import UnsupportedDocxEdit, apply_changes as apply_docx_changes
 from app.documents.job_resume_pdf import render_job_resume_pdf
 from app.resume_fix.chat_service import (
+    revert_changes_from_resume as revert_resume_fix_changes,
+)
+from app.resume_fix.chat_service import (
     apply_changes_to_resume as apply_resume_fix_changes,
 )
 from app.documents.pdf_editor import PdfEditError, apply_continuation_page
@@ -1412,9 +1415,11 @@ def _voice_notes_from_transcript(transcript: str) -> list[dict]:
         text = content.strip()
         if not text:
             continue
-        if role in {"assistant", "eve"}:
+        # Vapi's end-of-call report labels speakers "AI"/"User" (and
+        # sometimes "Bot"/"Customer"); the browser uses "Assistant"/"Candidate".
+        if role in {"assistant", "eve", "ai", "bot", "agent"}:
             notes.append({"role": "assistant", "text": text, "final": True})
-        elif role in {"candidate", "user"}:
+        elif role in {"candidate", "user", "customer", "caller"}:
             notes.append({"role": "user", "text": text, "final": True})
     return notes
 
@@ -4644,6 +4649,51 @@ def _readable_pdf(path: Path | None) -> Path | None:
         return None
 
 
+async def _recommendation_original_resume(
+    candidate_id: str, candidate: dict
+) -> Path | None:
+    """The uploaded resume Fix My Resume edits, found as the live view finds it.
+
+    The stored original key, then the profile's resume path, then the latest
+    internal resume record. Only PDF and DOCX files can be edited in place.
+    """
+
+    def usable(key: object) -> Path | None:
+        path = (
+            _resolve_candidate_document_path(candidate_id, "resume", key)
+            if key
+            else None
+        )
+        if path and path.is_file() and path.suffix.casefold() in {".pdf", ".docx"}:
+            return path
+        return None
+
+    raw = _parse_raw_data(candidate.get("raw_data"))
+    keys = (raw.get("original_resume_storage_key"), candidate.get("resume_file_path"))
+    for key in keys:
+        path = usable(key)
+        if path:
+            return path
+    try:
+        async with SessionLocal() as db:
+            result = await db.execute(
+                text("""
+                    SELECT source_path FROM internal_candidate_resumes
+                    WHERE candidate_id = :cid
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                """),
+                {"cid": candidate_id},
+            )
+            row = result.mappings().first()
+    except Exception:  # noqa: BLE001 - the lookup is a best-effort fallback
+        logger.info(
+            "original_resume_lookup_failed candidate=%s", candidate_id, exc_info=True
+        )
+        return None
+    return usable(row.get("source_path")) if row else None
+
+
 async def _save_recommendation_resume_updates(
     candidate_id: str, recommendation_id: str, updates: dict
 ) -> dict:
@@ -4689,16 +4739,32 @@ async def _save_recommendation_resume_updates(
         scoped = result.mappings().first()
     raw = _parse_raw_data(candidate.get("raw_data"))
     original_key = raw.get("original_resume_storage_key")
-    original_path = _resolve_candidate_document_path(candidate_id, "resume", original_key) if original_key else None
+    original_path = await _recommendation_original_resume(candidate_id, candidate)
     scoped_root = (_candidate_storage_dir(candidate_id) / "recommendations" / recommendation_id / "resume").resolve()
     scoped_root.mkdir(parents=True, exist_ok=True)
     latest_key = scoped.get("edited_resume_storage_key") if scoped else None
     latest_path = (scoped_root / Path(latest_key).name).resolve() if latest_key else None
     if latest_path and not latest_path.is_file():
         latest_path = None
-    original_mime = str(raw.get("original_resume_mime_type") or "application/pdf").lower()
+    # The file itself decides how it is edited, exactly as in the live view.
+    original_mime = (
+        _DOCX_MIME_TYPE
+        if original_path and original_path.suffix.casefold() == ".docx"
+        else "application/pdf"
+    )
     changes = updates.get("document_changes") or []
     applied_ids = set(scoped.get("applied_document_change_ids") or []) if scoped else set()
+    # Changes the candidate undid in the editor: taken out of the document and
+    # out of the structured copy used for matching.
+    removed: set[str] = set()
+    for item in updates.get("removed_change_ids") or []:
+        try:
+            removed.add(str(uuid.UUID(str(item))))
+        except (ValueError, AttributeError):
+            raise HTTPException(
+                status_code=422,
+                detail="Removed change identifiers must be valid UUIDs.",
+            ) from None
     pending = []
     for item in changes:
         if not isinstance(item, dict):
@@ -4710,41 +4776,72 @@ async def _save_recommendation_resume_updates(
             raise HTTPException(status_code=422, detail="Each document change requires a valid change_id.") from None
         if item.get("requires_approval") is not True or not str(item.get("candidate_evidence") or "").strip():
             raise HTTPException(status_code=422, detail="Only approved, evidenced document changes can be saved.")
-        if change_id not in applied_ids:
+        if change_id not in applied_ids and change_id not in removed:
             pending.append({**item, "change_id": change_id})
-    page_edits = [item for item in pending if item.get("section") == "document"]
-    if page_edits:
-        # Lines edited directly on the resume page: mirror them into the
-        # structured copy used for job matching where the text is found.
-        next_values.update(apply_resume_fix_changes(next_values, page_edits))
     version = int(scoped.get("document_edit_version") or 0) if scoped else 0
     existing_parsed = _parse_raw_data(scoped.get("parsed_resume_json")) if scoped else {}
     existing_document_changes = existing_parsed.get("_applied_document_changes") if isinstance(existing_parsed, dict) else []
     if not isinstance(existing_document_changes, list):
         existing_document_changes = []
+    undone = [
+        item for item in existing_document_changes
+        if isinstance(item, dict) and str(item.get("change_id")) in removed
+    ]
+    existing_document_changes = [
+        item for item in existing_document_changes
+        if isinstance(item, dict) and str(item.get("change_id")) not in removed
+    ]
+    if undone:
+        next_values.update(revert_resume_fix_changes(next_values, undone))
+    if pending:
+        # The server is the one place an approved change is turned into the
+        # structured copy used for matching, so the score always reflects
+        # exactly what was written into the document.
+        next_values.update(apply_resume_fix_changes(next_values, pending))
+    if undone or pending:
+        next_values["skills"] = _normalize_skills(
+            next_values["skills"], certifications=next_values["certifications"]
+        )
     # Left over from the retired "regenerate the whole PDF" mode.
     next_values.pop("_document_mode", None)
-    fallback_ids: list[str] = []
-    if original_mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-        source = latest_path or original_path
-        if not source or not source.is_file():
-            raise HTTPException(status_code=404, detail="The original DOCX resume is unavailable.")
-        if not pending:
-            raise HTTPException(status_code=422, detail="Approve at least one document change before saving a DOCX resume.")
+    unplaced_ids: list[str] = []
+    edit_docx = original_mime == _DOCX_MIME_TYPE and original_path is not None
+    latest_docx = (
+        latest_path if latest_path and latest_path.suffix == ".docx" else None
+    )
+    if edit_docx and not pending and not undone:
+        # Nothing new for the document (for example an unsaved change that
+        # was undone): keep this job's current copy.
+        destination = latest_docx
+        if destination is None:
+            destination = scoped_root / f"edited_resume_v{version + 1}.docx"
+            destination.write_bytes(original_path.read_bytes())
+        mime = original_mime
+    elif edit_docx:
+        # Undoing a change re-applies the remaining ones to the original.
+        source = original_path if undone else (latest_docx or original_path)
+        docx_changes = (
+            [*existing_document_changes, *pending]
+            if undone or not latest_docx
+            else pending
+        )
         destination = scoped_root / f"edited_resume_v{version + 1}.docx"
         try:
-            apply_docx_changes(source, destination, pending)
+            if docx_changes:
+                apply_docx_changes(source, destination, docx_changes)
+            else:
+                destination.write_bytes(source.read_bytes())
         except (UnsupportedDocxEdit, OSError) as exc:
             destination.unlink(missing_ok=True)
             raise HTTPException(status_code=422, detail=f"The DOCX resume could not be updated safely: {exc}") from exc
         mime = original_mime
     else:
         original_pdf = _readable_pdf(original_path)
-        if original_pdf and (pending or not latest_path):
+        if original_pdf and (pending or undone or not latest_path):
             # The candidate's own PDF, edited in place: every approved change
             # for this job is rendered from the untouched upload, so edits
-            # never stack on an already edited file. Only a change that cannot
-            # be placed in the original pages goes on a continuation page.
+            # never stack on an already edited file. A change that cannot be
+            # placed in its own section is left out; no section is ever added.
             destination = scoped_root / f"edited_resume_v{version + 1}.pdf"
             try:
                 rendered = render_job_resume_pdf(
@@ -4756,22 +4853,13 @@ async def _save_recommendation_resume_updates(
                     status_code=422,
                     detail=f"The PDF resume could not be updated safely: {exc}",
                 ) from exc
-            fallback_ids = rendered.fallback_ids
-        elif pending and latest_path:
-            # No original upload to work from: keep the old continuation flow.
-            destination = scoped_root / f"edited_resume_v{version + 1}.pdf"
-            try:
-                generated, _ = apply_continuation_page(
-                    latest_path, destination, pending, applied_ids=applied_ids
-                )
-            except PdfEditError as exc:
-                destination.unlink(missing_ok=True)
-                raise HTTPException(status_code=422, detail=f"The PDF continuation could not be generated safely: {exc}") from exc
-            destination = generated
-            fallback_ids = [item["change_id"] for item in pending]
-        elif latest_path and latest_path.is_file():
+            unplaced_ids = rendered.unplaced_ids
+        elif original_pdf and latest_path and latest_path.suffix == ".pdf":
             destination = latest_path
         else:
+            # No uploaded file to edit: the candidate edits the text version,
+            # so this job's resume is built from exactly that text (including
+            # undone changes and edits typed in the editor).
             destination = scoped_root / f"edited_resume_v{version + 1}.pdf"
             destination.write_bytes(_build_candidate_profile_pdf(_resume_editor_pdf_profile(next_values, raw)))
         mime = "application/pdf"
@@ -4785,11 +4873,20 @@ async def _save_recommendation_resume_updates(
         "headline": str(next_values.get("headline") or "").strip(),
         "bio": str(next_values.get("bio") or "").strip(),
     }
-    parsed["_applied_document_changes"] = existing_document_changes + [
-        item for item in pending if item.get("change_id")
+    unplaced = set(unplaced_ids)
+    if unplaced:
+        # The document does not show these changes, so the copy used for
+        # matching must not claim them either.
+        dropped = [
+            item for item in [*existing_document_changes, *pending]
+            if str(item.get("change_id")) in unplaced
+        ]
+        parsed.update(revert_resume_fix_changes(parsed, dropped))
+    parsed["_applied_document_changes"] = [
+        item for item in [*existing_document_changes, *pending]
+        if item.get("change_id") and str(item.get("change_id")) not in unplaced
     ]
-    if original_mime != _DOCX_MIME_TYPE:
-        parsed["_fallback_change_ids"] = fallback_ids
+    parsed.pop("_fallback_change_ids", None)
     existing_confirmation_state = scoped.get("confirmation_state") or {} if scoped else {}
     confirmation_state = {
         **(existing_confirmation_state if isinstance(existing_confirmation_state, dict) else {}),
@@ -4798,6 +4895,16 @@ async def _save_recommendation_resume_updates(
             (existing_confirmation_state.get("rejected_change_ids", []) if isinstance(existing_confirmation_state, dict) else [])
             + (updates.get("rejected_change_ids") or [])
         )),
+        # Changes the candidate undid stay closed: never offered again as an
+        # open suggestion. (Unlike a rejection, Eve may suggest it anew.)
+        "removed_change_ids": sorted(
+            set(
+                existing_confirmation_state.get("removed_change_ids", [])
+                if isinstance(existing_confirmation_state, dict)
+                else []
+            )
+            | removed
+        ),
     }
     metadata = {
         "candidate_id": candidate_id,
@@ -4812,7 +4919,10 @@ async def _save_recommendation_resume_updates(
         "edited_resume_fingerprint": fingerprint,
         "document_edit_version": version + 1,
         "parsed_resume_json": json.dumps(parsed),
-        "applied_document_change_ids": json.dumps(sorted(applied_ids | {item["change_id"] for item in pending if item.get("change_id")})),
+        "applied_document_change_ids": json.dumps(sorted(
+            (applied_ids | {item["change_id"] for item in pending})
+            - unplaced - removed
+        )),
         "confirmation_state": json.dumps(confirmation_state),
     }
     async with SessionLocal() as db:
@@ -4851,7 +4961,8 @@ async def _save_recommendation_resume_updates(
         "matching_changed": False,
         "changed": list(updates.keys()),
         "artifact": metadata,
-        "fallback_change_ids": fallback_ids,
+        "unplaced_change_ids": sorted(unplaced),
+        "removed_change_ids": sorted(item["change_id"] for item in undone),
     }
 
 

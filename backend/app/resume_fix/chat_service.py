@@ -550,8 +550,15 @@ def finalize_changes(
     trusted_text: str,
     rejected_contents: set[str] | None = None,
     document_text: str = "",
+    document_sections: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Keep only safe, well-targeted changes and give each a server id."""
+    """Keep only safe, well-targeted changes and give each a server id.
+
+    ``document_sections`` are the sections the uploaded resume has. When it
+    is known, a change that would need a section the resume does not have is
+    dropped: Fix My Resume never creates a new section.
+    """
+    sections = set(document_sections or ())
     accepted: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     rejected = {item.casefold() for item in (rejected_contents or set())}
@@ -560,6 +567,16 @@ def finalize_changes(
             change = _validate_change(raw, current_resume, trusted_text, document_text)
         except ValueError as exc:
             logger.info("resume_fix_change_dropped reason=%s", exc)
+            continue
+        if (
+            sections
+            and change["action"] != "replace_text"
+            and change["section"] not in sections
+        ):
+            logger.info(
+                "resume_fix_change_dropped reason=section %s not in resume",
+                change["section"],
+            )
             continue
         key = (change["section"], change["action"], change["content"].casefold())
         if key in seen or change["content"].casefold() in rejected:
@@ -719,6 +736,110 @@ def apply_changes_to_resume(
                 entries[index] = _append_detail(entries[index], content)
             updated[section] = entries
             touched.add(section)
+    return {key: updated[key] for key in touched}
+
+
+def _remove_detail(value: Any, content: str) -> Any:
+    """``value`` without the bullet/sentence ``content`` that was appended."""
+    if isinstance(value, list):
+        key = _normalize_space(content).casefold()
+        return [item for item in value if _normalize_space(item).casefold() != key]
+    if not isinstance(value, str):
+        return value
+    words = r"\s+".join(re.escape(word) for word in content.split())
+    if not words:
+        return value
+    pattern = re.compile(r"(?:\n?[ \t]*•[ \t]*|[ \t]+)?" + words, re.IGNORECASE)
+    return pattern.sub("", value, count=1).strip()
+
+
+def _undo_replace(value: Any, original: str, content: str) -> Any:
+    if isinstance(value, list):
+        return [_undo_replace(item, original, content) for item in value]
+    if isinstance(value, dict):
+        return {k: _undo_replace(v, original, content) for k, v in value.items()}
+    if isinstance(value, str):
+        return _replace_once(value, content, original) or value
+    return value
+
+
+def revert_changes_from_resume(
+    resume: dict[str, Any], changes: Iterable[dict[str, Any]]
+) -> dict[str, Any]:
+    """Undo ``changes`` in the structured resume; returns the touched fields.
+
+    Used when an approved change could not be written into the candidate's
+    own document: the copy used for matching must not claim what the
+    document does not show.
+    """
+    updated = copy.deepcopy(resume or {})
+    touched: set[str] = set()
+    for change in changes:
+        section = change.get("section")
+        action = change.get("action")
+        content = _normalize_space(change.get("content"))
+        if not content:
+            continue
+        if action == "replace_text":
+            original = _normalize_space(change.get("original_text"))
+            if not original:
+                continue
+            for key in ("bio", "headline", *ENTRY_SECTIONS):
+                before = updated.get(key)
+                after = _undo_replace(before, original, content)
+                if after != before:
+                    updated[key] = after
+                    touched.add(key)
+                    break
+        elif section == "skills":
+            key = canonical_skill_key(content)
+            skills = list(updated.get("skills") or [])
+            kept = [skill for skill in skills if canonical_skill_key(skill) != key]
+            if len(kept) != len(skills):
+                updated["skills"] = kept
+                touched.add("skills")
+        elif section == "summary":
+            bio = str(updated.get("bio") or "")
+            after = _remove_detail(bio, content)
+            if after != bio:
+                updated["bio"] = after
+                touched.add("bio")
+        elif section == "certifications":
+            items = list(updated.get("certifications") or [])
+            kept = _remove_detail(items, content)
+            if kept != items:
+                updated["certifications"] = kept
+                touched.add("certifications")
+        elif section in ENTRY_SECTIONS:
+            entries = list(updated.get(section) or [])
+            if action == "add_entry":
+                new = _new_entry(section, content)
+                for index in range(len(entries) - 1, -1, -1):
+                    entry = entries[index]
+                    if isinstance(entry, dict) and all(
+                        _normalize_space(entry.get(k)).casefold()
+                        == _normalize_space(v).casefold()
+                        for k, v in new.items()
+                        if v
+                    ):
+                        del entries[index]
+                        break
+            else:
+                index = find_entry_index(entries, change.get("target_entry_identifier"))
+                if index is None:
+                    continue
+                entry = entries[index]
+                if isinstance(entry, str):
+                    entries[index] = _remove_detail(entry, content)
+                elif isinstance(entry, dict):
+                    entry = dict(entry)
+                    for name in DETAIL_FIELDS:
+                        if entry.get(name) not in (None, ""):
+                            entry[name] = _remove_detail(entry[name], content)
+                    entries[index] = entry
+            if entries != list(updated.get(section) or []):
+                updated[section] = entries
+                touched.add(section)
     return {key: updated[key] for key in touched}
 
 

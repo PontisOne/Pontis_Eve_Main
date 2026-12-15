@@ -136,6 +136,73 @@ def _scoped_resume_path(candidate_id: str, recommendation_id: str, state: dict[s
     return path if path.is_file() else None
 
 
+_RESUME_SUFFIXES = {".pdf", ".docx"}
+
+
+def _usable_resume(candidate_id: str, key: Any) -> Path | None:
+    path = (
+        _resolve_candidate_document_path(candidate_id, "resume", key) if key else None
+    )
+    if path and path.is_file() and path.suffix.casefold() in _RESUME_SUFFIXES:
+        return path
+    return None
+
+
+async def _original_resume_file(
+    candidate_id: str, candidate: dict[str, Any]
+) -> Path | None:
+    """The candidate's own uploaded resume (PDF or DOCX), wherever it is stored.
+
+    Tries the stored original key, then the profile's resume path, then the
+    latest internal resume record, so an older upload or a moved storage key
+    does not hide the resume in Fix My Resume.
+    """
+    raw = _parse_raw_data(candidate.get("raw_data"))
+    for key in (
+        raw.get("original_resume_storage_key"),
+        candidate.get("resume_file_path"),
+    ):
+        path = _usable_resume(candidate_id, key)
+        if path:
+            return path
+    try:
+        async with SessionLocal() as db:
+            stored = await db.execute(
+                text("""
+                    SELECT source_path
+                    FROM internal_candidate_resumes
+                    WHERE candidate_id = :cid
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                """),
+                {"cid": candidate_id},
+            )
+            row = stored.mappings().first()
+    except Exception:  # noqa: BLE001 - the lookup is a best-effort fallback
+        logger.info(
+            "original_resume_lookup_failed candidate=%s", candidate_id, exc_info=True
+        )
+        return None
+    return _usable_resume(candidate_id, row.get("source_path")) if row else None
+
+
+def _resume_document_sections(path: Path) -> list[str]:
+    """Sections the uploaded resume has; changes are only written into these."""
+    try:
+        if path.suffix.casefold() == ".docx":
+            from docx import Document
+
+            from app.documents.docx_editor import locate_sections
+
+            return sorted(locate_sections(Document(str(path))))
+        from app.documents.pdf_inplace_editor import document_sections
+
+        return sorted(document_sections(path.read_bytes()))
+    except Exception:  # noqa: BLE001 - unknown sections: do not filter
+        logger.info("resume_fix_document_sections_unavailable", exc_info=True)
+        return []
+
+
 class JobSearchStatusRequest(BaseModel):
     status: Literal["happy_where_i_am", "actively_looking"]
 
@@ -147,6 +214,8 @@ class JobMatchImprovementRequest(BaseModel):
     confirmed_skills: list[str] = Field(default_factory=list)
     confirmation_state: dict[str, Any] = Field(default_factory=dict)
     rejected_change_ids: list[str] = Field(default_factory=list)
+    # Saved changes the candidate undid in the editor.
+    removed_change_ids: list[str] = Field(default_factory=list, max_length=100)
 
 
 class ResumeChatMessage(BaseModel):
@@ -165,8 +234,11 @@ class ResumeChatRequest(BaseModel):
 
 
 class ResumeDraftRequest(BaseModel):
-    # Approved changes not saved yet; saved ones are loaded from the server.
+    # Approved changes not saved yet (and suggestions being previewed);
+    # saved ones are loaded from the server.
     document_changes: list[dict[str, Any]] = Field(default_factory=list, max_length=40)
+    # Saved changes the candidate just undid; hidden until the save lands.
+    removed_change_ids: list[str] = Field(default_factory=list, max_length=100)
 
 
 _DRAFT_ACTIONS = {
@@ -224,7 +296,7 @@ def _render_resume_draft(
                 "mime": mime,
                 "pages": render_pages(pdf_path.read_bytes(), changes=changes),
                 "applied_change_ids": [change["change_id"] for change in changes],
-                "fallback_change_ids": [],
+                "unplaced_change_ids": [],
             }
         rendered = render_job_resume_pdf(original, work / "draft.pdf", changes)
         return {
@@ -235,7 +307,9 @@ def _render_resume_draft(
                 changes=changes,
             ),
             "applied_change_ids": rendered.applied_ids,
-            "fallback_change_ids": rendered.fallback_ids,
+            # Changes that do not fit into the resume's existing sections:
+            # they are not written anywhere else.
+            "unplaced_change_ids": rendered.unplaced_ids,
         }
 
 
@@ -1189,6 +1263,7 @@ async def get_job_match_improvement(
     if scoped_state and scoped_state.get("parsed_resume_json"):
         scoped_resume = _parse_raw_data(scoped_state.get("parsed_resume_json"))
     editable_resume = scoped_resume or _resume_editor_payload(candidate)
+    original_file = await _original_resume_file(candidate_id, candidate)
     # Return the canonical payload used by GET /profile so callers can refresh
     # their profile without trusting their local editor snapshot.
     gaps = _job_missing_requirements(
@@ -1231,6 +1306,7 @@ async def get_job_match_improvement(
         "job_url": row.get("job_url") or None,
         "job_title": row.get("title") or "the selected role",
         "original_resume_mime_type": _parse_raw_data(candidate.get("raw_data")).get("original_resume_mime_type"),
+        "original_resume_available": original_file is not None,
         "required_skills": required_skills,
         "skill_gaps": classify_resume_job_skills(candidate, row, editable_resume),
         **gaps,
@@ -1246,33 +1322,9 @@ async def get_job_match_improvement(
                 "candidate_id": candidate_id,
                 "recommendation_id": rec_id,
                 "selected_job_id": str(row.get("id") or ""),
-                "backend_endpoint": "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "/api/candidate/{candidate_id}/jobs/{rec_id}/match-im"
-                "provement",
+                "backend_endpoint": (
+                    "/api/candidate/{candidate_id}/jobs/{rec_id}/match-improvement"
+                ),
                 "job_from_db": {
                     "title": row.get("title"),
                     "skills": row.get("skills"),
@@ -1355,15 +1407,15 @@ async def _resume_chat_context(
         current_resume=current_resume,
         recommendation_resume=scoped_resume,
     )
-    raw = _parse_raw_data(candidate.get("raw_data"))
-    key = raw.get("original_resume_storage_key") or candidate.get("resume_file_path")
-    original = (
-        _resolve_candidate_document_path(candidate_id, "resume", key) if key else None
-    )
-    if original and original.is_file():
-        # The candidate's own wording, so rewrites quote real lines.
+    original = await _original_resume_file(candidate_id, candidate)
+    if original:
+        # The candidate's own wording, so rewrites quote real lines, and the
+        # sections it has, so changes only go into sections that exist.
         context["document_text"] = await asyncio.to_thread(
             _resume_document_text, original
+        )
+        context["document_sections"] = await asyncio.to_thread(
+            _resume_document_sections, original
         )
     return context, current_resume, scoped_state
 
@@ -1468,10 +1520,13 @@ async def get_resume_chat(
         await insert_resume_fix_opening(SessionLocal, candidate_id, rec_id, opening)
         history = await load_resume_fix_messages(SessionLocal, candidate_id, rec_id)
     applied, rejected = _resume_chat_id_sets(scoped_state)
+    # A change the candidate undid is closed, not an open suggestion again.
+    confirmation = _json_value((scoped_state or {}).get("confirmation_state"), {})
+    undone = set(map(str, confirmation.get("removed_change_ids") or []))
     return {
         "messages": history,
         "pending_suggestion": resume_fix_pending_suggestion(
-            history, current_resume, applied, rejected
+            history, current_resume, applied, rejected | undone
         ),
     }
 
@@ -1491,12 +1546,8 @@ async def render_resume_draft(
     _authorize_candidate(candidate_id, authorization)
     candidate = await _get_candidate_row(candidate_id)
     await _get_job_match_improvement_row(candidate_id, rec_id)  # ownership check
-    raw = _parse_raw_data(candidate.get("raw_data"))
-    key = raw.get("original_resume_storage_key") or candidate.get("resume_file_path")
-    original = (
-        _resolve_candidate_document_path(candidate_id, "resume", key) if key else None
-    )
-    if not original or not original.is_file():
+    original = await _original_resume_file(candidate_id, candidate)
+    if not original:
         raise HTTPException(
             status_code=404,
             detail="Your uploaded resume file was not found. Upload it again to edit it.",
@@ -1511,25 +1562,70 @@ async def render_resume_draft(
     scoped = await get_recommendation_resume_state(candidate_id, rec_id)
     parsed = _parse_raw_data(scoped.get("parsed_resume_json")) if scoped else {}
     saved = parsed.get("_applied_document_changes") if isinstance(parsed, dict) else []
-    saved = [item for item in (saved or []) if isinstance(item, dict)]
+    removed = {str(item) for item in request.removed_change_ids}
+    saved = [
+        item for item in (saved or [])
+        if isinstance(item, dict) and str(item.get("change_id")) not in removed
+    ]
     saved_ids = {str(item.get("change_id")) for item in saved}
     unsaved = [
         item for item in _draft_changes(request.document_changes)
         if item["change_id"] not in saved_ids
     ]
-    try:
-        result = await asyncio.to_thread(
-            _render_resume_draft, original, mime, [*saved, *unsaved]
+    # Always show the candidate's resume: if the changes cannot be rendered,
+    # fall back to the saved changes only, then to the untouched original,
+    # and say so instead of failing the whole view.
+    attempts = [([*saved, *unsaved], None)]
+    if unsaved:
+        attempts.append(
+            (saved, "Some unsaved changes could not be shown in your resume.")
         )
-    except (UnsupportedDocxEdit, PdfEditError) as exc:
+    if saved:
+        attempts.append(
+            ([], "Your resume is shown without this job's changes right now.")
+        )
+    result = None
+    last_error: Exception | None = None
+    warning = None
+    for changes, attempt_warning in attempts:
+        try:
+            result = await asyncio.to_thread(
+                _render_resume_draft, original, mime, changes
+            )
+            warning = attempt_warning
+            break
+        except DocxRenderError as exc:
+            # The converter itself is unavailable: no fallback can help.
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - try the next, simpler render
+            last_error = exc
+            logger.warning(
+                "resume_draft_render_failed candidate=%s rec=%s changes=%d: %s",
+                candidate_id, rec_id, len(changes), type(exc).__name__,
+            )
+    if result is None:
+        if isinstance(last_error, (UnsupportedDocxEdit, PdfEditError)):
+            raise HTTPException(
+                status_code=422,
+                detail=f"These changes cannot be shown in your resume: {last_error}",
+            ) from last_error
         raise HTTPException(
             status_code=422,
-            detail=f"These changes cannot be shown in your resume: {exc}",
-        ) from exc
-    except DocxRenderError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+            detail=(
+                "Your resume could not be opened for editing. "
+                "Try uploading it again."
+            ),
+        ) from last_error
     result["saved_change_ids"] = sorted(saved_ids)
+    result["warning"] = warning
     return result
+
+
+_NO_SAFE_CHANGE_MESSAGE = (
+    "I couldn't turn that into a change that fits an existing section of your "
+    "resume, so nothing was changed. Where did you use it, and in which section "
+    "should it go?"
+)
 
 
 @router.delete("/candidate/{candidate_id}/jobs/{rec_id}/resume-chat")
@@ -1587,7 +1683,14 @@ async def resume_chat(
         resume_fix_trusted_text(context, [*user_messages, request.message]),
         rejected_contents,
         document_text=str(context.get("document_text") or ""),
+        document_sections=context.get("document_sections") or None,
     )
+    message = reply["message"]
+    if reply["document_changes"] and not changes:
+        # Eve's words describe a change that cannot be made safely (no
+        # matching section, or not backed by what the candidate said): do not
+        # let the reply promise a suggestion that is not there.
+        message = _NO_SAFE_CHANGE_MESSAGE
     await append_resume_fix_messages(
         SessionLocal,
         candidate_id,
@@ -1596,13 +1699,13 @@ async def resume_chat(
             {"role": "user", "content": request.message},
             {
                 "role": "assistant",
-                "content": reply["message"],
+                "content": message,
                 "document_changes": changes,
             },
         ],
     )
     return {
-        "message": reply["message"],
+        "message": message,
         "question": reply["question"],
         "affected_sections": sorted({change["section"] for change in changes}),
         "resume_changes": apply_resume_fix_changes(current_resume, changes) or None,
@@ -1635,48 +1738,32 @@ async def improve_job_match(
         else None
     )
     if isinstance(proposed_skills, list):
+        # Skills this job's resume already has (the profile, plus anything an
+        # earlier approved change added) need no new confirmation.
+        scoped_resume = (
+            _parse_raw_data(scoped_state.get("parsed_resume_json"))
+            if scoped_state
+            else None
+        )
         existing_keys = {
-            canonical_skill_key(skill) for skill in _candidate_profile_skills(before)
+            canonical_skill_key(skill)
+            for skill in [
+                *_candidate_profile_skills(before),
+                *(
+                    scoped_resume.get("skills") or []
+                    if isinstance(scoped_resume, dict)
+                    else []
+                ),
+            ]
         }
         missing_by_key = {
             canonical_skill_key(skill): skill
             for skill in guidance.get("missing_skills", [])
         }
+        # A confirmation for a skill that is no longer missing is simply moot.
         confirmed_keys = {
             canonical_skill_key(skill) for skill in request.confirmed_skills
         }
-        unsupported_confirmations = confirmed_keys - set(missing_by_key)
-        if unsupported_confirmations:
-            raise HTTPException(
-                status_code=422,
-                detail="Confirmed skills must come from this job's current missing-skill list.",
-            )
-    valid_gap_keys = {
-        canonical_skill_key(item["skill"])
-        for item in classify_resume_job_skills(
-            before, job_context, _resume_editor_payload(before)
-        )
-    }
-    validated_confirmation_state = {}
-    for key, value in request.confirmation_state.items():
-        normalized = canonical_skill_key(key)
-        if normalized not in valid_gap_keys or not isinstance(value, dict):
-            raise HTTPException(status_code=422, detail="Confirmation does not belong to this recommendation.")
-        status = value.get("status")
-        evidence = value.get("evidence") or []
-        if status not in {"confirmed", "denied", "needs_details", "unconfirmed"}:
-            raise HTTPException(status_code=422, detail="Invalid confirmation status.")
-        if status == "confirmed" and not evidence:
-            raise HTTPException(status_code=422, detail="Confirmed skills require supporting evidence.")
-        validated_confirmation_state[normalized] = {
-            "status": status,
-            "evidence": evidence if isinstance(evidence, list) else [str(evidence)],
-        }
-    for rejected_id in request.rejected_change_ids:
-        try:
-            uuid.UUID(str(rejected_id))
-        except (ValueError, AttributeError):
-            raise HTTPException(status_code=422, detail="Rejected change identifiers must be valid UUIDs.") from None
         added_missing = {
             canonical_skill_key(skill)
             for skill in proposed_skills
@@ -1686,14 +1773,46 @@ async def improve_job_match(
         if not added_missing.issubset(confirmed_keys):
             raise HTTPException(
                 status_code=422,
-                detail="Confirm each missing job skill before adding it to your resume.",
+                detail=(
+                    "Confirm each missing job skill before adding it to your resume."
+                ),
             )
+    valid_gap_keys = {
+        canonical_skill_key(item["skill"])
+        for item in classify_resume_job_skills(
+            before, job_context, _resume_editor_payload(before)
+        )
+    }
+    # Only well-formed answers about this job's gaps are kept. Anything else
+    # (the stored change-id lists sent back by an editor, or a gap the job no
+    # longer has) is ignored rather than blocking the save.
+    validated_confirmation_state = {}
+    for key, value in request.confirmation_state.items():
+        normalized = canonical_skill_key(key)
+        if normalized not in valid_gap_keys or not isinstance(value, dict):
+            continue
+        status = value.get("status")
+        evidence = value.get("evidence") or []
+        if status not in {"confirmed", "denied", "needs_details", "unconfirmed"}:
+            continue
+        if status == "confirmed" and not evidence:
+            continue
+        validated_confirmation_state[normalized] = {
+            "status": status,
+            "evidence": evidence if isinstance(evidence, list) else [str(evidence)],
+        }
+    for rejected_id in request.rejected_change_ids:
+        try:
+            uuid.UUID(str(rejected_id))
+        except (ValueError, AttributeError):
+            raise HTTPException(status_code=422, detail="Rejected change identifiers must be valid UUIDs.") from None
     # Save the complete, candidate-edited uploaded-resume representation into
     # both its parsed snapshot and the canonical candidate profile.
     profile_updates = {
         **request.profile_updates,
         "confirmation_state": validated_confirmation_state,
         "rejected_change_ids": request.rejected_change_ids,
+        "removed_change_ids": request.removed_change_ids,
     }
     update_result = await _save_recommendation_resume_updates(
         candidate_id, rec_id, profile_updates
@@ -1831,9 +1950,12 @@ async def improve_job_match(
         "newly_matched_skills": newly_matched_skills,
         "match_diagnostics": refreshed_reason,
         "eligibility_warning": eligibility_warning,
-        # Changes that could not be written into the candidate's own pages
-        # and were added on a continuation page instead.
-        "fallback_change_ids": update_result.get("fallback_change_ids") or [],
+        # Approved changes that could not be written into an existing section
+        # of the candidate's resume. They were left out (no new section or
+        # extra page is ever created) and are not part of the saved resume.
+        "unplaced_change_ids": update_result.get("unplaced_change_ids") or [],
+        # Saved changes taken back out of the resume at the candidate's request.
+        "removed_change_ids": update_result.get("removed_change_ids") or [],
         "skill_gaps": after_skill_gaps,
         "remaining_missing_skills": scoped_missing_skills,
         "remaining_requirements": remaining["requirements"],

@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import axios from "axios";
-import ResumeEditor from "../ResumeEditor";
+import ResumeEditor, { AUTO_SAVE_DELAY_MS } from "../ResumeEditor";
 
 vi.mock("react-router-dom", () => {
   const stableSearchParams = new URLSearchParams("candidate_id=candidate-1&recommendation_id=rec-1&fix_credit_claim_id=claim-initial");
@@ -43,6 +43,14 @@ async function renderEditor() {
   await act(async () => { await Promise.resolve(); });
   return { container, unmount: async () => { await act(async () => { root.unmount(); }); container.remove(); } };
 }
+
+async function waitForAutoSave() {
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, AUTO_SAVE_DELAY_MS + 30)); });
+  await act(async () => { await Promise.resolve(); });
+}
+const matchSaves = () => axios.post.mock.calls.filter(([url]) => url.includes("/match-improvement"));
+
+afterEach(() => { axios.get.mockReset(); axios.post.mockReset(); axios.delete.mockReset(); });
 
 const byTestId = (container, id) => container.querySelector(`[data-testid="${id}"]`);
 const button = (container, label) => Array.from(container.querySelectorAll("button")).find((item) => item.textContent === label);
@@ -91,9 +99,21 @@ describe("ResumeEditor Fix My Resume chat", () => {
     expect(body).not.toHaveProperty("messages");
     expect(byTestId(container, "eve-suggestion-before").textContent).toBe(rewrite.original_text);
 
+    axios.post
+      .mockResolvedValueOnce({ data: { match_score: 58, profile: { candidate_id: "candidate-1" }, recommendation_resume: { applied_document_change_ids: [rewrite.change_id], applied_document_changes: [rewrite], parsed_resume: { ...resume, bio: rewrite.content } } } })
+      .mockResolvedValueOnce({ data: { claim_id: "claim-next" } });
     await act(async () => { button(container, "Apply to Resume").click(); });
-    expect(byTestId(container, "resume-summary").textContent).toBe(rewrite.content);
     expect(byTestId(container, "eve-suggestion")).toBeNull();
+    expect(byTestId(container, "resume-undo-toast").textContent).toContain("Rewrote your summary");
+    // Approving is enough: the server applies, saves and scores the change.
+    await waitForAutoSave();
+    expect(matchSaves()).toHaveLength(1);
+    expect(matchSaves()[0][1].profile_updates.document_changes).toEqual([rewrite]);
+    expect(matchSaves()[0][1].profile_updates.bio).toBe(resume.bio);
+    expect(byTestId(container, "resume-summary").textContent).toBe(rewrite.content);
+
+    expect(byTestId(container, "match-score-delta").textContent).toBe("+8 points since you started");
+    expect(byTestId(container, "match-score-impact").textContent).toContain("Rewrote your summary");
     await unmount();
   });
 
@@ -135,12 +155,14 @@ describe("ResumeEditor Fix My Resume chat", () => {
   });
 
   it("explains when the edited resume no longer qualifies for the job", async () => {
+    chatPayload = { ...chatPayload, pending_suggestion: { document_changes: [rewrite], resume_changes: { bio: rewrite.content } } };
     axios.post
       .mockResolvedValueOnce({ data: { match_score: 50, score_delta: 0, eligibility_warning: "The experience on this resume is outside the range this job asks for.", profile: { candidate_id: "candidate-1" } } })
       .mockResolvedValueOnce({ data: { claim_id: "claim-next" } });
     const { container, unmount } = await renderEditor();
 
-    await act(async () => { button(container, "Save Changes").click(); });
+    await act(async () => { button(container, "Apply to Resume").click(); });
+    await waitForAutoSave();
 
     expect(byTestId(container, "resume-eligibility-warning").textContent).toContain("outside the range");
     expect(container.textContent).not.toContain("The score did not change");
@@ -173,10 +195,10 @@ describe("ResumeEditor Fix My Resume chat", () => {
     const page = { width: 600, height: 800, image: "data:image/png;base64,AAAA", lines: [{ bbox: [50, 100, 300, 112], text: "Backend engineer building Python services." }], highlights: [] };
     const saves = [];
     axios.post.mockImplementation(async (url, body) => {
-      if (url.endsWith("/resume/draft")) return { data: { pages: [page], fallback_change_ids: [] } };
+      if (url.endsWith("/resume/draft")) return { data: { pages: [page], unplaced_change_ids: [] } };
       if (url.endsWith("/resume-fix-credit-claim")) return { data: { claim_id: "claim-next" } };
       saves.push(body);
-      return { data: { match_score: 55, fallback_change_ids: ["x"], profile: { candidate_id: "candidate-1" } } };
+      return { data: { match_score: 55, unplaced_change_ids: [], profile: { candidate_id: "candidate-1" } } };
     });
     const { container, unmount } = await renderEditor();
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
@@ -191,7 +213,7 @@ describe("ResumeEditor Fix My Resume chat", () => {
       area.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => { button(container, "Update line").click(); });
-    await act(async () => { button(container, "Save Changes").click(); });
+    await waitForAutoSave();
 
     const [edit] = saves[0].profile_updates.document_changes;
     expect(edit).toMatchObject({
@@ -201,7 +223,212 @@ describe("ResumeEditor Fix My Resume chat", () => {
       content: "Backend engineer building Python platform services.",
       requires_approval: true,
     });
-    expect(byTestId(container, "resume-fallback-notice").textContent).toMatch(/1 change could not fit/);
+    expect(byTestId(container, "match-score-delta").textContent).toBe("+5 points since you started");
+    expect(byTestId(container, "resume-text-readonly")).not.toBeNull();
+    expect(byTestId(container, "resume-unplaced-notice")).toBeNull();
+    await unmount();
+  });
+
+  it("applies the latest approved change when the candidate answers yes", async () => {
+    chatPayload = { ...chatPayload, pending_suggestion: { document_changes: [rewrite], resume_changes: { bio: rewrite.content } } };
+    axios.post
+      .mockResolvedValueOnce({ data: { match_score: 57, profile: { candidate_id: "candidate-1" } } })
+      .mockResolvedValueOnce({ data: { claim_id: "claim-next" } });
+    const { container, unmount } = await renderEditor();
+
+    await type(container, "yes");
+    await waitForAutoSave();
+
+    expect(matchSaves()).toHaveLength(1);
+    expect(matchSaves()[0][1].profile_updates.document_changes).toEqual([rewrite]);
+    expect(byTestId(container, "eve-chat-history").textContent).toContain("updating your match score");
+    await unmount();
+  });
+
+  it("reopens a saved job without resending stored change lists or undone suggestions", async () => {
+    const stored = {
+      docker: { status: "confirmed", evidence: ["Used it at Acme"] },
+      rejected_change_ids: ["44444444-4444-4444-8444-444444444444"],
+      removed_change_ids: [rewrite.change_id],
+    };
+    axios.get.mockImplementation(async (url) => {
+      if (url.endsWith("/resume-chat")) return { data: { ...chatPayload, pending_suggestion: { document_changes: [rewrite] } } };
+      return { data: { resume, match_score: 50, missing_skills: [], recommendation_resume: { exists: true, confirmation_state: stored } } };
+    });
+    axios.post
+      .mockResolvedValueOnce({ data: { match_score: 52, profile: { candidate_id: "candidate-1" } } })
+      .mockResolvedValueOnce({ data: { claim_id: "claim-next" } });
+    const { container, unmount } = await renderEditor();
+    // The candidate undid this change earlier: it is not an open suggestion.
+    expect(byTestId(container, "eve-suggestion")).toBeNull();
+
+    const summary = byTestId(container, "resume-summary");
+    Object.defineProperty(summary, "innerText", { configurable: true, value: "Backend engineer shipping Python services." });
+    await act(async () => { summary.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); });
+    await waitForAutoSave();
+    expect(matchSaves()[0][1].confirmation_state).toEqual({ docker: stored.docker });
+    await unmount();
+  });
+
+  it("tells the candidate when an approved change did not fit an existing section", async () => {
+    const skill = { ...rewrite, change_id: "22222222-2222-4222-8222-222222222222", section: "skills", action: "add_skill", original_text: null, content: "Docker" };
+    chatPayload = { ...chatPayload, pending_suggestion: { document_changes: [skill], resume_changes: { skills: ["Python", "Docker"] } } };
+    axios.post
+      .mockResolvedValueOnce({ data: {
+        match_score: 50,
+        unplaced_change_ids: [skill.change_id],
+        recommendation_resume: { applied_document_changes: [], applied_document_change_ids: [], parsed_resume: { ...resume, skills: ["Python"] } },
+        profile: { candidate_id: "candidate-1" },
+      } })
+      .mockResolvedValueOnce({ data: { claim_id: "claim-next" } });
+    const { container, unmount } = await renderEditor();
+
+    await act(async () => { button(container, "Apply to Resume").click(); });
+    await waitForAutoSave();
+
+    expect(byTestId(container, "resume-unplaced-notice").textContent).toMatch(/"Docker" doesn't fit into an existing section/);
+    expect(byTestId(container, "resume-skills").textContent).toBe("Python");
+    await unmount();
+  });
+});
+
+describe("ResumeEditor quick edits", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    chatPayload = { messages: [], pending_suggestion: null };
+    axios.get.mockImplementation(async (url) => {
+      if (url.endsWith("/resume-chat")) return { data: chatPayload };
+      return { data: { resume: { ...resume, skills: ["Python", "Go"], location: "Pune", email: "a@b.co", work_experience: [{ title: "Engineer", description: "Built APIs." }] }, match_score: 50, missing_skills: [] } };
+    });
+    axios.post.mockResolvedValue({ data: { match_score: 52, profile: { candidate_id: "candidate-1" } } });
+  });
+
+  async function blurWith(container, id, text) {
+    const field = byTestId(container, id);
+    Object.defineProperty(field, "innerText", { configurable: true, value: text });
+    await act(async () => { field.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); });
+  }
+
+  it("removes a skill when asked in the chat and saves it automatically", async () => {
+    const { container, unmount } = await renderEditor();
+    await type(container, "remove Go from skills");
+    expect(byTestId(container, "eve-chat-history").textContent).toContain("I've removed Go");
+    await waitForAutoSave();
+    expect(matchSaves()[0][1].profile_updates.skills).toEqual(["Python"]);
+    // Not one of the skills: Eve handles the request.
+    axios.post.mockResolvedValueOnce({ data: { message: "Rust isn't on your resume. What should I remove?", document_changes: [] } });
+    await type(container, "remove Rust");
+    expect(axios.post.mock.calls.at(-1)[1].message).toBe("remove Rust");
+    expect(byTestId(container, "eve-chat-history").textContent).toContain("Rust isn't on your resume.");
+    await unmount();
+  });
+
+  it("rejects an open suggestion when the candidate answers no", async () => {
+    chatPayload = { messages: [], pending_suggestion: { document_changes: [rewrite], resume_changes: { bio: rewrite.content } } };
+    const { container, unmount } = await renderEditor();
+    await type(container, "no");
+    expect(byTestId(container, "eve-suggestion")).toBeNull();
+    expect(byTestId(container, "eve-chat-history").textContent).toContain("I won't apply those changes");
+    await waitForAutoSave();
+    expect(matchSaves()).toHaveLength(0);
+    await unmount();
+  });
+
+  it("saves edits made in the text editor and ignores unchanged ones", async () => {
+    const { container, unmount } = await renderEditor();
+    await blurWith(container, "resume-headline", "Engineer");
+    await blurWith(container, "work_experience-0-title", "Engineer");
+    await waitForAutoSave();
+    expect(matchSaves()).toHaveLength(0);
+
+    await blurWith(container, "resume-summary", "Backend engineer for payments.");
+    await blurWith(container, "work_experience-0-detail", "Built REST APIs.");
+    await blurWith(container, "resume-contact", "Mumbai | a@b.co");
+    await waitForAutoSave();
+    expect(matchSaves()).toHaveLength(1);
+    const sent = matchSaves()[0][1].profile_updates;
+    expect(sent.bio).toBe("Backend engineer for payments.");
+    expect(sent.work_experience[0].description).toBe("Built REST APIs.");
+    expect(sent.location).toBe("Mumbai");
+    await unmount();
+  });
+
+  it("does not let Eve's chat input send an empty message", async () => {
+    const { container, unmount } = await renderEditor();
+    await type(container, "   ");
+    expect(axios.post).not.toHaveBeenCalled();
+    await unmount();
+  });
+});
+
+describe("ResumeEditor gap suggestions", () => {
+  const gaps = [
+    { skill: "Docker", classification: "missing", explanation: "Required by the job." },
+    { skill: "Kubernetes", classification: "partially_matched", explanation: "Mentioned once." },
+    { skill: "SQL", classification: "underrepresented", explanation: "Only listed." },
+    { skill: "Python", classification: "matched", explanation: "On your resume." },
+  ];
+  beforeEach(() => {
+    window.localStorage.clear();
+    chatPayload = { messages: [{ id: "m1", role: "assistant", content: "Hi Asha!" }], pending_suggestion: null };
+    axios.get.mockImplementation(async (url) => {
+      if (url.endsWith("/resume-chat")) return { data: chatPayload };
+      return { data: { resume, match_score: 50, missing_skills: [], skill_gaps: gaps } };
+    });
+  });
+
+  const gapItem = (container, skill) => Array.from(container.querySelectorAll('[data-testid="skill-gap-item"]')).find((item) => item.textContent.includes(skill));
+
+  it("asks Eve to add a missing skill the candidate has, then shows her suggestion", async () => {
+    const proposal = { ...rewrite, change_id: "33333333-3333-4333-8333-333333333333", section: "skills", action: "add_skill", original_text: null, content: "Docker" };
+    axios.post.mockResolvedValueOnce({ data: { message: "Add Docker to your skills?", document_changes: [proposal], resume_changes: { skills: ["Python", "Docker"] } } });
+    const { container, unmount } = await renderEditor();
+
+    await act(async () => { gapItem(container, "Docker").querySelector('[data-testid="skill-gap-have"]').click(); });
+
+    const [url, body] = axios.post.mock.calls[0];
+    expect(url).toMatch(/\/resume-chat$/);
+    expect(body.message).toBe("I have experience with Docker. Please add it to my resume.");
+    expect(body.confirmation_state.docker).toMatchObject({ status: "confirmed" });
+    expect(body.confirmation_state.docker.evidence.length).toBeGreaterThan(0);
+    expect(gapItem(container, "Docker").textContent).toContain("Sent to Eve");
+    expect(byTestId(container, "eve-suggestion-change").textContent).toContain("Docker");
+    await unmount();
+  });
+
+  it("records a skill the candidate does not have and lets Eve respond", async () => {
+    axios.post.mockResolvedValueOnce({ data: { message: "No problem. A small Docker project would help.", document_changes: [] } });
+    const { container, unmount } = await renderEditor();
+
+    await act(async () => { gapItem(container, "Docker").querySelector('[data-testid="skill-gap-lack"]').click(); });
+
+    expect(axios.post.mock.calls[0][1].message).toBe("I don't have experience with Docker yet.");
+    expect(axios.post.mock.calls[0][1].confirmation_state.docker).toEqual({ status: "denied", evidence: [] });
+    expect(gapItem(container, "Docker").textContent).toContain("Eve won't add this skill");
+    expect(byTestId(container, "eve-chat-history").textContent).toContain("A small Docker project");
+    await unmount();
+  });
+
+  it("offers the right action for each kind of gap", async () => {
+    axios.post.mockResolvedValueOnce({ data: { message: "Let's show SQL in your experience.", document_changes: [] } });
+    const { container, unmount } = await renderEditor();
+
+    expect(gapItem(container, "Python").querySelector("button")).toBeNull();
+    expect(gapItem(container, "Kubernetes").querySelector('[data-testid="skill-gap-strengthen"]')).not.toBeNull();
+    expect(gapItem(container, "SQL").querySelector('[data-testid="skill-gap-have"]')).toBeNull();
+    await act(async () => { gapItem(container, "SQL").querySelector('[data-testid="skill-gap-strengthen"]').click(); });
+    expect(axios.post.mock.calls[0][1].message).toBe("Help me show my SQL experience more clearly on my resume.");
+    await unmount();
+  });
+
+  it("lets the candidate try again when Eve could not be reached", async () => {
+    axios.post.mockRejectedValueOnce({ response: { data: { detail: "Eve is temporarily unavailable." } } });
+    const { container, unmount } = await renderEditor();
+
+    await act(async () => { gapItem(container, "Docker").querySelector('[data-testid="skill-gap-have"]').click(); });
+
+    expect(container.textContent).toContain("Eve is temporarily unavailable.");
+    expect(gapItem(container, "Docker").querySelector('[data-testid="skill-gap-have"]')).not.toBeNull();
     await unmount();
   });
 });
