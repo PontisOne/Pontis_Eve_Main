@@ -7,7 +7,7 @@ import axios from "axios";
 import { motion } from "framer-motion";
 import { Mic, MicOff, Radio, PhoneOff, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
-import useVapi, { VAPI_STATES, buildTranscriptText } from "../../hooks/useVapi";
+import useVapi, { VAPI_STATES, buildTranscriptText, transcriptRevision } from "../../hooks/useVapi";
 import { loadOnboardingState, saveOnboardingState, isVoiceIntakeCompleteStatus } from "../../lib/onboardingStorage";
 
 export const VOICE_MINIMUM_DURATION_MS = 60_000;
@@ -185,6 +185,35 @@ function newVoiceRequestId() {
   return globalThis.crypto?.randomUUID?.() || `voice-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+/**
+ * Send the newest unsaved progress snapshot while the page is unloading
+ * (refresh, tab close). Axios requests are cancelled on unload; a keepalive
+ * fetch is allowed to finish, so the candidate's last answer is saved and a
+ * resumed call starts from the newest open question.
+ */
+export function sendVoiceProgressOnUnload({ payload, requestId }) {
+  if (typeof fetch !== "function") return false;
+  try {
+    const token = loadOnboardingState().candidateToken;
+    fetch(`${API}/voice/candidate-intake/progress`, {
+      method: "POST",
+      keepalive: true,
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Request-ID": requestId,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+    return true;
+  } catch (_) {
+    // A keepalive body over the browser limit throws synchronously; the
+    // earlier snapshots and Vapi's end-of-call report still cover the call.
+    return false;
+  }
+}
+
 function recordVoiceTiming(update) {
   try {
     const prior = JSON.parse(sessionStorage.getItem(VOICE_TIMING_KEY) || "{}");
@@ -310,6 +339,21 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
 
   progressFlushRef.current = flushProgress;
 
+  // A refresh or closed tab cancels the debounce timer and any queued
+  // snapshot, which may hold the candidate's last answer. Send it now.
+  React.useEffect(() => {
+    const flushOnPageHide = () => {
+      const pending = progressRequestRef.current.pending;
+      if (!pending || terminalRef.current || finalSubmissionStartedRef.current) return;
+      progressRequestRef.current.pending = null;
+      if (progressTimerRef.current) clearTimeout(progressTimerRef.current);
+      progressTimerRef.current = null;
+      sendVoiceProgressOnUnload(pending);
+    };
+    window.addEventListener("pagehide", flushOnPageHide);
+    return () => window.removeEventListener("pagehide", flushOnPageHide);
+  }, []);
+
   React.useEffect(() => () => {
     unmountedRef.current = true;
     if (progressTimerRef.current) clearTimeout(progressTimerRef.current);
@@ -338,7 +382,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
         })),
         candidate_id: resolvedCandidateId,
         vapi_call_id: callId.current || null,
-        transcript_revision: String(transcript.length),
+        transcript_revision: String(transcriptRevision(transcript)),
         termination_reason: null,
       },
       requestId: newVoiceRequestId(),
@@ -400,7 +444,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
     recordVoiceTiming({
       vapi_call_id: callId.current || null,
       request_id: terminalRequestId,
-      transcript_revision: String(transcript.length),
+      transcript_revision: String(transcriptRevision(transcript)),
       call_end_at_ms: performance.now(),
     });
 
@@ -431,7 +475,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
           })),
           candidate_id: resolvedCandidateId,
           vapi_call_id: callId.current || null,
-          transcript_revision: String(finalTranscript.length),
+          transcript_revision: String(transcriptRevision(finalTranscript)),
           termination_reason: terminationReason || "disconnect",
         }, {
           headers: { "X-Request-ID": terminalRequestId },
@@ -482,7 +526,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
           candidate_id: resolvedCandidateId,
           vapi_call_id: callId.current || null,
           termination_reason: terminationReason || "disconnect",
-          transcript_revision: String(settledTranscript.length),
+          transcript_revision: String(transcriptRevision(settledTranscript)),
         }, {
           headers: { "X-Request-ID": terminalRequestId },
           timeout: VOICE_FINAL_SUBMISSION_TIMEOUT_MS,
@@ -544,7 +588,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
         candidate_id: resolvedCandidateId,
           vapi_call_id: callId.current || null,
           termination_reason: terminationReason || "disconnect",
-        transcript_revision: String(finalTranscript.length),
+        transcript_revision: String(transcriptRevision(finalTranscript)),
       }, {
         headers: { "X-Request-ID": terminalRequestId },
         timeout: VOICE_FINAL_SUBMISSION_TIMEOUT_MS,

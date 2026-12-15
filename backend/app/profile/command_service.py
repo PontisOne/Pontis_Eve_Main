@@ -198,7 +198,62 @@ async def _load(db: Any, candidate_id: str) -> _Loaded | None:
     )
 
 
+def _roots(loaded: _Loaded) -> dict[str, Any]:
+    """Every store a rename can touch, addressable by one path."""
+    roots: dict[str, Any] = {
+        "columns": loaded.legacy.columns,
+        "raw": loaded.legacy.raw,
+        "parsed": loaded.legacy.parsed,
+    }
+    if loaded.preferences is not None:
+        roots["preferences"] = loaded.preferences
+    return roots
+
+
+def _plain_rename(find: Any, replace: Any) -> dict[str, Any]:
+    return {"type": "replace_text", "find": find, "replace": replace}
+
+
+def _apply_rename(loaded: _Loaded, op: dict[str, Any]) -> None:
+    """Apply a new rename and record exactly which text it changed."""
+    before = _copy(loaded)
+    _apply(loaded, op)
+    # Text that already said the new value: a plain reverse rename would
+    # change it, so it is recorded as off-limits for an exact revert.
+    probe = _copy(before)
+    _apply(probe, _plain_rename(op["replace"], op["find"]))
+    op["changed"] = commands.record_replacement(
+        commands.string_changes(_roots(before), _roots(loaded)),
+        commands.string_changes(_roots(before), _roots(probe)),
+        op,
+    )
+
+
+def _restore(loaded: _Loaded, op: dict[str, Any]) -> None:
+    """Revert a rename: put back only the text it changed.
+
+    Everything a plain reverse rename would touch is considered. Text the
+    rename recorded is restored span by span (or left alone when it already
+    said the new value before the rename); text it never saw, such as a later
+    writer run, gets the plain reverse rename.
+    """
+    plain = _copy(loaded)
+    _apply(plain, _plain_rename(op["find"], op["replace"]))
+    roots = _roots(loaded)
+    for path, current, renamed in commands.string_changes(roots, _roots(plain)):
+        spans = commands.recorded_spans(op.get("changed"), path, current)
+        restored = (
+            commands.undo_spans(current, spans, str(op["find"]))
+            if spans is not None
+            else None
+        )
+        commands.set_at_path(roots, path, renamed if restored is None else restored)
+
+
 def _apply(loaded: _Loaded, op: dict[str, Any]) -> None:
+    if op["type"] == "restore_text":
+        _restore(loaded, op)
+        return
     commands.apply_to_legacy(loaded.legacy, op)
     writer = loaded.legacy.raw.get("profile_writer")
     if isinstance(writer, dict):
@@ -295,11 +350,35 @@ async def apply_operations(
             if loaded is None:
                 raise commands.CommandError("Your profile could not be found.")
             before = _copy(loaded)
+            saved = _as_list(loaded.legacy.raw.get("candidate_overrides"))
+            kept_ops: list[dict[str, Any]] = []
             for op in operations:
-                _apply(loaded, op)
-            merged = commands.merge_overrides(
-                _as_list(loaded.legacy.raw.get("candidate_overrides")), operations
-            )
+                if op["type"] == "restore_text":
+                    rename = next(
+                        (
+                            item
+                            for item in saved
+                            if isinstance(item, dict)
+                            and item.get("id") == op.get("reverts")
+                        ),
+                        None,
+                    )
+                    if rename is not None:
+                        # "X -> Y" then "Y -> X": the two cancel out. Neither is
+                        # kept, so no rule keeps rewriting Y on later reads.
+                        _apply(loaded, op)
+                        saved = commands.drop_reverted(saved, rename)
+                        continue
+                    # The rename went away meanwhile: apply as asked.
+                    for item_key in ("changed", "reverts"):
+                        op.pop(item_key, None)
+                    op["type"] = "replace_text"
+                if op["type"] == "replace_text":
+                    _apply_rename(loaded, op)
+                else:
+                    _apply(loaded, op)
+                kept_ops.append(op)
+            merged = commands.merge_overrides(saved, kept_ops)
             loaded.legacy.raw["candidate_overrides"] = merged
             await _write(db, candidate_id, loaded, before)
             if any(_matching_relevant(op) for op in operations):
@@ -416,15 +495,14 @@ async def execute_chat_commands(
         payload = await get_profile_payload(candidate_id)
         view = commands.build_view(payload)
         try:
-            options = commands.undo_options(
-                await load_overrides(session_factory, candidate_id)
-            )
+            saved_overrides = await load_overrides(session_factory, candidate_id)
+            options = commands.undo_options(saved_overrides)
         except Exception:  # undo needs them; a normal edit does not
             logger.warning(
                 "[profile-commands] could not load past edits candidate=%s",
                 candidate_id,
             )
-            options = []
+            saved_overrides, options = [], []
         planned = await command_planner.plan(
             message, view, recent, complete_json, recent_edits=options
         )
@@ -462,6 +540,11 @@ async def execute_chat_commands(
         except commands.CommandError as error:
             problems.append(str(error))
             continue
+        rename = commands.reverted_rename(saved_overrides, command.op)
+        if rename is not None:
+            # Changing Y back to X after "X -> Y" restores exactly what that
+            # rename changed, not every Y on the profile.
+            command.op.update(commands.restore_op(rename))
         resolved.append(command)
     if planned["invalid_operations"]:
         problems.append("Part of the request wasn't clear enough to apply.")
@@ -597,6 +680,10 @@ def _pins(op: dict[str, Any]) -> bool:
     re-apply the undone edit from the chat history. Restoring an empty field
     is not pinned, so the field can still be filled in later.
     """
+    if op["type"] == "restore_text":
+        # Pinning it would keep rewriting the renamed text everywhere, even
+        # where the candidate later uses it on purpose.
+        return False
     return not (op["type"] == "set_field" and op.get("value") in ("", None))
 
 
@@ -643,9 +730,15 @@ async def undo_edits(
                             "newer edit."
                         ],
                     )
+                remaining = list(overrides)
+                for op in reversed(selected):
+                    if op.get("type") == "replace_text" and commands.text_value(
+                        op.get("replace")
+                    ):
+                        remaining = commands.drop_reverted(remaining, op)
                 remaining = [
                     op
-                    for op in overrides
+                    for op in remaining
                     if not (isinstance(op, dict) and op.get("id") in wanted)
                 ]
                 inverses: list[dict[str, Any]] = []

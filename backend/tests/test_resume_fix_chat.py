@@ -498,3 +498,50 @@ async def test_fix_my_resume_rescore_reports_instead_of_hiding():
     )
     assert hidden["status"] == "hidden"
     assert calls and calls[0]["reason"] == "target_role_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_reply_does_not_promise_a_change_that_was_dropped(chat_env):
+    store, _eve_calls, replies = chat_env
+    replies.append(
+        _reply(
+            "I've added Kubernetes to your skills. Apply it?",
+            [_change(candidate_evidence="ten years of Kubernetes leadership")],
+        )
+    )
+
+    result = await router.resume_chat(
+        "cand", "rec", router.ResumeChatRequest(message="Add Kubernetes", resume=RESUME)
+    )
+
+    assert result["document_changes"] == []
+    assert result["message"] == router._NO_SAFE_CHANGE_MESSAGE
+    assert store[-1]["content"] == router._NO_SAFE_CHANGE_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_an_undone_change_is_not_offered_again_after_reload(
+    chat_env, monkeypatch
+):
+    store, _eve_calls, replies = chat_env
+    replies.append(_reply("Want me to add Kubernetes?", [_change()]))
+    first = await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(
+            message="I deployed our services on Kubernetes", resume=RESUME
+        ),
+    )
+    change_id = first["document_changes"][0]["change_id"]
+
+    async def context(candidate_id, rec_id, draft):
+        scoped = {
+            "applied_document_change_ids": [],
+            "confirmation_state": {"removed_change_ids": [change_id]},
+        }
+        return _context(), dict(RESUME), scoped
+
+    monkeypatch.setattr(router, "_resume_chat_context", context)
+    result = await router.get_resume_chat("cand", "rec")
+
+    assert result["pending_suggestion"] is None

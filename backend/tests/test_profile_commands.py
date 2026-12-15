@@ -1344,3 +1344,138 @@ def test_every_reversible_edit_has_an_inverse() -> None:
         op = commands.resolve(item, view).op
         assert commands.inverse_ops(op), item
         assert commands.describe_op(op)["label"]
+
+
+# ---------------------------------------------------------------------------
+# Changing a rename back ("X -> Y", then "Y -> X")
+# ---------------------------------------------------------------------------
+
+
+def _rename(find: str, replace: str) -> dict[str, Any]:
+    return {
+        "intent": "edit",
+        "operations": [{"op": "replace_text", "find": find, "replace": replace}],
+    }
+
+
+def _db_with_existing_new_text() -> _FakeDB:
+    """A profile that already says "Platform Engineer" before any edit."""
+    db = _db()
+    db.row["summary"] = "Backend engineer at Viral Bug, mentoring a Platform Engineer."
+    db.row["raw_data"]["preferred_roles"] = ["Backend Engineer", "Platform Engineer"]
+    db.prefs["preferred_roles"] = ["Backend Engineer", "Platform Engineer"]
+    return db
+
+
+@pytest.mark.asyncio
+async def test_changing_a_rename_back_restores_only_what_it_changed() -> None:
+    db = _db_with_existing_new_text()
+    original = copy.deepcopy(db.row)
+    original_prefs = copy.deepcopy(db.prefs)
+
+    outcome, _ = await _execute(db, _rename("Backend Engineer", "Platform Engineer"))
+    assert outcome.status == "applied", outcome.problems
+    assert db.prefs["preferred_roles"] == ["Platform Engineer", "Platform Engineer"]
+
+    outcome, _ = await _execute(db, _rename("Platform Engineer", "Backend Engineer"))
+    assert outcome.status == "applied", outcome.problems
+    # The text that said "Platform Engineer" from the start keeps saying it.
+    assert db.prefs == original_prefs
+    assert db.row["summary"] == original["summary"]
+    assert db.row["raw_data"]["preferred_roles"] == [
+        "Backend Engineer",
+        "Platform Engineer",
+    ]
+    assert db.row["current_role"] == original["current_role"]
+    assert db.row["work_experience"] == original["work_experience"]
+    assert (
+        db.row["raw_data"]["profile_writer"] == original["raw_data"]["profile_writer"]
+    )
+    # The two edits cancel out: no rule is left rewriting either name.
+    assert _overrides(db) == []
+    assert commands.undo_options(_overrides(db)) == []
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_rename_does_not_rewrite_later_text() -> None:
+    db = _db_with_existing_new_text()
+    await _execute(db, _rename("Backend Engineer", "Platform Engineer"))
+    await _execute(db, _rename("Platform Engineer", "Backend Engineer"))
+    # A later writer run or resume upload legitimately says "Platform Engineer".
+    db.row["raw_data"]["profile_writer"]["display"]["headline"] = "Platform Engineer"
+    restored = await command_service.reapply_overrides(db, "c1")
+    assert restored is False
+    assert (
+        db.row["raw_data"]["profile_writer"]["display"]["headline"]
+        == "Platform Engineer"
+    )
+
+
+@pytest.mark.asyncio
+async def test_changing_a_rename_back_keeps_edits_made_in_between() -> None:
+    db = _db()
+    await _execute(db, _rename("Viral Bug", "Pontis"))
+    await _execute(
+        db,
+        {
+            "intent": "edit",
+            "operations": [
+                {"op": "add_line", "role_id": "exp-0", "text": "Mentored two juniors"}
+            ],
+        },
+    )
+    outcome, _ = await _execute(db, _rename("Pontis", "Viral Bug"))
+    assert outcome.status == "applied", outcome.problems
+    [line_edit] = _overrides(db)
+    assert line_edit["type"] == "add_line"
+    assert line_edit["role"]["company"] == "Viral Bug"
+    payload = await _payload_from(db)("c1")
+    role = payload["experience"][0]
+    assert role["company"] == "Viral Bug"
+    assert "Mentored two juniors" in role["description"]
+    assert db.row["work_experience"][0]["company"] == "Viral Bug"
+
+
+@pytest.mark.asyncio
+async def test_text_the_rename_never_saw_is_changed_back_plainly() -> None:
+    db = _db()
+    await _execute(db, _rename("Viral Bug", "Pontis"))
+    # A writer run after the rename produced new text with the new name.
+    db.row["raw_data"]["profile_writer"]["display"]["summary"] = "Pontis builds APIs."
+    outcome, _ = await _execute(db, _rename("Pontis", "Viral Bug"))
+    assert outcome.status == "applied", outcome.problems
+    writer = db.row["raw_data"]["profile_writer"]["display"]
+    assert writer["summary"] == "Viral Bug builds APIs."
+    assert writer["headline"] == "Backend Engineer at Viral Bug"
+
+
+@pytest.mark.asyncio
+async def test_undoing_a_rename_restores_only_what_it_changed() -> None:
+    db = _db_with_existing_new_text()
+    original_prefs = copy.deepcopy(db.prefs)
+    original_summary = db.row["summary"]
+    await _execute(db, _rename("Backend Engineer", "Platform Engineer"))
+    outcome = await _undo(db, [_overrides(db)[0]["id"]])
+    assert outcome.status == "applied", outcome.problems
+    assert db.prefs == original_prefs
+    assert db.row["summary"] == original_summary
+    # Undo does not pin a "Platform Engineer -> Backend Engineer" rule.
+    assert _overrides(db) == []
+
+
+def test_a_different_rename_of_the_new_name_is_not_a_revert() -> None:
+    saved = [
+        {"id": "a", "type": "replace_text", "find": "Viral Bug", "replace": "Pontis"}
+    ]
+    other = {"type": "replace_text", "find": "Pontis", "replace": "Acme"}
+    assert commands.reverted_rename(saved, other) is None
+    back = {"type": "replace_text", "find": "pontis", "replace": "viral bug"}
+    assert commands.reverted_rename(saved, back) == saved[0]
+
+
+def test_replace_spans_point_at_each_inserted_text() -> None:
+    pattern = commands._replace_pattern("Bug")
+    text, spans = commands.replace_with_spans("Bug and bug Labs", pattern, "Bug Labs")
+    assert text == "Bug Labs and bug Labs"
+    assert spans == [[0, "Bug"]]
+    assert commands.undo_spans(text, spans, "Bug Labs") == "Bug and bug Labs"

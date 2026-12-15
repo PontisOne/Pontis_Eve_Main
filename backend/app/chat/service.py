@@ -3123,6 +3123,53 @@ def _detect_explicit_correction_updates(
     }
 
 
+def _reactivate_superseded_fact(
+    existing: list[dict[str, Any]], key: tuple[str, str], now: str
+) -> dict[str, Any] | None:
+    """Make a superseded fact current again when the candidate reverts to it.
+
+    Returns the reactivated fact, or None when the fact is already current or
+    more than one current fact in its category makes the revert ambiguous.
+    """
+    match = next(
+        (
+            item
+            for item in existing
+            if (
+                str(item.get("category") or "").casefold(),
+                str(item.get("value") or "").casefold(),
+            )
+            == key
+        ),
+        None,
+    )
+    if match is None or match.get("verification_status") != "superseded":
+        return None
+    current = [
+        item
+        for item in existing
+        if item is not match
+        and item.get("category") == match.get("category")
+        and item.get("verification_status") != "superseded"
+    ]
+    if len(current) > 1:
+        logger.warning(
+            "[chat-facts] ambiguous revert category=%s; no fact reactivated",
+            match.get("category"),
+        )
+        return None
+    for item in current:
+        item["verification_status"] = "superseded"
+        item["superseded_by"] = match.get("fact_id")
+        item["last_updated_at"] = now
+    match["verification_status"] = "candidate_stated"
+    match["superseded_by"] = None
+    match["supersedes_fact_id"] = current[0].get("fact_id") if current else None
+    match["is_correction"] = True
+    match["last_updated_at"] = now
+    return match
+
+
 async def _persist_narrative_facts(
     candidate_id: str,
     facts: list[dict[str, Any]],
@@ -3161,6 +3208,12 @@ async def _persist_narrative_facts(
             for item in facts:
                 key = (item["category"].casefold(), item["value"].casefold())
                 if key in seen:
+                    # Going back to an earlier value ("X", then "Y", then "X"
+                    # again) reactivates the earlier fact instead of being
+                    # skipped as a duplicate while "Y" stays active.
+                    reverted = _reactivate_superseded_fact(existing, key, now)
+                    if reverted is not None:
+                        added.append(reverted)
                     continue
                 item = {
                     **item,

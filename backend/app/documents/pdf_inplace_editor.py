@@ -28,8 +28,8 @@ How it works
    Unchanged pages are copied as they are.
 5. The output is verified by re-extracting its words and comparing them with
    the expected words. A change that cannot be placed safely, or that fails
-   verification, is reported as a fallback so the caller can use the
-   continuation page for that change only.
+   verification, is reported as unplaced: the caller leaves it out of the
+   document and tells the candidate. No new section is ever created.
 """
 
 from __future__ import annotations
@@ -640,7 +640,6 @@ class _Op:
     end: int = 0
     anchor: Line | None = None
     style_line: Line | None = None
-    heading_line: Line | None = None
     block_target: str | None = None
 
 
@@ -743,7 +742,9 @@ class _Resolver:
     def _skill(self, change: dict[str, Any]) -> _Op:
         lines = self.model.section_lines("skills")
         if not lines:
-            return self._new_section(change, "skills")
+            # Never invent a second Skills section: the change is reported as
+            # unplaced and the candidate is told instead.
+            raise InplaceEditError("the resume has no skills section")
         last = self._skill_line(lines, change.get("target_entry_identifier"))
         self._check_page(last)
         if _skill_label(last) is not None:
@@ -831,46 +832,11 @@ class _Resolver:
     def _entry(self, change: dict[str, Any], section: str | None) -> _Op:
         lines = self.model.section_lines(section) if section else []
         if not lines:
-            return self._new_section(change, section or "projects")
+            raise InplaceEditError(f"the resume has no {section} section")
         bulleted = [line for line in lines if line.has_text_bullet()]
         style_line = bulleted[-1] if len(bulleted) * 2 >= len(lines) else lines[0]
         self._check_page(lines[-1])
         return _Op("insert", change, anchor=lines[-1], style_line=style_line)
-
-    def _new_section(self, change: dict[str, Any], section: str) -> _Op:
-        headings = [line for line in self.model.reading_order() if line.heading]
-        content = [
-            line
-            for line in self.model.reading_order()
-            if not line.heading and line.section
-        ]
-        if not headings or not content:
-            raise InplaceEditError("document has no sections to follow")
-        # Append after the last line of the column holding most section text.
-        regions = Counter(line.region for line in content)
-        region = regions.most_common(1)[0][0]
-        anchor = [line for line in content if line.region == region][-1]
-        # Body text style: the style carrying the most plain (non-bullet)
-        # text in that column, so a new entry never copies a bold title.
-        plain = [
-            ln for ln in content if ln.region == region and not ln.has_text_bullet()
-        ]
-        weight: Counter[Style] = Counter()
-        for ln in plain:
-            weight[ln.dominant_style()] += len(ln.text)
-        common = weight.most_common(1)[0][0] if weight else None
-        style_line = next(
-            (ln for ln in reversed(plain) if ln.dominant_style() == common),
-            plain[-1] if plain else anchor,
-        )
-        self._check_page(anchor)
-        return _Op(
-            "new_section",
-            change,
-            anchor=anchor,
-            style_line=style_line,
-            heading_line=next((h for h in headings if h.region == region), headings[0]),
-        )
 
 
 _SECTIONS = {
@@ -880,14 +846,6 @@ _SECTIONS = {
     "projects",
     "education",
     "certifications",
-}
-_SECTION_TITLES = {
-    "summary": "Summary",
-    "skills": "Skills",
-    "work_experience": "Experience",
-    "projects": "Projects",
-    "education": "Education",
-    "certifications": "Certifications",
 }
 
 
@@ -1225,6 +1183,16 @@ class _Composer:
             else:
                 text = " " + content
                 style = line.dominant_style()
+            row = self._row_of(line)
+            existing = row.appended.get(line.id)
+            if existing is not None:
+                # Several skills joining the same line share one block, so a
+                # later one never replaces an earlier one (which used to fail
+                # verification and push it onto a continuation page).
+                existing.runs.append(Run(text, style))
+                self.added_text.append(text)
+                self.blocks[change_id] = existing
+                return
             block = self._new_block(change_id, [Run(text, style)], line, bullet=False)
             block.share = line
             self._row_of(line).appended[line.id] = block
@@ -1245,35 +1213,6 @@ class _Composer:
                 self.added_text.append(line.text[: line.text_start()])
             self.added_text.append(content)
             self.blocks[change_id] = block
-            return
-        if op.kind == "new_section":
-            heading = op.heading_line
-            title = _SECTION_TITLES.get(str(change.get("section")), "Additional")
-            if heading.text.strip().isupper():
-                title = title.upper()
-            anchor_row = self._row_of(op.anchor)
-            head = self._new_block(
-                change_id + ":heading",
-                [Run(title, heading.dominant_style())],
-                heading,
-                bullet=False,
-            )
-            head.x_start = head.x_indent = (
-                op.anchor.x0 if heading.region != op.anchor.region else heading.x0
-            )
-            head.x_right = max(head.x_right, self._x_right(op.anchor, anchor_row))
-            head.gap_before = self._pitch(op.anchor) * 0.8
-            head.decorations = self._heading_rules(heading)
-            body = self._new_block(
-                change_id,
-                [Run(content, op.style_line.dominant_style())],
-                op.style_line,
-                bullet=False,
-            )
-            body.gap_before = self._after_heading_gap(heading, body.pitch)
-            anchor_row.inserts.extend([head, body])
-            self.added_text.extend([title, content])
-            self.blocks[change_id] = body
             return
         raise InplaceEditError(f"unsupported operation {op.kind}")
 
@@ -1301,18 +1240,6 @@ class _Composer:
                 )
                 rules.append((heading.page, clip, heading.baseline))
         return rules
-
-    def _after_heading_gap(self, heading: Line, pitch: float) -> float:
-        """Extra space the document leaves between a heading and its text."""
-        following = [
-            line
-            for line in self.model.page_lines(heading.page)
-            if line.region == heading.region and line.baseline > heading.baseline + 1
-        ]
-        if not following:
-            return 0.0
-        first = min(following, key=lambda line: line.baseline)
-        return max(0.0, min(first.baseline - heading.baseline - pitch, 2 * pitch))
 
     # -- layout ------------------------------------------------------------------
 
@@ -1909,6 +1836,24 @@ def _attempt(
     raise InplaceEditError("layout did not settle")
 
 
+def document_sections(source: bytes) -> set[str]:
+    """Sections whose heading the PDF has and that hold some text.
+
+    Fix My Resume only writes into these: it never adds a section the
+    candidate's own resume does not have.
+    """
+    try:
+        doc = fitz.open(stream=source, filetype="pdf")
+        model = PdfModel(doc)
+    except Exception:  # noqa: BLE001 - unreadable PDF: no known sections
+        return set()
+    return {
+        line.section
+        for line in model.lines
+        if line.section and not line.heading and line.region != "S"
+    }
+
+
 def _ids(changes: list[dict[str, Any]]) -> list[str]:
     return [str(change["change_id"]) for change in changes]
 
@@ -1916,10 +1861,11 @@ def _ids(changes: list[dict[str, Any]]) -> list[str]:
 def edit_pdf_in_place(
     source: bytes, changes: list[dict[str, Any]], *, highlight: bool = False
 ) -> InplaceResult:
-    """Apply ``changes`` to the original PDF; report those needing the fallback.
+    """Apply ``changes`` to the original PDF; report those that cannot be placed.
 
-    The fallback is used only for a change that cannot be placed safely:
-    everything else is written into the candidate's own pages.
+    Every change is written into its own section of the candidate's pages;
+    one that cannot be placed safely is left out and reported in
+    ``fallback_ids`` (the caller does not add it anywhere else).
     """
     changes = [
         change

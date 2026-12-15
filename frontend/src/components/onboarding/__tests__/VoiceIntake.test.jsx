@@ -42,7 +42,15 @@ vi.mock("../../../hooks/useVapi", () => {
       resetCall: vi.fn(),
     };
   }
-  return { __esModule: true, default: useVapi, VAPI_STATES, buildTranscriptText };
+  const transcriptRevision = (turns) =>
+    turns.reduce((total, turn) => total + (turn.segments || 1), 0);
+  return {
+    __esModule: true,
+    default: useVapi,
+    VAPI_STATES,
+    buildTranscriptText,
+    transcriptRevision,
+  };
 });
 
 describe("VoiceIntake transcript visibility", () => {
@@ -319,6 +327,48 @@ describe("VoiceIntake progress terminal guard", () => {
 
     act(() => root.unmount());
     container.remove();
+    jest.useRealTimers();
+  });
+
+  it("sends the newest unsaved snapshot with a keepalive request when the page is refreshed", async () => {
+    jest.useFakeTimers();
+    mockCallState = "listening";
+    mockTranscript = [{ role: "assistant", text: "Which skills do you use most?", final: true }];
+    axios.post.mockClear();
+    // The first snapshot is still being saved when the page unloads.
+    axios.post.mockImplementation(() => new Promise(() => {}));
+    const fetchMock = vi.fn(() => Promise.resolve({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    const container = document.createElement("div");
+    const root = ReactDOM.createRoot(container);
+    document.body.appendChild(container);
+    const render = () => root.render(
+      <VoiceIntake firstName="Alex" candidateId="cid-1" onComplete={jest.fn()} candidateProfile={{ name: "Alex Smith" }} />
+    );
+
+    act(render);
+    act(() => jest.advanceTimersByTime(900));
+    mockTranscript = [...mockTranscript, { role: "user", text: "Python and FastAPI.", final: true }];
+    act(render);
+    act(() => window.dispatchEvent(new Event("pagehide")));
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain("/voice/candidate-intake/progress");
+    expect(init.keepalive).toBe(true);
+    expect(init.headers.Authorization).toBe("Bearer test-token");
+    expect(init.headers["X-Request-ID"]).toEqual(expect.any(String));
+    const body = JSON.parse(init.body);
+    expect(body.transcript_revision).toBe("2");
+    expect(body.voice_notes.at(-1)).toEqual({ role: "user", text: "Python and FastAPI.", final: true });
+
+    // The snapshot is sent once: a second pagehide has nothing left to send.
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    act(() => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
     jest.useRealTimers();
   });
 

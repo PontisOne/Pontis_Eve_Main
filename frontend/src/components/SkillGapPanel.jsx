@@ -1,54 +1,146 @@
-import React from "react";
-
-const groups = [
-  ["Matched", "matched"],
+const OPEN_GROUPS = [
   ["Missing", "missing"],
   ["Partially matched", "partially_matched"],
   ["Underrepresented", "underrepresented"],
 ];
+const RANK = { missing: 0, partially_matched: 1, underrepresented: 2 };
 
-export default function SkillGapPanel({ skillGaps = [], confirmations = {}, onConfirm }) {
+/** What the candidate tells Eve when they answer a gap in one click. */
+export function gapActionMessage(skill, kind) {
+  if (kind === "lack") return `I don't have experience with ${skill} yet.`;
+  if (kind === "strengthen") return `Help me show my ${skill} experience more clearly on my resume.`;
+  return `I have experience with ${skill}. Please add it to my resume.`;
+}
+
+const REQUEST_LABELS = {
+  have: "Sent to Eve. Continue in the chat below.",
+  strengthen: "Sent to Eve. Continue in the chat below.",
+  lack: "Noted. Eve won't add this skill.",
+};
+
+const isRequired = (item) => (item.requirement_type || "required") !== "preferred";
+
+/** Required gaps first, then by how far the resume is from showing them. */
+export function orderGaps(items) {
+  return [...items].sort((a, b) =>
+    Number(!isRequired(a)) - Number(!isRequired(b))
+    || (RANK[a.classification] ?? 9) - (RANK[b.classification] ?? 9));
+}
+
+function GapActions({ item, confirmation, request, onAction, disabled }) {
+  if (item.classification === "matched") return null;
+  if (request || confirmation?.status === "denied") {
+    return (
+      <p className="mt-2 text-[11px] font-medium text-[#62578F]" data-testid="skill-gap-status">
+        {REQUEST_LABELS[request || "lack"]}
+      </p>
+    );
+  }
+  const button = "rounded px-2 py-1 font-medium ring-1 disabled:opacity-50";
+  if (item.classification === "underrepresented") {
+    return (
+      <div className="mt-2 flex flex-wrap gap-2">
+        <button type="button" disabled={disabled} onClick={() => onAction(item, "strengthen")} className={`${button} bg-white ring-slate-200`} data-testid="skill-gap-strengthen">
+          Show it better
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="mt-2 flex flex-wrap gap-2">
+      <button type="button" disabled={disabled} onClick={() => onAction(item, "have")} className={`${button} bg-[#70659A] text-white ring-[#70659A]`} data-testid="skill-gap-have">
+        {item.requires_candidate_confirmation ? "Confirm experience" : "I have this"}
+      </button>
+      {item.classification === "partially_matched" && (
+        <button type="button" disabled={disabled} onClick={() => onAction(item, "strengthen")} className={`${button} bg-white ring-slate-200`} data-testid="skill-gap-strengthen">
+          Show it better
+        </button>
+      )}
+      <button type="button" disabled={disabled} onClick={() => onAction(item, "lack")} className={`${button} bg-white ring-slate-200`} data-testid="skill-gap-lack">
+        I don't have it
+      </button>
+    </div>
+  );
+}
+
+function GapItem({ item, confirmations, requests, onAction, disabled }) {
+  return (
+    <div className="rounded-lg bg-slate-50 p-2 text-xs" data-testid="skill-gap-item">
+      <div className="flex justify-between gap-2">
+        <span className="font-semibold">{item.skill}</span>
+        <span className={isRequired(item) ? "font-medium text-slate-700" : "text-slate-500"}>{item.requirement_type || "required"}</span>
+      </div>
+      {item.explanation && <p className="mt-1 text-slate-600">{item.explanation}</p>}
+      {item.candidate_evidence?.length > 0 && (
+        <p className="mt-1 text-slate-500">Evidence: {item.candidate_evidence.join(", ")}</p>
+      )}
+      {onAction && (
+        <GapActions
+          item={item}
+          confirmation={confirmations[item.skillKey]}
+          request={requests[item.skillKey]}
+          onAction={onAction}
+          disabled={disabled}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * This job's skill gaps as a short checklist: the next gap to answer is on
+ * top, answered in one click; Eve then proposes the matching change.
+ */
+export default function SkillGapPanel({ skillGaps = [], confirmations = {}, requests = {}, onAction, disabled = false, progress = null }) {
+  const open = orderGaps(skillGaps.filter((item) => item.classification in RANK));
+  const matched = skillGaps.filter((item) => item.classification === "matched");
+  const next = open.find((item) => !requests[item.skillKey] && confirmations[item.skillKey]?.status !== "denied");
+  const rest = open.filter((item) => item !== next);
+  const itemProps = { confirmations, requests, onAction, disabled };
+  const percentDone = progress?.total ? Math.round((progress.addressed / progress.total) * 100) : 0;
   return (
     <section className="rounded-xl bg-white p-5 shadow-sm" data-testid="skill-gap-analysis">
-      <p className="text-sm font-semibold">Job-specific skill gaps</p>
-      {groups.map(([label, classification]) => {
-        const items = skillGaps.filter((item) => item.classification === classification);
+      <div className="flex items-baseline justify-between gap-2">
+        <p className="text-sm font-semibold">Job-specific skill gaps</p>
+        {progress?.total > 0 && (
+          <p className="text-xs text-slate-600" data-testid="skill-gap-progress">{progress.addressed} of {progress.total} addressed</p>
+        )}
+      </div>
+      {progress?.total > 0 && (
+        <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100" aria-hidden="true">
+          <div className="h-full rounded-full bg-[#70659A] transition-all" style={{ width: `${percentDone}%` }} />
+        </div>
+      )}
+      {next ? (
+        <div className="mt-3 rounded-lg border border-[#70659A]/40 bg-[#EEEAF8] p-2" data-testid="skill-gap-next">
+          <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-[#62578F]">Next step</p>
+          <GapItem item={next} {...itemProps} />
+        </div>
+      ) : open.length === 0 ? (
+        <p className="mt-3 text-xs text-slate-600" data-testid="skill-gap-none">Your resume covers this job's skills.</p>
+      ) : (
+        <p className="mt-3 text-xs text-slate-600" data-testid="skill-gap-all-answered">You've answered every gap. Finish any open suggestion in the chat.</p>
+      )}
+      {OPEN_GROUPS.map(([label, classification]) => {
+        const items = rest.filter((item) => item.classification === classification);
+        if (!items.length) return null;
         return (
           <div key={classification} className="mt-3">
             <p className="text-xs font-semibold uppercase tracking-wide text-[#62578F]">{label}</p>
-            {items.length ? (
-              <div className="mt-2 space-y-2">
-                {items.map((item) => {
-                  const confirmation = confirmations[item.skillKey];
-                  return (
-                    <div key={`${classification}-${item.skill}`} className="rounded-lg bg-slate-50 p-2 text-xs">
-                      <div className="flex justify-between gap-2">
-                        <span className="font-semibold">{item.skill}</span>
-                        <span className="text-slate-500">{item.requirement_type || "job skill"}</span>
-                      </div>
-                      <p className="mt-1 text-slate-600">{item.explanation}</p>
-                      {item.candidate_evidence?.length > 0 && (
-                        <p className="mt-1 text-slate-500">Evidence: {item.candidate_evidence.join(", ")}</p>
-                      )}
-                      {item.requires_candidate_confirmation && (
-                        <button
-                          type="button"
-                          onClick={() => onConfirm(item)}
-                          className="mt-2 rounded bg-white px-2 py-1 font-medium ring-1 ring-slate-200"
-                        >
-                          {confirmation?.status === "confirmed" ? "Confirmed" : "Confirm experience"}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <p className="mt-1 text-xs text-slate-500">None identified.</p>
-            )}
+            <div className="mt-2 space-y-2">
+              {items.map((item) => <GapItem key={`${classification}-${item.skill}`} item={item} {...itemProps} />)}
+            </div>
           </div>
         );
       })}
+      {matched.length > 0 && (
+        <details className="mt-3" data-testid="skill-gap-matched">
+          <summary className="cursor-pointer text-xs font-semibold uppercase tracking-wide text-[#62578F]">Matched ({matched.length})</summary>
+          <div className="mt-2 space-y-2">
+            {matched.map((item) => <GapItem key={`matched-${item.skill}`} item={item} {...itemProps} />)}
+          </div>
+        </details>
+      )}
     </section>
   );
 }
