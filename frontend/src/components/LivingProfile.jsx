@@ -102,9 +102,11 @@ function _matchReasonText(reason) {
     .join(" ┬╖ ");
 }
 
-function ProfileStrengthBar({ label, percent }) {
+function ProfileStrengthBar({ percent }) {
   const previousPercent = React.useRef(percent);
   const [isImproving, setIsImproving] = React.useState(false);
+  const meterLabel =
+    percent >= 90 ? "Excellent" : percent >= 70 ? "Strong" : percent >= 40 ? "Good" : "Weak";
   let fillColorClass = "bg-[#2E7538]";
 
   if (percent <= 55) {
@@ -135,7 +137,7 @@ function ProfileStrengthBar({ label, percent }) {
       >
         Profile Meter:{" "}
         <span className="text-[#1F1F1F] font-medium">
-          {label} {percent}%
+          {meterLabel}
         </span>
       </span>
       <div
@@ -2914,7 +2916,7 @@ export default function LivingProfile({
               {pdfGenerating ? "Generating…" : "Download PDF"}
             </button>
           )}
-          <ProfileStrengthBar label={userProfile.strength} percent={userProfile.strengthPercent} />
+          <ProfileStrengthBar percent={userProfile.strengthPercent} />
           {userProfile.recommendation_readiness &&
             !(userProfile.recommendation_readiness.level === "high" && userProfile.strengthPercent < 90) && (
             <span

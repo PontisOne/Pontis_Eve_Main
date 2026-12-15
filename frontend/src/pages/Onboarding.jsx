@@ -841,7 +841,7 @@ function StepBridge({ profile, voiceIntakeCompleted }) {
   return (
     <div>
       <h1 className="text-[26px] font-medium tracking-tight leading-tight mb-2">
-        Here's what Eve heard.
+        Here's what Eve understood.
       </h1>
       <p className="text-[13.5px] text-[#9A9A98] mb-4 leading-relaxed">
         A quick recap before you head into your dashboard. You can edit any of

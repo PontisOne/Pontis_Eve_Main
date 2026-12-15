@@ -64,12 +64,37 @@ function renderLivingProfile(props = {}) {
 }
 
 describe("LivingProfile meter label", () => {
-  it("renders Profile Meter in the right-side panel without changing the value", () => {
+  it.each([
+    [25, "Weak"],
+    [39, "Weak"],
+    [40, "Good"],
+    [55, "Good"],
+    [69, "Good"],
+    [70, "Strong"],
+    [80, "Strong"],
+    [89, "Strong"],
+    [90, "Excellent"],
+    [95, "Excellent"],
+    [100, "Excellent"],
+  ])("renders the qualitative label for score %i", (percent, label) => {
+    const view = renderLivingProfile({
+      userProfile: { strengthPercent: percent },
+    });
+    const meter = view.container.querySelector('[data-testid="profile-strength-bar"]');
+    expect(meter).toBeTruthy();
+    expect(meter.textContent).toContain("Profile Meter");
+    expect(meter.textContent).toContain(label);
+    expect(meter.textContent).not.toContain(`${percent}%`);
+    view.unmount();
+  });
+
+  it("renders Profile Meter without displaying the numerical score", () => {
     const view = renderLivingProfile();
     const meter = view.container.querySelector('[data-testid="profile-strength-bar"]');
     expect(meter).toBeTruthy();
     expect(meter.textContent).toContain("Profile Meter");
-    expect(meter.textContent).toContain("Strong 82%");
+    expect(meter.textContent).toContain("Strong");
+    expect(meter.textContent).not.toContain("82%");
     view.unmount();
   });
 
