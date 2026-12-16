@@ -1859,9 +1859,20 @@ async def chat_turn(request: Any) -> Any:
         raise HTTPException(status_code=400, detail="Please type a message for Eve.")
     message = latest.content.strip()[:MAX_CANDIDATE_MESSAGE_CHARS]
 
-    from app.chat import better_jobs
+    from app.chat import better_jobs, role_change
 
     session_messages = await service._load_chat_window(candidate_id, request.session_id)
+    # The profile before any edit, so a role switch can be told apart from an
+    # extra role. Best-effort: without it, edits still apply as usual.
+    before_candidate: dict[str, Any] = {}
+    before_raw: dict[str, Any] = {}
+    before_preferences: dict[str, Any] = {}
+    try:
+        before_candidate = await service._get_candidate_row(candidate_id)
+        before_raw = service._parse_raw_data(before_candidate.get("raw_data"))
+        before_preferences = await _load_preferences(candidate_id)
+    except Exception:
+        logger.warning("[eve-chat] profile before edit unavailable", exc_info=True)
     # Explicit edits are applied by code, before Eve replies, so the reply can
     # only describe what is actually on the profile now.
     report = _progress_reporter(request)
@@ -1875,6 +1886,28 @@ async def chat_turn(request: Any) -> Any:
             message, candidate_id, request.session_id, session_messages, report=report
         )
     )
+
+    async def remember_unlock() -> None:
+        from app.jobs.router import _roles_are_open
+        from app.jobs.unlock import remember_unlock as remember
+
+        if _roles_are_open(before_candidate):
+            await remember(service.SessionLocal, candidate_id)
+
+    role_turn: role_change.TurnResult | None = None
+    if before_raw:
+        try:
+            role_turn = await role_change.after_edit(
+                message,
+                outcome,
+                candidate_id=candidate_id,
+                session_id=request.session_id,
+                before_raw=before_raw,
+                preferences=before_preferences,
+                remember_unlock=remember_unlock,
+            )
+        except Exception:
+            logger.warning("[eve-chat] role switch check failed", exc_info=True)
     if report is not None:
         stage, label = (
             ("confirming", "Saved to your profile. Eve is confirming the change…")
@@ -1909,6 +1942,24 @@ async def chat_turn(request: Any) -> Any:
         )
 
     searching = answers_offer or better_jobs.asks_for_better_jobs(message)
+    if role_turn is None and not searching:
+        # During a switch to an unrelated role, this message answers Eve's
+        # last question about it.
+        try:
+            role_turn = await role_change.handle_turn(
+                message,
+                context,
+                candidate_id=candidate_id,
+                session_id=request.session_id,
+                raw=service._parse_raw_data(
+                    (await service._get_candidate_row(candidate_id)).get("raw_data")
+                ),
+                edited=outcome.applied,
+            )
+        except Exception:
+            logger.warning("[eve-chat] role switch question failed", exc_info=True)
+    if role_turn is not None and role_turn.note:
+        context.system_prompt += role_turn.note
     if report is not None and searching:
         try:
             await report("searching", "Eve is looking for new matches…")
@@ -1924,6 +1975,8 @@ async def chat_turn(request: Any) -> Any:
     )
     if jobs_turn is not None:
         reply = jobs_turn.reply
+    elif role_turn is not None and role_turn.reply:
+        reply = role_turn.reply
     else:
         reply = await _generate(
             context,
@@ -1944,7 +1997,13 @@ async def chat_turn(request: Any) -> Any:
         {
             "role": "assistant",
             "content": reply,
-            **(jobs_turn.fields if jobs_turn is not None else {}),
+            **(
+                jobs_turn.fields
+                if jobs_turn is not None
+                else role_turn.fields
+                if role_turn is not None and role_turn.reply
+                else {}
+            ),
         }
     )
     await service._save_chat_window(candidate_id, request.session_id, updated)

@@ -70,13 +70,20 @@ _effective_profile_strength_percent = None
 
 
 def _roles_are_open(candidate: dict) -> bool:
-    """Allow job discovery once the candidate reaches 70% strength."""
-    minimum_percent = 70
+    """Allow job discovery once the candidate reaches 70% strength.
+
+    Once open, it stays open (``app.jobs.unlock``): a later drop in the score,
+    such as after switching to an unrelated role, never takes New jobs away.
+    """
+    from app.jobs.unlock import JOBS_UNLOCK_PERCENT, candidate_unlocked
+
+    if candidate_unlocked(candidate):
+        return True
     try:
         from profile_strength_service import calculate_profile_strength_v2
 
         detail = calculate_profile_strength_v2(candidate)
-        return float(detail.get("percent") or 0) >= minimum_percent
+        return float(detail.get("percent") or 0) >= JOBS_UNLOCK_PERCENT
     except (TypeError, ValueError, KeyError):
         logger.exception("[jobs] failed to evaluate V3 role gate")
     return False
@@ -782,7 +789,13 @@ async def get_candidate_jobs(
         or "jobs"
     )
     profile_strength = await _effective_profile_strength_percent(candidate_id, candidate)
-    if not _roles_are_open(candidate):
+    roles_open = _roles_are_open(candidate)
+    if roles_open:
+        from app.jobs.unlock import candidate_unlocked, remember_unlock
+
+        if not candidate_unlocked(candidate):
+            await remember_unlock(SessionLocal, candidate_id)
+    if not roles_open:
         get_diagnostics["get_success"] = False
         get_diagnostics["error_category"] = "profile_strength_required"
         _emit_get_diagnostics(candidate_id, request_correlation_id, get_diagnostics)
