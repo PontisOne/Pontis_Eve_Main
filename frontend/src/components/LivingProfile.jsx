@@ -1977,9 +1977,13 @@ function DocumentsTab({
   const [deleteError, setDeleteError] = React.useState(null);
   const [confirmDelete, setConfirmDelete] = React.useState(null); // { type: 'resume' } | { type: 'cert', id, filename }
   const [resumeViewerOpen, setResumeViewerOpen] = React.useState(false);
-  const sessionToken = candidateToken || loadOnboardingState().candidateToken;
+  const [resumeViewerToken, setResumeViewerToken] = React.useState(null);
+  const getSessionToken = React.useCallback(
+    () => candidateToken || loadOnboardingState().candidateToken || null,
+    [candidateToken],
+  );
 
-  const authHeaders = sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {};
+  const authHeaders = candidateToken ? { Authorization: `Bearer ${candidateToken}` } : {};
   const postDocument = (path, formData) =>
     candidateToken
       ? axios.post(`${API}${path}`, formData, { headers: authHeaders })
@@ -1987,12 +1991,18 @@ function DocumentsTab({
 
   const openDocument = (event, path) => {
     event.preventDefault();
+    setDeleteError(null);
+    const sessionToken = getSessionToken();
+    if (!sessionToken) {
+      setDeleteError("Your session has expired. Please sign in again.");
+      return;
+    }
     const viewWindowName = `eve-document-${Date.now()}`;
     const documentWindow = window.open("", viewWindowName);
     if (documentWindow) documentWindow.opener = null;
-    if (!sessionToken || !documentWindow) {
+    if (!documentWindow) {
       documentWindow?.close();
-      setDeleteError("Document could not be opened. Please try again.");
+      setDeleteError("Please allow pop-ups to view this document.");
       return;
     }
     // Submit to the real file endpoint so the browser renders its FileResponse
@@ -2039,10 +2049,13 @@ function DocumentsTab({
   };
 
   const openResumeViewer = () => {
+    setDeleteError(null);
+    const sessionToken = getSessionToken();
     if (!sessionToken) {
-      setDeleteError("Document could not be opened. Please try again.");
+      setDeleteError("Your session has expired. Please sign in again.");
       return;
     }
+    setResumeViewerToken(sessionToken);
     setResumeViewerOpen(true);
   };
 
@@ -2211,11 +2224,11 @@ function DocumentsTab({
               target="eve-resume-viewer"
               className="hidden"
               ref={(form) => {
-                if (form && resumeViewerOpen && form.dataset.submitted !== "true") {
+                if (form && resumeViewerOpen && resumeViewerToken && form.dataset.submitted !== "true") {
                   const tokenField = document.createElement("input");
                   tokenField.type = "hidden";
                   tokenField.name = "candidate_token";
-                  tokenField.value = sessionToken;
+                  tokenField.value = resumeViewerToken;
                   form.appendChild(tokenField);
                   form.dataset.submitted = "true";
                   form.submit();

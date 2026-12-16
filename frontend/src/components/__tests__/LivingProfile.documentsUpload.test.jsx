@@ -4,6 +4,7 @@ import ReactDOM from "react-dom/client";
 import axios from "axios";
 
 import LivingProfile from "../LivingProfile";
+import { saveOnboardingState } from "../../lib/onboardingStorage";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -229,6 +230,25 @@ describe("Application-specific resumes", () => {
 });
 
 describe("Document viewing", () => {
+  it("resolves the session token at click time for the current resume", () => {
+    saveOnboardingState({ candidateId: "cand-1", candidateToken: "stored-token" });
+    const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit() {
+      expect(this.querySelector("input[name='candidate_token']").value).toBe("stored-token");
+    });
+    const { container, unmount } = render({
+      resume: { filename: "cv.pdf", fingerprint: null },
+      certificates: [],
+    });
+
+    act(() => {
+      [...container.querySelectorAll("button")].find((button) => button.textContent === "View").click();
+    });
+
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    submitSpy.mockRestore();
+    unmount();
+  });
+
   it("opens the real resume endpoint in the PDF viewer modal with a form POST", () => {
     const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit() {
       expect(this.method.toLowerCase()).toBe("post");
@@ -282,6 +302,70 @@ describe("Document viewing", () => {
     });
 
     expect(submitSpy).toHaveBeenCalledTimes(1);
+    openSpy.mockRestore();
+    submitSpy.mockRestore();
+    unmount();
+  });
+
+  it("uses the persisted token for a company-specific resume when the prop is absent", () => {
+    saveOnboardingState({ candidateId: "cand-1", candidateToken: "stored-token" });
+    const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit() {
+      expect(this.action).toContain("/candidate/cand-1/application-resumes/app-1/view");
+      expect(this.target).toMatch(/^eve-document-/);
+      expect(this.querySelector("input[name='candidate_token']").value).toBe("stored-token");
+    });
+    const openSpy = jest.spyOn(window, "open").mockReturnValue({ opener: null, close: jest.fn() });
+    const { container, unmount } = render({
+      resume: null,
+      certificates: [],
+      application_resumes: [{ id: "app-1", filename: "Doxel_SuramSaiVignesh.pdf" }],
+    });
+
+    act(() => {
+      container.querySelector("a[href*='application-resumes/app-1/view']").click();
+    });
+
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    openSpy.mockRestore();
+    submitSpy.mockRestore();
+    unmount();
+  });
+
+  it("does not submit a company-specific resume form without a persisted token", () => {
+    saveOnboardingState({ candidateId: "cand-1", candidateToken: null });
+    const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(() => {});
+    const { container, unmount } = render({
+      resume: null,
+      certificates: [],
+      application_resumes: [{ id: "app-1", filename: "Doxel_SuramSaiVignesh.pdf" }],
+    });
+
+    act(() => {
+      container.querySelector("a[href*='application-resumes/app-1/view']").click();
+    });
+
+    expect(submitSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Your session has expired. Please sign in again.");
+    submitSpy.mockRestore();
+    unmount();
+  });
+
+  it("reports popup blocking without submitting a company-specific resume form", () => {
+    saveOnboardingState({ candidateId: "cand-1", candidateToken: "stored-token" });
+    const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(() => {});
+    const openSpy = jest.spyOn(window, "open").mockReturnValue(null);
+    const { container, unmount } = render({
+      resume: null,
+      certificates: [],
+      application_resumes: [{ id: "app-1", filename: "Doxel_SuramSaiVignesh.pdf" }],
+    });
+
+    act(() => {
+      container.querySelector("a[href*='application-resumes/app-1/view']").click();
+    });
+
+    expect(submitSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Please allow pop-ups to view this document.");
     openSpy.mockRestore();
     submitSpy.mockRestore();
     unmount();
