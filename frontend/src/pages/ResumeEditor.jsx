@@ -633,6 +633,12 @@ export default function ResumeEditor() {
         candidateId,
         timestamp: Date.now(),
       };
+      // Notify a same-document Dashboard as well as the existing cross-document
+      // transports. Custom events do not cross tabs, so the transports below
+      // remain necessary for independently opened editor windows.
+      window.dispatchEvent(new CustomEvent("eve:application-resume-persisted", {
+        detail: notification,
+      }));
       window.opener?.postMessage(notification, window.location.origin);
       if (typeof BroadcastChannel !== "undefined") {
         const channel = new BroadcastChannel("eve-candidate-documents");

@@ -986,16 +986,21 @@ function Dashboard() {
         // Ignore malformed cross-document notifications.
       }
     };
+    const onSameDocumentNotification = (event) => {
+      acceptNotification(event.detail);
+    };
     const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("eve-candidate-documents") : null;
     channel?.addEventListener("message", (event) => {
       acceptNotification(event.data);
     });
+    window.addEventListener("eve:application-resume-persisted", onSameDocumentNotification);
     window.addEventListener("message", onMessage);
     window.addEventListener("storage", onStorage);
     window.addEventListener("pageshow", refreshOnReturn);
     return () => {
       window.clearTimeout(refreshTimer);
       channel?.close();
+      window.removeEventListener("eve:application-resume-persisted", onSameDocumentNotification);
       window.removeEventListener("message", onMessage);
       window.removeEventListener("storage", onStorage);
       window.removeEventListener("pageshow", refreshOnReturn);

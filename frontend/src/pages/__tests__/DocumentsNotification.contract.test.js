@@ -22,6 +22,7 @@ describe("application-resume notification contract", () => {
   });
 
   it("uses the same payload across supported transports", () => {
+    expect(editor).toContain('window.dispatchEvent(new CustomEvent("eve:application-resume-persisted"');
     expect(editor).toContain("window.opener?.postMessage(notification, window.location.origin)");
     expect(editor).toContain('channel.postMessage(notification)');
     expect(editor).toContain("JSON.stringify(notification)");
@@ -39,6 +40,8 @@ describe("application-resume notification contract", () => {
   });
 
   it("validates postMessage origin and cleans up every listener", () => {
+    expect(dashboard).toContain('window.addEventListener("eve:application-resume-persisted", onSameDocumentNotification)');
+    expect(dashboard).toContain('window.removeEventListener("eve:application-resume-persisted", onSameDocumentNotification)');
     expect(dashboard).toContain("event.origin !== window.location.origin");
     expect(dashboard).toContain('window.removeEventListener("message", onMessage)');
     expect(dashboard).toContain('window.removeEventListener("storage", onStorage)');
