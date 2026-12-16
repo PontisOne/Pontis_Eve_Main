@@ -819,7 +819,10 @@ def profile_command_note(outcome: command_service.CommandOutcome) -> str:
         )
     return (
         "\nNo direct profile edit was made for this message. Never claim that you "
-        "changed, saved or updated their profile."
+        "changed, saved, noted or updated their profile, and never promise to add, "
+        "update or save anything later: nothing happens after this reply. If they "
+        "seem to want a profile change but did not say exactly what it should say, "
+        "ask for that one detail."
     )
 
 
@@ -1846,6 +1849,85 @@ async def _generate_checked(
 
 
 # ---------------------------------------------------------------------------
+# No promises of edits that are not happening
+# ---------------------------------------------------------------------------
+
+# "I'll add your hobbies shortly" when nothing was saved: Eve has no way to
+# make that edit after the reply, so the promise is always false.
+_EDIT_VERB = (
+    r"(?:add|update|save|note|change|put|include|record|edit|remove|delete|set"
+    r"|reflect)\w*"
+)
+_FALSE_PROMISE = re.compile(
+    r"\b(?:i'?ll|i\s+will|i\s+am\s+going\s+to|i'?m\s+going\s+to|we'?ll|we\s+will"
+    rf"|i'?ll\s+go\s+ahead\s+and)\s+(?:\w+\s+){{0,3}}?{_EDIT_VERB}\b"
+    r"|\b(?:will|would|is\s+going\s+to)\s+be\s+(?:added|updated|saved|noted|changed"
+    r"|reflected|recorded|included)\b"
+    r"|\bwhile\s+we(?:'re|\s+are)\s+updating\b"
+    r"|\b(?:updating|adding|saving)\s+(?:it|that|this|them|your\s+\w+)\s+"
+    r"(?:shortly|soon|in\s+a\s+moment|right\s+away)\b",
+    re.IGNORECASE,
+)
+FALSE_PROMISE_CORRECTION = (
+    "Your draft promised a profile change that is not happening: nothing was "
+    "saved this turn and nothing will be saved after your reply. Rewrite it "
+    "without promising to add, update, note or save anything. If the candidate "
+    "asked for a change without saying exactly what it should say, ask for that "
+    "one detail in one short question."
+)
+
+
+def promises_unsaved_edit(reply: str) -> bool:
+    """True when a reply promises a profile edit Eve cannot make later."""
+    return bool(_FALSE_PROMISE.search(reply or ""))
+
+
+def remove_false_promises(reply: str) -> str:
+    """Drop the sentences that promise an edit; keep the rest of the reply."""
+    kept = [part for part in _sentences(reply) if not promises_unsaved_edit(part)]
+    return " ".join(kept)
+
+
+async def without_false_promises(
+    reply: str,
+    context: ChatContext,
+    conversation: list[dict[str, str]],
+    outcome: command_service.CommandOutcome,
+    *,
+    candidate_id: str,
+    session_id: str,
+) -> str:
+    """Make sure a reply never promises an edit that was not saved."""
+    if outcome.applied or not promises_unsaved_edit(reply):
+        return reply
+    logger.info(
+        "[eve-chat] false_promise_check fired candidate=%s status=%s",
+        candidate_id,
+        outcome.status,
+    )
+    if outcome.status == "clarify" and outcome.clarification:
+        # The exact question is already known; asking it is the right reply.
+        return outcome.clarification
+    try:
+        rewritten = await _complete(
+            [
+                {"role": "system", "content": context.system_prompt},
+                *conversation,
+                {"role": "assistant", "content": reply},
+                {"role": "system", "content": FALSE_PROMISE_CORRECTION},
+            ],
+            candidate_id=candidate_id,
+            session_id=session_id,
+        )
+    except HTTPException:
+        rewritten = ""
+    if rewritten and not promises_unsaved_edit(rewritten):
+        return rewritten
+    # An empty result is fine: ensure_next_step turns it into the next question.
+    return remove_false_promises(rewritten or reply)
+
+
+# ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
 
@@ -1985,6 +2067,14 @@ async def chat_turn(request: Any) -> Any:
             candidate_id=candidate_id,
             session_id=request.session_id,
             style=style,
+        )
+        reply = await without_false_promises(
+            reply,
+            context,
+            conversation,
+            outcome,
+            candidate_id=candidate_id,
+            session_id=request.session_id,
         )
         # Every reply, including an edit confirmation or advice, ends with a
         # clear next step.

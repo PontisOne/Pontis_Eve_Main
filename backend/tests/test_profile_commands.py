@@ -699,7 +699,12 @@ def _payload_from(db: _FakeDB):
 
 
 async def _execute(
-    db: _FakeDB, plan: dict[str, Any], *, payload_getter=None
+    db: _FakeDB,
+    plan: dict[str, Any],
+    *,
+    payload_getter=None,
+    message: str = "message",
+    recent: list[dict[str, str]] | None = None,
 ) -> tuple[CommandOutcome, list]:
     revisions: list[str] = []
     invalidated: list[str] = []
@@ -715,8 +720,8 @@ async def _execute(
 
     outcome = await command_service.execute_chat_commands(
         "c1",
-        "message",
-        [],
+        message,
+        recent or [],
         complete_json=complete,
         get_profile_payload=payload_getter or _payload_from(db),
         session_factory=db,

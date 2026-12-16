@@ -18,7 +18,7 @@ from typing import Any
 
 from sqlalchemy import text
 
-from app.profile import command_planner, commands
+from app.profile import command_planner, commands, edit_requests
 
 logger = logging.getLogger(__name__)
 
@@ -525,14 +525,44 @@ async def execute_chat_commands(
                 {**item, "selected": item["id"] in meant} for item in options
             ],
         )
+    vague_question = edit_requests.vague_edit_request(message)
     if planned["intent"] != "edit":
+        # "Add something to my hobbies" is an edit without a value: ask for
+        # it, so Eve never promises an edit that will not happen.
+        if vague_question:
+            return CommandOutcome(status="clarify", clarification=vague_question)
+        if edit_requests.vague_start_answer(message, recent):
+            # "within some days" answers Eve's start question without a time.
+            return CommandOutcome(
+                status="clarify", clarification=edit_requests.AVAILABILITY_QUESTION
+            )
         return CommandOutcome(status="none")
     if planned["refusal"] and not planned["operations"]:
         return CommandOutcome(status="refused", refusal=planned["refusal"])
+    placeholders = [
+        item
+        for item in planned["operations"]
+        if edit_requests.placeholder_operation(item)
+    ]
+    if placeholders:
+        # Never save a stand-in such as "Something" as real profile content.
+        planned["operations"] = [
+            item for item in planned["operations"] if item not in placeholders
+        ]
+        if not planned["operations"]:
+            return CommandOutcome(
+                status="clarify",
+                clarification=vague_question
+                or edit_requests.operation_clarification(placeholders[0]),
+            )
 
     await progress("locating", "Checking where this goes on your profile…")
     resolved: list[commands.ResolvedCommand] = []
-    problems: list[str] = []
+    problems: list[str] = [
+        "Part of the request did not say what the profile should say. "
+        + edit_requests.operation_clarification(item)
+        for item in placeholders[:1]
+    ]
     for item in planned["operations"]:
         try:
             command = commands.resolve(item, view)
