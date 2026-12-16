@@ -325,6 +325,73 @@ def test_bullet_is_added_to_the_named_experience_entry():
     assert RESUME["work_experience"][0]["description"] == "• Built REST APIs in FastAPI."
 
 
+def test_long_added_line_is_dropped():
+    detail = _change(
+        section="work_experience",
+        action="add_detail",
+        target_entry_identifier="Acme Pay",
+        content=" ".join(["Deployed services to Kubernetes"] * 7),
+        candidate_evidence="I deployed our services on Kubernetes",
+    )
+    trusted = _trusted("I deployed our services on Kubernetes")
+    assert chat.finalize_changes([detail], RESUME, trusted) == []
+
+
+def test_prompt_asks_where_a_missing_skill_was_used_and_keeps_lines_short():
+    prompt = chat.SYSTEM_PROMPT
+    assert "Missing skill: also show it in experience" in prompt
+    assert "Which role did you use Docker in" in prompt
+    assert "ONE short line (at most 15 words)" in prompt
+
+
+@pytest.mark.asyncio
+async def test_missing_skill_then_experience_line_for_the_chosen_role(chat_env):
+    _store, eve_calls, replies = chat_env
+    role_answer = "At Acme Pay, I deployed our payment services on it"
+    replies.append(
+        _reply(
+            "Add Kubernetes to your skills? Which role did you use it in?",
+            [_change(candidate_evidence="I have used Kubernetes")],
+        )
+    )
+    replies.append(
+        _reply(
+            "Add this line to Acme Pay?",
+            [
+                _change(
+                    section="work_experience",
+                    action="add_detail",
+                    target_entry_identifier="Acme Pay",
+                    content="Deployed payment services on Kubernetes.",
+                    candidate_evidence=role_answer,
+                )
+            ],
+        )
+    )
+
+    first = await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(message="Yes, I have used Kubernetes", resume=RESUME),
+    )
+    [skill] = first["document_changes"]
+    assert (skill["section"], skill["action"]) == ("skills", "add_skill")
+
+    second = await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(message=role_answer, resume=RESUME),
+    )
+    [line] = second["document_changes"]
+    assert (line["section"], line["action"], line["target_entry"]) == (
+        "work_experience",
+        "add_detail",
+        0,
+    )
+    assert line["content"] == "Deployed payment services on Kubernetes."
+    assert len(eve_calls) == 2
+
+
 def test_bullet_for_unknown_entry_is_dropped():
     detail = _change(
         section="work_experience",

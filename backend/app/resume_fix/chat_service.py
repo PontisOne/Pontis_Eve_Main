@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 MAX_HISTORY_MESSAGES = 40
 MAX_CHANGES_PER_REPLY = 5
 MAX_CHANGE_CHARS = 1200
+# An added bullet must stay one short line. Eve is told to keep it to about 15
+# words; this is a hard stop with some slack so a paragraph never lands.
+MAX_ADDED_LINE_WORDS = 25
 
 DOCUMENT_SECTIONS = (
     "summary",
@@ -496,6 +499,8 @@ def _validate_change(
         raise ValueError("content is empty or too long")
     if not evidence:
         raise ValueError("candidate_evidence is required")
+    if action == "add_detail" and len(content.split()) > MAX_ADDED_LINE_WORDS:
+        raise ValueError("added line is too long")
     target_entry = None
     if action == "replace_text":
         if not original:
