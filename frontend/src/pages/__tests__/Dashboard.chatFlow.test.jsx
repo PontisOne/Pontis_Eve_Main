@@ -115,12 +115,13 @@ function mockChatReplies(replies, opening = { reply: "What roles interest you ne
   const queue = [...replies];
   axios.post.mockImplementation((url) => {
     if (url.includes("/chat/opening")) return Promise.resolve({ data: opening });
+    if (url.includes("/chat/jobs-ready")) return Promise.resolve({ data: { reply: null, created: false } });
     return Promise.resolve(queue.shift());
   });
 }
 
 function chatTurnCalls() {
-  return axios.post.mock.calls.filter(([url]) => !url.includes("/chat/opening"));
+  return axios.post.mock.calls.filter(([url]) => !url.includes("/chat/opening") && !url.includes("/chat/jobs-ready"));
 }
 
 function renderDashboard() {
@@ -573,6 +574,31 @@ describe("Dashboard chat flow regressions", () => {
     await waitForCondition(() => lastLivingProfileProps?.userProfile?.certifications?.length === 1);
     expect(lastLivingProfileProps.userProfile.certifications).toEqual(["PMP"]);
     expect(axios.get.mock.calls.some(([url]) => url.includes("/candidate/cand-123/profile"))).toBe(true);
+  });
+
+  it("shows Eve's one-time jobs-ready note in the chat once matches load", async () => {
+    saveOnboardingState({ candidateId: "cand-123", isOpenToMatches: true, activeTab: "jobs" });
+    mockRequests([makeProfile({ profile_strength_percent: 90 })]);
+    const note = "I went through openings from 112 company career sites and picked the strongest matches for your profile. They're waiting for you in the New jobs tab. Want me to walk you through the top few?";
+    axios.post.mockImplementation((url) => {
+      if (url.includes("/chat/opening")) return Promise.resolve({ data: { reply: "What roles interest you next?", created: true } });
+      if (url.includes("/chat/jobs-ready")) return Promise.resolve({ data: { reply: note, created: true, kind: "jobs_ready" } });
+      return Promise.resolve({ data: {} });
+    });
+
+    renderResult = renderDashboard();
+    await waitForSelector(renderResult.container, '[data-testid="jobs-deck"]');
+    act(() => {
+      Array.from(renderResult.container.querySelectorAll("button")).find((b) => b.textContent?.includes("Chat with Eve"))?.click();
+    });
+    await waitForSelector(renderResult.container, '[data-testid="chat-hub"]');
+    await waitForCondition(() => renderResult.container.textContent.includes("112 company career sites"));
+
+    const calls = axios.post.mock.calls.filter(([url]) => url.includes("/chat/jobs-ready"));
+    expect(calls).toHaveLength(1);
+    expect(calls[0][0]).toContain("/candidate/cand-123/chat/jobs-ready");
+    expect(calls[0][2].params.session_id).toBeTruthy();
+    expect(calls[0][2].__eveSilentError).toBe(true);
   });
 
   it("renders a fresh Eve reply for a new salary message instead of replaying the prior reply", async () => {

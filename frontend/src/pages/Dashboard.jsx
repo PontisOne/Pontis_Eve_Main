@@ -754,6 +754,29 @@ function Dashboard() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [candidateId, getChatSessionId]);
 
+  // The first time matches are in New jobs, Eve says so in the chat. The
+  // backend decides whether it is due and never sends it twice; this only
+  // asks once per visit, after the conversation has loaded.
+  const jobsReadyAskedRef = React.useRef(false);
+  React.useEffect(() => {
+    if (!candidateId || !chatRestored || !availableJobs.length || jobsReadyAskedRef.current) return;
+    jobsReadyAskedRef.current = true;
+    axios
+      .post(`${API}/candidate/${candidateId}/chat/jobs-ready`, null, {
+        params: { session_id: getChatSessionId() },
+        __eveSilentError: true,
+      })
+      .then((res) => {
+        const reply = res.data?.reply;
+        if (!res.data?.created || !reply) return;
+        setChats((prev) => [
+          ...prev,
+          { id: `jobs-ready-${Date.now()}`, sender: "eve", content: repairMojibake(reply), reveal: true },
+        ]);
+      })
+      .catch(() => undefined);
+  }, [candidateId, chatRestored, availableJobs.length, getChatSessionId]);
+
   // Opportunities count
   React.useEffect(() => {
     if (!candidateId || !hasJobsAccess) {

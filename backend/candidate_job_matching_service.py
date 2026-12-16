@@ -3029,6 +3029,42 @@ def _hybrid_score(
     return final, components
 
 
+def _site_key(value: Any) -> str:
+    """A company site as a bare host: 'https://www.acme.com/jobs' -> 'acme.com'."""
+    text_value = str(value or "").strip().lower()
+    text_value = re.sub(r"^[a-z]+://", "", text_value)
+    text_value = text_value.split("/", 1)[0].split("?", 1)[0]
+    return text_value.removeprefix("www.").strip()
+
+
+def count_source_sites(job_details: dict[str, dict]) -> int:
+    """How many company career sites the jobs considered for a candidate came from.
+
+    Fantastic collects jobs from many companies' career sites and ATS boards
+    and records each job's company domain. Several companies can share one
+    ATS host (boards.greenhouse.io), so the company domain is used first, then
+    the source domain, then the company name.
+    """
+    sites: set[str] = set()
+    for details in job_details.values():
+        structured = details.get("structured_data") or {}
+        if isinstance(structured, str):
+            try:
+                structured = json.loads(structured)
+            except ValueError:
+                structured = {}
+        if not isinstance(structured, dict):
+            structured = {}
+        site = (
+            _site_key(structured.get("domain_derived"))
+            or _site_key(structured.get("source_domain"))
+            or str(details.get("company_name") or "").strip().lower()
+        )
+        if site:
+            sites.add(site)
+    return len(sites)
+
+
 async def _persist_candidate_recommendations(
     db,
     *,
@@ -3042,6 +3078,7 @@ async def _persist_candidate_recommendations(
     refresh_correlation_id: str | None = None,
     persistence_telemetry: dict[str, Any] | None = None,
     chat_request: dict[str, str] | None = None,
+    sites_searched: int | None = None,
 ) -> bool:
     """Persist one fenced refresh using the caller-owned transaction."""
     candidate_result = await db.execute(
@@ -3080,10 +3117,10 @@ async def _persist_candidate_recommendations(
         text("""
             INSERT INTO candidate_recommendation_batches
                 (id, candidate_id, snapshot_revision, snapshot_hash,
-                 refresh_correlation_id, status, generated_at)
+                 refresh_correlation_id, status, generated_at, sites_searched)
             VALUES
                 (:batch_id, :cid, :revision, :snapshot_hash,
-                 :correlation_id, 'committed', now())
+                 :correlation_id, 'committed', now(), :sites_searched)
         """),
         {
             "batch_id": batch_id,
@@ -3091,6 +3128,7 @@ async def _persist_candidate_recommendations(
             "revision": snapshot_revision,
             "snapshot_hash": snapshot_hash,
             "correlation_id": refresh_correlation_id,
+            "sites_searched": sites_searched,
         },
     )
 
@@ -4360,6 +4398,7 @@ async def refresh_candidate_job_matches(
                 refresh_correlation_id=refresh_correlation_id,
                 persistence_telemetry=telemetry["persistence"],
                 chat_request=chat_request,
+                sites_searched=count_source_sites(job_details),
             )
             if not persisted:
                 await db.rollback()

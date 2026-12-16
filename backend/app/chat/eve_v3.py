@@ -900,6 +900,8 @@ class ChatContext:
     # CONTINUE_TURN. Set per turn by chat_turn.
     turn: str = ""
     candidate_name: str = ""
+    # The matches the candidate can open now (rows from load_job_rows).
+    jobs: list[dict[str, Any]] = field(default_factory=list)
 
 
 async def _load_preferences(candidate_id: str) -> dict[str, Any]:
@@ -936,6 +938,10 @@ async def _load_certificates(candidate_id: str) -> list[dict[str, Any]]:
 MAX_CONTEXT_JOBS = 8
 MAX_CONTEXT_PASSED_JOBS = 5
 _JOB_REASON_CHARS = 220
+_JOB_REQUIREMENTS_CHARS = 260
+_JOB_SKILLS = 8
+# The job the candidate asks about gets its posting in full, within reason.
+_FOCUSED_JOB_CHARS = 2500
 
 
 def _has_active_subscription(candidate: dict[str, Any]) -> bool:
@@ -945,6 +951,47 @@ def _has_active_subscription(candidate: dict[str, Any]) -> bool:
         return bool(check(candidate))
     except Exception:
         return False
+
+
+def _structured(row: dict[str, Any]) -> dict[str, Any]:
+    value = row.get("structured_data")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _plain(value: Any, limit: int) -> str:
+    """One line of text from a string or list, cut at a word boundary."""
+    if isinstance(value, list):
+        value = "; ".join(str(item) for item in value if str(item or "").strip())
+    text_value = " ".join(str(value or "").split())
+    if len(text_value) <= limit:
+        return text_value
+    return text_value[:limit].rsplit(" ", 1)[0] + "…"
+
+
+def _job_experience(row: dict[str, Any]) -> str:
+    value = str(row.get("experience_required") or "").strip()
+    if not value:
+        return str(row.get("experience_level") or "").strip()
+    return f"{value} years" if re.fullmatch(r"\d+(\.\d+)?\+?", value) else value
+
+
+def _job_skills(row: dict[str, Any]) -> list[str]:
+    return (
+        _names(_structured(row).get("ai_key_skills"), "name")
+        or _names(row.get("skills_required"), "name")
+    )[:_JOB_SKILLS]
+
+
+def _job_requirements(row: dict[str, Any], limit: int) -> str:
+    return _plain(
+        _structured(row).get("ai_requirements_summary") or row.get("requirements"),
+        limit,
+    )
 
 
 def _job_line(row: dict[str, Any]) -> str:
@@ -959,6 +1006,15 @@ def _job_line(row: dict[str, Any]) -> str:
         value = str(row.get(key) or "").strip()
         if value:
             parts.append(value)
+    experience = _job_experience(row)
+    if experience:
+        parts.append(f"experience asked: {experience}")
+    skills = _job_skills(row)
+    if skills:
+        parts.append("key skills: " + ", ".join(skills))
+    requirements = _job_requirements(row, _JOB_REQUIREMENTS_CHARS)
+    if requirements:
+        parts.append(f"requirements: {requirements}")
     reason = " ".join(str(row.get("match_reason") or "").split())[:_JOB_REASON_CHARS]
     if reason:
         parts.append(f"why it matched: {reason}")
@@ -970,8 +1026,10 @@ def _job_line(row: dict[str, Any]) -> str:
     return "- " + "; ".join(parts)
 
 
-async def load_job_context(candidate_id: str, candidate: dict[str, Any]) -> str:
-    """The matches the candidate can already open on the New jobs tab.
+async def load_job_rows(
+    candidate_id: str, candidate: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The matches the candidate can open now, and the ones they passed on.
 
     Read-only. A free candidate sees only the matches they have unlocked,
     saved or applied to, so Eve never reveals a locked match. Any failure
@@ -1003,7 +1061,10 @@ async def load_job_context(candidate_id: str, candidate: dict[str, Any]) -> str:
                 text(f"""
                     SELECT jd.title, jd.company_name, jd.location, jd.remote_policy,
                            jd.employment_type, jd.salary_range, cjr.match_reason,
-                           cjr.applied_at, cjr.tracked_at
+                           cjr.applied_at, cjr.tracked_at,
+                           jd.experience_required, jd.experience_level,
+                           jd.skills_required, jd.requirements,
+                           jd.responsibilities, jd.description, jd.structured_data
                     FROM candidate_job_recommendations cjr
                     JOIN job_descriptions jd ON jd.id = cjr.job_id
                     WHERE cjr.candidate_id = :cid
@@ -1039,6 +1100,12 @@ async def load_job_context(candidate_id: str, candidate: dict[str, Any]) -> str:
     except Exception:
         logger.warning("[eve-chat] passed-job context unavailable", exc_info=True)
         passed_rows = []
+    return match_rows, passed_rows
+
+
+def format_job_context(
+    match_rows: list[dict[str, Any]], passed_rows: list[dict[str, Any]]
+) -> str:
     lines = [line for line in (_job_line(row) for row in match_rows) if line]
     passed_lines = []
     for row in passed_rows:
@@ -1054,10 +1121,69 @@ async def load_job_context(candidate_id: str, candidate: dict[str, Any]) -> str:
         )
     sections = []
     if lines:
-        sections.append("Matches they can open now:\n" + "\n".join(lines))
+        sections.append(
+            "Matches they can open now (requirements are as the employer "
+            "posted them):\n" + "\n".join(lines)
+        )
     if passed_lines:
         sections.append("Recently marked Not for me:\n" + "\n".join(passed_lines))
     return "\n".join(sections)
+
+
+async def load_job_context(candidate_id: str, candidate: dict[str, Any]) -> str:
+    """The matches the candidate can already open on the New jobs tab."""
+    return format_job_context(*await load_job_rows(candidate_id, candidate))
+
+
+def focused_job(
+    jobs: list[dict[str, Any]], message: str
+) -> dict[str, Any] | None:
+    """The listed match the candidate's message names, by company or title."""
+    text_value = (message or "").lower()
+    if not text_value:
+        return None
+    for row in jobs:
+        company = str(row.get("company_name") or "").strip().lower()
+        if len(company) >= 3 and re.search(
+            rf"(?<![a-z0-9]){re.escape(company)}(?![a-z0-9])", text_value
+        ):
+            return row
+    for row in jobs:
+        title = str(row.get("title") or "").strip().lower()
+        if len(title) >= 6 and title in text_value:
+            return row
+    return None
+
+
+def focused_job_note(row: dict[str, Any] | None) -> str:
+    """The full posting of the job the candidate is asking about."""
+    if not row:
+        return ""
+    title = str(row.get("title") or "").strip()
+    company = str(row.get("company_name") or "").strip()
+    lines = [
+        "\n\n# The job they are asking about",
+        f"{title} at {company}" if company else title,
+    ]
+    experience = _job_experience(row)
+    if experience:
+        lines.append(f"Experience asked: {experience}")
+    skills = _job_skills(row)
+    if skills:
+        lines.append("Key skills: " + ", ".join(skills))
+    for label, value in (
+        ("Requirements", _job_requirements(row, _FOCUSED_JOB_CHARS)),
+        ("Responsibilities", _plain(row.get("responsibilities"), _FOCUSED_JOB_CHARS)),
+        ("Description", _plain(row.get("description"), _FOCUSED_JOB_CHARS)),
+    ):
+        if value:
+            lines.append(f"{label}: {value}")
+    lines.append(
+        "Answer from this posting: say what the job is, what it asks for, and "
+        "how their resume and profile compare, plainly naming what they have "
+        "and what is missing. Never invent a requirement that is not listed."
+    )
+    return "\n".join(lines)
 
 
 def _meter(
@@ -1129,7 +1255,8 @@ async def build_context(candidate_id: str) -> ChatContext:
     percent, label = _strength(candidate, raw, preferences, meter)
     known = KnownFacts.build(writer, preferences, candidate)
     asked_before = previous_questions(history, voice)
-    job_matches = await load_job_context(candidate_id, candidate)
+    job_rows, passed_rows = await load_job_rows(candidate_id, candidate)
+    job_matches = format_job_context(job_rows, passed_rows)
     notes = eve_context.build_system_notes(
         writer=writer,
         analyst=analyst,
@@ -1202,6 +1329,7 @@ async def build_context(candidate_id: str) -> ChatContext:
         voice_transcript=voice,
         known=known,
         candidate_name=str(candidate.get("name") or ""),
+        jobs=job_rows,
     )
 
 
@@ -1758,6 +1886,7 @@ async def chat_turn(request: Any) -> Any:
 
     context = await build_context(candidate_id)
     context.system_prompt += profile_command_note(outcome)
+    context.system_prompt += focused_job_note(focused_job(context.jobs, message))
     context.turn = turn_type(message)
     # "what's next" or "I didn't get you" is conversation, not a help request.
     style = CHAT_STYLE if context.turn else reply_style(message)
@@ -2074,6 +2203,156 @@ async def build_opening(
         hi=f"Hi {name}" if name else "Hi",
         question=question,
     )
+
+
+# ---------------------------------------------------------------------------
+# "Your matches are ready": one message, the first time jobs are available
+# ---------------------------------------------------------------------------
+
+JOBS_READY_KIND = "jobs_ready"
+# Below this many sites, a number would undersell the search; say it without.
+JOBS_READY_MIN_SITES = 20
+JOBS_READY_TEMPLATES = (
+    "I went through openings from {sites} and picked the strongest matches "
+    "for your profile. They're waiting for you in the New jobs tab.",
+    "I've searched {sites} and brought together the roles that fit you best. "
+    "You'll find them in your New jobs tab.",
+    "Good news! After going through openings on {sites}, I've shortlisted "
+    "your strongest matches. They're ready in your New jobs tab.",
+    "I scanned openings across {sites} and picked the best fits for your "
+    "profile. Take a look in your New jobs tab.",
+)
+JOBS_READY_NEXT = "Want me to walk you through the top few?"
+# When Eve's last question is still unanswered, point back to it instead of
+# asking a second one.
+JOBS_READY_PENDING = (
+    "Whenever you're ready, I'd still love your answer to my question above."
+)
+
+
+def jobs_ready_text(sites: int | None, *, question_pending: bool) -> str:
+    searched = (
+        f"{sites} company career sites"
+        if sites and sites >= JOBS_READY_MIN_SITES
+        else "company career sites"
+    )
+    message = _choose_wording(JOBS_READY_TEMPLATES).format(sites=searched)
+    return f"{message} {JOBS_READY_PENDING if question_pending else JOBS_READY_NEXT}"
+
+
+async def _has_message_kind(db: Any, candidate_id: str, kind: str) -> bool:
+    result = await db.execute(
+        text("""
+            SELECT 1 FROM candidate_chat_sessions
+            WHERE candidate_id = :cid AND messages @> CAST(:probe AS jsonb)
+            LIMIT 1
+        """),
+        {"cid": candidate_id, "probe": json.dumps([{"kind": kind}])},
+    )
+    return result.fetchone() is not None
+
+
+async def _append_assistant_message(
+    db: Any, candidate_id: str, session_id: str, message: dict[str, Any]
+) -> None:
+    payload = json.dumps([message], ensure_ascii=False)
+    updated = await db.execute(
+        text("""
+            UPDATE candidate_chat_sessions
+            SET messages = COALESCE(messages, '[]'::jsonb)
+                           || CAST(:message AS jsonb),
+                updated_at = now()
+            WHERE candidate_id = :cid AND session_id = :sid
+        """),
+        {"cid": candidate_id, "sid": session_id, "message": payload},
+    )
+    if getattr(updated, "rowcount", 0) == 0:
+        await db.execute(
+            text("""
+                INSERT INTO candidate_chat_sessions
+                    (id, candidate_id, session_id, messages)
+                VALUES (gen_random_uuid(), :cid, :sid, CAST(:message AS jsonb))
+            """),
+            {"cid": candidate_id, "sid": session_id, "message": payload},
+        )
+
+
+async def _latest_batch_summary(candidate_id: str) -> tuple[int | None, int]:
+    """Sites searched for the newest batch, and how many of its matches show."""
+    from app.job_ingestion.lifecycle import candidate_visible_where
+
+    service = _service()
+    try:
+        async with service.SessionLocal() as db:
+            result = await db.execute(
+                text(f"""
+                    SELECT batch.sites_searched,
+                           (SELECT COUNT(*)
+                            FROM candidate_job_recommendations cjr
+                            JOIN job_descriptions jd ON jd.id = cjr.job_id
+                            WHERE cjr.batch_id = batch.id
+                              AND cjr.hidden_at IS NULL
+                              AND {candidate_visible_where("jd")}) AS visible
+                    FROM candidate_recommendation_batches batch
+                    WHERE batch.candidate_id = :cid
+                    ORDER BY batch.generated_at DESC, batch.id DESC
+                    LIMIT 1
+                """),
+                {"cid": candidate_id},
+            )
+            row = result.mappings().fetchone()
+    except Exception:
+        logger.warning("[eve-chat] batch summary unavailable", exc_info=True)
+        return None, 0
+    if not row:
+        return None, 0
+    sites = row.get("sites_searched")
+    return (int(sites) if sites is not None else None), int(row.get("visible") or 0)
+
+
+async def jobs_ready_message(candidate_id: str, session_id: str) -> dict[str, Any]:
+    """Tell the candidate, once, that their matches are in the New jobs tab.
+
+    Sent only after the conversation has started (the first message comes
+    first), only when the New jobs tab is open to them and holds matches, and
+    never twice: the message is stored with a marker.
+    """
+    from app.jobs.router import _roles_are_open
+
+    service = _service()
+    none: dict[str, Any] = {"reply": None, "created": False}
+    candidate = await service._get_candidate_row(candidate_id)
+    if not _roles_are_open(candidate):
+        return none
+    history, _ = await eve_context.load_chat_history(
+        service.SessionLocal, candidate_id
+    )
+    if not history:
+        return none
+    sites, visible = await _latest_batch_summary(candidate_id)
+    if not visible:
+        return none
+    last = history[-1]
+    reply = jobs_ready_text(
+        sites,
+        question_pending=last["role"] == "assistant"
+        and bool(_questions(last["content"])),
+    )
+    async with service.SessionLocal() as db:
+        async with db.begin():
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"eve-chat-jobs-ready:{candidate_id}"},
+            )
+            if await _has_message_kind(db, candidate_id, JOBS_READY_KIND):
+                return none
+            await _append_assistant_message(
+                db,
+                candidate_id,
+                session_id,
+                {"role": "assistant", "content": reply, "kind": JOBS_READY_KIND},
+            )
+    return {"reply": reply, "created": True, "kind": JOBS_READY_KIND}
 
 
 async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
