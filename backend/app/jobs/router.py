@@ -853,6 +853,8 @@ async def get_candidate_jobs(
         _emit_get_diagnostics(candidate_id, request_correlation_id, get_diagnostics)
         return []
     current_batch_id = batch_state["batch_id"]
+    # Capture once so selection, claiming, and response use one product date.
+    access_date = _product_current_date()
 
     async def eligible_recommendation_ids(db):
         total_rows_result = await db.execute(
@@ -866,21 +868,40 @@ async def get_candidate_jobs(
         total_candidate_rows = int(total_rows_result.scalar() or 0)
         rows = await db.execute(
             text("""
-            SELECT cjr.id, jd.title, jd.description, jd.requirements,
+            SELECT canonical.id, jd.title, jd.description, jd.requirements,
                    jd.skills, jd.skills_required, jd.experience_required,
                    jd.experience_level, jd.responsibilities,
                    jd.location, jd.city, jd.state, jd.country,
                    jd.employment_type, jd.remote, jd.remote_policy,
                    jd.structured_data, jd.industry, jd.salary_range
-            FROM candidate_job_recommendations cjr
-            JOIN job_descriptions jd ON jd.id = cjr.job_id
-            WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
-              AND cjr.batch_id = CAST(:batch_id AS uuid)
+            FROM (
+                SELECT cjr.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY cjr.job_id
+                           ORDER BY
+                               CASE WHEN EXISTS (
+                                   SELECT 1 FROM candidate_daily_job_access access
+                                   WHERE access.candidate_id = cjr.candidate_id
+                                     AND access.recommendation_id = cjr.id
+                                     AND access.access_date = :access_date
+                               ) THEN 0 ELSE 1 END,
+                               CASE WHEN cjr.batch_id = CAST(:batch_id AS uuid)
+                                    THEN 0 ELSE 1 END,
+                               cjr.recommendation_rank ASC NULLS LAST,
+                               cjr.generated_at DESC NULLS LAST,
+                               cjr.id DESC
+                       ) AS canonical_rank
+                FROM candidate_job_recommendations cjr
+                WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
+            ) canonical
+            JOIN job_descriptions jd ON jd.id = canonical.job_id
+            WHERE canonical.canonical_rank = 1
               AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
         """),
             {
                 "cid": candidate_id,
                 "batch_id": current_batch_id,
+                "access_date": access_date,
                 "opportunity_type": opportunity_type,
             },
         )
@@ -979,7 +1000,6 @@ async def get_candidate_jobs(
                 JOIN job_descriptions jd ON jd.id = cjr.job_id
                 WHERE cjr.candidate_id = :cid
                   AND cjr.hidden_at IS NULL
-                  AND cjr.batch_id = CAST(:batch_id AS uuid)
                   AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
             """),
             {
@@ -1002,7 +1022,6 @@ async def get_candidate_jobs(
                 FROM candidate_job_recommendations cjr JOIN job_descriptions jd ON jd.id = cjr.job_id
                 WHERE cjr.candidate_id = :cid
                   AND cjr.hidden_at IS NULL
-                  AND cjr.batch_id = CAST(:batch_id AS uuid)
                   AND {eligible_clause}
                   AND {candidate_visible_where("jd")}
               AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
@@ -1075,7 +1094,6 @@ async def get_candidate_jobs(
                 SELECT COUNT(*)
                 FROM candidate_job_recommendations cjr JOIN job_descriptions jd ON jd.id = cjr.job_id
                 WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
-                  AND cjr.batch_id = CAST(:batch_id AS uuid)
                   AND {eligible_clause}
                   AND {candidate_visible_where("jd")}
               AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
@@ -1089,9 +1107,6 @@ async def get_candidate_jobs(
         )
         total_matching_jobs = total_row.scalar() or 0
 
-    # Capture once so a request which happens to span midnight has one coherent
-    # product-calendar date for both its claim and response.
-    access_date = _product_current_date()
     limited = await _claim_daily_job_access(
         candidate_id,
         candidate,
@@ -1137,7 +1152,6 @@ async def get_candidate_jobs(
                 LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
                 WHERE cjr.candidate_id = :cid
                   AND cjr.hidden_at IS NULL
-                  AND cjr.batch_id = CAST(:batch_id AS uuid)
                   AND {eligible_clause}
                   AND {candidate_visible_where("jd")}
                   AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type

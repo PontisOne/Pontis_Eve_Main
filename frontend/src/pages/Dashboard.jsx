@@ -948,13 +948,59 @@ function Dashboard() {
 
   React.useEffect(() => {
     let ready = false;
+    let refreshTimer;
+    const processedNotificationIds = new Set();
+    const MAX_NOTIFICATION_AGE_MS = 5 * 60 * 1000;
+    const scheduleRefresh = () => {
+      window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => refreshDocuments(), 0);
+    };
+    const acceptNotification = (payload) => {
+      if (!payload || payload.type !== "eve:application-resume-persisted") return false;
+      if (payload.candidateId !== candidateId || typeof payload.notificationId !== "string") return false;
+      if (!Number.isFinite(payload.timestamp)) return false;
+      const age = Date.now() - payload.timestamp;
+      if (age < -30_000 || age > MAX_NOTIFICATION_AGE_MS) return false;
+      if (processedNotificationIds.has(payload.notificationId)) return false;
+      processedNotificationIds.add(payload.notificationId);
+      if (processedNotificationIds.size > 32) {
+        processedNotificationIds.delete(processedNotificationIds.values().next().value);
+      }
+      scheduleRefresh();
+      return true;
+    };
     const refreshOnReturn = () => {
-      if (ready && document.visibilityState === "visible") refreshDocuments();
+      if (ready && document.visibilityState === "visible") scheduleRefresh();
       ready = true;
     };
+    const onMessage = (event) => {
+      if (event.origin !== window.location.origin) return;
+      acceptNotification(event.data);
+    };
+    const onStorage = (event) => {
+      if (event.key !== "eve:application-resume-persisted" || !event.newValue) return;
+      try {
+        const payload = JSON.parse(event.newValue);
+        acceptNotification(payload);
+      } catch {
+        // Ignore malformed cross-document notifications.
+      }
+    };
+    const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("eve-candidate-documents") : null;
+    channel?.addEventListener("message", (event) => {
+      acceptNotification(event.data);
+    });
+    window.addEventListener("message", onMessage);
+    window.addEventListener("storage", onStorage);
     window.addEventListener("pageshow", refreshOnReturn);
-    return () => window.removeEventListener("pageshow", refreshOnReturn);
-  }, [refreshDocuments]);
+    return () => {
+      window.clearTimeout(refreshTimer);
+      channel?.close();
+      window.removeEventListener("message", onMessage);
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("pageshow", refreshOnReturn);
+    };
+  }, [candidateId, refreshDocuments]);
 
   // Ignore a late response from an older request if a newer chat turn was
   // submitted before it completed. This prevents an old Eve reply being shown

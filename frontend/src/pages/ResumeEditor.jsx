@@ -625,6 +625,25 @@ export default function ResumeEditor() {
       const anchor = document.createElement("a"); anchor.href = url; anchor.download = matchedFilename || `updated-resume.${extension}`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const notification = {
+        type: "eve:application-resume-persisted",
+        notificationId: typeof crypto?.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        candidateId,
+        timestamp: Date.now(),
+      };
+      window.opener?.postMessage(notification, window.location.origin);
+      if (typeof BroadcastChannel !== "undefined") {
+        const channel = new BroadcastChannel("eve-candidate-documents");
+        channel.postMessage(notification);
+        channel.close();
+      }
+      try {
+        window.localStorage.setItem("eve:application-resume-persisted", JSON.stringify(notification));
+      } catch {
+        // Cross-document postMessage/BroadcastChannel notifications remain sufficient.
+      }
     } catch {
       // The API error handler has already told the candidate what went wrong.
     }

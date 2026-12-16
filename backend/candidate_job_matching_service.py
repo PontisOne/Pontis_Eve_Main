@@ -3208,44 +3208,9 @@ async def _persist_candidate_recommendations(
             inserted_count = record_write_count(inserted_count, result)
 
     current_job_ids = [job_id for job_id, _, _ in ranked_jobs]
-    if current_job_ids:
-        placeholders = ", ".join(
-            f":current_jid_{index}" for index in range(len(current_job_ids))
-        )
-        params = {
-            "cid": candidate_id,
-            **{
-                f"current_jid_{index}": job_id
-                for index, job_id in enumerate(current_job_ids)
-            },
-        }
-        result = await db.execute(
-            text(f"""
-                UPDATE candidate_job_recommendations
-                SET hidden_at = COALESCE(hidden_at, NOW()), generated_at = NOW()
-                WHERE candidate_id = :cid AND hidden_at IS NULL
-                  AND job_id NOT IN ({placeholders})
-            """),
-            params,
-        )
-    else:
-        result = await db.execute(
-            text("""
-                UPDATE candidate_job_recommendations
-                SET hidden_at = COALESCE(hidden_at, NOW()), generated_at = NOW()
-                WHERE candidate_id = :cid AND hidden_at IS NULL
-            """),
-            {"cid": candidate_id},
-        )
-    rowcount = getattr(result, "rowcount", None)
-    if (
-        isinstance(rowcount, int)
-        and rowcount >= 0
-        and hidden_count_precommit is not None
-    ):
-        hidden_count_precommit += rowcount
-    else:
-        hidden_count_precommit = None
+    # A refresh is additive.  Rows absent from this ranking remain available
+    # to the candidate; explicit dismissals and eligibility-driven hides are
+    # already represented by hidden_at/hidden_reason and are not resurrected.
 
     await db.execute(
         text("""
