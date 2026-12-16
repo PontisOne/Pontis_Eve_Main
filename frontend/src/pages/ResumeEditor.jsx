@@ -9,6 +9,22 @@ import ResumeCanvas from "../components/ResumeCanvas";
 const plain = (value) => (value == null ? "" : String(value));
 const list = (value) => Array.isArray(value) ? value : [];
 const skillKey = (value) => plain(value).trim().toLowerCase();
+// What a change adds, independent of its id: a skill or a line of text (the
+// server's change_key). Once one change with a key is added, from any place
+// in the editor, no other change with that key is offered.
+const changeKey = (change) => {
+  const content = plain(change?.content).trim();
+  if (!content) return null;
+  if (change?.action === "add_skill") return `skill:${skillKey(content)}`;
+  const words = content.toLowerCase().match(/[a-z0-9+#]+/g);
+  return words ? `text:${words.join(" ")}` : null;
+};
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// The line names the skill as a whole word ("Go" is not in "Google").
+const mentionsSkill = (text, skill) => {
+  const name = skillKey(skill);
+  return Boolean(name) && new RegExp(`(^|[^a-z0-9+#])${escapeRegExp(name)}($|[^a-z0-9+#])`).test(plain(text).toLowerCase());
+};
 const parseSkills = (value) => plain(value).split(/[,;|\n•]+/).map((item) => item.trim()).filter(Boolean);
 const score = (value) => value == null || !Number.isFinite(Number(value)) ? null : Math.round(Number(value) * (Number(value) <= 1 ? 100 : 1));
 const newChangeId = () => (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `change-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -321,7 +337,27 @@ export default function ResumeEditor() {
     update(key, items.map((item, i) => i === index ? (typeof item === "string" ? value : { ...item, [field]: value }) : item));
     requestSave();
   };
-  const openChanges = list(pendingSuggestion?.document_changes).filter((change) => !appliedChangeIds.has(change.change_id) && !rejectedChangeIds.has(change.change_id) && !undoneIds.has(change.change_id));
+  // Everything already added for this job: saved, or approved and not saved
+  // yet. Undone changes no longer count.
+  const addedChanges = [...appliedDocumentChanges, ...list(resume?.document_changes)]
+    .filter((change) => change && !removedIds.includes(change.change_id) && !undoneIds.has(change.change_id));
+  const addedChangeKeys = new Set(addedChanges.map(changeKey).filter(Boolean));
+  const addedKeys = new Set([...addedChangeKeys, ...list(resume?.skills).map((skill) => `skill:${skillKey(skill)}`)]);
+  const offeredKeys = new Set();
+  const openChanges = list(pendingSuggestion?.document_changes).filter((change) => {
+    if (appliedChangeIds.has(change.change_id) || rejectedChangeIds.has(change.change_id) || undoneIds.has(change.change_id)) return false;
+    // The same skill or line added through another place (the chat, a
+    // highlight, the gap list) is not offered again, nor offered twice.
+    const key = changeKey(change);
+    if (key && (addedKeys.has(key) || offeredKeys.has(key))) return false;
+    if (key) offeredKeys.add(key);
+    return true;
+  });
+  // A gap is covered once its skill, or a line naming it, has been added for
+  // this job (a skill the resume already listed still needs "Show it better").
+  const addedGapKeys = new Set(list(guidance?.skill_gaps).filter((item) => addedChangeKeys.has(`skill:${skillKey(item?.skill)}`)
+    || addedChanges.some((change) => change.action !== "add_skill" && mentionsSkill(change.content, item?.skill)))
+    .map((item) => skillKey(item.skill)));
   // Apply some of Eve's open suggestion. The server turns each approved
   // change into the scored resume, so the editor only records the approval.
   const applyChanges = (ids, { rejectRest }) => {
@@ -659,7 +695,7 @@ export default function ResumeEditor() {
     total: baselineGapKeys.length,
     addressed: baselineGapKeys.filter((key) => {
       const gap = gapByKey.get(key);
-      return !gap || gap.classification === "matched" || skillConfirmations[key]?.status === "denied";
+      return !gap || gap.classification === "matched" || skillConfirmations[key]?.status === "denied" || addedGapKeys.has(key);
     }).length,
   } : null;
   const lastMessage = chatMessages[chatMessages.length - 1];
@@ -698,7 +734,7 @@ export default function ResumeEditor() {
         </details>
       </article>
       <aside className={`order-1 space-y-4 ${mobileTab === "eve" ? "" : "hidden"} lg:block`}>
-        <SkillGapPanel skillGaps={skillGaps.map((item) => ({ ...item, skillKey: skillKey(item.skill) }))} confirmations={skillConfirmations} requests={gapRequests} onAction={actOnGap} disabled={chatBusy || chatLoading} progress={progress} />
+        <SkillGapPanel skillGaps={skillGaps.map((item) => ({ ...item, skillKey: skillKey(item.skill) }))} confirmations={skillConfirmations} requests={gapRequests} added={addedGapKeys} onAction={actOnGap} disabled={chatBusy || chatLoading} progress={progress} />
         <section className="flex max-h-[75vh] min-h-[480px] flex-col rounded-xl bg-white p-5 shadow-sm" data-testid="eve-chat-panel">
           <div className="flex items-start justify-between gap-3"><div><p className="text-base font-semibold">AI Chat - Eve</p><p className="mt-1 text-xs text-slate-600">Eve suggests changes for this job and previews them on your resume. Nothing is applied until you approve it.</p></div><button type="button" data-testid="eve-chat-reset" onClick={resetChat} disabled={chatBusy || chatLoading} className="shrink-0 rounded-lg bg-black/[.05] px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50">Start over</button></div>
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto py-4" data-testid="eve-chat-history">{chatLoading && chatMessages.length === 0 && <p className="text-xs text-slate-500" data-testid="eve-chat-loading">Eve is comparing your resume with this job…</p>}{!chatLoading && chatMessages.length === 0 && <p className="rounded-lg bg-[#EEEAF8] p-3 text-sm">Tell me which part of your resume you would like to improve for this job.</p>}{chatMessages.map((item, index) => <div key={item.id || index} className={`whitespace-pre-wrap rounded-lg p-3 text-sm ${item.role === "user" ? "ml-6 bg-slate-100" : "mr-6 bg-[#EEEAF8]"}`}>{item.content}</div>)}{chatBusy && <p className="text-xs text-slate-500">Eve is thinking...</p>}</div>

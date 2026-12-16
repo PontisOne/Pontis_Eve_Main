@@ -337,6 +337,58 @@ def test_long_added_line_is_dropped():
     assert chat.finalize_changes([detail], RESUME, trusted) == []
 
 
+def test_line_already_in_the_entry_is_not_added_again():
+    detail = _change(
+        section="work_experience",
+        action="add_detail",
+        target_entry_identifier="Acme Pay",
+        content="Built REST APIs in FastAPI.",
+        candidate_evidence="Built REST APIs in FastAPI",
+    )
+    assert chat.finalize_changes([detail], RESUME, _trusted()) == []
+
+
+def test_skill_or_line_added_elsewhere_is_not_offered_again():
+    trusted = _trusted("I deployed our services on Kubernetes")
+    line = _change(
+        section="work_experience",
+        action="add_detail",
+        target_entry_identifier="Acme Pay",
+        content="Deployed services to Kubernetes.",
+    )
+    already = [
+        {"change_id": "x", "action": "add_skill", "content": "kubernetes"},
+        {
+            "change_id": "y",
+            "action": "add_detail",
+            "content": "deployed services to Kubernetes",
+        },
+    ]
+    proposed = [_change(), line]
+    kept = chat.finalize_changes(proposed, RESUME, trusted, existing_changes=already)
+    assert kept == []
+    assert len(chat.finalize_changes(proposed, RESUME, trusted)) == 2
+
+
+@pytest.mark.asyncio
+async def test_reply_says_so_when_eve_offers_what_is_already_added(chat_env):
+    _store, _eve_calls, replies = chat_env
+    replies.append(_reply("Add Kubernetes to your skills?", [_change()]))
+    approved = {**_change(), "change_id": "approved-1", "requires_approval": True}
+
+    result = await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(
+            message="I deployed our services on Kubernetes",
+            resume={**RESUME, "document_changes": [approved]},
+        ),
+    )
+
+    assert result["document_changes"] == []
+    assert result["message"] == router._ALREADY_ADDED_MESSAGE
+
+
 def test_prompt_asks_where_a_missing_skill_was_used_and_keeps_lines_short():
     prompt = chat.SYSTEM_PROMPT
     assert "Missing skill: also show it in experience" in prompt

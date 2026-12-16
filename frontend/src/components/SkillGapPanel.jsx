@@ -27,8 +27,16 @@ export function orderGaps(items) {
     || (RANK[a.classification] ?? 9) - (RANK[b.classification] ?? 9));
 }
 
-function GapActions({ item, confirmation, request, onAction, disabled }) {
+function GapActions({ item, confirmation, request, added, onAction, disabled }) {
   if (item.classification === "matched") return null;
+  // Already added (from the chat, a highlight or here): nothing more to do.
+  if (added) {
+    return (
+      <p className="mt-2 text-[11px] font-medium text-emerald-700" data-testid="skill-gap-added">
+        Added to your resume.
+      </p>
+    );
+  }
   if (request || confirmation?.status === "denied") {
     return (
       <p className="mt-2 text-[11px] font-medium text-[#62578F]" data-testid="skill-gap-status">
@@ -63,7 +71,7 @@ function GapActions({ item, confirmation, request, onAction, disabled }) {
   );
 }
 
-function GapItem({ item, confirmations, requests, onAction, disabled }) {
+function GapItem({ item, confirmations, requests, added, onAction, disabled }) {
   return (
     <div className="rounded-lg bg-slate-50 p-2 text-xs" data-testid="skill-gap-item">
       <div className="flex justify-between gap-2">
@@ -79,6 +87,7 @@ function GapItem({ item, confirmations, requests, onAction, disabled }) {
           item={item}
           confirmation={confirmations[item.skillKey]}
           request={requests[item.skillKey]}
+          added={added.has(item.skillKey)}
           onAction={onAction}
           disabled={disabled}
         />
@@ -91,12 +100,12 @@ function GapItem({ item, confirmations, requests, onAction, disabled }) {
  * This job's skill gaps as a short checklist: the next gap to answer is on
  * top, answered in one click; Eve then proposes the matching change.
  */
-export default function SkillGapPanel({ skillGaps = [], confirmations = {}, requests = {}, onAction, disabled = false, progress = null }) {
+export default function SkillGapPanel({ skillGaps = [], confirmations = {}, requests = {}, added = new Set(), onAction, disabled = false, progress = null }) {
   const open = orderGaps(skillGaps.filter((item) => item.classification in RANK));
   const matched = skillGaps.filter((item) => item.classification === "matched");
-  const next = open.find((item) => !requests[item.skillKey] && confirmations[item.skillKey]?.status !== "denied");
+  const next = open.find((item) => !requests[item.skillKey] && confirmations[item.skillKey]?.status !== "denied" && !added.has(item.skillKey));
   const rest = open.filter((item) => item !== next);
-  const itemProps = { confirmations, requests, onAction, disabled };
+  const itemProps = { confirmations, requests, added, onAction, disabled };
   const percentDone = progress?.total ? Math.round((progress.addressed / progress.total) * 100) : 0;
   return (
     <section className="rounded-xl bg-white p-5 shadow-sm" data-testid="skill-gap-analysis">
