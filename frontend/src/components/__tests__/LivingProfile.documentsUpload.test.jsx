@@ -219,7 +219,11 @@ describe("Application-specific resumes", () => {
 
     expect(container.textContent).toContain("Suram_Sai_Vignesh_Resume_.pdf");
     expect(container.textContent).toContain("Doxel_SuramSaiVignesh.pdf");
-    expect(container.textContent).toContain("Doxel");
+    expect(container.textContent.match(/Doxel/g)).toHaveLength(1);
+    expect(container.textContent).not.toContain("Updated");
+    expect(container.textContent).not.toContain("12/16/2026");
+    expect(container.textContent).toContain("View");
+    expect(container.textContent).toContain("Download");
     unmount();
   });
 });
@@ -247,6 +251,38 @@ describe("Document viewing", () => {
     act(() => container.querySelector("[aria-label='Close resume viewer']").click());
     expect(container.querySelector("[data-testid='resume-viewer']")).toBeNull();
     expect(axios.get).not.toHaveBeenCalled();
+    submitSpy.mockRestore();
+    unmount();
+  });
+
+  it("opens a company-specific resume with its document id and session token", () => {
+    const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit() {
+      expect(this.action).toContain("/candidate/cand-1/application-resumes/app-1/view");
+      expect(this.action).not.toContain("token-abc");
+      expect(this.target).toMatch(/^eve-document-/);
+      expect(this.querySelector("input[name='candidate_token']").value).toBe("token-abc");
+    });
+    const openSpy = jest.spyOn(window, "open").mockReturnValue({ opener: null, close: jest.fn() });
+    const { container, unmount } = render(
+      {
+        resume: { filename: "cv.pdf", fingerprint: null },
+        certificates: [],
+        application_resumes: [{
+          id: "app-1",
+          filename: "Doxel_SuramSaiVignesh.pdf",
+          company: "Doxel",
+          created_at: "2026-12-16T06:09:27.892905+00:00",
+        }],
+      },
+      { candidateToken: "token-abc" },
+    );
+
+    act(() => {
+      [...container.querySelectorAll("a")].find((link) => link.textContent === "View" && link.href.includes("application-resumes/app-1")).click();
+    });
+
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    openSpy.mockRestore();
     submitSpy.mockRestore();
     unmount();
   });

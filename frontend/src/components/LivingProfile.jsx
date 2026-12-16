@@ -1977,8 +1977,9 @@ function DocumentsTab({
   const [deleteError, setDeleteError] = React.useState(null);
   const [confirmDelete, setConfirmDelete] = React.useState(null); // { type: 'resume' } | { type: 'cert', id, filename }
   const [resumeViewerOpen, setResumeViewerOpen] = React.useState(false);
+  const sessionToken = candidateToken || loadOnboardingState().candidateToken;
 
-  const authHeaders = candidateToken ? { Authorization: `Bearer ${candidateToken}` } : {};
+  const authHeaders = sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {};
   const postDocument = (path, formData) =>
     candidateToken
       ? axios.post(`${API}${path}`, formData, { headers: authHeaders })
@@ -1989,7 +1990,7 @@ function DocumentsTab({
     const viewWindowName = `eve-document-${Date.now()}`;
     const documentWindow = window.open("", viewWindowName);
     if (documentWindow) documentWindow.opener = null;
-    if (!candidateToken || !documentWindow) {
+    if (!sessionToken || !documentWindow) {
       documentWindow?.close();
       setDeleteError("Document could not be opened. Please try again.");
       return;
@@ -2004,7 +2005,7 @@ function DocumentsTab({
     const tokenField = document.createElement("input");
     tokenField.type = "hidden";
     tokenField.name = "candidate_token";
-    tokenField.value = candidateToken;
+    tokenField.value = sessionToken;
     form.appendChild(tokenField);
     document.body.appendChild(form);
     form.submit();
@@ -2038,7 +2039,7 @@ function DocumentsTab({
   };
 
   const openResumeViewer = () => {
-    if (!candidateToken) {
+    if (!sessionToken) {
       setDeleteError("Document could not be opened. Please try again.");
       return;
     }
@@ -2214,7 +2215,7 @@ function DocumentsTab({
                   const tokenField = document.createElement("input");
                   tokenField.type = "hidden";
                   tokenField.name = "candidate_token";
-                  tokenField.value = candidateToken;
+                  tokenField.value = sessionToken;
                   form.appendChild(tokenField);
                   form.dataset.submitted = "true";
                   form.submit();
@@ -2311,10 +2312,6 @@ function DocumentsTab({
                   {resume.filename}
                 </span>
                 <div className="flex shrink-0 items-center gap-2">
-                  <div className="text-right">
-                    <p className="text-[11px] text-[#777774]">{resume.company || "Company-specific resume"}</p>
-                    {resume.created_at && <p className="text-[11px] text-[#9A9A98]">Updated {new Date(resume.created_at).toLocaleDateString()}</p>}
-                  </div>
                   <a
                   href={`${API}/candidate/${candidateId}/application-resumes/${resume.id}/view`}
                   onClick={(event) =>
