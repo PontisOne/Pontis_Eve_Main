@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import wraps
+from collections.abc import Collection
 from typing import Any, Literal
 
 from app.job_ingestion.embedding_service import build_job_text
@@ -97,6 +98,10 @@ QDRANT_TOP_K = 150
 # Upper bound on the merged semantic-document pool before eligibility.
 RETRIEVAL_POOL_LIMIT = 300
 MAX_RECOMMENDATIONS = 50
+# A match replaced at the candidate's request ("show me better jobs") is not
+# recommended again for this long.
+REPLACED_REASON = "replaced"
+REPLACEMENT_COOLDOWN_DAYS = 30
 REFRESH_LEASE_SECONDS = 120
 _refresh_lease_context: ContextVar[tuple[Any, str, str, int] | None] = ContextVar(
     "refresh_lease_context", default=None
@@ -3065,6 +3070,63 @@ def count_source_sites(job_details: dict[str, dict]) -> int:
     return len(sites)
 
 
+async def _recently_replaced_job_ids(SessionLocal: Any, candidate_id: str) -> set[str]:
+    """Jobs the candidate asked to replace within the cooldown; best-effort."""
+    try:
+        async with SessionLocal() as db:
+            result = await db.execute(
+                text("""
+                    SELECT job_id FROM candidate_job_recommendations
+                    WHERE candidate_id = :cid
+                      AND hidden_reason = :reason
+                      AND replaced_at > now() - make_interval(days => :days)
+                """),
+                {
+                    "cid": candidate_id,
+                    "reason": REPLACED_REASON,
+                    "days": REPLACEMENT_COOLDOWN_DAYS,
+                },
+            )
+            return {str(row[0]) for row in result.fetchall()}
+    except Exception:
+        logger.warning(
+            "[matching] candidate=%s replaced-job lookup failed", candidate_id
+        )
+        return set()
+
+
+async def mark_recommendations_replaced(
+    SessionLocal: Any, candidate_id: str, job_ids: Collection[str]
+) -> int:
+    """Move matches the candidate has seen out of New jobs, into Earlier matches.
+
+    Applied and saved jobs are never replaced, and neither is anything the
+    candidate already dismissed.
+    """
+    if not job_ids:
+        return 0
+    async with SessionLocal() as db:
+        async with db.begin():
+            result = await db.execute(
+                text("""
+                    UPDATE candidate_job_recommendations
+                    SET hidden_at = now(), hidden_reason = :reason,
+                        replaced_at = now()
+                    WHERE candidate_id = :cid
+                      AND job_id::text = ANY(:job_ids)
+                      AND hidden_at IS NULL
+                      AND applied_at IS NULL
+                      AND tracked_at IS NULL
+                """),
+                {
+                    "cid": candidate_id,
+                    "reason": REPLACED_REASON,
+                    "job_ids": [str(job_id) for job_id in job_ids],
+                },
+            )
+    return int(getattr(result, "rowcount", 0) or 0)
+
+
 async def _persist_candidate_recommendations(
     db,
     *,
@@ -3210,8 +3272,13 @@ async def _persist_candidate_recommendations(
                         match_reason = CAST(:match_reason AS jsonb),
                         batch_id = :batch_id,
                         generated_at = now(),
+                        -- A replaced match chosen again after its cooldown
+                        -- returns to New jobs; a dismissal stays hidden.
                         hidden_at = CASE WHEN hidden_reason IS NULL
-                            THEN NULL ELSE hidden_at END
+                                           OR hidden_reason = 'replaced'
+                            THEN NULL ELSE hidden_at END,
+                        hidden_reason = CASE WHEN hidden_reason = 'replaced'
+                            THEN NULL ELSE hidden_reason END
                     WHERE id = :rid
                 """),
                 {
@@ -3467,10 +3534,15 @@ async def refresh_candidate_job_matches(
     SessionLocal: async_sessionmaker,
     *,
     chat_request: dict[str, str] | None = None,
+    exclude_job_ids: Collection[str] | None = None,
 ) -> bool | MatchingRefreshResult:
     """
     Build candidate embedding, search Qdrant, re-rank with hybrid scoring,
     and upsert into candidate_job_recommendations.
+
+    ``exclude_job_ids`` leaves out jobs the candidate has already seen, for a
+    fresh set of matches. Jobs replaced within the cooldown are always left
+    out.
     """
     refresh_correlation_id = new_refresh_correlation_id()
     telemetry: dict[str, Any] = {
@@ -4316,6 +4388,12 @@ async def refresh_candidate_job_matches(
     )
     scored = _apply_location_pool_policy(scored, signals)
     telemetry["ranking"]["count_after_location_policy"] = len(scored)
+    excluded = {str(job_id) for job_id in exclude_job_ids or ()}
+    excluded |= await _recently_replaced_job_ids(SessionLocal, candidate_id)
+    if excluded:
+        scored = [item for item in scored if str(item[0]) not in excluded]
+        v2_scored = [item for item in v2_scored if str(item[0]) not in excluded]
+        telemetry["ranking"]["excluded_seen_or_replaced"] = len(excluded)
     ranked_jobs = scored[:MAX_RECOMMENDATIONS]
     if v2_mode != "off":
         v2_scored.sort(key=lambda item: item[1], reverse=True)

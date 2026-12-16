@@ -1090,6 +1090,10 @@ class FakeSession:
                     )
             return FakeResult(rows)
 
+        if "FROM candidate_job_recommendations" in query and "replaced_at >" in query:
+            # Jobs the candidate replaced within the cooldown.
+            return FakeResult(self.state.get("recently_replaced", []))
+
         if "FROM candidate_job_recommendations" in query:
             rows = self.state.get("existing", [])
             return FakeResult(rows)

@@ -8,6 +8,7 @@ import { Bell } from "lucide-react";
 import Sidebar from "../components/Sidebar";
 import ChatHub from "../components/ChatHub";
 import LivingProfile, { JobsTab } from "../components/LivingProfile";
+import EarlierMatches from "../components/EarlierMatches";
 import BillingPage from "../components/BillingPage";
 import CandidateSettingsModal from "../components/CandidateSettingsModal";
 import {
@@ -117,6 +118,9 @@ const JOBS_POLL_MAX_MS = 60000;
 const JOBS_POLL_GIVE_UP_MS = 300000;
 // How often the live progress of a chat turn is polled.
 const CHAT_PROGRESS_POLL_MS = 500;
+// When Eve's search for fresh matches outlasts the chat reply, reload New
+// jobs after it should have finished.
+const JOBS_RELOAD_AFTER_SEARCH_MS = [45000, 90000];
 // Stages during which a profile edit is being written: the turn can't be
 // paused then, because the change would land without the candidate knowing.
 const CHAT_EDIT_LOCKED_STAGES = new Set(["found", "saving", "verifying", "confirming", "showing"]);
@@ -1161,6 +1165,18 @@ function Dashboard() {
       } else {
         toast.error("Eve didn't respond. Try again?");
       }
+      // Eve found fresh matches ("done"), or is still searching ("pending"):
+      // reload New jobs now, or when the search should have finished.
+      const jobsRefresh = res?.data?.jobs_refresh;
+      if (jobsRefresh === "done") {
+        fetchJobs();
+      } else if (jobsRefresh === "pending") {
+        for (const delay of JOBS_RELOAD_AFTER_SEARCH_MS) {
+          window.setTimeout(() => {
+            if (mountedRef.current) fetchJobs();
+          }, delay);
+        }
+      }
       // Eve's reply is not a profile snapshot. Always reload after a
       // successful turn so the meter, Jobs gate, and profile fields use the
       // profile that was actually persisted by the backend.
@@ -1751,6 +1767,7 @@ function Dashboard() {
                   onApplied={handleApplicationApplied}
                 />
               )}
+              <EarlierMatches candidateId={candidateId} refreshKey={jobsResponseTick} />
             </div>
           ) : displayedRightPanelTab === "voice" ? (
             <div className="h-full overflow-y-auto eve-scroll px-6 py-8">
