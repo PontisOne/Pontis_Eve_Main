@@ -2354,16 +2354,21 @@ def jobs_ready_text(sites: int | None, *, question_pending: bool) -> str:
     return f"{message} {JOBS_READY_PENDING if question_pending else JOBS_READY_NEXT}"
 
 
-async def _has_message_kind(db: Any, candidate_id: str, kind: str) -> bool:
+async def _has_message(db: Any, candidate_id: str, probe: dict[str, Any]) -> bool:
+    """Whether any stored chat message carries every key/value in ``probe``."""
     result = await db.execute(
         text("""
             SELECT 1 FROM candidate_chat_sessions
             WHERE candidate_id = :cid AND messages @> CAST(:probe AS jsonb)
             LIMIT 1
         """),
-        {"cid": candidate_id, "probe": json.dumps([{"kind": kind}])},
+        {"cid": candidate_id, "probe": json.dumps([probe])},
     )
     return result.fetchone() is not None
+
+
+async def _has_message_kind(db: Any, candidate_id: str, kind: str) -> bool:
+    return await _has_message(db, candidate_id, {"kind": kind})
 
 
 async def _append_assistant_message(
@@ -2485,20 +2490,160 @@ async def jobs_ready_message(candidate_id: str, session_id: str) -> dict[str, An
     return {"reply": reply, "created": True, "kind": kind}
 
 
+# ---------------------------------------------------------------------------
+# After a voice call: the call-based first message, even when a chat exists
+# ---------------------------------------------------------------------------
+
+AFTER_CALL_KIND = "after_call"
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+async def latest_call_at(candidate_id: str) -> datetime | None:
+    """When the candidate's newest voice call with a transcript was saved."""
+    service = _service()
+    try:
+        async with service.SessionLocal() as db:
+            result = await db.execute(
+                text("""
+                    SELECT max(created_at) FROM candidate_voice_intakes
+                    WHERE candidate_id = :cid
+                      AND transcript IS NOT NULL AND transcript <> ''
+                """),
+                {"cid": candidate_id},
+            )
+            value = result.scalar()
+    except Exception:
+        logger.warning("[eve-chat] latest voice call unavailable", exc_info=True)
+        return None
+    return _aware(value) if isinstance(value, datetime) else None
+
+
+async def _chat_coverage(candidate_id: str) -> tuple[datetime | None, datetime | None]:
+    """Up to when calls are covered by chat messages, and the last chat activity.
+
+    The first message and every after-call message carry ``call_at``: the
+    call they followed up, or for a first message without a call, when it was
+    written. The last activity is only used for chats from before that marker
+    existed.
+    """
+    service = _service()
+    async with service.SessionLocal() as db:
+        result = await db.execute(
+            text("""
+                SELECT messages, updated_at FROM candidate_chat_sessions
+                WHERE candidate_id = :cid
+            """),
+            {"cid": candidate_id},
+        )
+        rows = [dict(row) for row in result.mappings().fetchall()]
+    covered: datetime | None = None
+    last_activity: datetime | None = None
+    for row in rows:
+        messages = eve_context._as_list(row.get("messages"))
+        if not messages:
+            continue
+        updated = row.get("updated_at")
+        if isinstance(updated, datetime):
+            updated = _aware(updated)
+            last_activity = max(last_activity or updated, updated)
+        for item in messages:
+            raw = item.get("call_at") if isinstance(item, dict) else None
+            try:
+                marked = _aware(datetime.fromisoformat(str(raw))) if raw else None
+            except ValueError:
+                marked = None
+            if marked is not None:
+                covered = max(covered or marked, marked)
+    return covered, last_activity
+
+
+async def after_call_due(candidate_id: str) -> datetime | None:
+    """The newest voice call, if Eve has not yet followed it up in the chat.
+
+    A candidate who chatted first (resume only, Maybe later) and talked to
+    Eve later gets the call-based first message, not a welcome back.
+    """
+    call_at = await latest_call_at(candidate_id)
+    if call_at is None:
+        return None
+    try:
+        covered, last_activity = await _chat_coverage(candidate_id)
+    except Exception:
+        logger.warning("[eve-chat] chat call coverage unavailable", exc_info=True)
+        return None
+    if covered is not None:
+        return call_at if call_at > covered else None
+    if last_activity is None:
+        return None  # no chat yet: the ordinary first message covers the call
+    return call_at if call_at > last_activity else None
+
+
+async def after_call_message(
+    candidate_id: str, session_id: str, call_at: datetime
+) -> dict[str, Any]:
+    """Thank the candidate for the call and ask one detail still missing.
+
+    Added to the existing conversation, once per call. Says the matches are
+    in New jobs too, unless Eve already told them.
+    """
+    service = _service()
+    context = await build_context(candidate_id)
+    jobs_ready, sites = await jobs_ready_state(candidate_id)
+    if jobs_ready:
+        async with service.SessionLocal() as db:
+            jobs_ready = not await _has_message_kind(db, candidate_id, JOBS_READY_KIND)
+    reply = await build_opening(
+        context,
+        candidate_id=candidate_id,
+        session_id=session_id,
+        jobs_ready=jobs_ready,
+        sites=sites,
+    )
+    marker = call_at.isoformat()
+    message = {
+        "role": "assistant",
+        "content": reply,
+        "kind": JOBS_READY_KIND if jobs_ready else AFTER_CALL_KIND,
+        "call_at": marker,
+    }
+    async with service.SessionLocal() as db:
+        async with db.begin():
+            # Same lock order as the first message and the welcome back.
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"eve-chat-opening:{candidate_id}"},
+            )
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"eve-chat:{candidate_id}:{session_id}"},
+            )
+            if await _has_message(db, candidate_id, {"call_at": marker}):
+                return {"reply": None, "created": False}
+            await _append_assistant_message(db, candidate_id, session_id, message)
+    return {"reply": reply, "created": True, "kind": message["kind"]}
+
+
 async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
-    """Return Eve's first message, or a welcome back after a break.
+    """Return Eve's first message, an after-call message, or a welcome back.
 
     A candidate with no chat gets a first message, created once: fixed
     wording that thanks them and asks one detail they have not given yet.
     When their matches are already in New jobs it says so too, so the
-    separate jobs-ready message is not needed. A candidate returning after a
-    break gets one welcome-back message.
+    separate jobs-ready message is not needed. A candidate who already chatted
+    and has since talked to Eve on a call gets the same kind of message for
+    that call. Otherwise, one returning after a break gets a welcome back.
     """
     service = _service()
     history, last_chat_at = await eve_context.load_chat_history(
         service.SessionLocal, candidate_id
     )
     if history:
+        call_at = await after_call_due(candidate_id)
+        if call_at is not None:
+            return await after_call_message(candidate_id, session_id, call_at)
         return await welcome_back_message(candidate_id, session_id, last_chat_at)
     context = await build_context(candidate_id)
     jobs_ready, sites = await jobs_ready_state(candidate_id)
@@ -2514,6 +2659,10 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
         # The opening already says the matches are ready; the marker stops
         # the separate jobs-ready message from repeating it.
         message["kind"] = JOBS_READY_KIND
+    # Calls up to here are covered by this message: the latest call, or now
+    # when there was none (resume only), so a later call is followed up.
+    covered_until = await latest_call_at(candidate_id) or datetime.now(UTC)
+    message["call_at"] = covered_until.isoformat()
     async with service.SessionLocal() as db:
         async with db.begin():
             await db.execute(

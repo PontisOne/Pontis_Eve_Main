@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -255,6 +256,8 @@ async def test_a_merged_opening_is_stored_with_the_jobs_ready_marker(
     result = await eve_v3.opening_message("c", "s")
     assert result["jobs_ready"] is True
     [stored] = json.loads(saved[0]["messages"])
+    # The first message records up to when voice calls are covered.
+    datetime.fromisoformat(stored.pop("call_at"))
     assert stored == {
         "role": "assistant",
         "content": result["reply"],
@@ -321,6 +324,6 @@ async def test_opening_message_saves_the_fixed_wording_once(monkeypatch) -> None
     )
     assert len(saved) == 1
     # No matches yet: no marker, so the jobs-ready message comes later.
-    assert json.loads(saved[0]["messages"]) == [
-        {"role": "assistant", "content": result["reply"]}
-    ]
+    [stored] = json.loads(saved[0]["messages"])
+    datetime.fromisoformat(stored.pop("call_at"))
+    assert stored == {"role": "assistant", "content": result["reply"]}

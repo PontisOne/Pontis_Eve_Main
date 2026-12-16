@@ -798,6 +798,65 @@ describe("Dashboard welcome back", () => {
     expect(config.__eveSilentError).toBe(true);
   });
 
+  it("asks for Eve's after-call message when a call was made since the chat started", async () => {
+    mockHistory(false);
+    const baseGet = axios.get.getMockImplementation();
+    axios.get.mockImplementation((url, config) => {
+      if (url.endsWith("/chat")) {
+        return Promise.resolve({
+          data: { messages: history, returning_after_break: false, after_call: true },
+        });
+      }
+      return baseGet(url, config);
+    });
+    axios.post.mockImplementation((url) => {
+      if (url.includes("/chat/opening")) {
+        return Promise.resolve({
+          data: { reply: "Thanks for the call! What salary are you hoping for?", created: true },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+    renderResult = render(<Dashboard />);
+    await waitForCondition(() =>
+      renderResult.container.textContent.includes("Thanks for the call!"),
+    );
+    const messages = [...renderResult.container.querySelectorAll('[data-testid="chat-transcript"] > div')].map(
+      (node) => node.textContent,
+    );
+    expect(messages.at(-1)).toBe("Thanks for the call! What salary are you hoping for?");
+  });
+
+  it("adds Eve's after-call message as soon as a call from the dashboard ends", async () => {
+    mockHistory(false);
+    axios.post.mockImplementation((url) => {
+      if (url.includes("/chat/opening")) {
+        return Promise.resolve({
+          data: { reply: "Thanks for the call! What salary are you hoping for?", created: true },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+    renderResult = render(<Dashboard />);
+    await waitForCondition(() => renderResult.container.textContent.includes("Backend roles in Pune."));
+    expect(axios.post.mock.calls.filter(([url]) => url.includes("/chat/opening"))).toHaveLength(0);
+
+    act(() => {
+      renderResult.container.querySelector('[data-testid="chat-mic-btn"]').click();
+    });
+    await waitForSelector(renderResult.container, '[data-testid="voice-intake"]');
+    await act(async () => {
+      await mockVoiceIntakeOnComplete?.({ status: "completed" });
+    });
+    await waitForCondition(() =>
+      renderResult.container.textContent.includes("Thanks for the call!"),
+    );
+    const calls = axios.post.mock.calls.filter(([url]) => url.includes("/chat/opening"));
+    expect(calls).toHaveLength(1);
+    expect(calls[0][0]).toContain("/candidate/cand-123/chat/opening");
+    expect(calls[0][2].__eveSilentError).toBe(true);
+  });
+
   it("does not ask for a welcome back during an ongoing conversation", async () => {
     mockHistory(false);
     renderResult = render(<Dashboard />);
