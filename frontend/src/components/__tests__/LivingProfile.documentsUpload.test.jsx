@@ -230,10 +230,10 @@ describe("Application-specific resumes", () => {
 });
 
 describe("Document viewing", () => {
-  it("resolves the session token at click time for the current resume", () => {
-    saveOnboardingState({ candidateId: "cand-1", candidateToken: "stored-token" });
+  it("submits the current resume form without a readable token", async () => {
+    saveOnboardingState({ candidateId: "cand-1", candidateToken: null });
     const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit() {
-      expect(this.querySelector("input[name='candidate_token']").value).toBe("stored-token");
+      expect(this.querySelector("input[name='candidate_token']")).toBeNull();
     });
     const { container, unmount } = render({
       resume: { filename: "cv.pdf", fingerprint: null },
@@ -243,6 +243,7 @@ describe("Document viewing", () => {
     act(() => {
       [...container.querySelectorAll("button")].find((button) => button.textContent === "View").click();
     });
+    await flush();
 
     expect(submitSpy).toHaveBeenCalledTimes(1);
     submitSpy.mockRestore();
@@ -331,9 +332,10 @@ describe("Document viewing", () => {
     unmount();
   });
 
-  it("does not submit a company-specific resume form without a persisted token", () => {
+  it("submits a company-specific resume form without a readable token", () => {
     saveOnboardingState({ candidateId: "cand-1", candidateToken: null });
     const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(() => {});
+    const openSpy = jest.spyOn(window, "open").mockReturnValue({ opener: null, close: jest.fn() });
     const { container, unmount } = render({
       resume: null,
       certificates: [],
@@ -344,8 +346,9 @@ describe("Document viewing", () => {
       container.querySelector("a[href*='application-resumes/app-1/view']").click();
     });
 
-    expect(submitSpy).not.toHaveBeenCalled();
-    expect(container.textContent).toContain("Your session has expired. Please sign in again.");
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    expect(document.querySelector("input[name='candidate_token']")).toBeNull();
+    openSpy.mockRestore();
     submitSpy.mockRestore();
     unmount();
   });

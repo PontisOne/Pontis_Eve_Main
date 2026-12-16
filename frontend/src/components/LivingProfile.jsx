@@ -1993,10 +1993,6 @@ function DocumentsTab({
     event.preventDefault();
     setDeleteError(null);
     const sessionToken = getSessionToken();
-    if (!sessionToken) {
-      setDeleteError("Your session has expired. Please sign in again.");
-      return;
-    }
     const viewWindowName = `eve-document-${Date.now()}`;
     const documentWindow = window.open("", viewWindowName);
     if (documentWindow) documentWindow.opener = null;
@@ -2012,11 +2008,13 @@ function DocumentsTab({
     form.action = `${API}${path}`;
     form.target = viewWindowName;
     form.style.display = "none";
-    const tokenField = document.createElement("input");
-    tokenField.type = "hidden";
-    tokenField.name = "candidate_token";
-    tokenField.value = sessionToken;
-    form.appendChild(tokenField);
+    if (sessionToken) {
+      const tokenField = document.createElement("input");
+      tokenField.type = "hidden";
+      tokenField.name = "candidate_token";
+      tokenField.value = sessionToken;
+      form.appendChild(tokenField);
+    }
     document.body.appendChild(form);
     form.submit();
     form.remove();
@@ -2051,10 +2049,6 @@ function DocumentsTab({
   const openResumeViewer = () => {
     setDeleteError(null);
     const sessionToken = getSessionToken();
-    if (!sessionToken) {
-      setDeleteError("Your session has expired. Please sign in again.");
-      return;
-    }
     setResumeViewerToken(sessionToken);
     setResumeViewerOpen(true);
   };
@@ -2224,12 +2218,14 @@ function DocumentsTab({
               target="eve-resume-viewer"
               className="hidden"
               ref={(form) => {
-                if (form && resumeViewerOpen && resumeViewerToken && form.dataset.submitted !== "true") {
-                  const tokenField = document.createElement("input");
-                  tokenField.type = "hidden";
-                  tokenField.name = "candidate_token";
-                  tokenField.value = resumeViewerToken;
-                  form.appendChild(tokenField);
+                if (form && resumeViewerOpen && form.dataset.submitted !== "true") {
+                  if (resumeViewerToken) {
+                    const tokenField = document.createElement("input");
+                    tokenField.type = "hidden";
+                    tokenField.name = "candidate_token";
+                    tokenField.value = resumeViewerToken;
+                    form.appendChild(tokenField);
+                  }
                   form.dataset.submitted = "true";
                   form.submit();
                 }
