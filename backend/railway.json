@@ -20,7 +20,8 @@
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261214_recommendation_forced_refresh.sql",
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261213_resume_fix_chat_messages.sql",
       "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261215_company_specific_application_resumes.sql",
-      "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261216_fix_company_resume_legacy_uniqueness.sql"
+      "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261216_fix_company_resume_legacy_uniqueness.sql",
+      "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261217_recommendation_batch_sites_searched.sql"
     ]
   }
 }

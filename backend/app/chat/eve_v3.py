@@ -11,6 +11,10 @@ Two safeguards keep Eve from asking again for something already answered:
 the "Already known" line in the system notes, and a repeat check on each
 drafted question. A draft that repeats is regenerated once; if the second
 draft still repeats, the repeating question is removed from the reply.
+
+The first message is not generated: it is fixed wording (one of four per
+kind) that thanks the candidate and asks the most useful detail they have not
+given yet. Every later reply ends with a next step, never a bare "Got it".
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -48,10 +53,6 @@ if CHAT_REASONING_EFFORT in {"none", "off", "false", "0"}:
     CHAT_REASONING_EFFORT = None
 MAX_CANDIDATE_MESSAGE_CHARS = 4000
 COMMAND_PLANNER_MAX_TOKENS = 1500
-OPENING_INSTRUCTION = (
-    "The candidate has just opened the chat on their dashboard and has not "
-    "written anything yet. Write your first message."
-)
 WELCOME_BACK_INSTRUCTION = (
     "The candidate has come back to the chat on their dashboard after a break "
     "and has not written anything yet. Write your welcome-back message."
@@ -196,6 +197,7 @@ _TOPICS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "availability",
         re.compile(
             r"\b(notice period|start date|when (could|can|would) you (start|join)"
+            r"|how soon (could|can|would) you"
             r"|available to (start|join)|joining)\b",
             re.I,
         ),
@@ -278,6 +280,9 @@ class KnownFacts:
     """Facts already on file, keyed by the repeat-check topic names."""
 
     facts: dict[str, str] = field(default_factory=dict)
+    # Countries they want to work in outside the one they live in. Work
+    # authorization only matters for these.
+    foreign_countries: list[str] = field(default_factory=list)
 
     @classmethod
     def build(
@@ -351,7 +356,16 @@ class KnownFacts:
         current = _current_job(display.get("experience"), resume)
         if current:
             facts["current job"] = current
-        return cls(facts)
+        home = str(base.get("country") or base_text).strip().lower()
+        foreign = [
+            str(country).strip()
+            for country in filters.get("target_countries") or []
+            # Unknown home country: we can't tell what is abroad, so don't guess.
+            if home
+            and str(country or "").strip()
+            and str(country).strip().lower() not in home
+        ]
+        return cls(facts, foreign)
 
 
 def _names(items: Any, key: str) -> list[str]:
@@ -566,11 +580,6 @@ def detail_already_covered(
         _similarity(detail, question) >= DETAIL_COVERED_SIMILARITY
         for question in asked_before
     )
-
-
-NO_REPEAT_FALLBACK = (
-    "Got it, thanks. Is there anything you'd like to add or change on your profile?"
-)
 
 
 def remove_questions(reply: str, questions: list[str]) -> str:
@@ -890,6 +899,9 @@ class ChatContext:
     # What the latest message is doing: "" (ordinary), CONFUSED_TURN or
     # CONTINUE_TURN. Set per turn by chat_turn.
     turn: str = ""
+    candidate_name: str = ""
+    # The matches the candidate can open now (rows from load_job_rows).
+    jobs: list[dict[str, Any]] = field(default_factory=list)
 
 
 async def _load_preferences(candidate_id: str) -> dict[str, Any]:
@@ -926,6 +938,10 @@ async def _load_certificates(candidate_id: str) -> list[dict[str, Any]]:
 MAX_CONTEXT_JOBS = 8
 MAX_CONTEXT_PASSED_JOBS = 5
 _JOB_REASON_CHARS = 220
+_JOB_REQUIREMENTS_CHARS = 260
+_JOB_SKILLS = 8
+# The job the candidate asks about gets its posting in full, within reason.
+_FOCUSED_JOB_CHARS = 2500
 
 
 def _has_active_subscription(candidate: dict[str, Any]) -> bool:
@@ -935,6 +951,47 @@ def _has_active_subscription(candidate: dict[str, Any]) -> bool:
         return bool(check(candidate))
     except Exception:
         return False
+
+
+def _structured(row: dict[str, Any]) -> dict[str, Any]:
+    value = row.get("structured_data")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _plain(value: Any, limit: int) -> str:
+    """One line of text from a string or list, cut at a word boundary."""
+    if isinstance(value, list):
+        value = "; ".join(str(item) for item in value if str(item or "").strip())
+    text_value = " ".join(str(value or "").split())
+    if len(text_value) <= limit:
+        return text_value
+    return text_value[:limit].rsplit(" ", 1)[0] + "…"
+
+
+def _job_experience(row: dict[str, Any]) -> str:
+    value = str(row.get("experience_required") or "").strip()
+    if not value:
+        return str(row.get("experience_level") or "").strip()
+    return f"{value} years" if re.fullmatch(r"\d+(\.\d+)?\+?", value) else value
+
+
+def _job_skills(row: dict[str, Any]) -> list[str]:
+    return (
+        _names(_structured(row).get("ai_key_skills"), "name")
+        or _names(row.get("skills_required"), "name")
+    )[:_JOB_SKILLS]
+
+
+def _job_requirements(row: dict[str, Any], limit: int) -> str:
+    return _plain(
+        _structured(row).get("ai_requirements_summary") or row.get("requirements"),
+        limit,
+    )
 
 
 def _job_line(row: dict[str, Any]) -> str:
@@ -949,6 +1006,15 @@ def _job_line(row: dict[str, Any]) -> str:
         value = str(row.get(key) or "").strip()
         if value:
             parts.append(value)
+    experience = _job_experience(row)
+    if experience:
+        parts.append(f"experience asked: {experience}")
+    skills = _job_skills(row)
+    if skills:
+        parts.append("key skills: " + ", ".join(skills))
+    requirements = _job_requirements(row, _JOB_REQUIREMENTS_CHARS)
+    if requirements:
+        parts.append(f"requirements: {requirements}")
     reason = " ".join(str(row.get("match_reason") or "").split())[:_JOB_REASON_CHARS]
     if reason:
         parts.append(f"why it matched: {reason}")
@@ -960,8 +1026,10 @@ def _job_line(row: dict[str, Any]) -> str:
     return "- " + "; ".join(parts)
 
 
-async def load_job_context(candidate_id: str, candidate: dict[str, Any]) -> str:
-    """The matches the candidate can already open on the New jobs tab.
+async def load_job_rows(
+    candidate_id: str, candidate: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The matches the candidate can open now, and the ones they passed on.
 
     Read-only. A free candidate sees only the matches they have unlocked,
     saved or applied to, so Eve never reveals a locked match. Any failure
@@ -993,7 +1061,10 @@ async def load_job_context(candidate_id: str, candidate: dict[str, Any]) -> str:
                 text(f"""
                     SELECT jd.title, jd.company_name, jd.location, jd.remote_policy,
                            jd.employment_type, jd.salary_range, cjr.match_reason,
-                           cjr.applied_at, cjr.tracked_at
+                           cjr.applied_at, cjr.tracked_at,
+                           jd.experience_required, jd.experience_level,
+                           jd.skills_required, jd.requirements,
+                           jd.responsibilities, jd.description, jd.structured_data
                     FROM candidate_job_recommendations cjr
                     JOIN job_descriptions jd ON jd.id = cjr.job_id
                     WHERE cjr.candidate_id = :cid
@@ -1029,6 +1100,12 @@ async def load_job_context(candidate_id: str, candidate: dict[str, Any]) -> str:
     except Exception:
         logger.warning("[eve-chat] passed-job context unavailable", exc_info=True)
         passed_rows = []
+    return match_rows, passed_rows
+
+
+def format_job_context(
+    match_rows: list[dict[str, Any]], passed_rows: list[dict[str, Any]]
+) -> str:
     lines = [line for line in (_job_line(row) for row in match_rows) if line]
     passed_lines = []
     for row in passed_rows:
@@ -1044,10 +1121,67 @@ async def load_job_context(candidate_id: str, candidate: dict[str, Any]) -> str:
         )
     sections = []
     if lines:
-        sections.append("Matches they can open now:\n" + "\n".join(lines))
+        sections.append(
+            "Matches they can open now (requirements are as the employer "
+            "posted them):\n" + "\n".join(lines)
+        )
     if passed_lines:
         sections.append("Recently marked Not for me:\n" + "\n".join(passed_lines))
     return "\n".join(sections)
+
+
+async def load_job_context(candidate_id: str, candidate: dict[str, Any]) -> str:
+    """The matches the candidate can already open on the New jobs tab."""
+    return format_job_context(*await load_job_rows(candidate_id, candidate))
+
+
+def focused_job(jobs: list[dict[str, Any]], message: str) -> dict[str, Any] | None:
+    """The listed match the candidate's message names, by company or title."""
+    text_value = (message or "").lower()
+    if not text_value:
+        return None
+    for row in jobs:
+        company = str(row.get("company_name") or "").strip().lower()
+        if len(company) >= 3 and re.search(
+            rf"(?<![a-z0-9]){re.escape(company)}(?![a-z0-9])", text_value
+        ):
+            return row
+    for row in jobs:
+        title = str(row.get("title") or "").strip().lower()
+        if len(title) >= 6 and title in text_value:
+            return row
+    return None
+
+
+def focused_job_note(row: dict[str, Any] | None) -> str:
+    """The full posting of the job the candidate is asking about."""
+    if not row:
+        return ""
+    title = str(row.get("title") or "").strip()
+    company = str(row.get("company_name") or "").strip()
+    lines = [
+        "\n\n# The job they are asking about",
+        f"{title} at {company}" if company else title,
+    ]
+    experience = _job_experience(row)
+    if experience:
+        lines.append(f"Experience asked: {experience}")
+    skills = _job_skills(row)
+    if skills:
+        lines.append("Key skills: " + ", ".join(skills))
+    for label, value in (
+        ("Requirements", _job_requirements(row, _FOCUSED_JOB_CHARS)),
+        ("Responsibilities", _plain(row.get("responsibilities"), _FOCUSED_JOB_CHARS)),
+        ("Description", _plain(row.get("description"), _FOCUSED_JOB_CHARS)),
+    ):
+        if value:
+            lines.append(f"{label}: {value}")
+    lines.append(
+        "Answer from this posting: say what the job is, what it asks for, and "
+        "how their resume and profile compare, plainly naming what they have "
+        "and what is missing. Never invent a requirement that is not listed."
+    )
+    return "\n".join(lines)
 
 
 def _meter(
@@ -1119,7 +1253,8 @@ async def build_context(candidate_id: str) -> ChatContext:
     percent, label = _strength(candidate, raw, preferences, meter)
     known = KnownFacts.build(writer, preferences, candidate)
     asked_before = previous_questions(history, voice)
-    job_matches = await load_job_context(candidate_id, candidate)
+    job_rows, passed_rows = await load_job_rows(candidate_id, candidate)
+    job_matches = format_job_context(job_rows, passed_rows)
     notes = eve_context.build_system_notes(
         writer=writer,
         analyst=analyst,
@@ -1191,6 +1326,8 @@ async def build_context(candidate_id: str) -> ChatContext:
         history=history,
         voice_transcript=voice,
         known=known,
+        candidate_name=str(candidate.get("name") or ""),
+        jobs=job_rows,
     )
 
 
@@ -1248,8 +1385,10 @@ STYLE_NOTES = {
         "matches, the way a sharp career coach would. Use as many sentences as "
         f"the answer needs, up to five (under {MAX_HELP_REPLY_CHARS} characters), "
         "plain text, no lists or headings. A short answer is best when a short "
-        "answer is enough. Finish the answer first; a follow-up question is "
-        "optional and only if it helps them."
+        "answer is enough. Finish the answer first, then end with one short "
+        "offer of a next step they can simply say yes to, such as help with a "
+        "specific line or a listed match worth a look. Do not add a profile "
+        "question after advice."
     ),
 }
 
@@ -1320,67 +1459,185 @@ def turn_type(message: str) -> str:
     return ""
 
 
-# Forward steps when a conversation reply would otherwise end the exchange.
-# Ordered by how much each detail matters for the search; each key is a
-# KnownFacts topic, so a fact already on file is never asked for again.
+# The details that matter for the job search, most useful first. Each key is
+# a KnownFacts topic and each question matches that topic's pattern in
+# _TOPICS, so once it is asked and answered (or skipped) it counts as asked
+# and is never asked again.
 _NEXT_STEP_QUESTIONS = (
     ("target roles", "What kind of role do you want next?"),
     ("where they are based", "Which city are you based in right now?"),
-    ("work mode", "What work setup suits you best?"),
+    ("work mode", "What work setup suits you best: remote, hybrid or in office?"),
     ("availability", "How soon could you start a new role?"),
     ("pay expectation", "What pay are you aiming for in your next role?"),
+    ("relocation", "Would you relocate to another city for the right role?"),
+    (
+        "employment type",
+        "Are you looking for full-time, contract or freelance work?",
+    ),
+    ("work authorization", "Do you need visa sponsorship to work in {country}?"),
+    (
+        "certifications",
+        "Do you hold any certifications worth adding to your profile?",
+    ),
 )
+# How a candidate's own words answer a topic before the profile writer has
+# saved it ("I'm on a 30 day notice period"). Only topics whose answers are
+# recognisable without guessing are listed.
+_ANSWER_PATTERNS: dict[str, re.Pattern[str]] = {
+    "work mode": _TOPIC_PATTERNS["work mode"],
+    "relocation": _TOPIC_PATTERNS["relocation"],
+    "availability": re.compile(
+        r"\b(notice period|serving notice|immediate(ly)? (joiner|join|start)"
+        r"|can (join|start))\b",
+        re.I,
+    ),
+    "pay expectation": re.compile(
+        r"\b(salary|ctc|lpa|lakhs?|per annum|compensation)\b", re.I
+    ),
+    "employment type": _TOPIC_PATTERNS["employment type"],
+    "work authorization": _TOPIC_PATTERNS["work authorization"],
+}
 _NEXT_STEP_JOBS = "Want to look through the roles on your New jobs tab together?"
+# Next steps once no detail is missing, tried in order, skipping any Eve has
+# already offered so the candidate never sees the same line twice in a row.
+_CLOSING_OFFERS = (
+    _NEXT_STEP_JOBS,
+    "Is there anything else you'd like help with in your job search?",
+    "Is there anything on your profile you'd like to change?",
+)
+# After advice, a gentle offer rather than a profile question.
+_HELP_OFFERS = (
+    "Want me to help with anything else on this?",
+    _NEXT_STEP_JOBS,
+    "Is there anything on your profile you'd like to change?",
+)
 
 
-def next_step_question(context: ChatContext, latest_message: str) -> str:
-    """The most useful question not yet answered or asked, else a jobs nudge."""
-    asked = previous_questions(
-        [*context.history, {"role": "user", "content": latest_message}],
-        context.voice_transcript,
+def _candidate_lines(context: ChatContext, latest_message: str) -> list[str]:
+    """Everything the candidate said, in chat and on the voice call."""
+    lines = [
+        str(item.get("content") or "")
+        for item in context.history
+        if item.get("role") == "user"
+    ]
+    lines.extend(
+        line[len("Caller:") :]
+        for line in (context.voice_transcript or "").splitlines()
+        if line.startswith("Caller:")
     )
+    if latest_message:
+        lines.append(latest_message)
+    return lines
+
+
+def missing_questions(
+    context: ChatContext, latest_message: str = ""
+) -> list[tuple[str, str]]:
+    """(topic, question) for every search detail not yet known, said or asked.
+
+    A detail counts as answered when it is on file, when the candidate said
+    it (in chat or on the call), or when Eve already asked about it and the
+    candidate replied, even with "I don't know" or a change of subject.
+    """
+    history = list(context.history)
+    if latest_message:
+        history.append({"role": "user", "content": latest_message})
+    asked = previous_questions(history, context.voice_transcript)
+    said = _candidate_lines(context, latest_message)
+    missing: list[tuple[str, str]] = []
     for topic, question in _NEXT_STEP_QUESTIONS:
         if topic in context.known.facts:
             continue
-        if not find_repeats(
-            question,
-            known=context.known,
-            asked_before=asked,
-            latest_message=latest_message,
+        if topic == "work authorization":
+            if not context.known.foreign_countries:
+                continue  # only matters for roles abroad
+            question = question.format(
+                country=" or ".join(context.known.foreign_countries[:2])
+            )
+        answer = _ANSWER_PATTERNS.get(topic)
+        if answer and any(answer.search(line) for line in said):
+            continue
+        if find_repeats(
+            question, known=context.known, asked_before=asked, latest_message=""
         ):
-            return question
-    return _NEXT_STEP_JOBS
+            continue
+        missing.append((topic, question))
+    return missing
 
 
-_STOCK_ACKNOWLEDGEMENT = re.compile(
-    r"^\s*(?:got it|noted|good to know|nice to know|sounds good|okay|ok|sure"
-    r"|understood|makes sense|great|perfect|cool|alright)\b",
-    re.I,
+def closing_offer(
+    context: ChatContext, offers: tuple[str, ...] = _CLOSING_OFFERS
+) -> str:
+    """The first next-step offer Eve has not already made in this chat."""
+    offered = " ".join(
+        str(item.get("content") or "")
+        for item in context.history
+        if item.get("role") == "assistant"
+    )
+    return next((offer for offer in offers if offer not in offered), offers[0])
+
+
+def next_step_question(context: ChatContext, latest_message: str) -> str:
+    """The most useful question not yet answered or asked, else a next step."""
+    missing = missing_questions(context, latest_message)
+    return missing[0][1] if missing else closing_offer(context)
+
+
+# Stock acknowledgements that tell the candidate nothing. A reply made only of
+# these ("Got it.", "Noted, thanks!") leaves them not knowing what to do next.
+_STOCK = (
+    r"(?:got it|noted|good to know|nice to know|sounds good|okay|ok|sure"
+    r"|understood|makes sense|great|perfect|cool|alright|all right|awesome"
+    r"|no problem|of course|that'?s (?:great|good|helpful|fine|noted)"
+    r"|thanks?(?: you)?(?: so much)?"
+    r"(?: for (?:sharing|that|letting me know|the update|telling me))?)"
 )
+_STOCK_OPENER = re.compile(rf"^\s*{_STOCK}\s*[,.!:;\u2014-]+\s*", re.I)
+_FILLER_ONLY = re.compile(rf"^\s*(?:{_STOCK}[\s,.!]*)*$", re.I)
 
 
-def ensure_next_step(reply: str, context: ChatContext, latest_message: str) -> str:
-    """Never let a conversation reply end the exchange with nowhere to go.
+def strip_stock_openers(reply: str) -> str:
+    """Drop leading "Got it, " style filler, keeping what follows it."""
+    value = (reply or "").strip()
+    while True:
+        match = _STOCK_OPENER.match(value)
+        if not match or match.end() >= len(value):
+            break
+        value = value[match.end() :]
+    if value[:1].islower():
+        value = value[0].upper() + value[1:]
+    return value
 
-    After "yes", "done" or "anything is fine", or when the repeat check has
-    removed a question and left only "Got it, ...", a reply without a
-    question gives the candidate nothing to answer and the chat stalls.
-    Other replies without a question (an edit confirmation, an answer) stand.
+
+def ensure_next_step(
+    reply: str,
+    context: ChatContext,
+    latest_message: str,
+    *,
+    style: str = CHAT_STYLE,
+) -> str:
+    """Every reply ends with something the candidate can answer or act on.
+
+    Stock openers ("Got it, ...") are dropped and a reply made only of them
+    becomes the next question. A reply that ends without a question gets one:
+    the next missing search detail, or after advice a gentle offer of more
+    help, so the chat never stalls on a dead end.
     """
-    text_value = (reply or "").strip()
+    text_value = strip_stock_openers(reply)
+    if _FILLER_ONLY.match(text_value):
+        return next_step_question(context, latest_message)
     if _questions(text_value):
-        return reply
-    if not text_value:
+        return text_value
+    if style == HELP_STYLE:
+        next_step = closing_offer(context, _HELP_OFFERS)
+    elif context.turn == CONTINUE_TURN and len(text_value) <= 90:
+        # Restating "anything works for you" adds nothing; move on.
         return next_step_question(context, latest_message)
-    if len(text_value) > 90:
-        return reply  # a real answer, including one accepting "yes" to an offer
-    if context.turn == CONTINUE_TURN:
-        # Restating "Got it, anything works for you." adds nothing; move on.
-        return next_step_question(context, latest_message)
-    if _STOCK_ACKNOWLEDGEMENT.match(text_value) and "profile" not in text_value.lower():
-        # Keep the reaction to what they said, but give them somewhere to go.
-        return f"{text_value} {next_step_question(context, latest_message)}"
-    return reply
+    else:
+        next_step = next_step_question(context, latest_message)
+    if text_value[-1] not in ".!":
+        text_value += "."
+    return f"{text_value} {next_step}"
 
 
 def _sentences(reply: str) -> list[str]:
@@ -1588,8 +1845,9 @@ async def _generate_checked(
         candidate_id,
         len(trimmed),
     )
-    # Never send the repeated question back when removing it leaves nothing.
-    return trimmed or NO_REPEAT_FALLBACK
+    # Never send the repeated question back when removing it leaves nothing;
+    # ask the next detail that is still missing instead.
+    return trimmed or next_step_question(context, latest_message)
 
 
 # ---------------------------------------------------------------------------
@@ -1626,6 +1884,7 @@ async def chat_turn(request: Any) -> Any:
 
     context = await build_context(candidate_id)
     context.system_prompt += profile_command_note(outcome)
+    context.system_prompt += focused_job_note(focused_job(context.jobs, message))
     context.turn = turn_type(message)
     # "what's next" or "I didn't get you" is conversation, not a help request.
     style = CHAT_STYLE if context.turn else reply_style(message)
@@ -1647,8 +1906,9 @@ async def chat_turn(request: Any) -> Any:
         session_id=request.session_id,
         style=style,
     )
-    if style == CHAT_STYLE and not outcome.applied:
-        reply = ensure_next_step(reply, context, message)
+    # Every reply, including an edit confirmation or advice, ends with a
+    # clear next step.
+    reply = ensure_next_step(reply, context, message, style=style)
 
     updated = list(session_messages)
     if not already_saved:
@@ -1817,11 +2077,373 @@ async def welcome_back_message(
     return {"reply": reply, "created": True, "kind": WELCOME_BACK_KIND}
 
 
+# ---------------------------------------------------------------------------
+# First message: fixed wording, never a question already answered
+# ---------------------------------------------------------------------------
+
+# The first message is written by code, not the model, so it always thanks
+# the candidate and never asks for something they already gave. Each kind has
+# four wordings with the same meaning, picked at random, so two people who
+# compare their chats don't see the same text. {name} is ", Priya" (or "")
+# and {hi} is "Hi Priya" (or "Hi").
+OPENING_CALL = "call"  # the call covered their target role and more
+OPENING_SHORT_CALL = "short_call"  # the call ended early or covered little
+OPENING_RESUME = "resume"  # no voice call, only the resume
+OPENING_COMPLETE = "complete"  # nothing important is missing
+OPENING_TEMPLATES: dict[str, tuple[str, ...]] = {
+    OPENING_CALL: (
+        "Thanks{name}! I've got a good picture of you from our call. A few "
+        "more details will help me find you better matches. {question}",
+        "Thanks for the chat{name}! I learned a lot about you on the call. "
+        "Just a few more details and your matches will get sharper. {question}",
+        "Great talking with you{name}! I have a solid picture of what you're "
+        "after. A couple more details will help me find better matches. "
+        "{question}",
+        "Thanks{name}, that call gave me plenty to work with. A few more "
+        "answers and I can find you even better matches. {question}",
+    ),
+    OPENING_SHORT_CALL: (
+        "Thanks{name}! We only had a quick chat, so let's cover a few basics "
+        "to get your matches right. {question}",
+        "Thanks for jumping on the call{name}! It was short, so I'd like to "
+        "fill in a few basics for better matches. {question}",
+        "Thanks{name}! Our call was brief, so a few quick details will help "
+        "me find the right roles for you. {question}",
+        "Good to meet you{name}! We didn't get to cover much on the call, so "
+        "let's fill in a few basics. {question}",
+    ),
+    OPENING_RESUME: (
+        "{hi}, I've gone through your resume. A few quick details will help "
+        "me find you the right roles. {question}",
+        "{hi}! Your resume gives me a good start. A few more details will "
+        "help me find you better matches. {question}",
+        "{hi}, thanks for sharing your resume. Let's add a few details so I "
+        "can find the right roles for you. {question}",
+        "{hi}! I've read through your resume. A few quick answers and your "
+        "matches will get sharper. {question}",
+    ),
+    OPENING_COMPLETE: (
+        "Thanks{name}! Your profile looks complete. {question}",
+        "Thanks{name}! I have everything I need for now. {question}",
+        "Thanks{name}, your profile is in great shape. {question}",
+        "Thanks{name}! You're all set for now. {question}",
+    ),
+}
+# Replaced in tests to pick a fixed wording.
+_choose_wording = random.choice
+# At most this many model checks for paraphrased answers per first message.
+OPENING_MAX_CHECKS = 4
+
+
+def first_name(name: str) -> str:
+    """The candidate's first name for a greeting, or "" when there is none."""
+    value = (name or "").strip()
+    if not value or "@" in value:
+        return ""
+    first = value.split()[0].strip(",.")
+    if first.islower() or first.isupper():
+        first = first.capitalize()
+    return first
+
+
+def opening_kind(context: ChatContext, covered: set[str]) -> str:
+    """Which first message fits what Eve learned on the call, if there was one."""
+    if not (context.voice_transcript or "").strip():
+        return OPENING_RESUME
+    if "target roles" in covered and len(covered) >= 2:
+        return OPENING_CALL
+    return OPENING_SHORT_CALL
+
+
+async def opening_question(
+    context: ChatContext, *, candidate_id: str, session_id: str
+) -> tuple[str, set[str]]:
+    """The first missing detail to ask about, and the details already covered.
+
+    The code filter knows what is on file, said or asked. The call can answer
+    a topic in words the filter misses ("I want backend work" to "What are
+    you looking for?"), so a model check confirms each pick before it is used.
+    """
+    topics = [topic for topic, _ in _NEXT_STEP_QUESTIONS]
+    missing = missing_questions(context)
+    covered = set(topics) - {topic for topic, _ in missing}
+    if not context.known.foreign_countries:
+        covered.discard("work authorization")
+    evidence = answered_evidence(context.history, context.voice_transcript)
+    for index, (topic, question) in enumerate(missing):
+        if index >= OPENING_MAX_CHECKS or not evidence:
+            return question, covered
+        if not await _revisits_answered_topic(
+            question,
+            evidence,
+            "",
+            candidate_id=candidate_id,
+            session_id=session_id,
+        ):
+            return question, covered
+        covered.add(topic)
+    return "", covered
+
+
+# When matches are already in New jobs as the first message is written, one
+# message carries both, instead of two Eve messages back to back. {sites} is
+# "112 company career sites", or "company career sites" for a small count.
+OPENING_WITH_JOBS_TEMPLATES: dict[str, tuple[str, ...]] = {
+    OPENING_CALL: (
+        "Thanks{name}! I've got a good picture of you from our call, and I've "
+        "already gone through openings from {sites}. Your strongest matches "
+        "are in the New jobs tab. A few more details will sharpen them "
+        "further. {question}",
+        "Thanks for the chat{name}! I learned a lot about you, and I've "
+        "already searched {sites} for you. Your best matches are waiting in "
+        "the New jobs tab. A couple more details will make them even better. "
+        "{question}",
+        "Great talking with you{name}! I've already gone through {sites} and "
+        "picked your strongest matches. They're in the New jobs tab. Just a "
+        "few more details will sharpen them. {question}",
+        "Thanks{name}, that call gave me plenty to work with. I've already "
+        "scanned openings across {sites}, and your top matches are in the New "
+        "jobs tab. A few more answers will make them even sharper. {question}",
+    ),
+    OPENING_SHORT_CALL: (
+        "Thanks{name}! Even from our quick chat, I've gone through openings "
+        "from {sites} and picked your best matches. They're in the New jobs "
+        "tab. Let's cover a few basics to sharpen them. {question}",
+        "Thanks for jumping on the call{name}! I've already searched {sites}, "
+        "and your first matches are in the New jobs tab. The call was short, "
+        "so a few basics will improve them. {question}",
+        "Thanks{name}! I've gone through {sites} and shortlisted matches for "
+        "you in the New jobs tab. Our call was brief, so a few quick details "
+        "will make them better. {question}",
+        "Good to meet you{name}! I've already scanned openings across {sites}, "
+        "and your matches are in the New jobs tab. We didn't cover much on the "
+        "call, so let's fill in a few basics. {question}",
+    ),
+    OPENING_RESUME: (
+        "{hi}, I've gone through your resume and searched {sites} for you. "
+        "Your strongest matches are in the New jobs tab. A few quick details "
+        "will sharpen them. {question}",
+        "{hi}! Using your resume, I've gone through openings from {sites}. "
+        "Your best matches are waiting in the New jobs tab. A few more details "
+        "will make them even better. {question}",
+        "{hi}, thanks for sharing your resume. I've already searched {sites} "
+        "and put your top matches in the New jobs tab. Let's add a few details "
+        "to sharpen them. {question}",
+        "{hi}! I've read your resume and scanned openings across {sites}. "
+        "Your matches are ready in the New jobs tab. A few quick answers will "
+        "make them sharper. {question}",
+    ),
+    OPENING_COMPLETE: (
+        "Thanks{name}! Your profile looks complete, and I've gone through "
+        "openings from {sites}. Your strongest matches are in the New jobs "
+        "tab. {question}",
+        "Thanks{name}! I have everything I need, and I've already searched "
+        "{sites} for you. Your best matches are waiting in the New jobs tab. "
+        "{question}",
+        "Thanks{name}, your profile is in great shape. I've scanned openings "
+        "across {sites} and put your top matches in the New jobs tab. "
+        "{question}",
+        "Thanks{name}! You're all set. I've gone through {sites} and "
+        "shortlisted your best fits in the New jobs tab. {question}",
+    ),
+}
+
+
+async def build_opening(
+    context: ChatContext,
+    *,
+    candidate_id: str,
+    session_id: str,
+    jobs_ready: bool = False,
+    sites: int | None = None,
+) -> str:
+    """Eve's first message: thanks by name, then one detail still missing.
+
+    With ``jobs_ready`` the message also says the matches are in New jobs,
+    quoting how many company career sites were searched.
+    """
+    question, covered = await opening_question(
+        context, candidate_id=candidate_id, session_id=session_id
+    )
+    kind = opening_kind(context, covered)
+    if not question:
+        kind = OPENING_COMPLETE
+        question = JOBS_READY_NEXT if jobs_ready else closing_offer(context)
+    name = first_name(context.candidate_name)
+    templates = OPENING_WITH_JOBS_TEMPLATES if jobs_ready else OPENING_TEMPLATES
+    return _choose_wording(templates[kind]).format(
+        name=f", {name}" if name else "",
+        hi=f"Hi {name}" if name else "Hi",
+        question=question,
+        sites=sites_phrase(sites),
+    )
+
+
+# ---------------------------------------------------------------------------
+# "Your matches are ready": one message, the first time jobs are available
+# ---------------------------------------------------------------------------
+
+JOBS_READY_KIND = "jobs_ready"
+# Below this many sites, a number would undersell the search; say it without.
+JOBS_READY_MIN_SITES = 20
+JOBS_READY_TEMPLATES = (
+    "I went through openings from {sites} and picked the strongest matches "
+    "for your profile. They're waiting for you in the New jobs tab.",
+    "I've searched {sites} and brought together the roles that fit you best. "
+    "You'll find them in your New jobs tab.",
+    "Good news! After going through openings on {sites}, I've shortlisted "
+    "your strongest matches. They're ready in your New jobs tab.",
+    "I scanned openings across {sites} and picked the best fits for your "
+    "profile. Take a look in your New jobs tab.",
+)
+JOBS_READY_NEXT = "Want me to walk you through the top few?"
+# When Eve's last question is still unanswered, point back to it instead of
+# asking a second one.
+JOBS_READY_PENDING = (
+    "Whenever you're ready, I'd still love your answer to my question above."
+)
+
+
+def sites_phrase(sites: int | None) -> str:
+    return (
+        f"{sites} company career sites"
+        if sites and sites >= JOBS_READY_MIN_SITES
+        else "company career sites"
+    )
+
+
+def jobs_ready_text(sites: int | None, *, question_pending: bool) -> str:
+    message = _choose_wording(JOBS_READY_TEMPLATES).format(sites=sites_phrase(sites))
+    return f"{message} {JOBS_READY_PENDING if question_pending else JOBS_READY_NEXT}"
+
+
+async def _has_message_kind(db: Any, candidate_id: str, kind: str) -> bool:
+    result = await db.execute(
+        text("""
+            SELECT 1 FROM candidate_chat_sessions
+            WHERE candidate_id = :cid AND messages @> CAST(:probe AS jsonb)
+            LIMIT 1
+        """),
+        {"cid": candidate_id, "probe": json.dumps([{"kind": kind}])},
+    )
+    return result.fetchone() is not None
+
+
+async def _append_assistant_message(
+    db: Any, candidate_id: str, session_id: str, message: dict[str, Any]
+) -> None:
+    payload = json.dumps([message], ensure_ascii=False)
+    updated = await db.execute(
+        text("""
+            UPDATE candidate_chat_sessions
+            SET messages = COALESCE(messages, '[]'::jsonb)
+                           || CAST(:message AS jsonb),
+                updated_at = now()
+            WHERE candidate_id = :cid AND session_id = :sid
+        """),
+        {"cid": candidate_id, "sid": session_id, "message": payload},
+    )
+    if getattr(updated, "rowcount", 0) == 0:
+        await db.execute(
+            text("""
+                INSERT INTO candidate_chat_sessions
+                    (id, candidate_id, session_id, messages)
+                VALUES (gen_random_uuid(), :cid, :sid, CAST(:message AS jsonb))
+            """),
+            {"cid": candidate_id, "sid": session_id, "message": payload},
+        )
+
+
+async def _latest_batch_summary(candidate_id: str) -> tuple[int | None, int]:
+    """Sites searched for the newest batch, and how many of its matches show."""
+    from app.job_ingestion.lifecycle import candidate_visible_where
+
+    service = _service()
+    try:
+        async with service.SessionLocal() as db:
+            result = await db.execute(
+                text(f"""
+                    SELECT batch.sites_searched,
+                           (SELECT COUNT(*)
+                            FROM candidate_job_recommendations cjr
+                            JOIN job_descriptions jd ON jd.id = cjr.job_id
+                            WHERE cjr.batch_id = batch.id
+                              AND cjr.hidden_at IS NULL
+                              AND {candidate_visible_where("jd")}) AS visible
+                    FROM candidate_recommendation_batches batch
+                    WHERE batch.candidate_id = :cid
+                    ORDER BY batch.generated_at DESC, batch.id DESC
+                    LIMIT 1
+                """),
+                {"cid": candidate_id},
+            )
+            row = result.mappings().fetchone()
+    except Exception:
+        logger.warning("[eve-chat] batch summary unavailable", exc_info=True)
+        return None, 0
+    if not row:
+        return None, 0
+    sites = row.get("sites_searched")
+    return (int(sites) if sites is not None else None), int(row.get("visible") or 0)
+
+
+async def jobs_ready_state(candidate_id: str) -> tuple[bool, int | None]:
+    """Whether New jobs is open to them and holds matches, and sites searched."""
+    from app.jobs.router import _roles_are_open
+
+    candidate = await _service()._get_candidate_row(candidate_id)
+    if not _roles_are_open(candidate):
+        return False, None
+    sites, visible = await _latest_batch_summary(candidate_id)
+    return bool(visible), sites
+
+
+async def jobs_ready_message(candidate_id: str, session_id: str) -> dict[str, Any]:
+    """Tell the candidate, once, that their matches are in the New jobs tab.
+
+    Sent only after the conversation has started (the first message comes
+    first), only when the New jobs tab is open to them and holds matches, and
+    never twice: the message is stored with a marker.
+    """
+    service = _service()
+    none: dict[str, Any] = {"reply": None, "created": False}
+    history, _ = await eve_context.load_chat_history(service.SessionLocal, candidate_id)
+    if not history:
+        return none
+    ready, sites = await jobs_ready_state(candidate_id)
+    if not ready:
+        return none
+    last = history[-1]
+    reply = jobs_ready_text(
+        sites,
+        question_pending=last["role"] == "assistant"
+        and bool(_questions(last["content"])),
+    )
+    async with service.SessionLocal() as db:
+        async with db.begin():
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"eve-chat-jobs-ready:{candidate_id}"},
+            )
+            if await _has_message_kind(db, candidate_id, JOBS_READY_KIND):
+                return none
+            await _append_assistant_message(
+                db,
+                candidate_id,
+                session_id,
+                {"role": "assistant", "content": reply, "kind": JOBS_READY_KIND},
+            )
+    return {"reply": reply, "created": True, "kind": JOBS_READY_KIND}
+
+
 async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
     """Return Eve's first message, or a welcome back after a break.
 
-    A candidate with no chat gets a first message, generated once. A
-    candidate returning after a break gets one welcome-back message.
+    A candidate with no chat gets a first message, created once: fixed
+    wording that thanks them and asks one detail they have not given yet.
+    When their matches are already in New jobs it says so too, so the
+    separate jobs-ready message is not needed. A candidate returning after a
+    break gets one welcome-back message.
     """
     service = _service()
     history, last_chat_at = await eve_context.load_chat_history(
@@ -1830,14 +2452,19 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
     if history:
         return await welcome_back_message(candidate_id, session_id, last_chat_at)
     context = await build_context(candidate_id)
-    context.system_prompt += STYLE_NOTES[CHAT_STYLE]
-    reply = await _generate(
+    jobs_ready, sites = await jobs_ready_state(candidate_id)
+    reply = await build_opening(
         context,
-        [{"role": "user", "content": OPENING_INSTRUCTION}],
-        latest_message="",
         candidate_id=candidate_id,
         session_id=session_id,
+        jobs_ready=jobs_ready,
+        sites=sites,
     )
+    message: dict[str, Any] = {"role": "assistant", "content": reply}
+    if jobs_ready:
+        # The opening already says the matches are ready; the marker stops
+        # the separate jobs-ready message from repeating it.
+        message["kind"] = JOBS_READY_KIND
     async with service.SessionLocal() as db:
         async with db.begin():
             await db.execute(
@@ -1854,7 +2481,7 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
             )
             if existing.fetchone():
                 return {"reply": None, "created": False}
-            payload = json.dumps([{"role": "assistant", "content": reply}])
+            payload = json.dumps([message])
             updated = await db.execute(
                 text("""
                     UPDATE candidate_chat_sessions
@@ -1872,4 +2499,4 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
                     """),
                     {"cid": candidate_id, "sid": session_id, "messages": payload},
                 )
-    return {"reply": reply, "created": True}
+    return {"reply": reply, "created": True, "jobs_ready": jobs_ready}
