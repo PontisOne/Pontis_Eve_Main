@@ -90,7 +90,8 @@ class CommandOutcome:
     """What happened to one chat message, in candidate-safe terms."""
 
     # none | applied | partial | clarify | refused | failed | undo_options
-    # | undo_empty
+    # | undo_empty | offer (an experience line Eve asks before adding)
+    # | declined (the candidate said no to that line)
     status: str = "none"
     changes: list[dict[str, Any]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
@@ -98,6 +99,8 @@ class CommandOutcome:
     refusal: str | None = None
     undo_options: list[dict[str, Any]] = field(default_factory=list)
     rebuild: bool = False
+    # For "offer": {"role": {company, title, start}, "label", "text"}.
+    offer: dict[str, Any] | None = None
 
     @property
     def applied(self) -> bool:
@@ -525,6 +528,8 @@ async def execute_chat_commands(
                 {**item, "selected": item["id"] in meant} for item in options
             ],
         )
+    if planned["intent"] == "offer":
+        return experience_offer(planned, view)
     vague_question = edit_requests.vague_edit_request(message)
     if planned["intent"] != "edit":
         # "Add something to my hobbies" is an edit without a value: ask for
@@ -594,6 +599,32 @@ async def execute_chat_commands(
             problems=problems,
         )
 
+    return await _save_resolved(
+        candidate_id,
+        resolved,
+        problems,
+        planned["clarification"],
+        get_profile_payload=get_profile_payload,
+        session_factory=session_factory,
+        increment_matching_profile_revision=increment_matching_profile_revision,
+        invalidate_profile_cache=invalidate_profile_cache,
+        progress=progress,
+    )
+
+
+async def _save_resolved(
+    candidate_id: str,
+    resolved: list[commands.ResolvedCommand],
+    problems: list[str],
+    clarification: str | None,
+    *,
+    get_profile_payload: Callable[[str], Awaitable[dict[str, Any]]],
+    session_factory: Callable[[], Any],
+    increment_matching_profile_revision: Callable[[Any, str], Awaitable[None]],
+    invalidate_profile_cache: Callable[[str], Awaitable[Any]] | None,
+    progress: Callable[[str, str], Awaitable[None]],
+) -> CommandOutcome:
+    """Save resolved edits, then check each one shows on the profile."""
     await progress("found", "Found it: " + _places(resolved))
     await progress("saving", "Updating your profile…")
     try:
@@ -668,7 +699,115 @@ async def execute_chat_commands(
         status="partial" if problems else "applied",
         changes=changes or unchanged,
         problems=problems,
-        clarification=planned["clarification"] if problems else None,
+        clarification=clarification if problems else None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Experience lines Eve asks about first
+# ---------------------------------------------------------------------------
+
+
+def experience_offer(planned: dict[str, Any], view: dict[str, Any]) -> CommandOutcome:
+    """Turn a fact the candidate told about a job into a line Eve offers to add.
+
+    Nothing is saved here: Eve asks first and ``apply_experience_offer`` adds
+    the line only after the candidate says yes.
+    """
+    lines = [item for item in planned["operations"] if item.get("op") == "add_line"]
+    if not lines:
+        if planned["clarification"]:
+            return CommandOutcome(
+                status="clarify", clarification=planned["clarification"]
+            )
+        return CommandOutcome(status="none")
+    item = lines[0]
+    if edit_requests.placeholder_operation(item):
+        return CommandOutcome(status="none")
+    try:
+        command = commands.resolve(item, view)
+        commands.check_allowed(command.op)
+    except commands.CommandError:
+        return CommandOutcome(status="none")
+    role = next(
+        entry for entry in view["experience"] if entry["id"] == str(item["role_id"])
+    )
+    text_value = command.op["text"]
+    if commands.key(text_value) in {
+        commands.key(line["text"]) for line in role["lines"]
+    }:
+        return CommandOutcome(status="none")
+    label = " at ".join(part for part in (role["title"], role["company"]) if part)
+    return CommandOutcome(
+        status="offer",
+        offer={"role": command.op["role"], "label": label, "text": text_value},
+    )
+
+
+async def apply_experience_offer(
+    candidate_id: str,
+    offer: dict[str, Any],
+    *,
+    get_profile_payload: Callable[[str], Awaitable[dict[str, Any]]],
+    session_factory: Callable[[], Any],
+    increment_matching_profile_revision: Callable[[Any, str], Awaitable[None]],
+    invalidate_profile_cache: Callable[[str], Awaitable[Any]] | None = None,
+    report: ProgressReporter | None = None,
+) -> CommandOutcome:
+    """Add the experience line the candidate just agreed to."""
+
+    async def progress(stage: str, label: str) -> None:
+        if report is None:
+            return
+        try:
+            await report(stage, label)
+        except Exception:  # progress is cosmetic; never fail the edit for it
+            logger.debug("[profile-commands] progress report failed", exc_info=True)
+
+    role = _as_dict(offer.get("role"))
+    try:
+        view = commands.build_view(await get_profile_payload(candidate_id))
+        match = next(
+            (
+                entry
+                for entry in view["experience"]
+                if commands.key(entry["company"]) == commands.key(role.get("company"))
+                and commands.key(entry["title"]) == commands.key(role.get("title"))
+            ),
+            None,
+        )
+        if match is None:
+            return CommandOutcome(
+                status="failed",
+                problems=["I couldn't find that role on your profile any more."],
+            )
+        command = commands.resolve(
+            {
+                "op": "add_line",
+                "role_id": match["id"],
+                "text": offer.get("text"),
+                "after_line": None,
+            },
+            view,
+        )
+        commands.check_allowed(command.op)
+    except commands.CommandError as error:
+        return CommandOutcome(status="failed", problems=[str(error)])
+    except Exception:
+        logger.exception(
+            "[profile-commands] experience offer failed candidate=%s", candidate_id
+        )
+        return CommandOutcome(status="failed")
+    return await _save_resolved(
+        candidate_id,
+        [command],
+        [],
+        None,
+        get_profile_payload=get_profile_payload,
+        session_factory=session_factory,
+        increment_matching_profile_revision=increment_matching_profile_revision,
+        invalidate_profile_cache=invalidate_profile_cache,
+        progress=progress,
     )
 
 

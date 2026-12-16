@@ -15,6 +15,7 @@ ahead of completed_seq) and ``resume_stale_runs`` picks it up again.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import re
@@ -281,6 +282,57 @@ def _edit_message(edit: dict[str, Any]) -> str:
     )
 
 
+def _experience_of(writer: dict[str, Any] | None) -> list[Any]:
+    display = _as_dict(_as_dict(writer).get("display"))
+    experience = display.get("experience")
+    return experience if isinstance(experience, list) else []
+
+
+def experience_is_frozen(
+    previous_writer: dict[str, Any],
+    *,
+    new_voice_call: bool,
+    resume_fingerprint: str,
+    saved_resume_fingerprint: str,
+    edits: list[dict[str, Any]],
+) -> bool:
+    """True when nothing in this run may change the experience lines.
+
+    Experience comes from the resume and the voice call; the chat changes it
+    only through explicit edits, which are re-applied on top after the save.
+    So an ordinary chat message keeps every role's lines word for word. A new
+    call, a new resume or a manual editor change to experience rebuilds them.
+    A profile saved before resume fingerprints were recorded counts as having
+    the same resume.
+    """
+    if not _experience_of(previous_writer) or new_voice_call:
+        return False
+    if saved_resume_fingerprint and saved_resume_fingerprint != resume_fingerprint:
+        return False
+    return not any("work_experience" in _as_dict(edit.get("changes")) for edit in edits)
+
+
+def keep_previous_experience(
+    writer: dict[str, Any], previous_writer: dict[str, Any]
+) -> None:
+    """Put the previous experience lines and role documents back unchanged."""
+    display = writer.get("display")
+    if not isinstance(display, dict):
+        return
+    display["experience"] = copy.deepcopy(_experience_of(previous_writer))
+    previous_roles = [
+        document
+        for document in _as_list(previous_writer.get("semantic_documents"))
+        if isinstance(document, dict) and document.get("type") == "role"
+    ]
+    if previous_roles and isinstance(writer.get("semantic_documents"), list):
+        writer["semantic_documents"] = [
+            document
+            for document in writer["semantic_documents"]
+            if not (isinstance(document, dict) and document.get("type") == "role")
+        ] + copy.deepcopy(previous_roles)
+
+
 def _writer_certification_names(writer: dict[str, Any] | None) -> list[str]:
     display = _as_dict(_as_dict(writer).get("display"))
     return [
@@ -375,6 +427,9 @@ async def run_latest(candidate_id: str) -> None:
         raw.get("eve_ai")
     ).get("writer_voice_fingerprint")
     evidence = role_evidence.build_role_evidence(candidate)
+    resume_fingerprint = role_evidence.voice_fingerprint(
+        eve_context.resume_text(candidate)
+    )
     chat_messages, _ = await eve_context.load_chat_history(
         deps.session_factory, candidate_id
     )
@@ -457,6 +512,18 @@ async def run_latest(candidate_id: str) -> None:
         writer = await _complete_writer(
             deps, candidate_id, inputs, writer_result, evidence, new_voice_call
         )
+        if experience_is_frozen(
+            previous_writer,
+            new_voice_call=new_voice_call,
+            resume_fingerprint=resume_fingerprint,
+            saved_resume_fingerprint=str(
+                _as_dict(raw.get("eve_ai")).get("writer_resume_fingerprint") or ""
+            ),
+            edits=edits,
+        ):
+            # A chat message never rewords experience; explicit chat edits
+            # are re-applied on top of these lines when the run is saved.
+            keep_previous_experience(writer, previous_writer)
     if isinstance(role_evaluation, BaseException):
         role_evaluation = None
 
@@ -479,6 +546,7 @@ async def run_latest(candidate_id: str) -> None:
         previous_certifications=_writer_certification_names(previous_writer),
         new_messages_text="\n".join(item["content"] for item in new_messages),
         voice_fingerprint=voice_fingerprint,
+        resume_fingerprint=resume_fingerprint,
     )
     if not saved:
         return
@@ -856,6 +924,7 @@ async def _save(
     new_messages_text: str = "",
     role_evaluation: dict[str, Any] | None = None,
     voice_fingerprint: str = "",
+    resume_fingerprint: str = "",
 ) -> bool:
     deps = _deps()
     async with deps.session_factory() as db:
@@ -892,6 +961,8 @@ async def _save(
                 # Record which voice transcript this profile absorbed, so the
                 # next run knows whether a call is new.
                 eve_ai_patch["writer_voice_fingerprint"] = voice_fingerprint
+                # And which resume, so a new resume rebuilds experience.
+                eve_ai_patch["writer_resume_fingerprint"] = resume_fingerprint
             set_writer = (
                 "jsonb_set(base, '{profile_writer}', CAST(:writer AS jsonb), true)"
                 if writer is not None

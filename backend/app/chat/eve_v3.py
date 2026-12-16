@@ -31,6 +31,7 @@ from typing import Any
 from fastapi import HTTPException
 from sqlalchemy import text
 
+from app.chat import experience_offer
 from app.profile import command_service, eve_context, eve_prompts, eve_runner
 from app.profile.role_evaluation import (
     evidence_fingerprint,
@@ -744,6 +745,26 @@ async def _run_profile_commands(
     )
 
 
+async def _apply_experience_offer(
+    offer: dict[str, Any],
+    candidate_id: str,
+    *,
+    report: command_service.ProgressReporter | None = None,
+) -> command_service.CommandOutcome:
+    """Add the experience line the candidate just said yes to."""
+    service = _service()
+    runner = eve_runner._deps()
+    return await command_service.apply_experience_offer(
+        candidate_id,
+        offer,
+        get_profile_payload=service._get_candidate_profile_payload,
+        session_factory=runner.session_factory,
+        increment_matching_profile_revision=runner.increment_matching_profile_revision,
+        invalidate_profile_cache=service.profile_cache.invalidate,
+        report=report,
+    )
+
+
 def _describe_value(value: Any) -> str:
     if value is None or value == "":
         return "(empty)"
@@ -783,6 +804,22 @@ def profile_command_note(outcome: command_service.CommandOutcome) -> str:
                 + " Say so plainly and ask what they want instead."
             )
         return note
+    if outcome.status == "offer" and outcome.offer:
+        role = outcome.offer.get("label") or "one of their roles"
+        return (
+            "\nEXPERIENCE LINE OFFERED, NOT SAVED. The candidate told you something "
+            f"about their work as {role}. "
+            "Nothing was added to their profile. React to what they said in a few "
+            "words, then ask exactly this and nothing else: "
+            f"{experience_offer.question(outcome.offer)} Do not say it was added "
+            "and do not ask any other question."
+        )
+    if outcome.status == "declined":
+        return (
+            "\nEXPERIENCE LINE NOT ADDED. The candidate said no to adding the line "
+            "you offered, so nothing was added. Acknowledge it in a few words and "
+            "move on; do not offer it again."
+        )
     if outcome.status == "clarify":
         return (
             "\nPROFILE EDIT NOT MADE YET. The candidate asked to change their profile, "
@@ -1877,6 +1914,15 @@ FALSE_PROMISE_CORRECTION = (
 )
 
 
+def with_offer_question(reply: str, offer: dict[str, Any]) -> str:
+    """The reply's reaction followed by the exact offer question."""
+    offer_question = experience_offer.question(offer)
+    if offer_question in reply:
+        return reply
+    reaction = remove_questions(reply, _questions(reply)).strip()
+    return f"{reaction} {offer_question}".strip()
+
+
 def promises_unsaved_edit(reply: str) -> bool:
     """True when a reply promises a profile edit Eve cannot make later."""
     return bool(_FALSE_PROMISE.search(reply or ""))
@@ -1961,13 +2007,20 @@ async def chat_turn(request: Any) -> Any:
     # "Yes" to Eve's offer to widen the search is applied by the better-jobs
     # flow itself, so it must not also run as an edit here.
     answers_offer = better_jobs.answers_offer(message, session_messages)
-    outcome = (
-        command_service.CommandOutcome(status="none")
-        if answers_offer
-        else await _run_profile_commands(
+    # A yes or no to Eve's question "Should I add ... to your experience?"
+    # decides that one line; anything else goes to the edit planner as usual.
+    line_offer = experience_offer.pending_offer(session_messages)
+    line_choice = experience_offer.choice(message) if line_offer else None
+    if answers_offer:
+        outcome = command_service.CommandOutcome(status="none")
+    elif line_offer is not None and line_choice is True:
+        outcome = await _apply_experience_offer(line_offer, candidate_id, report=report)
+    elif line_offer is not None and line_choice is False:
+        outcome = command_service.CommandOutcome(status="declined")
+    else:
+        outcome = await _run_profile_commands(
             message, candidate_id, request.session_id, session_messages, report=report
         )
-    )
 
     async def remember_unlock() -> None:
         from app.jobs.router import _roles_are_open
@@ -2076,6 +2129,10 @@ async def chat_turn(request: Any) -> Any:
             candidate_id=candidate_id,
             session_id=request.session_id,
         )
+        if outcome.status == "offer" and outcome.offer:
+            # The offer question is the reply's only question, word for word,
+            # so the candidate's yes or no clearly answers it.
+            reply = with_offer_question(reply, outcome.offer)
         # Every reply, including an edit confirmation or advice, ends with a
         # clear next step.
         reply = ensure_next_step(reply, context, message, style=style)
@@ -2092,6 +2149,8 @@ async def chat_turn(request: Any) -> Any:
                 if jobs_turn is not None
                 else role_turn.fields
                 if role_turn is not None and role_turn.reply
+                else experience_offer.fields(outcome.offer)
+                if outcome.status == "offer" and outcome.offer
                 else {}
             ),
         }
@@ -2101,7 +2160,11 @@ async def chat_turn(request: Any) -> Any:
     # richer resume/voice/chat projection without making the chat response wait
     # for another model call; the client uses this sequence to refresh later.
     seq = await eve_runner.request_profile_ai(candidate_id, source="chat")
-    profile_edits = outcome.public() if outcome.status != "none" else None
+    profile_edits = (
+        outcome.public()
+        if outcome.status not in {"none", "offer", "declined"}
+        else None
+    )
     if jobs_turn is not None and jobs_turn.profile_edits:
         profile_edits = jobs_turn.profile_edits
     return service.ChatResponse(
