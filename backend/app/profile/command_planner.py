@@ -25,10 +25,12 @@ Decide whether MESSAGE asks to change the profile: an instruction or correction 
 
 Answers to Eve's own profile questions are edits too, so they are saved right away. If the last assistant message in RECENT_CONVERSATION asked about pay or salary, notice period or start date, relocation, work mode, employment type, preferred locations, hobbies, skills or certifications, and MESSAGE answers it with a usable value, save that answer: salary_expectation and availability take the candidate's own words ("i am aiming for 7lpa" sets "7lpa", "i can join in 15 days" sets "15 days"), but availability must say how soon: an answer such as "within some days", "soon" or "after some time" is an edit with no operations and the clarification "How many days' notice do you need before you can start? For example: immediately, 15 days or 30 days."; willing_to_relocate takes true or false; remote_preference takes Remote, Hybrid, On-site or Flexible; employment_types takes Full-time, Part-time, Contract, Freelance or Internship ("full time roles better fits me" adds "Full-time"). The same holds when the candidate states one of these job-search preferences unprompted or corrects Eve for skipping it ("I haven't answered relocation. I am open for relocation" sets willing_to_relocate to true). An answer without a usable value ("not sure", "everything", "depends", "mid level") is not an edit. Never turn an answer about target roles or seniority into an edit.
 
+Facts about a job become an offer, never a silent edit. If MESSAGE is not an instruction but tells something new about the candidate's work in one of the roles in PROFILE (a responsibility, tool, team, scale or result that the role's lines do not already say, for example "I also led a team of 5 at TCS"), return intent "offer" with exactly one add_line operation (after_line null) for that role. Its text is one short bullet of at most 18 words that starts with a verb, built only from what the candidate said, in the third person with no name or pronouns. Use the role they name; if they name none, use the current role (rule 5) only when they have one role or clearly talk about their current job; otherwise return intent "offer", no operations, and a clarification asking which role it was, naming the options. Job-search preferences, skills mentioned without a job, plans and opinions are never offers.
+
 Never save a placeholder as a value. If MESSAGE asks to add, change or remove something but the value is missing or only a stand-in ("add something to hobbies", "update my experience", "change it", "put some skills"), return intent "edit", no operations, and a clarification that asks for the exact value, for example "Sure, which hobbies should I add to your profile?".
 
 Output schema:
-{"intent": "edit" | "undo" | "none", "operations": [ ... ], "undo_ids": [ ... ], "clarification": string or null, "refusal": string or null}
+{"intent": "edit" | "undo" | "offer" | "none", "operations": [ ... ], "undo_ids": [ ... ], "clarification": string or null, "refusal": string or null}
 
 Operations (use ids and line numbers exactly as in PROFILE; lines are 1-based):
 {"op":"set_field","field":F,"value":V}  F is one of name, headline, summary, location, availability, salary_expectation, additional_information, remote_preference (Remote, Hybrid, On-site or Flexible), willing_to_relocate (true/false)
@@ -92,7 +94,7 @@ def _parse(content: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError("not an object")
     intent = parsed.get("intent")
-    if intent not in {"edit", "undo", "none"}:
+    if intent not in {"edit", "undo", "offer", "none"}:
         raise ValueError("bad intent")
     operations = parsed.get("operations") or []
     if not isinstance(operations, list):
