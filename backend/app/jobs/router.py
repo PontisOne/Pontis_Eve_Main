@@ -50,6 +50,7 @@ from .service import (
 )
 from app.resume_fix.chat_service import (
     append_messages as append_resume_fix_messages,
+    change_key as resume_fix_change_key,
     apply_changes_to_resume as apply_resume_fix_changes,
     clear_messages as clear_resume_fix_messages,
     fallback_opening_message,
@@ -1662,6 +1663,10 @@ _NO_SAFE_CHANGE_MESSAGE = (
     "resume, so nothing was changed. Where did you use it, and in which section "
     "should it go?"
 )
+_ALREADY_ADDED_MESSAGE = (
+    "That's already on your resume for this job, so there's nothing new to add. "
+    "What would you like to improve next?"
+)
 
 
 @router.delete("/candidate/{candidate_id}/jobs/{rec_id}/resume-chat")
@@ -1713,6 +1718,21 @@ async def resume_chat(
         if change.get("change_id") in rejected
     }
     user_messages = [item["content"] for item in history if item.get("role") == "user"]
+    # Anything already added (saved, or approved in the editor and not saved
+    # yet) is not offered again, whichever place in the editor added it.
+    scoped_resume = (
+        _parse_raw_data(scoped_state.get("parsed_resume_json"))
+        if scoped_state
+        else None
+    )
+    already_added = [
+        *(
+            scoped_resume.get("_applied_document_changes") or []
+            if isinstance(scoped_resume, dict)
+            else []
+        ),
+        *list((request.resume or {}).get("document_changes") or []),
+    ]
     changes = finalize_resume_fix_changes(
         reply["document_changes"],
         current_resume,
@@ -1720,13 +1740,22 @@ async def resume_chat(
         rejected_contents,
         document_text=str(context.get("document_text") or ""),
         document_sections=context.get("document_sections") or None,
+        existing_changes=already_added,
     )
     message = reply["message"]
     if reply["document_changes"] and not changes:
         # Eve's words describe a change that cannot be made safely (no
         # matching section, or not backed by what the candidate said): do not
         # let the reply promise a suggestion that is not there.
-        message = _NO_SAFE_CHANGE_MESSAGE
+        added_keys = {resume_fix_change_key(item) for item in already_added} - {None}
+        proposed_keys = {
+            resume_fix_change_key(item) for item in reply["document_changes"]
+        } - {None}
+        message = (
+            _ALREADY_ADDED_MESSAGE
+            if proposed_keys and proposed_keys <= added_keys
+            else _NO_SAFE_CHANGE_MESSAGE
+        )
     await append_resume_fix_messages(
         SessionLocal,
         candidate_id,

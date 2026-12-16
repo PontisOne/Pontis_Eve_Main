@@ -432,3 +432,60 @@ describe("ResumeEditor gap suggestions", () => {
     await unmount();
   });
 });
+
+describe("ResumeEditor: a skill or line is added only once", () => {
+  const addedSkill = { change_id: "a", section: "skills", action: "add_skill", content: "Kubernetes", requires_approval: true };
+  const addedLine = { change_id: "b", section: "work_experience", action: "add_detail", target_entry_identifier: "Acme", content: "Deployed services on Kubernetes.", requires_approval: true };
+  beforeEach(() => {
+    window.localStorage.clear();
+    chatPayload = {
+      messages: [{ id: "m1", role: "assistant", content: "Want these changes?" }],
+      pending_suggestion: { document_changes: [
+        { ...addedSkill, change_id: "c", content: "kubernetes" },
+        { ...addedLine, change_id: "d", content: "Deployed services on  Kubernetes" },
+        { ...addedLine, change_id: "e", content: "Built CI pipelines with GitHub Actions." },
+        { ...addedLine, change_id: "f", content: "Built CI pipelines with GitHub Actions." },
+      ] },
+    };
+    axios.get.mockImplementation(async (url) => {
+      if (url.endsWith("/resume-chat")) return { data: chatPayload };
+      return { data: {
+        resume,
+        match_score: 50,
+        missing_skills: ["Kubernetes"],
+        skill_gaps: [
+          { skill: "Kubernetes", classification: "missing", requirement_type: "required" },
+          { skill: "Docker", classification: "missing", requirement_type: "required" },
+        ],
+        recommendation_resume: { exists: true, applied_document_change_ids: ["a", "b"], applied_document_changes: [addedSkill, addedLine] },
+      } };
+    });
+  });
+
+  it("does not offer again what was already added, in the chat or on the gap list", async () => {
+    const { container, unmount } = await renderEditor();
+
+    const offered = Array.from(container.querySelectorAll('[data-testid="eve-suggestion-change"]')).map((item) => item.textContent);
+    expect(offered).toHaveLength(1);
+    expect(offered[0]).toContain("Built CI pipelines");
+    const gapItem = (skill) => Array.from(container.querySelectorAll('[data-testid="skill-gap-item"]')).find((item) => item.textContent.includes(skill));
+    expect(gapItem("Kubernetes").querySelector('[data-testid="skill-gap-added"]')).not.toBeNull();
+    expect(gapItem("Kubernetes").querySelector("button")).toBeNull();
+    expect(gapItem("Docker").querySelector('[data-testid="skill-gap-have"]')).not.toBeNull();
+    await unmount();
+  });
+
+  it("does not apply an already-added change when the candidate says yes", async () => {
+    chatPayload.pending_suggestion.document_changes = chatPayload.pending_suggestion.document_changes.slice(0, 2);
+    const { container, unmount } = await renderEditor();
+
+    expect(byTestId(container, "eve-suggestion")).toBeNull();
+    axios.post.mockResolvedValueOnce({ data: { message: "Great, what next?", document_changes: [] } });
+    await type(container, "yes");
+    // Nothing was left to approve, so "yes" goes to Eve as a normal message.
+    expect(axios.post.mock.calls[0][0]).toMatch(/\/resume-chat$/);
+    await waitForAutoSave();
+    expect(matchSaves()).toHaveLength(0);
+    await unmount();
+  });
+});

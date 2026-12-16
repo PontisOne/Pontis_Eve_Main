@@ -529,6 +529,9 @@ def _validate_change(
             )
             if target_entry is None:
                 raise ValueError("target entry is ambiguous or missing")
+            entry = list(current_resume.get(section) or [])[target_entry]
+            if _find_once(_entry_text(entry), content):
+                raise ValueError("line is already in that entry")
         if action == "add_skill":
             existing = {
                 canonical_skill_key(skill)
@@ -549,6 +552,23 @@ def _validate_change(
     }
 
 
+def change_key(change: Any) -> tuple[str, str] | None:
+    """What a change adds, independent of its id: a skill or a line of text.
+
+    Two changes with the same key add the same thing, so once one of them is
+    applied (from any place in the editor) the other is no longer offered.
+    """
+    if not isinstance(change, dict):
+        return None
+    content = _normalize_space(change.get("content"))
+    if not content:
+        return None
+    if change.get("action") == "add_skill":
+        return ("skill", canonical_skill_key(content))
+    words = re.findall(r"[a-z0-9+#]+", content.casefold())
+    return ("text", " ".join(words)) if words else None
+
+
 def finalize_changes(
     changes: Iterable[Any],
     current_resume: dict[str, Any],
@@ -556,14 +576,19 @@ def finalize_changes(
     rejected_contents: set[str] | None = None,
     document_text: str = "",
     document_sections: Iterable[str] | None = None,
+    existing_changes: Iterable[Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Keep only safe, well-targeted changes and give each a server id.
 
     ``document_sections`` are the sections the uploaded resume has. When it
     is known, a change that would need a section the resume does not have is
     dropped: Fix My Resume never creates a new section.
+
+    ``existing_changes`` are changes already applied or approved for this
+    job's resume; a change that adds the same skill or line again is dropped.
     """
     sections = set(document_sections or ())
+    existing = {key for key in map(change_key, existing_changes or ()) if key}
     accepted: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     rejected = {item.casefold() for item in (rejected_contents or set())}
@@ -583,7 +608,10 @@ def finalize_changes(
                 change["section"],
             )
             continue
-        key = (change["section"], change["action"], change["content"].casefold())
+        key = change_key(change)
+        if key in existing:
+            logger.info("resume_fix_change_dropped reason=already added")
+            continue
         if key in seen or change["content"].casefold() in rejected:
             continue
         seen.add(key)

@@ -70,3 +70,19 @@ describe("SkillGapPanel", () => {
     await view.unmount();
   });
 });
+
+describe("SkillGapPanel added gaps", () => {
+  it("shows a gap that was already added as done, with no buttons, and skips it as next step", async () => {
+    const view = await renderPanel({
+      skillGaps: [gap("Docker", "missing"), gap("Kafka", "missing")],
+      added: new Set(["docker"]),
+      onAction: vi.fn(),
+    });
+    const items = Array.from(view.container.querySelectorAll('[data-testid="skill-gap-item"]'));
+    const docker = items.find((item) => item.textContent.includes("Docker"));
+    expect(docker.querySelector('[data-testid="skill-gap-added"]').textContent).toBe("Added to your resume.");
+    expect(docker.querySelector("button")).toBeNull();
+    expect(byTestId(view.container, "skill-gap-next").textContent).toContain("Kafka");
+    await view.unmount();
+  });
+});
