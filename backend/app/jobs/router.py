@@ -2066,6 +2066,72 @@ async def get_tracked_jobs(
         for r in results
     ]
 
+@router.get("/candidate/{candidate_id}/earlier-jobs")
+async def get_earlier_jobs(
+    candidate_id: str, authorization: str | None = Header(default=None)
+):
+    """Matches replaced when the candidate asked Eve for better jobs.
+
+    A free candidate sees only the ones they had unlocked, so a match that was
+    locked in New jobs is never revealed here either.
+    """
+    _authorize_candidate(candidate_id, authorization)
+    candidate = await _get_candidate_row(candidate_id)
+    access_clause = (
+        ""
+        if _has_active_subscription(candidate)
+        else """
+                  AND EXISTS (
+                      SELECT 1 FROM candidate_daily_job_access access
+                      WHERE access.candidate_id = cjr.candidate_id
+                        AND access.recommendation_id = cjr.id)"""
+    )
+    async with SessionLocal() as db:
+        rows = await db.execute(
+            text(f"""
+                SELECT
+                    cjr.id AS rec_id,
+                    cjr.job_id,
+                    cjr.match_score,
+                    cjr.replaced_at,
+                    jd.title,
+                    jd.company_name,
+                    jd.location,
+                    jd.salary_range,
+                    jd.job_url,
+                    jd.company_logo_url
+                FROM candidate_job_recommendations cjr
+                JOIN job_descriptions jd ON jd.id = cjr.job_id
+                WHERE cjr.candidate_id = :cid
+                  AND cjr.hidden_reason = 'replaced'
+                  AND {candidate_visible_where("jd")}
+                  {access_clause}
+                ORDER BY cjr.replaced_at DESC NULLS LAST,
+                         cjr.recommendation_rank ASC NULLS LAST
+                LIMIT 50
+            """),
+            {"cid": candidate_id},
+        )
+        results = rows.mappings().fetchall()
+    return [
+        {
+            "id": str(r["rec_id"]),
+            "job_id": str(r["job_id"]) if r["job_id"] else None,
+            "title": r["title"] or "",
+            "company": r["company_name"] or "",
+            "location": r["location"] or "",
+            "salary": r["salary_range"] or "",
+            "job_url": r["job_url"] or None,
+            "logo": r["company_logo_url"] or None,
+            "match_score": float(r["match_score"])
+            if r["match_score"] is not None
+            else None,
+            "replaced_at": r["replaced_at"].isoformat() if r["replaced_at"] else None,
+        }
+        for r in results
+    ]
+
+
 @router.post("/candidate/{candidate_id}/jobs/{rec_id}/track")
 async def track_job(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)

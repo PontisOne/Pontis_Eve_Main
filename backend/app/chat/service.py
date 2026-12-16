@@ -977,6 +977,9 @@ class ChatResponse(BaseModel):
     # {"status", "changes": [{section, label, before, after, highlight}],
     #  "sections", "problems"}. The client refreshes and highlights them.
     profile_edits: dict[str, Any] | None = None
+    # New jobs changed this turn ("done"), or a search for fresh matches is
+    # still running ("pending"); the client reloads the jobs list.
+    jobs_refresh: Literal["done", "pending"] | None = None
 
 
 class CandidateContextFact(BaseModel):

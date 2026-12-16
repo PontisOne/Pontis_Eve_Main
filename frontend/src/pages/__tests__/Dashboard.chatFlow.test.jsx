@@ -601,6 +601,57 @@ describe("Dashboard chat flow regressions", () => {
     expect(calls[0][2].__eveSilentError).toBe(true);
   });
 
+  it("reloads New jobs when Eve finds fresh matches, now or after a slow search", async () => {
+    saveOnboardingState({ candidateId: "cand-123", isOpenToMatches: true, activeTab: "jobs" });
+    mockRequests([makeProfile({ profile_strength_percent: 90 })]);
+    mockChatReplies([
+      {
+        data: {
+          reply: "I've found 4 new matches. Want me to walk you through them?",
+          jobs_refresh: "done",
+        },
+      },
+      { data: { reply: "I'm still searching. Anything else?", jobs_refresh: "pending" } },
+    ]);
+    const jobListCalls = () =>
+      axios.get.mock.calls.filter(([url]) => url.endsWith("/candidate/cand-123/jobs")).length;
+
+    renderResult = renderDashboard();
+    await waitForSelector(renderResult.container, '[data-testid="jobs-deck"]');
+    act(() => {
+      Array.from(renderResult.container.querySelectorAll("button"))
+        .find((b) => b.textContent?.includes("Chat with Eve"))
+        ?.click();
+    });
+    await waitForSelector(renderResult.container, '[data-testid="chat-hub"]');
+    const input = renderResult.container.querySelector('[data-testid="chat-text-input"]');
+    const send = renderResult.container.querySelector('[data-testid="chat-send-btn"]');
+
+    let before = jobListCalls();
+    act(() => {
+      setInputValue(input, "show me better jobs");
+      send.click();
+    });
+    await waitForCondition(() => renderResult.container.textContent.includes("4 new matches"));
+    await waitForCondition(() => jobListCalls() > before);
+
+    act(() => {
+      setInputValue(input, "show me different jobs");
+      send.click();
+    });
+    await waitForCondition(() => renderResult.container.textContent.includes("still searching"));
+    before = jobListCalls();
+    await act(async () => {
+      jest.advanceTimersByTime(45000);
+    });
+    await waitForCondition(() => jobListCalls() > before);
+    before = jobListCalls();
+    await act(async () => {
+      jest.advanceTimersByTime(45000);
+    });
+    await waitForCondition(() => jobListCalls() > before);
+  });
+
   it("renders a fresh Eve reply for a new salary message instead of replaying the prior reply", async () => {
     saveOnboardingState({ candidateId: "cand-123", isOpenToMatches: true, activeTab: "jobs" });
     mockRequests([

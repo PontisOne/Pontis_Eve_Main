@@ -3485,8 +3485,13 @@ async def _trigger_matching(
     chat_session_id: str | None = None,
     chat_request_id: str | None = None,
     chat_owner_token: str | None = None,
+    exclude_job_ids: Any = None,
 ) -> Any:
-    """Fire-and-forget: refresh semantic job matches for a candidate."""
+    """Fire-and-forget: refresh semantic job matches for a candidate.
+
+    ``exclude_job_ids`` leaves out matches the candidate has already seen
+    (Eve's "show me better jobs").
+    """
     try:
         from candidate_job_matching_service import refresh_candidate_job_matches
         from candidate_job_matching_service import MatchingRefreshResult
@@ -3539,10 +3544,14 @@ async def _trigger_matching(
                     "request_id": chat_request_id,
                     "owner_token": chat_owner_token,
                 },
+                **({"exclude_job_ids": exclude_job_ids} if exclude_job_ids else {}),
             )
         else:
             refreshed = await refresh_candidate_job_matches(
-                candidate_id, candidate, SessionLocal
+                candidate_id,
+                candidate,
+                SessionLocal,
+                **({"exclude_job_ids": exclude_job_ids} if exclude_job_ids else {}),
             )
         if isinstance(refreshed, bool):
             refreshed = MatchingRefreshResult(

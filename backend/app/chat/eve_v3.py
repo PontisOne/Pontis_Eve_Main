@@ -1052,11 +1052,6 @@ async def load_job_rows(
     )
     try:
         async with service.SessionLocal() as db:
-            latest_batch = """
-                (SELECT id FROM candidate_recommendation_batches
-                 WHERE candidate_id = :cid
-                 ORDER BY generated_at DESC, id DESC LIMIT 1)
-            """
             matches = await db.execute(
                 text(f"""
                     SELECT jd.title, jd.company_name, jd.location, jd.remote_policy,
@@ -1069,7 +1064,6 @@ async def load_job_rows(
                     JOIN job_descriptions jd ON jd.id = cjr.job_id
                     WHERE cjr.candidate_id = :cid
                       AND cjr.hidden_at IS NULL
-                      AND cjr.batch_id = {latest_batch}
                       AND {candidate_visible_where("jd")}
                       AND COALESCE(jd.opportunity_type, 'jobs') = 'jobs'
                       {access_clause}
@@ -1091,6 +1085,7 @@ async def load_job_rows(
                     FROM candidate_job_recommendations cjr
                     JOIN job_descriptions jd ON jd.id = cjr.job_id
                     WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NOT NULL
+                      AND COALESCE(cjr.hidden_reason, '') <> 'replaced'
                     ORDER BY cjr.hidden_at DESC
                     LIMIT {MAX_CONTEXT_PASSED_JOBS}
                 """),
@@ -1864,12 +1859,21 @@ async def chat_turn(request: Any) -> Any:
         raise HTTPException(status_code=400, detail="Please type a message for Eve.")
     message = latest.content.strip()[:MAX_CANDIDATE_MESSAGE_CHARS]
 
+    from app.chat import better_jobs
+
     session_messages = await service._load_chat_window(candidate_id, request.session_id)
     # Explicit edits are applied by code, before Eve replies, so the reply can
     # only describe what is actually on the profile now.
     report = _progress_reporter(request)
-    outcome = await _run_profile_commands(
-        message, candidate_id, request.session_id, session_messages, report=report
+    # "Yes" to Eve's offer to widen the search is applied by the better-jobs
+    # flow itself, so it must not also run as an edit here.
+    answers_offer = better_jobs.answers_offer(message, session_messages)
+    outcome = (
+        command_service.CommandOutcome(status="none")
+        if answers_offer
+        else await _run_profile_commands(
+            message, candidate_id, request.session_id, session_messages, report=report
+        )
     )
     if report is not None:
         stage, label = (
@@ -1898,33 +1902,66 @@ async def chat_turn(request: Any) -> Any:
     )
     if not already_saved:
         conversation = [*conversation, {"role": "user", "content": message}]
-    reply = await _generate(
+
+    async def run_edit(edit_text: str) -> command_service.CommandOutcome:
+        return await _run_profile_commands(
+            edit_text, candidate_id, request.session_id, session_messages, report=report
+        )
+
+    searching = answers_offer or better_jobs.asks_for_better_jobs(message)
+    if report is not None and searching:
+        try:
+            await report("searching", "Eve is looking for new matches…")
+        except Exception:
+            logger.debug("[eve-chat] progress report failed", exc_info=True)
+    jobs_turn = await better_jobs.handle_turn(
+        message,
         context,
-        conversation,
-        latest_message=message,
         candidate_id=candidate_id,
         session_id=request.session_id,
-        style=style,
+        session_messages=session_messages,
+        run_profile_commands=run_edit,
     )
-    # Every reply, including an edit confirmation or advice, ends with a
-    # clear next step.
-    reply = ensure_next_step(reply, context, message, style=style)
+    if jobs_turn is not None:
+        reply = jobs_turn.reply
+    else:
+        reply = await _generate(
+            context,
+            conversation,
+            latest_message=message,
+            candidate_id=candidate_id,
+            session_id=request.session_id,
+            style=style,
+        )
+        # Every reply, including an edit confirmation or advice, ends with a
+        # clear next step.
+        reply = ensure_next_step(reply, context, message, style=style)
 
     updated = list(session_messages)
     if not already_saved:
         updated.append({"role": "user", "content": message})
-    updated.append({"role": "assistant", "content": reply})
+    updated.append(
+        {
+            "role": "assistant",
+            "content": reply,
+            **(jobs_turn.fields if jobs_turn is not None else {}),
+        }
+    )
     await service._save_chat_window(candidate_id, request.session_id, updated)
     # The canonical profile update has already been committed above. Queue the
     # richer resume/voice/chat projection without making the chat response wait
     # for another model call; the client uses this sequence to refresh later.
     seq = await eve_runner.request_profile_ai(candidate_id, source="chat")
+    profile_edits = outcome.public() if outcome.status != "none" else None
+    if jobs_turn is not None and jobs_turn.profile_edits:
+        profile_edits = jobs_turn.profile_edits
     return service.ChatResponse(
         reply=reply,
         session_id=request.session_id,
         request_id=request.request_id,
         profile_refresh_seq=seq,
-        profile_edits=outcome.public() if outcome.status != "none" else None,
+        profile_edits=profile_edits,
+        jobs_refresh=jobs_turn.jobs_refresh if jobs_turn is not None else None,
     )
 
 
@@ -2355,7 +2392,11 @@ async def _append_assistant_message(
 
 
 async def _latest_batch_summary(candidate_id: str) -> tuple[int | None, int]:
-    """Sites searched for the newest batch, and how many of its matches show."""
+    """Sites searched for the newest batch, and how many matches New jobs shows.
+
+    Refreshes are additive, so New jobs holds every match not hidden, from
+    any batch.
+    """
     from app.job_ingestion.lifecycle import candidate_visible_where
 
     service = _service()
@@ -2363,17 +2404,19 @@ async def _latest_batch_summary(candidate_id: str) -> tuple[int | None, int]:
         async with service.SessionLocal() as db:
             result = await db.execute(
                 text(f"""
-                    SELECT batch.sites_searched,
-                           (SELECT COUNT(*)
-                            FROM candidate_job_recommendations cjr
-                            JOIN job_descriptions jd ON jd.id = cjr.job_id
-                            WHERE cjr.batch_id = batch.id
-                              AND cjr.hidden_at IS NULL
-                              AND {candidate_visible_where("jd")}) AS visible
-                    FROM candidate_recommendation_batches batch
-                    WHERE batch.candidate_id = :cid
-                    ORDER BY batch.generated_at DESC, batch.id DESC
-                    LIMIT 1
+                    SELECT
+                        (SELECT batch.sites_searched
+                         FROM candidate_recommendation_batches batch
+                         WHERE batch.candidate_id = :cid
+                           AND batch.sites_searched IS NOT NULL
+                         ORDER BY batch.generated_at DESC, batch.id DESC
+                         LIMIT 1) AS sites_searched,
+                        (SELECT COUNT(*)
+                         FROM candidate_job_recommendations cjr
+                         JOIN job_descriptions jd ON jd.id = cjr.job_id
+                         WHERE cjr.candidate_id = :cid
+                           AND cjr.hidden_at IS NULL
+                           AND {candidate_visible_where("jd")}) AS visible
                 """),
                 {"cid": candidate_id},
             )
@@ -2399,12 +2442,16 @@ async def jobs_ready_state(candidate_id: str) -> tuple[bool, int | None]:
 
 
 async def jobs_ready_message(candidate_id: str, session_id: str) -> dict[str, Any]:
-    """Tell the candidate, once, that their matches are in the New jobs tab.
+    """Tell the candidate about matches in New jobs, before they type.
 
-    Sent only after the conversation has started (the first message comes
-    first), only when the New jobs tab is open to them and holds matches, and
-    never twice: the message is stored with a marker.
+    The first time: their matches are ready (once, stored with a marker).
+    After that: new matches have arrived since Eve promised to keep looking
+    for better ones. Sent only after the conversation has started (the first
+    message comes first) and only when New jobs is open to them and holds
+    matches.
     """
+    from app.chat import better_jobs
+
     service = _service()
     none: dict[str, Any] = {"reply": None, "created": False}
     history, _ = await eve_context.load_chat_history(service.SessionLocal, candidate_id)
@@ -2414,26 +2461,28 @@ async def jobs_ready_message(candidate_id: str, session_id: str) -> dict[str, An
     if not ready:
         return none
     last = history[-1]
-    reply = jobs_ready_text(
-        sites,
-        question_pending=last["role"] == "assistant"
-        and bool(_questions(last["content"])),
-    )
+    question_pending = last["role"] == "assistant" and bool(_questions(last["content"]))
     async with service.SessionLocal() as db:
         async with db.begin():
             await db.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                 {"key": f"eve-chat-jobs-ready:{candidate_id}"},
             )
-            if await _has_message_kind(db, candidate_id, JOBS_READY_KIND):
-                return none
+            if not await _has_message_kind(db, candidate_id, JOBS_READY_KIND):
+                kind = JOBS_READY_KIND
+                reply = jobs_ready_text(sites, question_pending=question_pending)
+            else:
+                follow_up = await better_jobs.follow_up_text(candidate_id)
+                if not follow_up:
+                    return none
+                kind, reply = better_jobs.NEW_MATCHES_KIND, follow_up
             await _append_assistant_message(
                 db,
                 candidate_id,
                 session_id,
-                {"role": "assistant", "content": reply, "kind": JOBS_READY_KIND},
+                {"role": "assistant", "content": reply, "kind": kind},
             )
-    return {"reply": reply, "created": True, "kind": JOBS_READY_KIND}
+    return {"reply": reply, "created": True, "kind": kind}
 
 
 async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
