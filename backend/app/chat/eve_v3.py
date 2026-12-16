@@ -1135,9 +1135,7 @@ async def load_job_context(candidate_id: str, candidate: dict[str, Any]) -> str:
     return format_job_context(*await load_job_rows(candidate_id, candidate))
 
 
-def focused_job(
-    jobs: list[dict[str, Any]], message: str
-) -> dict[str, Any] | None:
+def focused_job(jobs: list[dict[str, Any]], message: str) -> dict[str, Any] | None:
     """The listed match the candidate's message names, by company or title."""
     text_value = (message or "").lower()
     if not text_value:
@@ -2187,21 +2185,97 @@ async def opening_question(
     return "", covered
 
 
+# When matches are already in New jobs as the first message is written, one
+# message carries both, instead of two Eve messages back to back. {sites} is
+# "112 company career sites", or "company career sites" for a small count.
+OPENING_WITH_JOBS_TEMPLATES: dict[str, tuple[str, ...]] = {
+    OPENING_CALL: (
+        "Thanks{name}! I've got a good picture of you from our call, and I've "
+        "already gone through openings from {sites}. Your strongest matches "
+        "are in the New jobs tab. A few more details will sharpen them "
+        "further. {question}",
+        "Thanks for the chat{name}! I learned a lot about you, and I've "
+        "already searched {sites} for you. Your best matches are waiting in "
+        "the New jobs tab. A couple more details will make them even better. "
+        "{question}",
+        "Great talking with you{name}! I've already gone through {sites} and "
+        "picked your strongest matches. They're in the New jobs tab. Just a "
+        "few more details will sharpen them. {question}",
+        "Thanks{name}, that call gave me plenty to work with. I've already "
+        "scanned openings across {sites}, and your top matches are in the New "
+        "jobs tab. A few more answers will make them even sharper. {question}",
+    ),
+    OPENING_SHORT_CALL: (
+        "Thanks{name}! Even from our quick chat, I've gone through openings "
+        "from {sites} and picked your best matches. They're in the New jobs "
+        "tab. Let's cover a few basics to sharpen them. {question}",
+        "Thanks for jumping on the call{name}! I've already searched {sites}, "
+        "and your first matches are in the New jobs tab. The call was short, "
+        "so a few basics will improve them. {question}",
+        "Thanks{name}! I've gone through {sites} and shortlisted matches for "
+        "you in the New jobs tab. Our call was brief, so a few quick details "
+        "will make them better. {question}",
+        "Good to meet you{name}! I've already scanned openings across {sites}, "
+        "and your matches are in the New jobs tab. We didn't cover much on the "
+        "call, so let's fill in a few basics. {question}",
+    ),
+    OPENING_RESUME: (
+        "{hi}, I've gone through your resume and searched {sites} for you. "
+        "Your strongest matches are in the New jobs tab. A few quick details "
+        "will sharpen them. {question}",
+        "{hi}! Using your resume, I've gone through openings from {sites}. "
+        "Your best matches are waiting in the New jobs tab. A few more details "
+        "will make them even better. {question}",
+        "{hi}, thanks for sharing your resume. I've already searched {sites} "
+        "and put your top matches in the New jobs tab. Let's add a few details "
+        "to sharpen them. {question}",
+        "{hi}! I've read your resume and scanned openings across {sites}. "
+        "Your matches are ready in the New jobs tab. A few quick answers will "
+        "make them sharper. {question}",
+    ),
+    OPENING_COMPLETE: (
+        "Thanks{name}! Your profile looks complete, and I've gone through "
+        "openings from {sites}. Your strongest matches are in the New jobs "
+        "tab. {question}",
+        "Thanks{name}! I have everything I need, and I've already searched "
+        "{sites} for you. Your best matches are waiting in the New jobs tab. "
+        "{question}",
+        "Thanks{name}, your profile is in great shape. I've scanned openings "
+        "across {sites} and put your top matches in the New jobs tab. "
+        "{question}",
+        "Thanks{name}! You're all set. I've gone through {sites} and "
+        "shortlisted your best fits in the New jobs tab. {question}",
+    ),
+}
+
+
 async def build_opening(
-    context: ChatContext, *, candidate_id: str, session_id: str
+    context: ChatContext,
+    *,
+    candidate_id: str,
+    session_id: str,
+    jobs_ready: bool = False,
+    sites: int | None = None,
 ) -> str:
-    """Eve's first message: thanks by name, then one detail still missing."""
+    """Eve's first message: thanks by name, then one detail still missing.
+
+    With ``jobs_ready`` the message also says the matches are in New jobs,
+    quoting how many company career sites were searched.
+    """
     question, covered = await opening_question(
         context, candidate_id=candidate_id, session_id=session_id
     )
     kind = opening_kind(context, covered)
     if not question:
-        kind, question = OPENING_COMPLETE, closing_offer(context)
+        kind = OPENING_COMPLETE
+        question = JOBS_READY_NEXT if jobs_ready else closing_offer(context)
     name = first_name(context.candidate_name)
-    return _choose_wording(OPENING_TEMPLATES[kind]).format(
+    templates = OPENING_WITH_JOBS_TEMPLATES if jobs_ready else OPENING_TEMPLATES
+    return _choose_wording(templates[kind]).format(
         name=f", {name}" if name else "",
         hi=f"Hi {name}" if name else "Hi",
         question=question,
+        sites=sites_phrase(sites),
     )
 
 
@@ -2230,13 +2304,16 @@ JOBS_READY_PENDING = (
 )
 
 
-def jobs_ready_text(sites: int | None, *, question_pending: bool) -> str:
-    searched = (
+def sites_phrase(sites: int | None) -> str:
+    return (
         f"{sites} company career sites"
         if sites and sites >= JOBS_READY_MIN_SITES
         else "company career sites"
     )
-    message = _choose_wording(JOBS_READY_TEMPLATES).format(sites=searched)
+
+
+def jobs_ready_text(sites: int | None, *, question_pending: bool) -> str:
+    message = _choose_wording(JOBS_READY_TEMPLATES).format(sites=sites_phrase(sites))
     return f"{message} {JOBS_READY_PENDING if question_pending else JOBS_READY_NEXT}"
 
 
@@ -2310,6 +2387,17 @@ async def _latest_batch_summary(candidate_id: str) -> tuple[int | None, int]:
     return (int(sites) if sites is not None else None), int(row.get("visible") or 0)
 
 
+async def jobs_ready_state(candidate_id: str) -> tuple[bool, int | None]:
+    """Whether New jobs is open to them and holds matches, and sites searched."""
+    from app.jobs.router import _roles_are_open
+
+    candidate = await _service()._get_candidate_row(candidate_id)
+    if not _roles_are_open(candidate):
+        return False, None
+    sites, visible = await _latest_batch_summary(candidate_id)
+    return bool(visible), sites
+
+
 async def jobs_ready_message(candidate_id: str, session_id: str) -> dict[str, Any]:
     """Tell the candidate, once, that their matches are in the New jobs tab.
 
@@ -2317,20 +2405,13 @@ async def jobs_ready_message(candidate_id: str, session_id: str) -> dict[str, An
     first), only when the New jobs tab is open to them and holds matches, and
     never twice: the message is stored with a marker.
     """
-    from app.jobs.router import _roles_are_open
-
     service = _service()
     none: dict[str, Any] = {"reply": None, "created": False}
-    candidate = await service._get_candidate_row(candidate_id)
-    if not _roles_are_open(candidate):
-        return none
-    history, _ = await eve_context.load_chat_history(
-        service.SessionLocal, candidate_id
-    )
+    history, _ = await eve_context.load_chat_history(service.SessionLocal, candidate_id)
     if not history:
         return none
-    sites, visible = await _latest_batch_summary(candidate_id)
-    if not visible:
+    ready, sites = await jobs_ready_state(candidate_id)
+    if not ready:
         return none
     last = history[-1]
     reply = jobs_ready_text(
@@ -2359,8 +2440,10 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
     """Return Eve's first message, or a welcome back after a break.
 
     A candidate with no chat gets a first message, created once: fixed
-    wording that thanks them and asks one detail they have not given yet. A
-    candidate returning after a break gets one welcome-back message.
+    wording that thanks them and asks one detail they have not given yet.
+    When their matches are already in New jobs it says so too, so the
+    separate jobs-ready message is not needed. A candidate returning after a
+    break gets one welcome-back message.
     """
     service = _service()
     history, last_chat_at = await eve_context.load_chat_history(
@@ -2369,9 +2452,19 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
     if history:
         return await welcome_back_message(candidate_id, session_id, last_chat_at)
     context = await build_context(candidate_id)
+    jobs_ready, sites = await jobs_ready_state(candidate_id)
     reply = await build_opening(
-        context, candidate_id=candidate_id, session_id=session_id
+        context,
+        candidate_id=candidate_id,
+        session_id=session_id,
+        jobs_ready=jobs_ready,
+        sites=sites,
     )
+    message: dict[str, Any] = {"role": "assistant", "content": reply}
+    if jobs_ready:
+        # The opening already says the matches are ready; the marker stops
+        # the separate jobs-ready message from repeating it.
+        message["kind"] = JOBS_READY_KIND
     async with service.SessionLocal() as db:
         async with db.begin():
             await db.execute(
@@ -2388,7 +2481,7 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
             )
             if existing.fetchone():
                 return {"reply": None, "created": False}
-            payload = json.dumps([{"role": "assistant", "content": reply}])
+            payload = json.dumps([message])
             updated = await db.execute(
                 text("""
                     UPDATE candidate_chat_sessions
@@ -2406,4 +2499,4 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
                     """),
                     {"cid": candidate_id, "sid": session_id, "messages": payload},
                 )
-    return {"reply": reply, "created": True}
+    return {"reply": reply, "created": True, "jobs_ready": jobs_ready}

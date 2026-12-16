@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -154,6 +155,115 @@ def test_each_kind_has_four_different_short_wordings() -> None:
 
 
 @pytest.mark.asyncio
+async def test_ready_matches_are_announced_in_the_first_message(first_wording) -> None:
+    reply = await eve_v3.build_opening(
+        _context(), candidate_id="c", session_id="s", jobs_ready=True, sites=112
+    )
+    assert reply == (
+        "Hi Priya, I've gone through your resume and searched 112 company "
+        "career sites for you. Your strongest matches are in the New jobs tab. "
+        "A few quick details will sharpen them. What kind of role do you want next?"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_complete_profile_with_matches_offers_a_walkthrough(
+    first_wording,
+) -> None:
+    facts = {topic: "x" for topic, _ in eve_v3._NEXT_STEP_QUESTIONS}
+    reply = await eve_v3.build_opening(
+        _context(facts=facts),
+        candidate_id="c",
+        session_id="s",
+        jobs_ready=True,
+        sites=5,  # too few to quote
+    )
+    assert reply == (
+        "Thanks, Priya! Your profile looks complete, and I've gone through "
+        "openings from company career sites. Your strongest matches are in the "
+        "New jobs tab. Want me to walk you through the top few?"
+    )
+
+
+def test_each_merged_opening_has_four_short_wordings() -> None:
+    longest = max(
+        (question for _, question in eve_v3._NEXT_STEP_QUESTIONS), key=len
+    ).format(country="Germany")
+    for kind, wordings in eve_v3.OPENING_WITH_JOBS_TEMPLATES.items():
+        assert len(set(wordings)) == 4, kind
+        for wording in wordings:
+            text = wording.format(
+                name=", Priyanka",
+                hi="Hi Priyanka",
+                question=longest,
+                sites="112 company career sites",
+            )
+            assert "112 company career sites" in text and "New jobs tab" in text
+            assert len(text.split()) <= 60, text
+
+
+def _opening_env(monkeypatch, jobs_ready: tuple[bool, int | None]):
+    saved: list[dict[str, Any]] = []
+
+    class Result:
+        rowcount = 1
+
+        @staticmethod
+        def fetchone():
+            return None
+
+    class Db:
+        async def execute(self, _statement, params=None):
+            if params and "messages" in params:
+                saved.append(params)
+            return Result()
+
+        def begin(self):
+            return self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class Service:
+        SessionLocal = Db
+
+    async def no_history(*_args):
+        return [], None
+
+    async def fake_context(_candidate_id):
+        return _context()
+
+    async def fake_state(_candidate_id):
+        return jobs_ready
+
+    monkeypatch.setattr(eve_v3, "_service", lambda: Service)
+    monkeypatch.setattr(eve_v3.eve_context, "load_chat_history", no_history)
+    monkeypatch.setattr(eve_v3, "build_context", fake_context)
+    monkeypatch.setattr(eve_v3, "jobs_ready_state", fake_state)
+    monkeypatch.setattr(eve_v3, "_choose_wording", lambda options: options[0])
+    return saved
+
+
+@pytest.mark.asyncio
+async def test_a_merged_opening_is_stored_with_the_jobs_ready_marker(
+    monkeypatch,
+) -> None:
+    saved = _opening_env(monkeypatch, (True, 112))
+    result = await eve_v3.opening_message("c", "s")
+    assert result["jobs_ready"] is True
+    [stored] = json.loads(saved[0]["messages"])
+    assert stored == {
+        "role": "assistant",
+        "content": result["reply"],
+        "kind": eve_v3.JOBS_READY_KIND,
+    }
+    assert "112 company career sites" in result["reply"]
+
+
+@pytest.mark.asyncio
 async def test_opening_message_saves_the_fixed_wording_once(monkeypatch) -> None:
     saved: list[dict[str, Any]] = []
 
@@ -194,7 +304,12 @@ async def test_opening_message_saves_the_fixed_wording_once(monkeypatch) -> None
     monkeypatch.setattr(eve_v3, "_service", lambda: Service)
     monkeypatch.setattr(eve_v3.eve_context, "load_chat_history", no_history)
     monkeypatch.setattr(eve_v3, "build_context", fake_context)
+
+    async def no_jobs_yet(_candidate_id):
+        return False, None
+
     monkeypatch.setattr(eve_v3, "_generate", no_generation)
+    monkeypatch.setattr(eve_v3, "jobs_ready_state", no_jobs_yet)
     monkeypatch.setattr(eve_v3, "_choose_wording", lambda options: options[1])
 
     result = await eve_v3.opening_message("c", "s")
@@ -204,4 +319,8 @@ async def test_opening_message_saves_the_fixed_wording_once(monkeypatch) -> None
         "Hi Priya! Your resume gives me a good start. A few more details will "
         "help me find you better matches. What kind of role do you want next?"
     )
-    assert len(saved) == 1 and result["reply"] in saved[0]["messages"]
+    assert len(saved) == 1
+    # No matches yet: no marker, so the jobs-ready message comes later.
+    assert json.loads(saved[0]["messages"]) == [
+        {"role": "assistant", "content": result["reply"]}
+    ]
