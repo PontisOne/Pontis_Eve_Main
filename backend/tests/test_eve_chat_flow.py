@@ -51,31 +51,122 @@ def test_bare_acknowledgement_on_ordinary_turn_gets_a_question() -> None:
     assert reply.endswith("?")
 
 
-def test_replies_that_should_stand_are_unchanged() -> None:
-    context = _context()
+def test_a_reply_with_a_question_stands() -> None:
     question = "Do you prefer building core products or internal tooling?"
-    assert eve_v3.ensure_next_step(question, context, "ok") == question
-    confirmation = "Got it, that will be added to your profile shortly."
-    assert eve_v3.ensure_next_step(confirmation, context, "add it") == confirmation
+    assert eve_v3.ensure_next_step(question, _context(), "ok") == question
+
+
+@pytest.mark.parametrize(
+    "filler",
+    ["Got it.", "Noted, thanks!", "Thanks for sharing.", "Okay! Sounds good.", ""],
+)
+def test_a_bare_acknowledgement_becomes_the_next_question(filler: str) -> None:
+    reply = eve_v3.ensure_next_step(filler, _context(), "I like backend work")
+    assert reply == "What kind of role do you want next?"
+
+
+def test_stock_openers_are_dropped_and_the_rest_kept() -> None:
+    reply = eve_v3.ensure_next_step(
+        "Got it, which city are you based in?", _context(), "I'm a backend dev"
+    )
+    assert reply == "Which city are you based in?"
+
+
+def test_an_edit_confirmation_ends_with_a_next_step() -> None:
+    context = _context(facts={"target roles": "Backend Developer"})
+    reply = eve_v3.ensure_next_step(
+        "Got it, that will be added to your profile shortly.", context, "add it"
+    )
+    assert reply == (
+        "That will be added to your profile shortly. "
+        "Which city are you based in right now?"
+    )
+
+
+def test_a_real_answer_keeps_its_text_and_gains_a_next_step() -> None:
     answer = (
         "This role fits because it leans on your FastAPI and n8n automation work, "
         "and the team builds the same kind of AI agents you shipped at Viral Bug."
     )
-    move_on = _context(eve_v3.CONTINUE_TURN)
-    assert eve_v3.ensure_next_step(answer, move_on, "yes") == answer
+    reply = eve_v3.ensure_next_step(answer, _context(eve_v3.CONTINUE_TURN), "yes")
+    assert reply.startswith(answer)
+    assert reply.endswith("?")
+
+
+def test_advice_ends_with_an_offer_not_a_profile_question() -> None:
+    advice = "Lead with the payments platform you scaled, then the team you led."
+    reply = eve_v3.ensure_next_step(
+        advice, _context(), "how do I pitch myself?", style=eve_v3.HELP_STYLE
+    )
+    assert reply == f"{advice} {eve_v3._HELP_OFFERS[0]}"
+
+
+ALL_FACTS = {topic: "x" for topic, _ in eve_v3._NEXT_STEP_QUESTIONS}
 
 
 def test_next_step_skips_known_facts_and_falls_back_to_jobs() -> None:
-    facts = {
-        "target roles": "x",
-        "where they are based": "x",
-        "work mode": "x",
-        "availability": "x",
-        "pay expectation": "x",
-    }
-    assert eve_v3.next_step_question(_context(facts=facts), "yes") == (
+    assert eve_v3.next_step_question(_context(facts=ALL_FACTS), "yes") == (
         eve_v3._NEXT_STEP_JOBS
     )
+
+
+def test_closing_offer_never_repeats_the_one_just_made() -> None:
+    history = [{"role": "assistant", "content": eve_v3._NEXT_STEP_JOBS}]
+    context = _context(facts=ALL_FACTS, history=history)
+    assert eve_v3.next_step_question(context, "no") == eve_v3._CLOSING_OFFERS[1]
+
+
+def test_every_search_detail_is_asked_in_order() -> None:
+    known = eve_v3.KnownFacts({}, ["Germany"])
+    context = eve_v3.ChatContext("base", [], "", known)
+    topics = [topic for topic, _ in eve_v3.missing_questions(context)]
+    assert topics == [topic for topic, _ in eve_v3._NEXT_STEP_QUESTIONS]
+    questions = dict(eve_v3.missing_questions(context))
+    assert questions["work authorization"] == (
+        "Do you need visa sponsorship to work in Germany?"
+    )
+
+
+def test_each_question_counts_as_asked_once_answered() -> None:
+    """A question asked and answered in chat, even with "not sure", is closed."""
+    for topic, question in eve_v3._NEXT_STEP_QUESTIONS:
+        history = [
+            {"role": "assistant", "content": question.format(country="Germany")},
+            {"role": "user", "content": "not sure yet"},
+        ]
+        known = eve_v3.KnownFacts({}, ["Germany"])
+        context = eve_v3.ChatContext("base", history, "", known)
+        assert topic not in dict(eve_v3.missing_questions(context)), topic
+
+
+def test_work_authorization_is_skipped_without_roles_abroad() -> None:
+    topics = dict(eve_v3.missing_questions(_context()))
+    assert "work authorization" not in topics
+
+
+def test_details_the_candidate_already_said_are_not_asked() -> None:
+    voice = (
+        "Eve: Tell me about yourself.\n"
+        "Caller: I'm on a 30 day notice period and want hybrid work, 18 LPA."
+    )
+    context = eve_v3.ChatContext("base", [], voice, eve_v3.KnownFacts({}))
+    topics = dict(eve_v3.missing_questions(context))
+    assert "availability" not in topics
+    assert "work mode" not in topics
+    assert "pay expectation" not in topics
+    assert "target roles" in topics
+
+
+def test_known_facts_find_target_countries_abroad() -> None:
+    writer = {
+        "filters": {
+            "base_location": {"city": "Pune", "country": "India"},
+            "target_countries": ["India", "Germany"],
+        }
+    }
+    assert eve_v3.KnownFacts.build(writer, {}).foreign_countries == ["Germany"]
+    no_home = {"filters": {"target_countries": ["Germany"]}}
+    assert eve_v3.KnownFacts.build(no_home, {}).foreign_countries == []
 
 
 @pytest.mark.asyncio
@@ -159,6 +250,61 @@ async def test_chat_turn_adds_turn_note_and_moves_on(monkeypatch) -> None:
     assert "Good to know" not in response.reply
 
 
+@pytest.mark.asyncio
+async def test_chat_turn_edit_confirmation_ends_with_a_next_step(monkeypatch) -> None:
+    from app.profile import command_service, eve_runner
+
+    class Service:
+        @staticmethod
+        async def _load_chat_window(*_args):
+            return []
+
+        @staticmethod
+        async def _save_chat_window(*_args):
+            return None
+
+        class ChatResponse:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
+
+    async def fake_commands(*_args, **_kwargs):
+        return command_service.CommandOutcome(
+            status="applied",
+            changes=[{"label": "Notice period", "section": "profile-preferences"}],
+        )
+
+    async def fake_context(_candidate_id):
+        return eve_v3.ChatContext(
+            "base", [], "", eve_v3.KnownFacts({"target roles": "Backend Developer"})
+        )
+
+    async def fake_generate(*_args, **_kwargs):
+        return "Done, I've updated your notice period to 30 days."
+
+    async def fake_queue(*_args, **_kwargs):
+        return 1
+
+    class Request:
+        candidate_id = "c"
+        session_id = "s"
+        request_id = None
+        messages = [
+            type("M", (), {"role": "user", "content": "my notice period is 30 days"})
+        ]
+
+    monkeypatch.setattr(eve_v3, "_service", lambda: Service)
+    monkeypatch.setattr(eve_v3, "_run_profile_commands", fake_commands)
+    monkeypatch.setattr(eve_v3, "build_context", fake_context)
+    monkeypatch.setattr(eve_v3, "_generate", fake_generate)
+    monkeypatch.setattr(eve_runner, "request_profile_ai", fake_queue)
+    response = await eve_v3.chat_turn(Request())
+    # The candidate just gave their notice period, so it is not asked back.
+    assert response.reply == (
+        "Done, I've updated your notice period to 30 days. "
+        "Which city are you based in right now?"
+    )
+
+
 VOICE = (
     "Eve: Are you open to remote, hybrid or on-site roles?\n"
     "Caller: Remote only, please.\n"
@@ -225,4 +371,6 @@ async def test_repeat_that_leaves_nothing_is_never_sent_back(monkeypatch) -> Non
         candidate_id="c",
         session_id="s",
     )
-    assert reply == eve_v3.NO_REPEAT_FALLBACK
+    # Not "Got it, thanks": the next detail still missing (work mode and pay
+    # were answered on the call).
+    assert reply == "What kind of role do you want next?"
