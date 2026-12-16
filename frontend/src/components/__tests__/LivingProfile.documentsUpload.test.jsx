@@ -232,6 +232,7 @@ describe("Application-specific resumes", () => {
 describe("Document viewing", () => {
   it("submits the current resume form without a readable token", async () => {
     saveOnboardingState({ candidateId: "cand-1", candidateToken: null });
+    window.open = jest.fn(() => ({ opener: null, close: jest.fn() }));
     const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit() {
       expect(this.querySelector("input[name='candidate_token']")).toBeNull();
     });
@@ -250,12 +251,13 @@ describe("Document viewing", () => {
     unmount();
   });
 
-  it("opens the real resume endpoint in the PDF viewer modal with a form POST", () => {
+  it("opens the real resume endpoint in a new tab with a form POST", () => {
+    window.open = jest.fn(() => ({ opener: null, close: jest.fn() }));
     const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit() {
       expect(this.method.toLowerCase()).toBe("post");
       expect(this.action).toContain("/candidate/cand-1/resume/view");
       expect(this.action).not.toContain("token-abc");
-      expect(this.target).toBe("eve-resume-viewer");
+      expect(this.target).toMatch(/^eve-document-/);
       expect(this.querySelector("input[name='candidate_token']").value).toBe("token-abc");
     });
     const { container, unmount } = render(
@@ -267,10 +269,8 @@ describe("Document viewing", () => {
       [...container.querySelectorAll("button")].find((button) => button.textContent === "View").click();
     });
 
-    expect(container.querySelector("[data-testid='resume-viewer']")).not.toBeNull();
-    expect(submitSpy).toHaveBeenCalledTimes(1);
-    act(() => container.querySelector("[aria-label='Close resume viewer']").click());
     expect(container.querySelector("[data-testid='resume-viewer']")).toBeNull();
+    expect(submitSpy).toHaveBeenCalledTimes(1);
     expect(axios.get).not.toHaveBeenCalled();
     submitSpy.mockRestore();
     unmount();
