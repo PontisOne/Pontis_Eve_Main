@@ -580,3 +580,41 @@ async def test_chat_history_tells_the_client_when_to_welcome_back(
     result = await service.get_candidate_chat("c", session_id="s", authorization=None)
     assert result["messages"] == messages
     assert result["returning_after_break"] is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("messages", "due", "expected"),
+    [
+        ([{"role": "user", "content": "Hi"}], datetime(2026, 12, 15, tzinfo=UTC), True),
+        ([{"role": "user", "content": "Hi"}], None, False),
+        ([], datetime(2026, 12, 15, tzinfo=UTC), False),
+    ],
+)
+async def test_chat_history_tells_the_client_about_a_new_call(
+    monkeypatch, messages, due, expected
+) -> None:
+    from app.chat import service
+    from app.profile import eve_context
+
+    async def fake_history(_factory, _candidate_id):
+        return messages, datetime.now(UTC)
+
+    async def fake_row(_candidate_id):
+        return {}
+
+    async def fake_due(_candidate_id):
+        return due
+
+    for name, value in (
+        ("_authorize_candidate", lambda *_a: None),
+        ("_get_candidate_row", fake_row),
+        ("SessionLocal", object()),
+    ):
+        monkeypatch.setattr(service, name, value, raising=False)
+    monkeypatch.setattr(eve_context, "load_chat_history", fake_history)
+    monkeypatch.setattr(eve_v3, "prompt_first_chat_enabled", lambda: True)
+    monkeypatch.setattr(eve_v3, "after_call_due", fake_due)
+    result = await service.get_candidate_chat("c", session_id="s", authorization=None)
+    assert result["after_call"] is expected
+    assert result["returning_after_break"] is False

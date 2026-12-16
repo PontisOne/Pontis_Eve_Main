@@ -707,9 +707,10 @@ function Dashboard() {
       .then((res) => {
         const msgs = res.data?.messages;
         if (applyRestoredChat(msgs)) {
-          if (!res.data?.returning_after_break) return undefined;
-          // Back after a break: Eve greets them before they type. Best-effort;
-          // the restored conversation stays usable if this fails.
+          if (!res.data?.returning_after_break && !res.data?.after_call) return undefined;
+          // Back after a break, or after a voice call made since the chat
+          // started: Eve writes first. Best-effort; the restored conversation
+          // stays usable if this fails.
           return axios
             .post(`${API}/candidate/${candidateId}/chat/opening`, null, {
               params: { session_id: chatSessionId },
@@ -756,6 +757,32 @@ function Dashboard() {
       .then((res) => setPendingConfirmation(res.data || null))
       .catch(() => setPendingConfirmation(null));
   // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [candidateId, getChatSessionId]);
+
+  // After a call from the Voice tab, Eve thanks them in the chat and asks one
+  // detail still missing. The backend writes it once per call; best-effort.
+  const askEveAboutCall = React.useCallback(() => {
+    if (!candidateId) return;
+    axios
+      .post(`${API}/candidate/${candidateId}/chat/opening`, null, {
+        params: { session_id: getChatSessionId() },
+        __eveSilentError: true,
+      })
+      .then((res) => {
+        const reply = res.data?.reply;
+        if (!res.data?.created || !reply) return;
+        setChats((prev) => [
+          ...prev,
+          {
+            id: `after-call-${Date.now()}`,
+            sender: "eve",
+            content: repairMojibake(reply),
+            reveal: true,
+          },
+        ]);
+        setChatRestored(true);
+      })
+      .catch(() => undefined);
   }, [candidateId, getChatSessionId]);
 
   // The first time matches are in New jobs, Eve says so in the chat. The
@@ -1787,6 +1814,7 @@ function Dashboard() {
                   if (voiceSeq) latest = (await waitForProfileRefresh({ seq: voiceSeq, refresh: refreshProfile })) || latest;
                   const completed = isVoiceIntakeCompleteStatus(latest?.voice_intake_resume?.status);
                   saveOnboardingState({ ...loadOnboardingState(), voiceIntakeCompleted: completed });
+                  askEveAboutCall();
                 }}
               />
             </div>

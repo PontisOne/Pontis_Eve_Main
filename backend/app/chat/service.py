@@ -1472,11 +1472,14 @@ async def get_candidate_chat(
         messages, last_chat_at = await eve_context.load_chat_history(
             SessionLocal, candidate_id
         )
-        # Tells the client to ask for Eve's welcome back (chat/opening).
+        # Tells the client to ask chat/opening for Eve's welcome back, or for
+        # her message about a voice call made since the chat started.
         return {
             "messages": messages,
             "returning_after_break": bool(messages)
             and eve_context.is_returning_after_break(last_chat_at),
+            "after_call": bool(messages)
+            and await eve_v3.after_call_due(candidate_id) is not None,
         }
     messages = await _load_chat_window(candidate_id, session_id)
     return {"messages": messages}
