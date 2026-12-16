@@ -6,13 +6,15 @@ from pathlib import Path
 ROOT = Path(__file__).parents[1]
 ORIGINAL = (ROOT / "migrations/20261215_company_specific_application_resumes.sql").read_text(encoding="utf-8")
 CORRECTIVE = (ROOT / "migrations/20261216_fix_company_resume_legacy_uniqueness.sql").read_text(encoding="utf-8")
-RAILWAY = (ROOT / "railway.json").read_text(encoding="utf-8")
 
 
-def test_railway_runs_company_migrations_in_order():
-    assert RAILWAY.index("20261215_company_specific_application_resumes.sql") < RAILWAY.index(
-        "20261216_fix_company_resume_legacy_uniqueness.sql"
-    )
+def test_company_migrations_are_applied_in_order():
+    from app.db.migrations import migration_files
+
+    names = [path.name for path in migration_files(ROOT / "migrations")]
+    original = names.index("20261215_company_specific_application_resumes.sql")
+    corrective = names.index("20261216_fix_company_resume_legacy_uniqueness.sql")
+    assert original < corrective
 
 
 def test_corrective_migration_uses_catalog_columns_and_constraint_ownership():

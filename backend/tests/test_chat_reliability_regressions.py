@@ -577,11 +577,16 @@ def test_chat_authentication_resolves_bearer_identity_before_ledger_claim(monkey
         service._authenticate_chat_request(mismatched, "Bearer token")
 
 
-def test_chat_migrations_are_registered_in_deployment_order():
-    config = json.loads((Path(__file__).parents[1] / "railway.json").read_text(encoding="utf-8"))
-    commands = config["deploy"]["preDeployCommand"]
-    assert commands.index('psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/20261207_chat_request_idempotency.sql') < commands.index('psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/20261208_chat_confirmation_constraints.sql')
-    assert commands.index('psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/20261208_chat_confirmation_constraints.sql') < commands.index('psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/20261209_chat_request_leases.sql')
+def test_chat_migrations_are_applied_in_deployment_order():
+    from app.db.migrations import migration_files
+
+    names = [path.name for path in migration_files()]
+    assert names.index("20261207_chat_request_idempotency.sql") < names.index(
+        "20261208_chat_confirmation_constraints.sql"
+    )
+    assert names.index("20261208_chat_confirmation_constraints.sql") < names.index(
+        "20261209_chat_request_leases.sql"
+    )
 
 
 def test_chat_request_lease_migration_does_not_expire_legacy_processing_rows():

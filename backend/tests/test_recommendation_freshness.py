@@ -160,12 +160,10 @@ def test_revision_migration_is_idempotent_and_registered_once():
     assert "ADD COLUMN IF NOT EXISTS last_full_recommendation_revision BIGINT NULL" in sql
     assert "last_full_recommendation_refresh_at TIMESTAMPTZ NULL" in sql
 
-    railway = json.loads(
-        (Path(__file__).parents[1] / "railway.json").read_text(encoding="utf-8")
-    )
-    commands = railway["deploy"]["preDeployCommand"]
-    target = "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f migrations/20261118_candidate_recommendation_freshness.sql"
-    assert commands.count(target) == 1
+    from app.db.migrations import migration_files
+
+    names = [path.name for path in migration_files()]
+    assert names.count("20261118_candidate_recommendation_freshness.sql") == 1
 
 
 @pytest.mark.asyncio

@@ -1,25 +1,21 @@
-import json
 from pathlib import Path
 
 BACKEND = Path(__file__).parents[1]
 MIGRATIONS = BACKEND / "migrations"
 
 
-def test_oauth_migrations_are_ordered_in_railway_predeploy():
-    config = json.loads((BACKEND / "railway.json").read_text(encoding="utf-8"))
-    commands = config["deploy"]["preDeployCommand"]
+def test_oauth_migrations_are_applied_in_order():
+    from app.db.migrations import migration_files
+
+    names = [path.name for path in migration_files(MIGRATIONS)]
     migration_names = [
         "20261005_unified_candidate_intake.sql",
         "20261008_llm_usage_events.sql",
         "20261013_oauth_transactions.sql",
         "20261016_oauth_identities.sql",
     ]
-    positions = [
-        next(i for i, command in enumerate(commands) if name in command)
-        for name in migration_names
-    ]
+    positions = [names.index(name) for name in migration_names]
     assert positions == sorted(positions)
-    assert all("ON_ERROR_STOP=1" in commands[position] for position in positions)
 
 
 def test_oauth_identities_migration_has_safe_identity_constraints():

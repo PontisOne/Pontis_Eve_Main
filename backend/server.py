@@ -6002,6 +6002,12 @@ def _shutdown_durable_indexing() -> None:
     shutdown_qdrant_executor()
 
 
+async def _apply_migrations() -> None:
+    from app.db.migrations import run_startup_migrations
+
+    await run_startup_migrations(DATABASE_URL)
+
+
 def _configure_lifecycle_dependencies() -> None:
     _configure_eve_runner_dependencies()
     _configure_retry_worker_dependencies()
@@ -6021,6 +6027,7 @@ def _configure_lifecycle_dependencies() -> None:
             "_validated_candidate_session_secret": _validated_candidate_session_secret,
             "_local_testing_mode": LOCAL_TESTING_MODE,
             "_ensure_schema": _ensure_schema,
+            "_apply_migrations": _apply_migrations,
             "_retry_worker": _retry_worker,
             "_start_scheduler": _start_scheduler,
             "_stop_scheduler": _stop_scheduler,
@@ -6320,6 +6327,18 @@ api_router.include_router(notifications_router)
 api_router.include_router(outbound_events_router)
 api_router.include_router(voice_router)
 api_router.include_router(profile_router)
+
+
+@app.get("/health", include_in_schema=False)
+async def health() -> dict[str, str]:
+    """Answers only once startup, including migrations, has finished.
+
+    Railway's healthcheck path: a deploy whose migrations fail never becomes
+    healthy, so the previous deployment keeps serving.
+    """
+    return {"status": "ok"}
+
+
 app.include_router(storage_router)
 app.include_router(api_router)
 
