@@ -200,6 +200,30 @@ describe("Resume empty state", () => {
   });
 });
 
+describe("Application-specific resumes", () => {
+  it("renders company-specific resumes alongside the current resume", () => {
+    const { container, unmount } = render({
+      resume: { filename: "Suram_Sai_Vignesh_Resume_.pdf", fingerprint: "fingerprint" },
+      certificates: [],
+      application_resumes: [
+        {
+          id: "c589ccfd-f8a0-48b2-a02a-f294ae49eb3c",
+          filename: "Doxel_SuramSaiVignesh.pdf",
+          company: "Doxel",
+          recommendation_id: "1588c41f-8c8a-412a-968c-277da5288592",
+          created_at: "2026-12-16T06:09:27.892905+00:00",
+          document_type: "company_resume",
+        },
+      ],
+    });
+
+    expect(container.textContent).toContain("Suram_Sai_Vignesh_Resume_.pdf");
+    expect(container.textContent).toContain("Doxel_SuramSaiVignesh.pdf");
+    expect(container.textContent).toContain("Doxel");
+    unmount();
+  });
+});
+
 describe("Document viewing", () => {
   it("opens the real resume endpoint in the PDF viewer modal with a form POST", () => {
     const submitSpy = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit() {

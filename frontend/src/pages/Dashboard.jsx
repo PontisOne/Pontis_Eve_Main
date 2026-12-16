@@ -1825,7 +1825,7 @@ function Dashboard() {
               <BillingPage candidateId={candidateId} onUpgrade={() => setShowSubscriptionPlanPopup(true)} />
             </div>
           )
-            : ["tracked", "documents", "opportunities"].includes(displayedRightPanelTab) ? <SectionContextPanel tab={displayedRightPanelTab} selectedJob={selectedJob} documents={documents} opportunitiesCount={opportunitiesCount} candidateId={candidateId} candidateToken={candidateToken} /> : <LivingProfile
+            : ["tracked", "opportunities"].includes(displayedRightPanelTab) ? <SectionContextPanel tab={displayedRightPanelTab} selectedJob={selectedJob} documents={documents} opportunitiesCount={opportunitiesCount} candidateId={candidateId} candidateToken={candidateToken} /> : <LivingProfile
             activeTab={displayedRightPanelTab}
             userProfile={userProfile}
             jobs={availableJobs}
