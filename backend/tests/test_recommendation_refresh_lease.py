@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 import pytest
@@ -148,7 +147,7 @@ async def test_release_rejects_wrong_owner_or_stale_generation(owner, generation
     assert not await release_refresh_lease(db, "candidate-1", owner, generation)
 
 
-def test_lease_migration_schema_and_railway_registration():
+def test_lease_migration_schema_and_order():
     root = Path(__file__).parents[1]
     migration = (root / "migrations" / "20261120_candidate_recommendation_refresh_leases.sql").read_text(
         encoding="utf-8"
@@ -159,21 +158,11 @@ def test_lease_migration_schema_and_railway_registration():
     assert "lease_expires_at TIMESTAMPTZ NULL" in migration
     assert "updated_at TIMESTAMPTZ NOT NULL DEFAULT now()" in migration
 
-    railway = json.loads((root / "railway.json").read_text(encoding="utf-8"))
-    commands = railway["deploy"]["preDeployCommand"]
-    target = (
-        'psql "$DATABASE_URL" -v ON_ERROR_STOP=1 '
-        "-f migrations/20261120_candidate_recommendation_refresh_leases.sql"
-    )
-    assert commands.count(target) == 1
-    freshness = (
-        'psql "$DATABASE_URL" -v ON_ERROR_STOP=1 '
-        "-f migrations/20261118_candidate_recommendation_freshness.sql"
-    )
-    durable_indexing = (
-        'psql "$DATABASE_URL" -v ON_ERROR_STOP=1 '
-        "-f migrations/20261121_job_indexing_work.sql"
-    )
-    assert commands.count(freshness) == 1
-    assert commands.count(durable_indexing) == 1
-    assert commands.index(freshness) < commands.index(target) < commands.index(durable_indexing)
+    from app.db.migrations import migration_files
+
+    names = [path.name for path in migration_files(root / "migrations")]
+    target = "20261120_candidate_recommendation_refresh_leases.sql"
+    freshness = "20261118_candidate_recommendation_freshness.sql"
+    durable_indexing = "20261121_job_indexing_work.sql"
+    assert names.count(target) == 1
+    assert names.index(freshness) < names.index(target) < names.index(durable_indexing)

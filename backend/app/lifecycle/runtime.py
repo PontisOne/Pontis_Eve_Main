@@ -10,6 +10,7 @@ _retry_worker_task: asyncio.Task[None] | None = None
 _validated_candidate_session_secret: Callable[[], Any] | None = None
 _local_testing_mode = False
 _ensure_schema: Callable[[], Awaitable[Any]] | None = None
+_apply_migrations: Callable[[], Awaitable[Any]] | None = None
 _retry_worker: Callable[[], Awaitable[Any]] | None = None
 _start_scheduler: Callable[[], Any] | None = None
 _stop_scheduler: Callable[[], Any] | None = None
@@ -41,6 +42,10 @@ async def on_startup() -> None:
         return
 
     await _ensure_schema()
+    if _apply_migrations is not None:
+        # backend/migrations, each file once. A failure stops startup here, so
+        # the server never takes requests on a schema it does not match.
+        await _apply_migrations()
     _retry_worker_task = asyncio.create_task(_retry_worker())
     _start_scheduler()
 

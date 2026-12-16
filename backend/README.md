@@ -152,7 +152,7 @@ Optional settings also exist for email, internal-service authentication, telemet
 - `app/job_ingestion/scheduler.py` coordinates recurring sync, metadata retries, and lifecycle reconciliation. `embedding_service.py` builds job vectors; `qdrant_service.py` stores and retrieves them.
 - `JOB_SCHEDULER_ENABLED` controls automatic scheduled ingestion. When enabled, the ATS and optional provider syncs run at 12:00 AM, 6:00 AM, 12:00 PM, and 6:00 PM IST; provider expiration cleanup runs at 12:30 PM IST. Provider-specific flags remain independent. Changing the Railway variable requires restarting or redeploying the backend process. Intentional manual/CLI maintenance commands remain independently usable.
 - Candidate document metadata is stored in PostgreSQL; document files live under `EVE_DOCS_DIR`. Deployments must mount durable storage at this path.
-- `migrations/` contains standalone SQL migrations. `railway.json` runs the listed migration commands sequentially before deployment.
+- `migrations/` contains standalone SQL migrations. The backend applies the pending ones in filename order at startup (`app/db/migrations.py`).
 
 ### Current persistence and route structure
 
@@ -213,7 +213,12 @@ different linter when adding automation.
 
 ## Database migrations
 
-Railway runs the SQL migrations listed in `railway.json` using `psql` and `DATABASE_URL`, in listed order. Verify that new migrations are safe to rerun where intended and add deployment migrations to that configuration when required.
+On startup, after the schema bootstrap and before serving requests, the backend applies every file in `migrations/` that is not yet recorded in the `schema_migrations` table, in filename order (`app/db/migrations.py`). A new migration needs no registration: give it a later date prefix and it runs on the next deploy.
+
+- A Postgres advisory lock lets only one replica apply migrations at a time.
+- A file without its own `BEGIN`/`COMMIT` runs as a single transaction. A file that fails is rolled back, is not recorded, and stops startup with an error naming it, so a broken migration never goes live. Set Railway's Healthcheck Path to `/health` so the previous deployment keeps serving while that happens.
+- Write migrations to be safe to rerun (`IF NOT EXISTS`, `DROP ... IF EXISTS` before `ADD`). Do not edit a migration after it has shipped: an applied file is never rerun, and a changed checksum is only logged as a warning. Add a new migration instead.
+- `MIGRATIONS_ON_STARTUP=false` turns the runner off, for example while repairing a database by hand. `LOCAL_TESTING_MODE=true` skips it along with the rest of startup.
 
 LinkedIn sign-in requires these migration files:
 
