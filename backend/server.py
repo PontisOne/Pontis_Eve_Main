@@ -626,11 +626,19 @@ async def _build_eve_ai_payload(candidate_id: str, payload: dict, candidate: dic
     """Expose prompt-first run status, the soft jobs gate and Vapi context."""
     from app.profile import eve_context, eve_runner
 
+    from app.jobs.unlock import JOBS_UNLOCK_PERCENT, candidate_unlocked, remember_unlock
+
     detail = payload.get("profile_strength_detail") or {}
     percent = payload.get("profile_strength_percent") or 0
+    unlocked = candidate_unlocked(candidate)
+    if not unlocked and percent >= JOBS_UNLOCK_PERCENT:
+        # New jobs stays open from now on, even if the score falls later.
+        await remember_unlock(SessionLocal, candidate_id)
+        unlocked = True
+    roles_open = bool(detail["roles_open"]) if "roles_open" in detail else percent >= 90
     result: dict = {
         "status": {"requested_seq": 0, "completed_seq": 0, "failed_seq": 0, "status": "idle"},
-        "roles_open": bool(detail["roles_open"]) if "roles_open" in detail else percent >= 90,
+        "roles_open": roles_open or unlocked,
         "visible_to_adam": bool(detail.get("visible_to_adam")),
         "resume_text": "",
         "resume_notes": "",

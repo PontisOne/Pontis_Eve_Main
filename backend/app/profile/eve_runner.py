@@ -407,22 +407,9 @@ async def run_latest(candidate_id: str) -> None:
         "ROLE_EVIDENCE": role_evidence.format_role_evidence(evidence),
         "NEW_VOICE_CALL": new_voice_call,
     }
-    candidate_evidence = {
-        key: candidate.get(key) or _as_dict(candidate.get("raw_data")).get(key) or []
-        for key in (
-            "skills",
-            "work_experience",
-            "projects",
-            "education",
-            "certifications",
-        )
-    }
-    candidate_evidence["summary"] = (
-        candidate.get("summary") or candidate.get("bio") or ""
-    )
     primary_role = resolve_primary_role(raw)
     inputs["PRIMARY_TARGET_ROLE"] = primary_role
-    inputs["ROLE_CANDIDATE_EVIDENCE"] = candidate_evidence
+    inputs["ROLE_CANDIDATE_EVIDENCE"] = role_candidate_evidence(candidate)
     inputs["ROLE_EVIDENCE_FINGERPRINT"] = (
         evidence_fingerprint(candidate, primary_role) if primary_role else ""
     )
@@ -495,6 +482,9 @@ async def run_latest(candidate_id: str) -> None:
     )
     if not saved:
         return
+    # The writer may have changed the target role or the evidence; score the
+    # role as it is now saved, not as it was when this run started.
+    await refresh_role_evaluation(candidate_id)
     if deps.invalidate_profile_cache is not None:
         try:
             await deps.invalidate_profile_cache(candidate_id)
@@ -503,6 +493,84 @@ async def run_latest(candidate_id: str) -> None:
                 "[eve-runner] profile cache invalidation failed candidate=%s",
                 candidate_id,
             )
+
+
+def role_candidate_evidence(candidate: dict[str, Any]) -> dict[str, Any]:
+    """The profile evidence the role evaluation judges the target role on."""
+    evidence = {
+        key: candidate.get(key) or _as_dict(candidate.get("raw_data")).get(key) or []
+        for key in (
+            "skills",
+            "work_experience",
+            "projects",
+            "education",
+            "certifications",
+        )
+    }
+    evidence["summary"] = candidate.get("summary") or candidate.get("bio") or ""
+    return evidence
+
+
+async def refresh_role_evaluation(candidate_id: str) -> bool:
+    """Evaluate the saved target role again if the stored evaluation is stale.
+
+    The evaluation runs alongside the writer on the profile as it was when
+    the run started. When the run changes the target role (a new role from
+    the chat or a call) or the evidence, that evaluation no longer matches
+    and the meter would ignore it until the next run. Best-effort; returns
+    True when a fresh evaluation was saved.
+    """
+    deps = _deps()
+    try:
+        candidate = await deps.get_candidate_row(candidate_id)
+        raw = _as_dict(candidate.get("raw_data"))
+        role = resolve_primary_role(raw)
+        if not role:
+            return False
+        fingerprint = evidence_fingerprint(candidate, role)
+        if validate_snapshot(
+            _as_dict(raw.get("eve_ai")).get("role_evaluation"),
+            role=role,
+            fingerprint=fingerprint,
+        ):
+            return False
+        evaluation = await eve_ai.run_role_evaluation(
+            deps.client,
+            deps.model,
+            {
+                "PRIMARY_TARGET_ROLE": role,
+                "ROLE_EVIDENCE_FINGERPRINT": fingerprint,
+                "ROLE_CANDIDATE_EVIDENCE": role_candidate_evidence(candidate),
+            },
+        )
+        async with deps.session_factory() as db:
+            async with db.begin():
+                await db.execute(
+                    text("""
+                        UPDATE candidates
+                        SET raw_data = jsonb_set(
+                                COALESCE(raw_data, '{}'::jsonb),
+                                '{eve_ai}',
+                                COALESCE(raw_data->'eve_ai', '{}'::jsonb)
+                                    || CAST(:patch AS jsonb),
+                                true),
+                            updated_at = now()
+                        WHERE id = :cid
+                    """),
+                    {
+                        "cid": candidate_id,
+                        "patch": json.dumps({"role_evaluation": evaluation}),
+                    },
+                )
+    except Exception as error:
+        logger.warning(
+            "[eve-runner] role re-evaluation failed candidate=%s error=%s",
+            candidate_id,
+            type(error).__name__,
+        )
+        return False
+    logger.info("[eve-runner] role re-evaluated candidate=%s", candidate_id)
+    return True
 
 
 async def _complete_writer(

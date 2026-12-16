@@ -731,6 +731,46 @@ _RUBRIC = {
 }
 
 
+# A switch to an unrelated role (``raw["role_change"]``, set by the chat):
+# work so far counts for less until the profile shows the new role. Each cap
+# scales with how many of the new role's required skills are demonstrated.
+RECENT_WORK_FLOOR = 50
+DOMAIN_SWITCH_CAP = 60
+DOMAIN_RELEVANCE_NEEDED = 0.5
+
+
+def unrelated_switch(raw: dict[str, Any], role: str) -> bool:
+    """Whether the candidate switched to ``role`` from an unrelated one."""
+    change = _as_dict(raw.get("role_change"))
+    return change.get("related") is False and _key(change.get("to")) == _key(role)
+
+
+def _cap(dimension: dict[str, Any], score: int, gap: str) -> None:
+    if dimension["score"] <= score:
+        return
+    lost = dimension["weight"] * (dimension["score"] - score) / 100
+    dimension["score"] = score
+    dimension["earned"] = round(dimension["weight"] * score / 100, 2)
+    dimension["gaps"] = [{"gap": gap, "points": round(lost, 1)}, *dimension["gaps"]]
+    dimension["gap"] = gap
+
+
+def _apply_switch_caps(
+    dimensions: dict[str, dict[str, Any]], relevance: float, role: str
+) -> None:
+    _cap(
+        dimensions["recent_impact"],
+        round(RECENT_WORK_FLOOR + (100 - RECENT_WORK_FLOOR) * relevance),
+        f"work, projects or training that shows they can do {role} work",
+    )
+    if relevance < DOMAIN_RELEVANCE_NEEDED:
+        _cap(
+            dimensions["domain_scope"],
+            DOMAIN_SWITCH_CAP,
+            f"any experience, study or interest in the field of {role}",
+        )
+
+
 def label_for(percent: int) -> str:
     if percent >= STRONG_THRESHOLD:
         return "Strong"
@@ -801,6 +841,10 @@ def calculate_profile_meter(
                 dimensions["skills_depth"]["gap"] = (
                     "evidence of skills relevant to the selected target role"
                 )
+            if unrelated_switch(raw, role_evaluation["role"]):
+                _apply_switch_caps(
+                    dimensions, relevant_coverage, role_evaluation["role"]
+                )
     percent = int(round(sum(d["earned"] for d in dimensions.values())))
     percent = max(0, min(100, percent))
 
@@ -835,6 +879,8 @@ def calculate_profile_meter(
         or view.target_countries
         or view.open_to_any_location
     )
+    # New jobs never closes again once it has been open (app.jobs.unlock).
+    roles_open = roles_open or bool(raw.get("jobs_unlocked_at"))
     return {
         "profile_strength": {"percent": percent, "label": label},
         "percent": percent,
