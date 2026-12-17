@@ -1239,13 +1239,19 @@ export function JobsTab({
 }) {
   const [detailJob, setDetailJob] = React.useState(null);
   const [pendingDismissJob, setPendingDismissJob] = React.useState(null);
+  const [followUpReasonOnly, setFollowUpReasonOnly] = React.useState(false);
   const [applying, _setApplying] = React.useState(false);
   const [dismissing, setDismissing] = React.useState(false);
   const [improvementJob, setImprovementJob] = React.useState(null);
   const [improvementData, setImprovementData] = React.useState(null);
+  const handleFollowUpNotApplied = React.useCallback((job) => {
+    setFollowUpReasonOnly(true);
+    setPendingDismissJob(job);
+  }, []);
   const { openApplication, applicationFollowUpModal } = useApplicationFollowUp(
     candidateId,
     onApplied,
+    handleFollowUpNotApplied,
   );
   // Keep backend ranking intact within each access group, while presenting the
   // jobs a candidate can open before the subscription-locked placeholders.
@@ -1342,6 +1348,7 @@ export function JobsTab({
 
   const handleNotInterested = React.useCallback(async () => {
     if (!detailJob) return;
+    setFollowUpReasonOnly(false);
     setDetailJob(null);
     setPendingDismissJob(detailJob);
   }, [detailJob]);
@@ -1352,7 +1359,7 @@ export function JobsTab({
       const id = pendingDismissJob.id;
       setDismissing(true);
       try {
-        await onDismiss(id, reason);
+        if (!followUpReasonOnly) await onDismiss(id, reason);
         setPendingDismissJob(null);
       } catch {
         // parent handles refresh / fallback
@@ -1360,7 +1367,7 @@ export function JobsTab({
         setDismissing(false);
       }
     },
-    [pendingDismissJob, dismissing, onDismiss],
+    [pendingDismissJob, dismissing, followUpReasonOnly, onDismiss],
   );
 
   return (
@@ -1369,7 +1376,7 @@ export function JobsTab({
         open={Boolean(pendingDismissJob)}
         job={pendingDismissJob}
         busy={dismissing}
-        onClose={() => setPendingDismissJob(null)}
+        onClose={() => { setFollowUpReasonOnly(false); setPendingDismissJob(null); }}
         onConfirm={handleConfirmDismiss}
       />
       {applicationFollowUpModal}
@@ -1764,12 +1771,18 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
   const tracked = jobs.filter((j) => j.tracked);
   const [detailJob, setDetailJob] = React.useState(null);
   const [pendingDismissJob, setPendingDismissJob] = React.useState(null);
+  const [followUpReasonOnly, setFollowUpReasonOnly] = React.useState(false);
   const [dismissing, setDismissing] = React.useState(false);
   const [improvementJob, setImprovementJob] = React.useState(null);
   const [improvementData, setImprovementData] = React.useState(null);
+  const handleFollowUpNotApplied = React.useCallback((job) => {
+    setFollowUpReasonOnly(true);
+    setPendingDismissJob(job);
+  }, []);
   const { openApplication, applicationFollowUpModal } = useApplicationFollowUp(
     candidateId,
     onApplied,
+    handleFollowUpNotApplied,
   );
 
   const handleApply = React.useCallback(async () => {
@@ -1841,6 +1854,7 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
 
   const handleNotInterested = React.useCallback(() => {
     if (!detailJob) return;
+    setFollowUpReasonOnly(false);
     setDetailJob(null);
     setPendingDismissJob(detailJob);
   }, [detailJob]);
@@ -1850,7 +1864,7 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
       if (!pendingDismissJob || dismissing) return;
       setDismissing(true);
       try {
-        await onDismissJob?.(pendingDismissJob.id, reason);
+        if (!followUpReasonOnly) await onDismissJob?.(pendingDismissJob.id, reason);
         setPendingDismissJob(null);
       } catch {
         // parent handles refresh
@@ -1858,7 +1872,7 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
         setDismissing(false);
       }
     },
-    [pendingDismissJob, dismissing, onDismissJob],
+    [pendingDismissJob, dismissing, followUpReasonOnly, onDismissJob],
   );
 
   return (
@@ -1867,7 +1881,7 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
         open={Boolean(pendingDismissJob)}
         job={pendingDismissJob}
         busy={dismissing}
-        onClose={() => setPendingDismissJob(null)}
+        onClose={() => { setFollowUpReasonOnly(false); setPendingDismissJob(null); }}
         onConfirm={handleConfirmDismiss}
       />
       {applicationFollowUpModal}

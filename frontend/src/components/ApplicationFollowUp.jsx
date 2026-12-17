@@ -35,7 +35,7 @@ function markEveLeft(candidateId) {
  * Keeps the external application navigation unchanged, then asks for a
  * candidate-confirmed outcome when the Eve tab is visible again.
  */
-export function useApplicationFollowUp(candidateId, onApplied) {
+export function useApplicationFollowUp(candidateId, onApplied, onNotApplied) {
   const [pendingJob, setPendingJob] = React.useState(null);
   const [saving, setSaving] = React.useState(false);
 
@@ -88,6 +88,7 @@ export function useApplicationFollowUp(candidateId, onApplied) {
   const answer = React.useCallback(async (applied) => {
     if (!pendingJob || saving) return;
     if (!applied) {
+      onNotApplied?.(pendingJob);
       clearPending(candidateId);
       setPendingJob(null);
       return;
@@ -106,7 +107,7 @@ export function useApplicationFollowUp(candidateId, onApplied) {
     } finally {
       setSaving(false);
     }
-  }, [candidateId, onApplied, pendingJob, saving]);
+  }, [candidateId, onApplied, onNotApplied, pendingJob, saving]);
 
   const modal = pendingJob ? (
     <div className="fixed inset-0 z-[70] flex items-center justify-center bg-[#172033]/55 p-4 backdrop-blur-[2px] sm:p-6" role="dialog" aria-modal="true" aria-labelledby="application-follow-up-title" data-testid="application-follow-up-modal">
