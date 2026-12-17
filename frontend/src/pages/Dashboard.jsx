@@ -316,6 +316,11 @@ function SectionContextPanel({ tab, selectedJob, documents, opportunitiesCount, 
   return <aside data-testid={`right-${tab}-context`} className="h-full overflow-y-auto eve-scroll bg-[#FDFDFC] px-8 py-6">
     <p className="text-[12px] font-semibold uppercase tracking-[.12em] text-[#7B6FB8]">Context</p>
     <h2 className="mt-1 text-[16px] font-medium text-[#1F1F1F]">{content.heading}</h2>
+    {tab === "tracked" && (
+      <p className="mt-2 max-w-sm text-[12.5px] leading-5 text-[#777571]">
+        All the jobs you&apos;ve tracked or applied to will appear here. Select a job to view its details and keep track of your applications.
+      </p>
+    )}
     {tab === "documents" && documents?.resume ? (
       <div className="mt-5 flex items-center justify-between gap-3 rounded-xl border border-black/[0.07] bg-white p-4 text-[13px] leading-6 text-[#777571]">
         <span className="min-w-0 truncate">Current resume: {documents.resume.filename}</span>
