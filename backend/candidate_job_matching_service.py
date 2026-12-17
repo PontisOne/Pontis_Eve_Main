@@ -287,6 +287,115 @@ def _emit_refresh_diagnostics(
         )
 
 
+async def _store_refresh_diagnostic(
+    SessionLocal: async_sessionmaker,
+    *,
+    candidate_id: str,
+    snapshot_revision: int | None,
+    correlation_id: str,
+    execution_status: str,
+    telemetry: dict[str, Any],
+    final_recommendation_count: int = 0,
+    failure_stage: str | None = None,
+) -> None:
+    """Persist aggregate refresh diagnostics without affecting matching."""
+    retrieval = telemetry.get("retrieval") or {}
+    database = telemetry.get("database_validation") or {}
+    eligibility = telemetry.get("eligibility") or {}
+    ranking = telemetry.get("ranking") or {}
+    persistence = telemetry.get("persistence") or {}
+    retrieved_unique = retrieval.get("merged_unique_jobs", 0) or 0
+    missing_from_postgres = database.get("retrieved_jobs_missing_from_postgres")
+    postgres_overlap = (
+        retrieved_unique - (missing_from_postgres or 0)
+        if missing_from_postgres is not None
+        else database.get("lifecycle_visible_jobs", 0) or 0
+    )
+    target_role_before = ranking.get("target_role_input", 0) or 0
+    target_role_after = ranking.get("count_after_target_role_narrowing", 0) or 0
+    location_input = ranking.get("location_policy_input", 0) or 0
+    location_output = ranking.get("count_after_location_policy", 0) or 0
+    stage_counts = {
+        "qdrant_raw_points": retrieval.get("broad_raw_hits", 0),
+        "qdrant_target_role_raw_points": retrieval.get("target_role_raw_hits", 0),
+        "qdrant_unique_jobs": retrieved_unique,
+        "qdrant_broad_unique_jobs": retrieval.get("broad_unique_jobs", 0),
+        "qdrant_invalid_points": retrieval.get("broad_invalid_job_ids", 0),
+        "postgres_overlap": postgres_overlap,
+        "postgres_visible_jobs": database.get("lifecycle_visible_jobs", 0),
+        "experience_accepted": eligibility.get("experience_accepted", 0),
+        "experience_rejected": eligibility.get("experience_rejections", 0),
+        "preference_accepted": eligibility.get("preference_accepted", 0),
+        "preference_rejected": eligibility.get("preference_rejections", 0),
+        "skill_role_accepted": eligibility.get("skill_role_accepted", 0),
+        "skill_role_rejected": eligibility.get("combined_skill_role_rejections", 0),
+        "target_role_before": target_role_before,
+        "target_role_after": target_role_after,
+        "target_role_rejected": max(target_role_before - target_role_after, 0),
+        "location_policy_input": location_input,
+        "location_policy_output": location_output,
+        "location_policy_rejected": max(location_input - location_output, 0),
+        "final_ranking_input": ranking.get("final_ranking_input", 0),
+        "selected_for_persistence": ranking.get("selected_for_persistence", 0),
+        "successfully_persisted": persistence.get("persisted_count", 0),
+    }
+    rejection_reasons = {
+        "preference": eligibility.get("rejection_reasons", {}),
+        "skill_role": {
+            "mandatory_skills": eligibility.get("mandatory_skill_rejections", 0),
+            "role_evidence": eligibility.get("role_evidence_rejections", 0),
+            "insufficient_evidence": eligibility.get(
+                "insufficient_skill_or_role_evidence", 0
+            ),
+        },
+        "v2": eligibility.get("v2_rejection_reasons", {}),
+        "target_role": {
+            "narrowed": max(target_role_before - target_role_after, 0),
+        },
+        "location_policy": {
+            "rejected": max(location_input - location_output, 0),
+        },
+    }
+    try:
+        async with SessionLocal() as db:
+            await db.execute(
+                text("""
+                    INSERT INTO candidate_recommendation_refresh_diagnostics
+                        (candidate_id, snapshot_revision, refresh_correlation_id,
+                         execution_status, final_recommendation_count,
+                         stage_counts, rejection_reasons, failure_stage)
+                    VALUES
+                        (:candidate_id, :snapshot_revision, :correlation_id,
+                         :execution_status, :final_count,
+                         CAST(:stage_counts AS jsonb), CAST(:rejection_reasons AS jsonb),
+                         :failure_stage)
+                    ON CONFLICT (refresh_correlation_id) DO UPDATE SET
+                        execution_status = EXCLUDED.execution_status,
+                        final_recommendation_count = EXCLUDED.final_recommendation_count,
+                        stage_counts = EXCLUDED.stage_counts,
+                        rejection_reasons = EXCLUDED.rejection_reasons,
+                        failure_stage = EXCLUDED.failure_stage,
+                        refreshed_at = now()
+                """),
+                {
+                    "candidate_id": candidate_id,
+                    "snapshot_revision": snapshot_revision,
+                    "correlation_id": correlation_id,
+                    "execution_status": execution_status,
+                    "final_count": final_recommendation_count,
+                    "stage_counts": json.dumps(stage_counts),
+                    "rejection_reasons": json.dumps(rejection_reasons),
+                    "failure_stage": failure_stage,
+                },
+            )
+            await db.commit()
+    except Exception as exc:
+        logger.warning(
+            "[matching-telemetry] diagnostic storage failed error_type=%s",
+            type(exc).__name__,
+        )
+
+
 # Candidate-first ranking weights (must sum to 1.0).  Qdrant is deliberately
 # one signal here, rather than the decision-maker.
 W_TARGET_ROLE = 0.24
@@ -3588,7 +3697,10 @@ async def refresh_candidate_job_matches(
         },
         "eligibility": {
             "experience_rejections": 0,
+            "experience_accepted": 0,
             "preference_rejections": 0,
+            "preference_accepted": 0,
+            "skill_role_accepted": 0,
             "mandatory_skill_rejections": None,
             "role_evidence_rejections": None,
             "insufficient_skill_or_role_evidence": None,
@@ -3596,11 +3708,14 @@ async def refresh_candidate_job_matches(
             "eligible_before_target_role_narrowing": 0,
         },
         "ranking": {
+            "target_role_input": 0,
             "target_role_narrowing_applied": False,
             "count_after_target_role_narrowing": 0,
             "preferred_location_pool": 0,
             "relocation_fallback_pool": 0,
             "count_after_location_policy": 0,
+            "location_policy_input": 0,
+            "final_ranking_input": 0,
             "selected_for_persistence": 0,
         },
         "persistence": {
@@ -3614,6 +3729,7 @@ async def refresh_candidate_job_matches(
             "persistence_committed": None,
             "persistence_error": None,
             "inserted_count_precommit": None,
+            "persisted_count": 0,
             "updated_count_precommit": None,
             "hidden_count_precommit": None,
             "kept_visible_count_precommit": None,
@@ -3681,6 +3797,14 @@ async def refresh_candidate_job_matches(
             retryable=True,
         )
     ready, readiness_reason = candidate_ready_for_matching(candidate)
+    await _store_refresh_diagnostic(
+        SessionLocal,
+        candidate_id=candidate_id,
+        snapshot_revision=snapshot_revision,
+        correlation_id=refresh_correlation_id,
+        execution_status="running",
+        telemetry=telemetry,
+    )
     logger.info(
         "[matching] candidate=%s readiness=%s reason=%s",
         candidate_id,
@@ -3799,6 +3923,15 @@ async def refresh_candidate_job_matches(
                 "failure_reason": type(exc).__name__,
                 **telemetry,
             },
+        )
+        await _store_refresh_diagnostic(
+            SessionLocal,
+            candidate_id=candidate_id,
+            snapshot_revision=snapshot_revision,
+            correlation_id=refresh_correlation_id,
+            execution_status="failed",
+            telemetry=telemetry,
+            failure_stage=type(exc).__name__,
         )
         return MatchingRefreshResult(
             "retrieval_failed",
@@ -4306,16 +4439,25 @@ async def refresh_candidate_job_matches(
         preference_eligible, ineligibility = _preference_eligibility(
             signals, job_data, candidate_years
         )
+        experience_rejected = "experience_outside_required_range" in ineligibility
+        ineligibility_set = set(ineligibility)
+        preference_reasons = ineligibility_set - {
+            "experience_outside_required_range"
+        }
+        if experience_rejected:
+            rejected_experience += 1
+            experience_ineligible_job_ids.add(job_id)
+        else:
+            telemetry["eligibility"]["experience_accepted"] += 1
+        if preference_reasons:
+            rejected_preferences += 1
+        else:
+            telemetry["eligibility"]["preference_accepted"] += 1
         if not preference_eligible:
-            for reason in ineligibility:
+            for reason in ineligibility_set:
                 preference_rejection_reasons[reason] = (
                     preference_rejection_reasons.get(reason, 0) + 1
                 )
-            if "experience_outside_required_range" in ineligibility:
-                rejected_experience += 1
-                experience_ineligible_job_ids.add(job_id)
-            else:
-                rejected_preferences += 1
             continue
         raw_required_skills = job_data["skills_required"]
         required_skills = _normalize_structured_required_skills(raw_required_skills)
@@ -4344,6 +4486,7 @@ async def refresh_candidate_job_matches(
             else:
                 rejected_insufficient_evidence += 1
             continue
+        telemetry["eligibility"]["skill_role_accepted"] += 1
         sem = semantic_map.get(job_id)
         final, components = _hybrid_score(
             signals,
@@ -4384,6 +4527,7 @@ async def refresh_candidate_job_matches(
     # match. Fall back to the broader eligible set only if Qdrant returned no
     # target-role matches.
     telemetry["eligibility"]["eligible_before_target_role_narrowing"] = len(scored)
+    telemetry["ranking"]["target_role_input"] = len(scored)
     scored, narrowing_applied = _narrow_scored_to_target_role_intent(scored, signals)
     telemetry["ranking"]["target_role_narrowing_applied"] = narrowing_applied
 
@@ -4403,8 +4547,10 @@ async def refresh_candidate_job_matches(
     telemetry["ranking"]["relocation_fallback_pool"] = sum(
         item[2].get("location_pool") == "relocation_fallback" for item in scored
     )
+    telemetry["ranking"]["location_policy_input"] = len(scored)
     scored = _apply_location_pool_policy(scored, signals)
     telemetry["ranking"]["count_after_location_policy"] = len(scored)
+    telemetry["ranking"]["final_ranking_input"] = len(scored)
     excluded = {str(job_id) for job_id in exclude_job_ids or ()}
     excluded |= await _recently_replaced_job_ids(SessionLocal, candidate_id)
     if excluded:
@@ -4505,6 +4651,15 @@ async def refresh_candidate_job_matches(
                 _emit_refresh_diagnostics(
                     candidate_id, refresh_correlation_id, telemetry
                 )
+                await _store_refresh_diagnostic(
+                    SessionLocal,
+                    candidate_id=candidate_id,
+                    snapshot_revision=snapshot_revision,
+                    correlation_id=refresh_correlation_id,
+                    execution_status="failed",
+                    telemetry=telemetry,
+                    failure_stage="persistence_fence",
+                )
                 return MatchingRefreshResult(
                     "persistence_failed",
                     candidate_id,
@@ -4516,6 +4671,7 @@ async def refresh_candidate_job_matches(
             commit_attempted = True
             await db.commit()
             telemetry["persistence"]["persistence_committed"] = True
+            telemetry["persistence"]["persisted_count"] = len(ranked_jobs)
     except Exception as exc:
         telemetry["refresh_status"] = "persistence_failed"
         telemetry["failure_reason"] = type(exc).__name__
@@ -4525,6 +4681,15 @@ async def refresh_candidate_job_matches(
             "commit_failed" if commit_attempted else "sql_execution_failed"
         )
         _emit_refresh_diagnostics(candidate_id, refresh_correlation_id, telemetry)
+        await _store_refresh_diagnostic(
+            SessionLocal,
+            candidate_id=candidate_id,
+            snapshot_revision=snapshot_revision,
+            correlation_id=refresh_correlation_id,
+            execution_status="failed",
+            telemetry=telemetry,
+            failure_stage=type(exc).__name__,
+        )
         return MatchingRefreshResult(
             "persistence_failed",
             candidate_id,
@@ -4541,6 +4706,15 @@ async def refresh_candidate_job_matches(
     telemetry["refresh_status"] = "completed"
     telemetry["refresh_correlation_id"] = refresh_correlation_id
     _emit_refresh_diagnostics(candidate_id, refresh_correlation_id, telemetry)
+    await _store_refresh_diagnostic(
+        SessionLocal,
+        candidate_id=candidate_id,
+        snapshot_revision=snapshot_revision,
+        correlation_id=refresh_correlation_id,
+        execution_status="completed" if ranked_jobs else "completed_empty",
+        telemetry=telemetry,
+        final_recommendation_count=len(ranked_jobs),
+    )
     return MatchingRefreshResult(
         "completed",
         candidate_id,
