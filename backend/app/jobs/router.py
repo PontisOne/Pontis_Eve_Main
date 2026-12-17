@@ -936,7 +936,7 @@ async def get_candidate_jobs(
         total_candidate_rows = int(total_rows_result.scalar() or 0)
         rows = await db.execute(
             text("""
-            SELECT canonical.id, jd.title, jd.description, jd.requirements,
+                SELECT canonical.id, jd.title, jd.description, jd.requirements,
                    jd.skills, jd.skills_required, jd.experience_required,
                    jd.experience_level, jd.responsibilities,
                    jd.location, jd.city, jd.state, jd.country,
@@ -960,10 +960,12 @@ async def get_candidate_jobs(
                                cjr.id DESC
                        ) AS canonical_rank
                 FROM candidate_job_recommendations cjr
-                WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
+                WHERE cjr.candidate_id = :cid
+                  AND cjr.hidden_at IS NULL
             ) canonical
             JOIN job_descriptions jd ON jd.id = canonical.job_id
             WHERE canonical.canonical_rank = 1
+              AND canonical.tracked_at IS NULL
               AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
         """),
             {
@@ -1090,6 +1092,7 @@ async def get_candidate_jobs(
                 FROM candidate_job_recommendations cjr JOIN job_descriptions jd ON jd.id = cjr.job_id
                 WHERE cjr.candidate_id = :cid
                   AND cjr.hidden_at IS NULL
+                  AND cjr.tracked_at IS NULL
                   AND {eligible_clause}
                   AND {candidate_visible_where("jd")}
               AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
@@ -1161,7 +1164,9 @@ async def get_candidate_jobs(
             text(f"""
                 SELECT COUNT(*)
                 FROM candidate_job_recommendations cjr JOIN job_descriptions jd ON jd.id = cjr.job_id
-                WHERE cjr.candidate_id = :cid AND cjr.hidden_at IS NULL
+                WHERE cjr.candidate_id = :cid
+                  AND cjr.hidden_at IS NULL
+                  AND cjr.tracked_at IS NULL
                   AND {eligible_clause}
                   AND {candidate_visible_where("jd")}
               AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
@@ -1220,6 +1225,7 @@ async def get_candidate_jobs(
                 LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
                 WHERE cjr.candidate_id = :cid
                   AND cjr.hidden_at IS NULL
+                  AND cjr.tracked_at IS NULL
                   AND {eligible_clause}
                   AND {candidate_visible_where("jd")}
                   AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
@@ -2246,23 +2252,33 @@ async def get_tracked_jobs(
                     cjr.job_id,
                     cjr.match_score,
                     cjr.tracked_at,
+                    cjr.applied_at,
                     jd.title,
                     jd.company_name,
                     jd.location,
                     jd.salary_range,
+                    jd.employment_type,
+                    jd.remote_policy,
+                    jd.experience_level,
+                    jd.experience_required,
+                    jd.created_at,
                     jd.description,
                     jd.requirements,
                     jd.skills,
-                    jd.company_logo_url
+                    jd.skills_required,
+                    jd.company_logo_url,
+                    jd.job_url,
+                    jd.opportunity_type
                 FROM candidate_job_recommendations cjr
                 LEFT JOIN job_descriptions jd ON jd.id = cjr.job_id
                 WHERE cjr.candidate_id = :cid
                   AND cjr.tracked_at IS NOT NULL
                   AND cjr.hidden_at IS NULL
                   AND {candidate_visible_where("jd")}
+                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
                 ORDER BY cjr.tracked_at DESC
             """),
-            {"cid": candidate_id},
+            {"cid": candidate_id, "opportunity_type": "jobs"},
         )
         results = rows.mappings().fetchall()
     return [
@@ -2273,12 +2289,22 @@ async def get_tracked_jobs(
             "company": r["company_name"] or "",
             "location": r["location"] or "",
             "salary": r["salary_range"] or "",
+            "salary_range": r.get("salary_range") or "",
+            "employment_type": r.get("employment_type") or None,
+            "remote_policy": r.get("remote_policy") or None,
+            "experience_level": r.get("experience_level") or r.get("experience_required") or None,
+            "created_at": r.get("created_at").isoformat() if r.get("created_at") is not None and hasattr(r.get("created_at"), "isoformat") else r.get("created_at"),
             "description": r["description"] or "",
             "logo": r["company_logo_url"] or None,
+            "skills": r.get("skills") or [],
+            "skills_required": r.get("skills_required") or r.get("skills") or [],
+            "job_url": r.get("job_url") or None,
+            "opportunity_type": _normalize_opportunity_type(r.get("opportunity_type")) or "jobs",
             "match_score": float(r["match_score"])
             if r["match_score"] is not None
             else None,
             "tracked": True,
+            "applied": r.get("applied_at") is not None,
         }
         for r in results
     ]

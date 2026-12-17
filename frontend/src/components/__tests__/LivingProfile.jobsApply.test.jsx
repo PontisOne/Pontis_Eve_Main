@@ -22,6 +22,7 @@ describe("JobsTab Apply Now", () => {
     sessionStorage.clear();
     axios.get.mockReset();
     axios.post.mockReset();
+    axios.get.mockImplementation(() => Promise.resolve({ data: { match_score: 0.88, skill_gaps: [{ classification: "missing", skill: "React" }] } }));
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -38,7 +39,6 @@ describe("JobsTab Apply Now", () => {
 
   it("does not navigate from the Jobs for You detail action; confirmation is the only external navigation", async () => {
     act(() => container.querySelector('[data-testid="job-card-job-free-1"]').dispatchEvent(new MouseEvent("click", { bubbles: true })));
-    axios.get.mockResolvedValueOnce({ data: { match_score: 0.88, missing_skills: ["React"] } });
     await act(async () => {
       Array.from(container.querySelectorAll("button")).find((button) => button.textContent.includes("Apply Now")).dispatchEvent(new MouseEvent("click", { bubbles: true }));
       await Promise.resolve();

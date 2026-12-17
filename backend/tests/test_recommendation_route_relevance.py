@@ -157,6 +157,7 @@ class _RecommendationSession:
         self.session_holder = session_holder
         self.preferences = preferences
         self.final_eligible_ids = None
+        self.canonical_sql = None
 
     async def __aenter__(self):
         return self
@@ -199,7 +200,9 @@ class _RecommendationSession:
             )
         if "SELECT COUNT(*)" in sql:
             return _Result(scalar_value=1)
-        if "SELECT cjr.id, jd.title" in sql:
+        if "SELECT cjr.id, jd.title" in sql or "SELECT canonical.id" in sql:
+            if "SELECT canonical.id" in sql:
+                self.canonical_sql = sql
             requires_visibility = "jd.is_active IS TRUE" in sql
             rows = [
                 _validation_tuple(job)
@@ -308,6 +311,21 @@ async def test_candidate_jobs_route_revalidates_only_factual_rules(monkeypatch):
         "job-relevant", "job-irrelevant", "job-missing-java",
     }
     assert "job-invalid-url" not in {item["job_id"] for item in result}
+
+
+@pytest.mark.asyncio
+async def test_candidate_jobs_filters_tracked_canonical_record_after_deduplication(monkeypatch):
+    sessions = []
+    _patch_common(monkeypatch, _jobs(), sessions)
+
+    await server.get_candidate_jobs(
+        "candidate-1",
+        authorization=f"Bearer {server._issue_candidate_session_token('candidate-1')}",
+    )
+
+    sql = next(session.canonical_sql for session in sessions if session.canonical_sql)
+    assert "canonical.tracked_at IS NULL" in sql
+    assert "AND cjr.tracked_at IS NULL" not in sql
 
 
 @pytest.mark.asyncio

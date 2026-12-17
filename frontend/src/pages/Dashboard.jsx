@@ -401,6 +401,7 @@ function Dashboard() {
   const [inputValue, setInputValue] = React.useState("");
   const [composerFocusToken, setComposerFocusToken] = React.useState(0);
   const [availableJobs, setAvailableJobs] = React.useState([]);
+  const [trackedJobs, setTrackedJobs] = React.useState([]);
   const [matchingJobsTotal, setMatchingJobsTotal] = React.useState(0);
   const [trackedJobsCount, setTrackedJobsCount] = React.useState(0);
   const [recommendationFreshness, setRecommendationFreshness] = React.useState(null);
@@ -982,11 +983,16 @@ function Dashboard() {
       .get(`${API}/candidate/${candidateId}/tracked-jobs`)
       .then((res) => {
         if (!cancelled) {
-          setTrackedJobsCount(Array.isArray(res.data) ? res.data.length : 0);
+          const nextTrackedJobs = Array.isArray(res.data) ? res.data : [];
+          setTrackedJobs(nextTrackedJobs);
+          setTrackedJobsCount(nextTrackedJobs.length);
         }
       })
       .catch(() => {
-        if (!cancelled) setTrackedJobsCount(0);
+        if (!cancelled) {
+          setTrackedJobs([]);
+          setTrackedJobsCount(0);
+        }
       });
 
     return () => {
@@ -1499,28 +1505,29 @@ function Dashboard() {
   }, []);
 
   const handleTrackJob = async (jobId) => {
-    const job = availableJobs.find((j) => j.id === jobId);
+    const job = availableJobs.find((j) => j.id === jobId) || trackedJobs.find((j) => j.id === jobId);
     if (!job || job.locked || !candidateId) return;
     if (trackingRequestsRef.current.has(jobId)) return;
     trackingRequestsRef.current.add(jobId);
     const willTrack = !job.tracked;
-    setAvailableJobs((prev) =>
-      prev.map((j) => (j.id === jobId ? { ...j, tracked: willTrack } : j))
-    );
     try {
       if (willTrack) {
         await axios.post(`${API}/candidate/${candidateId}/jobs/${jobId}/track`);
+        const trackedJob = { ...job, tracked: true };
+        setAvailableJobs((prev) => prev.filter((j) => j.id !== jobId));
+        setTrackedJobs((prev) => [trackedJob, ...prev.filter((j) => j.id !== jobId)]);
         setTrackedJobsCount((count) => count + 1);
         toast.success(`Tracking ${job.company}`);
       } else {
         await axios.delete(`${API}/candidate/${candidateId}/jobs/${jobId}/track`);
+        setTrackedJobs((prev) => prev.filter((j) => j.id !== jobId));
         setTrackedJobsCount((count) => Math.max(0, count - 1));
+        // The backend remains authoritative about whether an untracked job is
+        // still eligible for New Jobs. Refreshing also prevents duplicates.
+        fetchJobs();
         toast("Untracked");
       }
     } catch {
-      setAvailableJobs((prev) =>
-        prev.map((j) => (j.id === jobId ? { ...j, tracked: !willTrack } : j))
-      );
       toast.error("Could not update tracking.");
     } finally {
       trackingRequestsRef.current.delete(jobId);
@@ -1528,10 +1535,13 @@ function Dashboard() {
   };
 
   const handleApplicationApplied = React.useCallback((jobId) => {
-    const job = availableJobs.find((candidateJob) => candidateJob.id === jobId);
-    setAvailableJobs((prev) => prev.map((job) => (
-      job.id === jobId ? { ...job, tracked: true, applied: true } : job
-    )));
+    const job = availableJobs.find((candidateJob) => candidateJob.id === jobId)
+      || trackedJobs.find((candidateJob) => candidateJob.id === jobId);
+    const trackedJob = job ? { ...job, tracked: true, applied: true } : null;
+    setAvailableJobs((prev) => prev.filter((candidateJob) => candidateJob.id !== jobId));
+    if (trackedJob) {
+      setTrackedJobs((prev) => [trackedJob, ...prev.filter((candidateJob) => candidateJob.id !== jobId)]);
+    }
     if (job && !job.tracked) setTrackedJobsCount((count) => count + 1);
     setSelectedJob((prev) => (
       prev?.id === jobId ? { ...prev, tracked: true, applied: true } : prev
@@ -1539,7 +1549,7 @@ function Dashboard() {
     // Reconcile server metadata in the background without making the local UI
     // wait for a refresh before moving the job to Tracked Jobs.
     fetchJobs();
-  }, [availableJobs, fetchJobs]);
+  }, [availableJobs, trackedJobs, fetchJobs]);
 
   const handleDismissJob = async (jobId, reason = null) => {
     const job = availableJobs.find((j) => j.id === jobId);
@@ -1866,8 +1876,24 @@ function Dashboard() {
             <div className="h-full overflow-y-auto eve-scroll">
               <BillingPage candidateId={candidateId} onUpgrade={() => setShowSubscriptionPlanPopup(true)} />
             </div>
-          )
-            : ["tracked", "opportunities"].includes(displayedRightPanelTab) ? <SectionContextPanel tab={displayedRightPanelTab} selectedJob={selectedJob} documents={documents} opportunitiesCount={opportunitiesCount} candidateId={candidateId} candidateToken={candidateToken} /> : <LivingProfile
+          ) : displayedRightPanelTab === "tracked" ? (
+            <div className="h-full overflow-y-auto eve-scroll px-4 py-5">
+              <JobsTab
+                jobs={trackedJobs}
+                matchingJobsTotal={trackedJobs.length}
+                recommendationFreshness="fresh"
+                onTrack={handleTrackJob}
+                onDismiss={handleDismissJob}
+                selectedJob={selectedJob}
+                setSelectedJob={setSelectedJob}
+                candidateId={candidateId}
+                onJobViewed={() => {}}
+                onLockedJobClick={() => {}}
+                onApplied={handleApplicationApplied}
+                trackedView
+              />
+            </div>
+          ) : ["opportunities"].includes(displayedRightPanelTab) ? <SectionContextPanel tab={displayedRightPanelTab} selectedJob={selectedJob} documents={documents} opportunitiesCount={opportunitiesCount} candidateId={candidateId} candidateToken={candidateToken} /> : <LivingProfile
             activeTab={displayedRightPanelTab}
             userProfile={userProfile}
             jobs={availableJobs}

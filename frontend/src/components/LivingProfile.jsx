@@ -1235,6 +1235,7 @@ export function JobsTab({
   onJobViewed,
   onLockedJobClick,
   onApplied,
+  trackedView = false,
 }) {
   const [detailJob, setDetailJob] = React.useState(null);
   const [pendingDismissJob, setPendingDismissJob] = React.useState(null);
@@ -1577,14 +1578,16 @@ export function JobsTab({
               job.salary_min;
             const postedAgo = job.posted_ago || job.postedAgo || job.posted;
             return (
-              <button
-                type="button"
+              <div
+                role="button"
+                tabIndex={0}
                 key={job.id}
                 onClick={() => {
                   setSelectedJob(job);
                   openDetail(job);
                 }}
                 onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget) return;
                   if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
                     setSelectedJob(job);
@@ -1702,6 +1705,16 @@ export function JobsTab({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (
+                        trackedView &&
+                        job.tracked &&
+                        job.applied &&
+                        !window.confirm(
+                          "This job is marked as an application. Are you sure you want to untrack this application?",
+                        )
+                      ) {
+                        return;
+                      }
                       onTrack(job.id);
                     }}
                     data-testid={`job-track-${job.id}`}
@@ -1714,7 +1727,7 @@ export function JobsTab({
                     {job.tracked ? (
                       <>
                         <BookmarkCheck className="w-3.5 h-3.5" strokeWidth={2} />
-                        Tracked
+                        {trackedView ? "Untrack" : "Tracked"}
                       </>
                     ) : (
                       <>
@@ -1738,7 +1751,7 @@ export function JobsTab({
                     </button>
                   )}
                 </div>
-              </button>
+              </div>
             );
           })}
         </div>

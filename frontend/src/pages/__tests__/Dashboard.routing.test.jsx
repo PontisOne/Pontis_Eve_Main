@@ -15,7 +15,10 @@ let mockVoiceIntakeOnComplete = null;
 vi.mock("../../components/Sidebar", () => ({ default: (props) => (
   <div data-testid="sidebar">
     <button data-testid="sidebar-jobs" onClick={() => props.setActiveTab?.("jobs")}>Jobs</button>
+    <button data-testid="sidebar-tracked" onClick={() => props.setActiveTab?.("tracked")}>Tracked</button>
     <button data-testid="sidebar-profile" onClick={() => props.setActiveTab?.("profile")}>Profile</button>
+    <button data-testid="sidebar-chat" onClick={() => props.onEveClick?.()}>Chat with Eve</button>
+    <button data-testid="chat-tab" onClick={() => props.onEveClick?.()}>Chat with Eve</button>
   </div>
 )}));
 let mockChatHubOnMicClick = null;
@@ -125,6 +128,9 @@ function makeProfile(overrides = {}) {
 
 function mockDashboardRequests(profileResponses) {
   let profileCallCount = 0;
+
+  axios.post.mockImplementation(() => Promise.resolve({ data: {} }));
+  axios.delete.mockImplementation(() => Promise.resolve({ data: {} }));
 
   axios.get.mockImplementation((url) => {
     if (url.includes("/profile")) {

@@ -109,7 +109,7 @@ describe("Tracked Jobs — clickable card opens JD", () => {
       b.textContent.includes("Apply Now")
     );
     expect(applyBtn).toBeTruthy();
-    axios.get.mockResolvedValueOnce({ data: { match_score: 0.8, missing_skills: ["TypeScript"] } });
+    axios.get.mockResolvedValueOnce({ data: { match_score: 0.8, skill_gaps: [{ classification: "missing", skill: "TypeScript" }] } });
     await act(async () => {
       applyBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       await Promise.resolve();

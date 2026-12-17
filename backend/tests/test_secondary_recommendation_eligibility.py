@@ -46,10 +46,8 @@ class _Session:
             assert "cjr.candidate_id = :cid" in sql
             assert "cjr.hidden_at IS NULL" in sql
             assert server.candidate_visible_where("jd").strip() in sql
-            assert "COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type" in sql
             assert params["cid"] == "candidate-1"
             assert params["rid"] in {item["id"] for item in self.jobs}
-            assert params["opportunity_type"] == "jobs"
         if "INSERT INTO candidate_application_resumes" in sql:
             self.metadata_writes += 1
         job = next(
@@ -72,7 +70,7 @@ class _Session:
                 and not job["hidden"]
                 and job["active"]
                 and job["job_url"].startswith(("http://", "https://"))
-                and (job["opportunity_type"] or "jobs") == params.get("opportunity_type")
+                and (job["opportunity_type"] or "jobs") == params.get("opportunity_type", "jobs")
             ):
                 return _Result([self._row(job)])
             return _Result()
@@ -113,8 +111,9 @@ def _patch(monkeypatch, jobs):
 
 
 @pytest.mark.asyncio
-async def test_tracked_jobs_revalidate_current_relevance_and_visibility(monkeypatch):
+async def test_tracked_jobs_return_complete_currently_visible_recommendations(monkeypatch):
     jobs = _jobs()
+    jobs[1]["applied_at"] = "2026-12-17T00:00:00+00:00"
     sessions = _patch(monkeypatch, jobs)
 
     result = await server.get_tracked_jobs(
@@ -122,7 +121,16 @@ async def test_tracked_jobs_revalidate_current_relevance_and_visibility(monkeypa
         authorization=f"Bearer {server._issue_candidate_session_token('candidate-1')}",
     )
 
-    assert [item["job_id"] for item in result] == ["job-relevant"]
+    assert [item["job_id"] for item in result] == [
+        "job-relevant",
+        "job-irrelevant",
+        "job-missing-java",
+    ]
+    assert result[0]["match_score"] == jobs[0]["match_score"]
+    assert result[0]["applied"] is False
+    assert result[1]["applied"] is True
+    assert "employment_type" in result[0]
+    assert "skills_required" in result[0]
     assert sessions[0].calls
 
 
@@ -141,14 +149,15 @@ async def test_match_improvement_rejects_ineligible_recommendations(
 
 
 @pytest.mark.asyncio
-async def test_match_improvement_rejects_currently_irrelevant_recommendation(monkeypatch):
+async def test_match_improvement_uses_ownership_and_visibility_not_matching_relevance(
+    monkeypatch,
+):
     jobs = _jobs()
     _patch(monkeypatch, jobs)
 
-    with pytest.raises(server.HTTPException) as exc_info:
-        await server._get_job_match_improvement_row("candidate-1", "irrelevant")
+    row = await server._get_job_match_improvement_row("candidate-1", "irrelevant")
 
-    assert exc_info.value.status_code == 404
+    assert row["title"] == "Product Manager"
 
 
 @pytest.mark.asyncio

@@ -12,7 +12,7 @@ jest.mock("../SwipeJobCard", () => ({
   NotInterestedReasonModal: () => null,
 }));
 
-function renderJobs(jobs, onLockedJobClick = jest.fn()) {
+function renderJobs(jobs, onLockedJobClick = jest.fn(), trackedView = false) {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = ReactDOM.createRoot(container);
@@ -27,12 +27,33 @@ function renderJobs(jobs, onLockedJobClick = jest.fn()) {
       candidateId="candidate-1"
       onJobViewed={jest.fn()}
       onLockedJobClick={onLockedJobClick}
+      trackedView={trackedView}
     />
   ));
   return { container, onLockedJobClick, unmount: () => act(() => root.unmount()) };
 }
 
 describe("JobsTab locked recommendations", () => {
+  it("uses the shared detailed card renderer for tracked jobs", () => {
+    const onTrack = jest.fn();
+    const view = renderJobs([
+      {
+        id: "tracked-1",
+        title: "Backend Engineer",
+        company: "Acme",
+        location: "Remote",
+        tracked: true,
+        match_score: 0.91,
+      },
+    ], jest.fn(), true);
+
+    const card = view.container.querySelector('[data-testid="job-card-tracked-1"]');
+    expect(card).toBeTruthy();
+    expect(card.textContent).toContain("Backend Engineer");
+    expect(card.querySelector('[data-testid="job-track-tracked-1"]')?.textContent).toContain("Untrack");
+    view.unmount();
+  });
+
   it("stacks every ranked match vertically, keeping the first three accessible and later matches identity-redacted", () => {
     const view = renderJobs(Array.from({ length: 6 }, (_, index) => ({
       id: `job-${index + 1}`,
