@@ -18,7 +18,14 @@ from typing import Any
 
 from sqlalchemy import text
 
-from app.profile import change_log, command_planner, commands, edit_requests, salary
+from app.profile import (
+    change_log,
+    command_planner,
+    commands,
+    edit_limits,
+    edit_requests,
+    salary,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +97,7 @@ class CommandOutcome:
     """What happened to one chat message, in candidate-safe terms."""
 
     # none | applied | partial | clarify | refused | failed | undo_options
+    # | unsupported (only the app can do it; clarification says where)
     # | undo_empty | offer (an experience line Eve asks before adding)
     # | declined (the candidate said no to that line)
     status: str = "none"
@@ -524,6 +532,10 @@ async def execute_chat_commands(
         except Exception:  # progress is cosmetic; never fail the edit for it
             logger.debug("[profile-commands] progress report failed", exc_info=True)
 
+    place = edit_limits.unsupported(message)
+    if place:
+        # Only the app does this (a switch, a file, a job action): say where.
+        return CommandOutcome(status="unsupported", clarification=place)
     await progress("reading", "Reading your message…")
     try:
         payload = await get_profile_payload(candidate_id)
@@ -548,6 +560,8 @@ async def execute_chat_commands(
         )
         return CommandOutcome(status="failed")
 
+    if planned["intent"] == "unsupported":
+        return CommandOutcome(status="unsupported")
     if planned["intent"] == "undo":
         if not options:
             return CommandOutcome(status="undo_empty")

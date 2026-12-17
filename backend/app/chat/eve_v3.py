@@ -36,6 +36,7 @@ from app.chat.app_guide import APP_GUIDE
 from app.profile import (
     change_log,
     command_service,
+    edit_limits,
     eve_context,
     eve_prompts,
     eve_runner,
@@ -850,6 +851,8 @@ def profile_command_note(outcome: command_service.CommandOutcome) -> str:
             "no profile edits in this chat that can be undone. Say so plainly in "
             "one sentence and ask what they would like their profile to say."
         )
+    if outcome.status == "unsupported":
+        return edit_limits.note(outcome.clarification)
     if outcome.status == "refused":
         return (
             "\nPROFILE EDIT REFUSED. Nothing was saved. Explain kindly, in one or two "
@@ -2001,7 +2004,14 @@ async def without_false_promises(
 
 # Eve asks about a big dashboard change only in an ordinary turn: never on top
 # of a question the system already made her ask, and never after advice.
-_BUSY_OUTCOMES = {"clarify", "offer", "undo_options", "refused", "failed"}
+_BUSY_OUTCOMES = {
+    "clarify",
+    "offer",
+    "undo_options",
+    "refused",
+    "failed",
+    "unsupported",
+}
 
 
 async def _dashboard_change_turn(
@@ -2230,7 +2240,7 @@ async def chat_turn(request: Any) -> Any:
     seq = await eve_runner.request_profile_ai(candidate_id, source="chat")
     profile_edits = (
         outcome.public()
-        if outcome.status not in {"none", "offer", "declined"}
+        if outcome.status not in {"none", "offer", "declined", "unsupported"}
         else None
     )
     if jobs_turn is not None and jobs_turn.profile_edits:
@@ -2929,13 +2939,13 @@ async def after_resume_due(candidate_id: str) -> bool:
     service = _service()
     try:
         candidate = await service._get_candidate_row(candidate_id)
+        # resume_update reads raw_data itself, whether a dict or JSON text.
+        return resume_update.opening_due(candidate.get("raw_data"))
     except Exception:
         logger.warning(
             "[eve-chat] candidate unavailable for resume check", exc_info=True
         )
         return False
-    raw = service._parse_raw_data(candidate.get("raw_data"))
-    return resume_update.opening_due(raw)
 
 
 async def after_resume_message(candidate_id: str, session_id: str) -> dict[str, Any]:
