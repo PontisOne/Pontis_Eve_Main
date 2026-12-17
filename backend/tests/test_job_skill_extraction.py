@@ -231,6 +231,35 @@ def test_provider_and_llm_skills_are_monotonically_enriched(monkeypatch):
     ]
 
 
+def test_sarvam_must_have_does_not_promote_general_provider_skills(monkeypatch):
+    class Completions:
+        async def create(self, **_kwargs):
+            message = types.SimpleNamespace(
+                content=json.dumps({
+                    "must_have_skills": ["Docker"],
+                    "nice_to_have_skills": [],
+                })
+            )
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+
+    client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=Completions()))
+    monkeypatch.setitem(
+        sys.modules, "sarvam_client", types.SimpleNamespace(SarvamClient=lambda: client)
+    )
+    job = {
+        "ats_job_id": "provider-split",
+        "title": "Engineer",
+        "description": "Build APIs",
+        "requirements": "",
+        "skills": ["Python", "FastAPI"],
+        "skills_required": ["FastAPI"],
+        "structured_data": {},
+    }
+    result = asyncio.run(extract_missing_job_skills(job))
+    assert set(result["skills"]) == {"Python", "FastAPI", "Docker"}
+    assert set(result["skills_required"]) == {"FastAPI", "Docker"}
+
+
 def test_llm_smaller_result_cannot_reduce_existing_skills(monkeypatch):
     class Completions:
         async def create(self, **_kwargs):

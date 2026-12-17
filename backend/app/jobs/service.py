@@ -626,12 +626,12 @@ def _preferred_job_skills(job: dict) -> list[str]:
         except json.JSONDecodeError:
             structured = {}
     if not isinstance(structured, dict):
-        return []
+        structured = {}
+    values: list[str] = []
     for key in ("preferred_skills", "nice_to_have_skills", "preferredSkills"):
-        values = _skill_names(structured.get(key))
-        if values:
-            return values
-    return _skill_names(job.get("preferred_skills"))
+        values.extend(_skill_names(structured.get(key)))
+    values.extend(_skill_names(job.get("preferred_skills")))
+    return list(dict.fromkeys(values))
 
 
 def classify_resume_job_skills(
@@ -640,10 +640,9 @@ def classify_resume_job_skills(
     current_resume: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Classify job skills without changing the matcher or inventing evidence."""
-    required = _job_required_skills(
-        job.get("skills"), job.get("skills_required"), job.get("description"),
-        job.get("requirements"), job.get("structured_data"), job,
-    )
+    # Keep general ``skills`` out of the mandatory category.  It is a search /
+    # ranking projection and may contain preferred or merely mentioned skills.
+    required = _skill_names(job.get("skills_required"))
     preferred = _preferred_job_skills(job)
     required_keys = {canonical_skill_key(name) for name in _skill_names(job.get("skills_required"))}
     preferred_keys = {canonical_skill_key(name) for name in preferred}
@@ -1006,22 +1005,37 @@ def _job_missing_requirements(
         for skill in current_skills
         if skill_key(skill_name(skill))
     }
-    missing_skills = []
-    seen_job_skills = set()
-    required_skills = _job_required_skills(
-        job_skills,
-        skills_required,
-        description,
-        requirements,
-        structured_data,
-        job_fields,
+    def missing_from(skills: Any) -> list[str]:
+        missing: list[str] = []
+        seen: set[str] = set()
+        for raw_skill in _skill_names(skills):
+            skill = skill_name(raw_skill)
+            key = skill_key(skill)
+            if skill and key and key not in known and key not in seen:
+                missing.append(skill)
+                seen.add(key)
+        return missing
+
+    mandatory_skills = _skill_names(skills_required)
+    preferred_skills = _preferred_job_skills({
+        "structured_data": structured_data,
+        "preferred_skills": (
+            job_fields.get("preferred_skills")
+            if isinstance(job_fields, dict)
+            else None
+        ),
+    })
+    missing_mandatory_skills = missing_from(mandatory_skills)
+    missing_preferred_skills = missing_from(preferred_skills)
+    missing_skills = [*missing_mandatory_skills]
+    missing_keys = {skill_key(skill) for skill in missing_skills}
+    missing_skills.extend(
+        skill for skill in missing_preferred_skills if skill_key(skill) not in missing_keys
     )
-    for raw_skill in required_skills:
-        skill = skill_name(raw_skill)
-        key = skill_key(skill)
-        if skill and key and key not in known and key not in seen_job_skills:
-            missing_skills.append(skill)
-            seen_job_skills.add(key)
+
+    required_skills = _job_required_skills(
+        job_skills, skills_required, description, requirements, structured_data, job_fields
+    )
     # Requirement prose is supplied as context for confirmation; it is never added to a profile.
     requirement_text = clean(requirements)
     requirement_lines = [
@@ -1040,6 +1054,8 @@ def _job_missing_requirements(
     experience_requirement = clean(experience_required)
     return {
         "missing_skills": missing_skills,
+        "missing_mandatory_skills": missing_mandatory_skills,
+        "missing_preferred_skills": missing_preferred_skills,
         "requirements": requirement_lines[:8],
         "experience_requirement": experience_requirement or None,
     }
@@ -1306,7 +1322,7 @@ _FORCE_REFRESH_SQL = text("""
         last_error = 'forced_read_refresh', claim_token = NULL,
         claimed_at = NULL, completed_at = NULL,
         last_forced_at = now(), updated_at = now()
-    WHERE candidate_recommendation_refresh_retries.status <> 'running'
+    WHERE candidate_recommendation_refresh_retries.status NOT IN ('running', 'pending')
       AND candidate_recommendation_refresh_retries.target_revision
           <= EXCLUDED.target_revision
       AND (

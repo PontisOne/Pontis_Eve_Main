@@ -7,7 +7,7 @@ import os
 import re
 from typing import Any
 
-from app.job_ingestion.normalize import _html_text, _normalize_skill_values
+from app.job_ingestion.normalize import _html_text, validate_skill_values
 # LEGACY GROQ IMPLEMENTATION - INACTIVE
 # from groq_client import AllKeysRateLimitedError
 from sarvam_client import AllKeysRateLimitedError
@@ -16,10 +16,11 @@ from skill_normalization import canonical_skill_key, merge_skills
 logger = logging.getLogger(__name__)
 
 _SYSTEM = (
-    "Extract job metadata and return exactly one JSON object with these keys: "
-    "must_have_skills (array of strings), nice_to_have_skills (array of strings), "
-    "experience_required (string or null), salary_range (string or null), "
-    "employment_type (string or null). "
+    "Extract only the requested job metadata and return exactly one JSON object. "
+    "The requested keys will be listed in the user message. "
+    "Supported keys are must_have_skills (array of strings), nice_to_have_skills "
+    "(array of strings), experience_required (string or null), salary_range "
+    "(string or null), and employment_type (string or null). "
     "must_have_skills: at most 8 hard skills the posting states a candidate MUST "
     "already have (technologies, tools, platforms, certifications, core domain "
     "methods), taken from required/must-have/minimum qualifications. Never put "
@@ -107,7 +108,9 @@ def _clean_extracted_skills(values: Any, job: dict[str, Any]) -> list[str]:
     )
     excluded = {canonical_skill_key(title), canonical_skill_key(company)} - {""}
     cleaned, seen = [], set()
-    for value in _normalize_skill_values(values):
+    for value in validate_skill_values(
+        values, excluded=(title, company, job.get("location"), job.get("city"), job.get("state"), job.get("country"))
+    ):
         text = " ".join(str(value).split()).strip(" .,:;-")
         if not text or canonical_skill_key(text) in excluded:
             continue
@@ -159,44 +162,47 @@ def _has_text(value: Any) -> bool:
 
 
 def has_sufficient_deterministic_metadata(job: dict[str, Any]) -> bool:
-    """Whether an ATS normalizer has already supplied every LLM target.
+    """Whether deterministic data satisfies the fields used by matching.
 
-    These three providers expose enough structured data and job-description
-    content for the normalizer to populate the semantic fields when they are
-    present.  A description alone is not proof that its requirements were
-    successfully parsed, so usable canonical skills and each scalar target
-    are required before avoiding the semantic fallback.
+    Salary, employment type, and experience are optional enrichment fields;
+    their absence is not a reason to send an otherwise usable posting to an
+    LLM.  A usable skill set is the only mandatory semantic signal here.
     """
     if job.get("ats_type") not in _DETERMINISTIC_ATS_PROVIDERS:
         return False
     skills = _clean_extracted_skills(
         merge_skills(job.get("skills_required"), job.get("skills")), job
     )
-    structured = job.get("structured_data")
-    undisclosed = (
-        structured.get("explicitly_undisclosed") if isinstance(structured, dict) else {}
-    )
-    if not isinstance(undisclosed, dict):
-        undisclosed = {}
-
-    def complete(field: str) -> bool:
-        return _has_text(job.get(field)) or undisclosed.get(field) is True
-
-    return (
-        bool(skills)
-        and complete("experience_required")
-        and complete("salary_range")
-        and _has_text(job.get("employment_type"))
-    )
+    return bool(skills)
 
 
 def has_sufficient_global_provider_metadata(job: dict[str, Any]) -> bool:
     """Whether Fantastic or TheirStack retained both usable provider skill arrays."""
     if job.get("ats_type") not in {"fantastic", "theirstack"}:
         return False
-    return bool(_clean_extracted_skills(job.get("skills"), job)) and bool(
-        _clean_extracted_skills(job.get("skills_required"), job)
+    return bool(
+        _clean_extracted_skills(
+            merge_skills(
+                job.get("skills"),
+                job.get("skills_required"),
+                job.get("technologies"),
+                job.get("technology_slugs"),
+            ),
+            job,
+        )
     )
+
+
+def _requested_fields(job: dict[str, Any], original: list[str]) -> list[str]:
+    """Return only fields that are genuinely missing and useful to enrich."""
+    fields: list[str] = []
+    if not original:
+        fields.extend(("must_have_skills", "nice_to_have_skills"))
+    # Experience is useful for scoring only when the provider did not expose
+    # it and deterministic normalization could not find an explicit range.
+    if not _has_text(job.get("experience_required")):
+        fields.append("experience_required")
+    return fields
 
 
 async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
@@ -217,7 +223,7 @@ async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
         _clean_extracted_skills(job.get("skills_required"), job)
     )
     original = _clean_extracted_skills(
-        merge_skills(job.get("skills_required"), job.get("skills")), job
+        merge_skills(job.get("skills"), job.get("skills_required")), job
     )
     jd = _html_text(
         "\n".join(
@@ -227,6 +233,7 @@ async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
     )
     if not jd.strip():
         return job
+    requested_fields = _requested_fields(job, original)
     # Provider metadata is already sufficient for this optional fallback. A
     # pending retry is the sole exception: it represents a prior unavailable
     # attempt and must be allowed to recover.
@@ -300,7 +307,10 @@ async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
                     {"role": "system", "content": _SYSTEM},
                     {
                         "role": "user",
-                        "content": json.dumps(_extraction_input(job), default=str),
+                        "content": json.dumps(
+                            {"requested_fields": requested_fields, **_extraction_input(job)},
+                            default=str,
+                        ),
                     },
                 ],
             )

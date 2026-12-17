@@ -11,6 +11,34 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import server
+import app.jobs.router as jobs_router
+
+
+def test_missing_skill_lists_separate_mandatory_and_preferred_sources():
+    gaps = server._job_missing_requirements(
+        ["Python", "AWS", "Docker"],
+        "",
+        {"skills": ["Python", "FastAPI", "AWS", "Docker"]},
+        skills_required=["Python", "FastAPI", "PostgreSQL"],
+        structured_data={"nice_to_have_skills": ["AWS", "Kubernetes"]},
+        job_fields={"preferred_skills": ["Docker", "Kubernetes"]},
+    )
+    assert gaps["missing_mandatory_skills"] == ["PostgreSQL"]
+    assert gaps["missing_preferred_skills"] == ["Kubernetes"]
+    assert gaps["missing_skills"] == ["PostgreSQL", "Kubernetes"]
+
+
+def test_missing_skill_lists_deduplicate_and_preserve_aliases():
+    gaps = server._job_missing_requirements(
+        ["Postgres", "React JS"],
+        "",
+        {"skills": ["PostgreSQL", "React"]},
+        skills_required=["PostgreSQL", "Docker", "Docker"],
+        structured_data={"preferredSkills": ["Kubernetes", "Kubernetes"]},
+    )
+    assert gaps["missing_mandatory_skills"] == ["Docker"]
+    assert gaps["missing_preferred_skills"] == ["Kubernetes"]
+    assert gaps["missing_skills"] == ["Docker", "Kubernetes"]
 
 
 @pytest.fixture(autouse=True)
@@ -497,6 +525,11 @@ def test_match_improvement_endpoint_extracts_competencies_from_live_failure_shap
     monkeypatch.setattr(server, "_get_job_match_improvement_row", get_row)
     monkeypatch.setattr(server, "_get_candidate_profile_payload", get_profile)
 
+    async def no_scoped_resume(*_args):
+        return None
+
+    monkeypatch.setattr(server, "get_recommendation_resume_state", no_scoped_resume)
+
     response = asyncio.run(
         server.get_job_match_improvement(
             "candidate-live-shape",
@@ -560,6 +593,11 @@ def test_match_improvement_endpoint_returns_missing_skills_from_skills_required(
     monkeypatch.setattr(server, "_get_job_match_improvement_row", get_row)
     monkeypatch.setattr(server, "_get_candidate_profile_payload", get_profile)
 
+    async def no_scoped_resume_for_api(*_args):
+        return None
+
+    monkeypatch.setattr(jobs_router, "get_recommendation_resume_state", no_scoped_resume_for_api)
+
     response = asyncio.run(
         server.get_job_match_improvement(
             "candidate-docker-aws",
@@ -576,6 +614,8 @@ def test_match_improvement_endpoint_returns_missing_skills_from_skills_required(
         "AWS",
     ]
     assert response["missing_skills"] == ["Docker", "AWS"]
+    assert response["missing_mandatory_skills"] == ["Docker", "AWS"]
+    assert response["missing_preferred_skills"] == []
 
 
 def test_missing_skills_reads_nested_structured_required_skills_and_voice_evidence():

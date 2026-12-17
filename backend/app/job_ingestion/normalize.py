@@ -173,6 +173,54 @@ _KNOWN_JOB_SKILLS = (
 )
 _SKILL_ALIASES = {"postgres": "PostgreSQL", "postgresql": "PostgreSQL"}
 
+_SKILL_METADATA_PATTERNS = (
+    re.compile(r"^(?:full[- ]?time|part[- ]?time|contract|intern(?:ship)?|permanent)$", re.I),
+    re.compile(r"^(?:remote|hybrid|on[- ]?site|onsite|work from home)$", re.I),
+    re.compile(r"^(?:job description|responsibilities|requirements|qualifications|benefits?|about the company)$", re.I),
+    re.compile(r"^(?:bachelor'?s?|master'?s?|b\.?tech|m\.?tech|mba|graduation|certifications?)$", re.I),
+    re.compile(r"^\d+\s*(?:\+|[-–—]\s*\d+)?\s*(?:years?|yrs?)$", re.I),
+    re.compile(r"^(?:senior|junior|mid[- ]level|entry[- ]level|lead|principal)$", re.I),
+    re.compile(r"^(?:ctc|lpa|salary|compensation)\b.*", re.I),
+    re.compile(r"^(?:https?://|www\.)", re.I),
+)
+_GENERIC_SKILL_KEYS = {
+    "communication skills", "team player", "hardworking", "self motivated",
+    "self-motivated", "soft skills", "technical skills", "professional skills",
+}
+
+
+def validate_skill_values(values: Any, *, excluded: Any = None) -> list[str]:
+    """Normalize skill-like values while rejecting obvious metadata.
+
+    This intentionally has no allowlist: new technologies and professional
+    capabilities remain valid unless they clearly match metadata patterns.
+    """
+    excluded_keys = {
+        re.sub(r"\s+", " ", str(value).strip()).casefold()
+        for value in _skill_list(excluded)
+        if isinstance(value, str) and value.strip()
+    }
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in _skill_list(values):
+        clean = re.sub(r"\s+", " ", value).strip(" .;:-")
+        if not clean or len(clean) > 80 or len(clean.split()) > 8:
+            continue
+        folded = clean.casefold()
+        if folded in excluded_keys or folded in _GENERIC_SKILL_KEYS:
+            continue
+        if any(pattern.fullmatch(clean) for pattern in _SKILL_METADATA_PATTERNS):
+            continue
+        if re.search(r"\b(?:years?|yrs?)\b", clean, re.I) and re.search(r"\d", clean):
+            continue
+        if re.search(r"(?:₹|\$|€|£|\b(?:usd|inr|lpa|ctc)\b)", clean, re.I):
+            continue
+        key = _SKILL_ALIASES.get(folded, clean).casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(_SKILL_ALIASES.get(folded, clean))
+    return result
+
 
 def _normalize_skill_values(values: Any) -> list[str]:
     """Return concise, case-insensitively deduplicated professional skills."""
@@ -641,6 +689,7 @@ def _metadata(
         "experience_required",
         "salary_range",
         "skills_required",
+        "skills",
         "created_at",
     )
     result = {
@@ -676,15 +725,17 @@ def _metadata(
     # and explicitly labelled requirements there. Broad technologies merely
     # mentioned in prose are general job skills, not mandatory requirements.
     # They remain available through ``skills`` for search and ranking.
-    explicit_required = _normalize_skill_values(
-        [
-            *_skill_list(result["skills_required"]),
-            *_skill_list(evidence.get("skills_required")),
-            *_extract_explicit_jd_skills(description),
-        ]
-    )
+    required_sources = [*_skill_list(result["skills_required"])]
+    if source not in {"fantastic", "theirstack"}:
+        required_sources.extend(_skill_list(evidence.get("skills_required")))
+        required_sources.extend(_extract_explicit_jd_skills(description))
+    explicit_required = _normalize_skill_values(required_sources)
     general_skills = _normalize_skill_values(
-        [*explicit_required, *_extract_jd_skills(description)]
+        [
+            *_skill_list(result.get("skills")),
+            *explicit_required,
+            *_extract_jd_skills(description),
+        ]
     )
     result["skills_required"] = explicit_required
     result["skills"] = general_skills
@@ -1014,10 +1065,24 @@ def normalize_fantastic(job: dict[str, Any]) -> dict[str, Any]:
     locations = _first(job.get("locations_derived"), job.get("locations_alt"))
     if isinstance(locations, (list, tuple)):
         locations = ", ".join(str(item) for item in locations if item)
-    skills = [
+    skills = validate_skill_values([
         *_skill_list(job.get("ai_key_skills")),
         *_skill_list(job.get("ai_keywords")),
-    ]
+    ], excluded=(
+        [job.get("title"), job.get("organization"), job.get("organization_name"),
+         job.get("location"), job.get("countries")]
+        + list(job.get("locations_derived") or [])
+        + list(job.get("locations_alt") or [])
+        + list(job.get("countries_derived") or [])
+    ))
+    explicit_required = validate_skill_values(
+        [
+            *_skill_list(job.get("ai_required_skills")),
+            *_skill_list(job.get("required_skills")),
+            *_skill_list(job.get("skills_required")),
+        ],
+        excluded=(job.get("title"), job.get("organization"), job.get("organization_name")),
+    )
     salary = _first(
         job.get("salary_range"), job.get("salary"), job.get("ai_salary_range")
     )
@@ -1048,7 +1113,8 @@ def normalize_fantastic(job: dict[str, Any]) -> dict[str, Any]:
         experience_required=_experience_from_text(extraction_text),
         remote_policy=job.get("ai_work_arrangement"),
         salary_range=salary,
-        skills_required=skills,
+        skills=skills,
+        skills_required=explicit_required,
         # Fantastic preserves the source job's original publication time in
         # ``date_posted``.  ``date_created`` is the Fantastic record's own
         # creation time and must not replace the source posting timestamp.
@@ -1147,12 +1213,25 @@ def normalize_theirstack(job: dict[str, Any]) -> dict[str, Any]:
         job.get("description"), job.get("description_text"), job.get("job_description")
     )
     salary = _first(job.get("salary_range"), job.get("salary"), job.get("compensation"))
-    skills = _normalize_skill_values(
+    skills = validate_skill_values(
         [
             *_skill_list(job.get("skills")),
             *_skill_list(job.get("technologies")),
             *_theirstack_technology_skills(job.get("technology_slugs")),
-        ]
+        ],
+        excluded=(
+            job.get("title"), job.get("job_title"), job.get("company_name"),
+            company_name, location,
+        ),
+    )
+    explicit_required = validate_skill_values(
+        [
+            *_skill_list(job.get("skills_required")),
+            *_skill_list(job.get("required_skills")),
+            *_skill_list(job.get("must_have_skills")),
+            *_skill_list(job.get("required_technologies")),
+        ],
+        excluded=(job.get("title"), job.get("job_title"), job.get("company_name"), company_name, location),
     )
     # TheirStack keyword slugs can be broad job-search terms; retain them in
     # the raw payload below, but do not treat them as required skills.
@@ -1169,7 +1248,8 @@ def normalize_theirstack(job: dict[str, Any]) -> dict[str, Any]:
         ),
         remote_policy=_first(job.get("remote_policy"), job.get("workplace_type")),
         salary_range=salary,
-        skills_required=skills,
+        skills=skills,
+        skills_required=explicit_required,
         created_at=parse_ats_datetime(
             _first(job.get("posted_at"), job.get("discovered_at"))
         ),

@@ -9,6 +9,7 @@ import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import profile_cache
 from fastapi import APIRouter, Header, HTTPException, Response
@@ -48,6 +49,21 @@ from .service import (
     validate_resume_document_changes,
     _resolve_application_resume_path,
 )
+
+
+def _recommendation_batch_product_date(value: Any):
+    """Interpret a DB batch timestamp in the configured product timezone.
+
+    PostgreSQL normally returns an aware value for TIMESTAMPTZ.  The explicit
+    naive branch treats legacy/test values as wall-clock time in the product
+    timezone instead of silently using the host timezone.
+    """
+    if value is None:
+        return None
+    product_timezone = ZoneInfo(os.environ.get("PRODUCT_TIMEZONE", "Asia/Kolkata"))
+    if value.tzinfo is None:
+        return value.replace(tzinfo=product_timezone).date()
+    return value.astimezone(product_timezone).date()
 from app.resume_fix.chat_service import (
     append_messages as append_resume_fix_messages,
     change_key as resume_fix_change_key,
@@ -871,6 +887,29 @@ async def get_candidate_jobs(
     current_batch_id = batch_state["batch_id"]
     # Capture once so selection, claiming, and response use one product date.
     access_date = _product_current_date()
+
+    # New jobs are ingested independently of candidate reads.  Once per product
+    # day, queue a re-match against the current Qdrant/Postgres corpus while
+    # continuing to serve the last committed batch until the refresh succeeds.
+    generated_at = batch_state.get("generated_at")
+    generated_date = _recommendation_batch_product_date(generated_at)
+    if (
+        current_batch_id is not None
+        and generated_date is not None
+        and generated_date != access_date
+    ):
+        try:
+            refresh_enqueued = bool(
+                await _force_recommendation_refresh(candidate_id, current_revision)
+            )
+            if refresh_enqueued and response is not None:
+                response.headers["X-Recommendation-Freshness"] = "stale_refresh_pending"
+        except Exception as exc:
+            logger.warning(
+                "[jobs-zero-diagnostics] daily_refresh_enqueue_failed candidate=%s error=%s",
+                candidate_id,
+                type(exc).__name__,
+            )
 
     async def eligible_recommendation_ids(db):
         total_rows_result = await db.execute(

@@ -810,19 +810,26 @@ async def _claim_daily_job_access(
                   AND cjr.hidden_at IS NULL
                   AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
                   AND {candidate_visible_where("jd")}
-                  AND NOT EXISTS (
-                    SELECT 1 FROM candidate_daily_job_access access
-                    WHERE access.candidate_id = cjr.candidate_id
-                      AND access.recommendation_id = cjr.id
-                  )
-                ORDER BY cjr.recommendation_rank ASC NULLS LAST,
-                         cjr.match_score DESC NULLS LAST
+                   AND NOT EXISTS (
+                     SELECT 1 FROM candidate_daily_job_access access
+                     WHERE access.candidate_id = cjr.candidate_id
+                       AND access.recommendation_id = cjr.id
+                       AND access.access_date = :access_date
+                   )
+                ORDER BY CASE WHEN EXISTS (
+                              SELECT 1 FROM candidate_daily_job_access history
+                              WHERE history.candidate_id = cjr.candidate_id
+                                AND history.recommendation_id = cjr.id
+                          ) THEN 1 ELSE 0 END,
+                          cjr.recommendation_rank ASC NULLS LAST,
+                          cjr.match_score DESC NULLS LAST
                 LIMIT :slots
             """),
                 {
                     "cid": candidate_id,
                     "slots": slots,
                     "eligible_ids": eligible_ids,
+                     "access_date": access_date,
                     "opportunity_type": opportunity_type,
                 },
             )

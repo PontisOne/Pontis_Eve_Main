@@ -1,6 +1,7 @@
 """Regression coverage for calendar-date based free job access."""
 
 import asyncio
+import inspect
 import os
 from datetime import UTC, date, datetime
 from typing import Any
@@ -11,6 +12,7 @@ os.environ.setdefault(
     "DATABASE_URL", "postgresql+asyncpg://unused:unused@localhost/unused"
 )
 import server
+from app.jobs.router import _recommendation_batch_product_date
 
 
 class _Result:
@@ -46,13 +48,17 @@ class _DailyAccessSession:
             ]
             return _Result(scalar_value=len(used))
         if "SELECT cjr.id" in query:
-            # All historic access is excluded: tomorrow receives new recommendations.
-            claimed = {rec_id for _, rec_id, _ in self.state["access"]}
+            claimed_today = {
+                rec_id
+                for _, rec_id, access_date in self.state["access"]
+                if access_date == params["access_date"]
+            }
+            historic = {rec_id for _, rec_id, _ in self.state["access"]}
             jobs = self.state.get("jobs", {})
             visible = [
                 rec_id
                 for rec_id, hidden in self.state["recommendations"]
-                if not hidden and rec_id not in claimed
+                if not hidden and rec_id not in claimed_today
                 and rec_id in params["eligible_ids"]
                 and (job := jobs.get(rec_id, {
                     "hidden": hidden,
@@ -69,6 +75,11 @@ class _DailyAccessSession:
                 and job["job_url"].startswith(("http://", "https://"))
                 and (job["opportunity_type"] or "jobs") == params["opportunity_type"]
             ]
+            recommendation_order = {
+                rec_id: index
+                for index, (rec_id, _hidden) in enumerate(self.state["recommendations"])
+            }
+            visible.sort(key=lambda rec_id: (rec_id in historic, recommendation_order[rec_id]))
             assert "eligible_ids" in params
             assert "cjr.id = ANY(CAST(:eligible_ids AS uuid[]))" in query
             assert "COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type" in query
@@ -147,7 +158,7 @@ class _JobsEndpointSession:
             available = [
                 rec_id
                 for rec_id, hidden in self.state["recommendations"]
-                if not hidden and rec_id not in historical
+                if not hidden
             ]
             return _EndpointResult(scalar_value=len(available))
         if "pg_advisory_xact_lock" in query:
@@ -356,6 +367,37 @@ def test_next_calendar_date_gets_next_three_previously_unaccessed_jobs(monkeypat
     assert _day_accesses(state, date(2026, 9, 16)) == {"rec-3", "rec-4", "rec-5"}
 
 
+def test_never_accessed_recommendations_beat_higher_ranked_history(monkeypatch):
+    state = {"recommendations": [("high-old", False), ("low-new", False)], "access": set()}
+    day1 = date(2026, 9, 15)
+    state["access"].add(("candidate", "high-old", day1))
+    _claim(monkeypatch, state, date(2026, 9, 16), eligible_ids=["high-old", "low-new"])
+    assert _day_accesses(state, date(2026, 9, 16)) == {"low-new", "high-old"}
+
+
+def test_previously_accessed_jobs_fill_remaining_slots(monkeypatch):
+    state = {"recommendations": [("old", False), ("new", False)], "access": set()}
+    state["access"].add(("candidate", "old", date(2026, 9, 15)))
+    _claim(monkeypatch, state, date(2026, 9, 16), eligible_ids=["old", "new"])
+    assert _day_accesses(state, date(2026, 9, 16)) == {"old", "new"}
+
+
+def test_daily_claim_sql_prioritizes_unaccessed_before_rank_and_score():
+    from app.billing import service as billing_service
+
+    sql = inspect.getsource(billing_service._claim_daily_job_access)
+    assert sql.index("CASE WHEN EXISTS") < sql.index("cjr.recommendation_rank")
+    assert sql.index("cjr.recommendation_rank") < sql.index("cjr.match_score")
+
+
+def test_same_recommendation_cannot_be_claimed_twice_on_one_day(monkeypatch):
+    state = _state()
+    day = date(2026, 9, 15)
+    _claim(monkeypatch, state, day)
+    _claim(monkeypatch, state, day)
+    assert len(_day_accesses(state, day)) == 3
+
+
 def test_calendar_boundary_not_rolling_24_hour_window(monkeypatch):
     state = _state()
     # Adjacent calendar dates work independently; accessed_at is never consulted.
@@ -363,6 +405,21 @@ def test_calendar_boundary_not_rolling_24_hour_window(monkeypatch):
     _claim(monkeypatch, state, date(2026, 9, 16))
     assert "accessed_at" not in str(server._claim_daily_job_access.__code__.co_consts)
     assert _day_accesses(state, date(2026, 9, 16)) == {"rec-3", "rec-4", "rec-5"}
+
+
+@pytest.mark.parametrize(
+    ("configured_timezone", "value", "expected"),
+    [
+        ("Asia/Kolkata", datetime(2026, 9, 15, 18, 29, tzinfo=UTC), date(2026, 9, 15)),
+        ("Asia/Kolkata", datetime(2026, 9, 16, 0, 1), date(2026, 9, 16)),
+        ("America/Los_Angeles", datetime(2026, 9, 16, 0, 30, tzinfo=UTC), date(2026, 9, 15)),
+    ],
+)
+def test_batch_timestamp_uses_configured_product_timezone(
+    monkeypatch, configured_timezone, value, expected
+):
+    monkeypatch.setenv("PRODUCT_TIMEZONE", configured_timezone)
+    assert _recommendation_batch_product_date(value) == expected
 
 
 def test_subscriber_bypasses_limit_and_does_not_consume_free_access(monkeypatch):

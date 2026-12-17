@@ -59,6 +59,7 @@ def _pending_row():
 
 @pytest.mark.asyncio
 async def test_pending_metadata_retry_updates_existing_job_after_success(monkeypatch):
+    monkeypatch.setenv("GREENHOUSE_ENABLED", "true")
     session = _Session(_pending_row())
     upserted = []
 
@@ -89,6 +90,7 @@ async def test_pending_metadata_retry_updates_existing_job_after_success(monkeyp
 async def test_pending_metadata_retry_does_not_update_when_still_unavailable(
     monkeypatch,
 ):
+    monkeypatch.setenv("GREENHOUSE_ENABLED", "true")
     session = _Session(_pending_row())
     upserted = []
 
@@ -116,6 +118,7 @@ async def test_pending_metadata_retry_does_not_update_when_still_unavailable(
 async def test_production_shaped_area_sales_manager_metadata_retry_is_in_place(
     monkeypatch,
 ):
+    monkeypatch.setenv("GREENHOUSE_ENABLED", "true")
     """Rate limiting queues the existing job; recovery enriches that same row."""
     job_id = "3833ab4b-9082-46c1-b68a-5013c239ebc7"
     original = {

@@ -46,10 +46,9 @@ def _record(**overrides):
 def test_normalization_preserves_fields_and_binds_datetime():
     job = normalize_fantastic(_record())
     assert job["ats_type"] == "fantastic" and job["location"] == "Bengaluru, India"
-    assert (
-        job["skills_required"] == ["Python", "FastAPI"]
-        and job["employment_type"] == "Full-time"
-    )
+    assert job["skills"] == ["Python", "FastAPI"]
+    assert job["skills_required"] == []
+    assert job["employment_type"] == "Full-time"
     assert isinstance(job["created_at"], datetime)
     assert isinstance(
         _metadata_params(job)["created_at"], datetime
@@ -75,11 +74,12 @@ def test_fantastic_valid_native_skills_skip_llm_and_preserve_both_arrays(monkeyp
     result = asyncio.run(extract_missing_job_skills(job))
 
     assert result is job
-    assert result["skills"] == result["skills_required"] == ["Python", "FastAPI", "SQL"]
+    assert result["skills"] == ["Python", "FastAPI", "SQL"]
+    assert result["skills_required"] == []
 
 
 @pytest.mark.parametrize("required_skills", [None, []])
-def test_fantastic_missing_or_empty_required_skills_uses_extraction(
+def test_fantastic_missing_or_empty_required_skills_does_not_trigger_cleanup_extraction(
     monkeypatch, required_skills
 ):
     calls = []
@@ -106,12 +106,9 @@ def test_fantastic_missing_or_empty_required_skills_uses_extraction(
 
     result = asyncio.run(extract_missing_job_skills(job))
 
-    assert len(calls) == 1
-    assert (
-        result["skills"]
-        == result["skills_required"]
-        == ["Python", "FastAPI", "PostgreSQL"]
-    )
+    assert calls == []
+    assert result["skills"] == ["Python", "FastAPI"]
+    assert result["skills_required"] == required_skills
 
 
 def test_normalization_falls_back_locations_and_rejects_bad_url():
@@ -125,7 +122,8 @@ def test_normalization_falls_back_locations_and_rejects_bad_url():
         )
     )
     assert job["location"] == "Remote" and job["job_url"] is None
-    assert job["skills_required"] == ["Python", "SQL"] and job["created_at"] is None
+    assert job["skills"] == ["Python", "SQL"] and job["skills_required"] == []
+    assert job["created_at"] is None
 
 
 def test_normalization_uses_source_date_posted_not_fantastic_record_created_at():
@@ -268,8 +266,11 @@ def test_client_stops_on_provider_errors(status):
 
 def test_global_insert_bypasses_company_scoped_ats_validation(monkeypatch):
     class Result:
+        def __init__(self, row=None):
+            self.row = row
+
         def first(self):
-            return None
+            return self.row
 
         def scalar_one(self):
             return "new-id"
@@ -283,6 +284,16 @@ def test_global_insert_bypasses_company_scoped_ats_validation(monkeypatch):
             assert "FROM company_registry" not in sql
             if "INSERT" in sql:
                 self.insert = params
+                self.insert.setdefault("company_registry_id", None)
+                self.insert.setdefault("agency_id", None)
+                self.insert.setdefault("ats_type", "fantastic")
+                self.insert.setdefault("ats_job_id", "fj-1")
+                return Result()
+            if "FROM job_descriptions" in sql:
+                persisted = dict(self.insert or {})
+                persisted["id"] = "new-id"
+                persisted.update({"status": "active", "job_status": "active", "is_active": True})
+                return Result(persisted)
             return Result()
 
         async def commit(self):

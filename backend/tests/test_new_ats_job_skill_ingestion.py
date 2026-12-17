@@ -5,7 +5,7 @@ import types
 
 from app.job_ingestion.job_ingestion_service import _metadata_params
 from app.job_ingestion.job_skill_extraction import extract_missing_job_skills
-from app.job_ingestion.normalize import normalize_ashby
+from app.job_ingestion.normalize import normalize_ashby, normalize_fantastic, normalize_theirstack
 
 
 def _job(description):
@@ -70,6 +70,87 @@ def test_existing_skills_skip_llm_fallback(monkeypatch):
         "skills_required": [],
     }
     assert asyncio.run(extract_missing_job_skills(job)) is job
+
+
+def test_fantastic_provider_skills_skip_sarvam_even_without_salary(monkeypatch):
+    monkeypatch.setitem(sys.modules, "sarvam_client", types.SimpleNamespace(
+        SarvamClient=lambda: (_ for _ in ()).throw(AssertionError("unexpected Sarvam call"))
+    ))
+    job = normalize_fantastic({
+        "id": "fantastic-1", "title": "Backend Engineer",
+        "description_text": "Build APIs with Python", "ai_key_skills": ["Python"],
+        "ai_keywords": ["Python", "FastAPI"],
+    })
+    assert asyncio.run(extract_missing_job_skills(job))["skills"]
+
+
+def test_theirstack_provider_technologies_skip_sarvam_even_with_empty_required(monkeypatch):
+    monkeypatch.setitem(sys.modules, "sarvam_client", types.SimpleNamespace(
+        SarvamClient=lambda: (_ for _ in ()).throw(AssertionError("unexpected Sarvam call"))
+    ))
+    job = normalize_theirstack({
+        "id": "theirstack-1", "title": "Backend Engineer",
+        "description": "Build APIs", "skills": [], "technologies": ["Python"],
+        "technology_slugs": ["fastapi"],
+    })
+    job["skills_required"] = []
+    assert asyncio.run(extract_missing_job_skills(job)) is job
+
+
+def test_fantastic_skill_validation_rejects_metadata_and_preserves_unknown_skills():
+    job = normalize_fantastic({
+        "id": "fantastic-clean", "title": "Platform Engineer",
+        "organization": "Acme Systems", "description_text": "Build systems",
+        "locations_derived": ["Bengaluru"], "countries_derived": ["India"],
+        "ai_key_skills": ["Python", "Python", "Platform Engineer", "Remote", "QuantumDB"],
+        "ai_keywords": ["Acme Systems", "Bengaluru", "3+ years", "Project Management", "REST APIs"],
+    })
+    assert job["skills"] == ["Python", "QuantumDB", "Project Management", "REST APIs"]
+    assert job["skills_required"] == []
+
+
+def test_theirstack_skill_validation_rejects_metadata_and_preserves_multword_skills():
+    job = normalize_theirstack({
+        "id": "theirstack-clean", "title": "Senior Data Engineer",
+        "company_name": "Acme Analytics", "location": "India",
+        "description": "Build pipelines", "skills": ["Python", "Senior Data Engineer", "India"],
+        "technologies": ["Machine Learning", "Machine Learning", "Full-time", "Stakeholder Management"],
+        "technology_slugs": ["postgresql", "remote", "new-platform"],
+    })
+    assert job["skills"] == ["Python", "Machine Learning", "Stakeholder Management", "PostgreSQL", "New Platform"]
+
+
+def test_sarvam_invalid_values_are_filtered_without_overwriting_provider_skills(monkeypatch):
+    import json
+
+    class Completions:
+        async def create(self, **kwargs):
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=types.SimpleNamespace(
+                content=json.dumps({"must_have_skills": ["Python", "Hyderabad", "3+ years", "Docker"],
+                                    "nice_to_have_skills": ["Team Player"]})
+            ))])
+
+    class Client:
+        def __init__(self):
+            self.chat = types.SimpleNamespace(completions=Completions())
+
+    monkeypatch.setitem(sys.modules, "sarvam_client", types.SimpleNamespace(SarvamClient=Client))
+    job = {"ats_type": "other", "title": "Engineer", "company_name": "Acme",
+           "location": "Hyderabad",
+           "description": "Build APIs", "skills": ["Python", "FastAPI"],
+           "skills_required": ["FastAPI"]}
+    result = asyncio.run(extract_missing_job_skills(job))
+    assert result["skills"] == ["Python", "FastAPI", "Docker"]
+    assert result["skills_required"] == ["FastAPI", "Python", "Docker"]
+
+
+def test_provider_location_context_is_excluded_without_rejecting_unknown_skills():
+    job = normalize_fantastic({
+        "id": "location-context", "title": "Engineer", "organization": "Acme",
+        "locations_derived": ["Hyderabad"], "description_text": "Build systems",
+        "ai_key_skills": ["Hyderabad", "Remote Sensing", "NewCompute"],
+    })
+    assert job["skills"] == ["Remote Sensing", "NewCompute"]
 
 
 def test_meaningful_jd_uses_mocked_llm_and_populates_both_fields(monkeypatch):
