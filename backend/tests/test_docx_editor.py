@@ -61,3 +61,44 @@ def test_docx_editor_targets_one_work_entry_and_rejects_ambiguous_target(tmp_pat
         assert "ambiguous" in str(exc).lower()
     else:
         raise AssertionError("ambiguous target must not be edited")
+
+
+def _detail(identifier, content):
+    return {
+        "section": "work_experience", "action": "add_detail",
+        "target_entry": None, "target_entry_identifier": identifier,
+        "content": content, "candidate_evidence": "candidate confirmed",
+        "requires_approval": True,
+    }
+
+
+def test_new_experience_line_goes_after_the_roles_second_bullet(tmp_path):
+    source = tmp_path / "original.docx"
+    document = Document()
+    document.add_heading("Work Experience", level=1)
+    document.add_paragraph("Acme Corp - Engineer")
+    for text in ("Built APIs", "Led releases", "Wrote tests"):
+        document.add_paragraph(text, style="List Bullet")
+    document.add_paragraph("Globex - Intern")
+    document.add_paragraph("Fixed bugs", style="List Bullet")
+    document.add_heading("Education", level=1)
+    document.add_paragraph("B.Tech, VTU")
+    document.save(source)
+
+    output = tmp_path / "updated.docx"
+    apply_changes(source, output, [
+        _detail("Acme Corp", "Shipped Docker images"),
+        _detail("Globex", "Used Docker locally"),
+    ])
+    paragraphs = Document(output).paragraphs
+    texts = [paragraph.text for paragraph in paragraphs]
+    assert texts[texts.index("Acme Corp - Engineer"):] [:5] == [
+        "Acme Corp - Engineer", "Built APIs", "Led releases",
+        "Shipped Docker images", "Wrote tests",
+    ]
+    # A role with fewer bullets gets it after its last one.
+    assert texts[texts.index("Globex - Intern"):][:3] == [
+        "Globex - Intern", "Fixed bugs", "Used Docker locally",
+    ]
+    added = paragraphs[texts.index("Shipped Docker images")]
+    assert added.style.name == "List Bullet"

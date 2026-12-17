@@ -11,6 +11,40 @@ from __future__ import annotations
 import re
 
 
+def words_pattern(words: list[str]) -> str:
+    """A regex for ``words`` (any spacing between them) as whole words.
+
+    "SQL" never matches inside "PostgreSQL" or "MySQL", and "Java" never
+    inside "JavaScript". An edge that is punctuation ("C++", ".NET") needs
+    no boundary, so it still matches.
+    """
+    body = r"\s+".join(re.escape(word) for word in words)
+    first, last = words[0][:1], words[-1][-1:]
+    head = r"(?<!\w)" if re.match(r"\w", first) else ""
+    tail = r"(?!\w)" if re.match(r"\w", last) else ""
+    return head + body + tail
+
+
+# What separates the items of a skills list ("Databases: PostgreSQL, SQL").
+_LIST_EDGE = ",;|•·/:"
+
+
+def token_pattern(words: list[str]) -> str:
+    """A regex for ``words`` as one whole item of a list line.
+
+    "SQL" matches the item in "PostgreSQL, SQL" but neither word of
+    "SQL Server" nor of "Microsoft SQL": an item runs from a separator (or
+    the start of the line) to the next separator (or its end).
+    """
+    edge = re.escape(_LIST_EDGE)
+    before = (
+        rf"(?:^|(?<=[{edge}])|(?<=[{edge}]\s)|(?<=[{edge}]\s\s)"
+        r"|(?<=^\s)|(?<=^\s\s))"
+    )
+    after = rf"(?=\s*(?:$|[{edge}]))"
+    return before + r"\s+".join(re.escape(word) for word in words) + after
+
+
 def narrow_edit(text: str, start: int, end: int, content: str) -> tuple[int, int, str]:
     """Shrink ``text[start:end]`` -> ``content`` to the changed words.
 

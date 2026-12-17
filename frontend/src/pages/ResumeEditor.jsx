@@ -449,7 +449,7 @@ export default function ResumeEditor() {
   const removeSectionItem = (node) => {
     if (node.kind === "added") { undo([node.change_id]); return; }
     applyDirect([node.kind === "skill"
-      ? sectionChange(node, { action: "remove_text", original_text: plain(node.label) })
+      ? sectionChange(node, { action: "remove_text", original_text: plain(node.label), item_key: node.key })
       : sectionChange(node, { action: "remove_item", item_key: node.key, item_kind: node.kind })]);
   };
   const moveSectionItem = (node, direction) => applyDirect([sectionChange(node, { action: "move_item", item_key: node.key, item_kind: node.kind, direction })]);

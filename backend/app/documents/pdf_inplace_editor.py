@@ -39,6 +39,7 @@ import re
 import statistics
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -46,7 +47,7 @@ import fitz
 import pypdf
 
 from .section_mapper import SECTION_ALIASES
-from .text_diff import narrow_edit
+from .text_diff import narrow_edit, token_pattern, words_pattern
 
 # Includes the private-use Symbol/Wingdings bullets Word exports and the
 # replacement character some generators produce for an unmapped bullet.
@@ -620,7 +621,13 @@ def _pattern(text: str) -> re.Pattern[str] | None:
     ).split()
     if not words:
         return None
-    return re.compile(r"\s+".join(re.escape(word) for word in words), re.IGNORECASE)
+    return re.compile(words_pattern(words), re.IGNORECASE)
+
+
+def _token(text: str) -> re.Pattern[str] | None:
+    """``text`` as one whole item of a skills line (see ``token_pattern``)."""
+    words = str(text or "").split()
+    return re.compile(token_pattern(words), re.IGNORECASE) if words else None
 
 
 def _norm(text: str) -> str:
@@ -650,9 +657,18 @@ class _Op:
     block_target: str | None = None
 
 
+# A new experience line goes after this many of the role's own bullets (or
+# at the end of a shorter role), where a reader sees it without scrolling
+# past the whole role.
+DETAIL_AFTER_BULLETS = 2
+
+
 class _Resolver:
-    def __init__(self, model: PdfModel):
+    def __init__(
+        self, model: PdfModel, bullet_of: Callable[[Line], bool] | None = None
+    ):
         self.model = model
+        self.bullet_of = bullet_of or (lambda line: line.has_text_bullet())
         self.used: set[int] = set()
         self.block_texts: dict[str, str] = {}
 
@@ -698,6 +714,20 @@ class _Resolver:
             if pattern.search(text):
                 kind = "remove_block" if removal else "replace_block"
                 return _Op(kind, change, block_target=change_id)
+        skill_line = self._keyed_skill_line(change)
+        if skill_line is not None:
+            # The section view names the exact skills line of the token.
+            token = _token(change.get("original_text") or "")
+            matches = self._search(token, [skill_line])[:1] if token else []
+            if not matches:
+                raise InplaceEditError("skill was not found on its line")
+            lines, start, end = matches[0]
+            self._check_page(*lines)
+            if any(line.id in self.used for line in lines):
+                raise InplaceEditError("text was already changed")
+            self.used.update(line.id for line in lines)
+            kind = "remove" if removal else "replace"
+            return _Op(kind, change, lines=lines, start=start, end=end)
         # "Everywhere" means the whole resume, not just the change's section.
         candidates = (
             self.model.section_lines(section)
@@ -721,6 +751,17 @@ class _Resolver:
             kind = "remove" if removal else "replace"
             ops.append(_Op(kind, change, lines=lines, start=start, end=end))
         return ops if every else ops[0]
+
+    def _keyed_skill_line(self, change: dict[str, Any]) -> Line | None:
+        """The line a section-view skill key ("skill:<line id>:<n>") names."""
+        parts = str(change.get("item_key") or "").split(":")
+        if len(parts) != 3 or parts[0] != "skill" or not parts[1].isdigit():
+            return None
+        line_id = int(parts[1])
+        return next(
+            (line for line in self.model.reading_order() if line.id == line_id),
+            None,
+        )
 
     def _search(
         self, pattern: re.Pattern[str], lines: list[Line]
@@ -847,6 +888,11 @@ class _Resolver:
         while index + 1 < len(lines) and is_body(lines[index + 1]):
             index += 1
             anchor = lines[index]
+        # Lines before the first bullet (dates, location) stay above it.
+        starts = [i for i in range(start + 1, index + 1) if self.bullet_of(lines[i])]
+        if len(starts) > DETAIL_AFTER_BULLETS:
+            # Right after the role's second bullet (and its wrapped lines).
+            anchor = lines[starts[DETAIL_AFTER_BULLETS] - 1]
         bodies = [line for line in lines[start : index + 1] if is_body(line)]
         style_line = next(
             (ln for ln in reversed(bodies) if ln.has_text_bullet()), None
@@ -1105,6 +1151,22 @@ class _Composer:
             if other.id != line.id and other.x0 > line.x1:
                 right = min(right, other.x0 - 0.6 * line.size)
         return max(right, line.x1)
+
+    def starts_bullet(self, line: Line) -> bool:
+        """A line that begins a bullet: a text bullet or a small drawn mark
+        just left of its text (needs no rows, so changes can use it)."""
+        if line.has_text_bullet():
+            return True
+        if not line.chars:
+            return False
+        start = line.chars[line.text_start()].x0
+        area = fitz.Rect(start - 20, line.y0 - 1, start - 0.5, line.y1 + 1)
+        return any(
+            fitz.Rect(d.get("rect")).width < 12
+            and fitz.Rect(d.get("rect")).height < 12
+            and area.contains(fitz.Rect(d.get("rect")))
+            for d in self._drawings(line.page)
+        )
 
     def _bullet_for(
         self, line: Line
@@ -1930,7 +1992,7 @@ def _attempt(
     modes: dict[int, str] = {}
     for _ in range(4):
         composer = _Composer(source, fitz.open(stream=source, filetype="pdf"), modes)
-        resolver = _Resolver(composer.model)
+        resolver = _Resolver(composer.model, composer.starts_bullet)
         ops: list[_Op] = []
         failed: list[str] = []
         for change in changes:
