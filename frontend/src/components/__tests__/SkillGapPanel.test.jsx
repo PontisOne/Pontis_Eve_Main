@@ -86,3 +86,19 @@ describe("SkillGapPanel added gaps", () => {
     await view.unmount();
   });
 });
+
+describe("SkillGapPanel experience line", () => {
+  it("offers the line for an added skill until it is asked for", async () => {
+    const onAction = vi.fn();
+    const first = await renderPanel({ skillGaps: [gap("Docker", "matched")], added: new Set(["docker"]), needsLine: new Set(["docker"]), onAction });
+    expect(gapActionMessage("Docker", "experience")).toBe("Add a short line about Docker to the role where I used it.");
+    await act(async () => { byTestId(first.container, "skill-gap-experience").click(); });
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ skill: "Docker" }), "experience");
+    await first.unmount();
+
+    const asked = await renderPanel({ skillGaps: [gap("Docker", "matched")], added: new Set(["docker"]), needsLine: new Set(["docker"]), requests: { docker: "experience" }, onAction });
+    expect(byTestId(asked.container, "skill-gap-experience")).toBeNull();
+    expect(byTestId(asked.container, "skill-gap-status").textContent).toBe("Sent to Eve. Continue in the chat below.");
+    await asked.unmount();
+  });
+});

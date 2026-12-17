@@ -876,29 +876,124 @@ def revert_changes_from_resume(
     return {key: updated[key] for key in touched}
 
 
+# Eve's recent replies whose unresolved proposals stay open: a follow-up
+# question ("What did you use Docker for there?") must not drop the skill
+# change still waiting for approval.
+PENDING_LOOKBACK = 3
+
+
 def pending_suggestion(
     history: list[dict[str, Any]],
     resume: dict[str, Any],
     applied_ids: set[str],
     rejected_ids: set[str],
 ) -> dict[str, Any] | None:
-    """Rebuild the unresolved proposal from Eve's latest message, if any."""
-    last_assistant = next(
-        (item for item in reversed(history) if item.get("role") == "assistant"), None
-    )
-    if not last_assistant:
-        return None
-    open_changes = [
-        change
-        for change in last_assistant.get("document_changes") or []
-        if change.get("change_id") not in applied_ids
-        and change.get("change_id") not in rejected_ids
-    ]
+    """Rebuild the unresolved proposals from Eve's latest replies, if any.
+
+    Newer proposals come first; an older one adding the same skill or line
+    is left out.
+    """
+    replies = [item for item in reversed(history) if item.get("role") == "assistant"]
+    open_changes: list[dict[str, Any]] = []
+    keys: set[tuple[str, str]] = set()
+    for reply in replies[:PENDING_LOOKBACK]:
+        for change in reply.get("document_changes") or []:
+            if (
+                change.get("change_id") in applied_ids
+                or change.get("change_id") in rejected_ids
+            ):
+                continue
+            key = change_key(change)
+            if key in keys:
+                continue
+            if key:
+                keys.add(key)
+            open_changes.append(change)
     if not open_changes:
         return None
     return {
-        "message": last_assistant.get("content"),
+        "message": replies[0].get("content"),
         "document_changes": open_changes,
         "resume_changes": apply_changes_to_resume(resume, open_changes) or None,
         "approval_required": True,
     }
+
+
+def _mentions_skill(text: str, skill: str) -> bool:
+    """The text names the skill as a whole word ("Go" is not in "Google")."""
+    name = _normalize_space(skill).casefold()
+    if not name:
+        return False
+    pattern = rf"(?<![a-z0-9+#]){re.escape(name)}(?![a-z0-9+#])"
+    return re.search(pattern, str(text or "").casefold()) is not None
+
+
+def skills_without_experience_line(
+    added_changes: Iterable[Any], resume: dict[str, Any]
+) -> list[str]:
+    """Skills added for this job that no role or project line shows yet.
+
+    Eve asks where the candidate used each of these, one at a time, so the
+    skill appears in real experience and not only in the skills list.
+    """
+    changes = [item for item in added_changes or [] if isinstance(item, dict)]
+    lines = [
+        _entry_text(entry)
+        for section in ("work_experience", "projects")
+        for entry in resume.get(section) or []
+    ]
+    lines += [
+        str(item.get("content") or "")
+        for item in changes
+        if item.get("action") != "add_skill"
+    ]
+    needed: list[str] = []
+    for item in changes:
+        skill = _normalize_space(item.get("content"))
+        if item.get("action") != "add_skill" or not skill:
+            continue
+        if any(_mentions_skill(line, skill) for line in lines):
+            continue
+        if canonical_skill_key(skill) not in {canonical_skill_key(s) for s in needed}:
+            needed.append(skill)
+    return needed
+
+
+def _text(entry: dict[str, Any], *fields: str) -> str:
+    return next(
+        (str(entry.get(f)).strip() for f in fields if str(entry.get(f) or "").strip()),
+        "",
+    )
+
+
+def _experience_options(resume: dict[str, Any]) -> tuple[str, list[tuple[str, str]]]:
+    """The candidate's roles (or projects): (label to list, phrase for one)."""
+    roles = []
+    for entry in resume.get("work_experience") or []:
+        if not isinstance(entry, dict):
+            continue
+        title = _text(entry, "title", "role")
+        company = _text(entry, "company", "employer")
+        label = f"{title} at {company}" if title and company else title or company
+        if label:
+            roles.append((label, f"at {company}" if company else f"as {title}"))
+    if roles:
+        return "role", roles
+    projects = []
+    for entry in resume.get("projects") or []:
+        name = _text(entry, "name", "title") if isinstance(entry, dict) else ""
+        if name:
+            projects.append((name, f"in {name}"))
+    return ("project", projects) if projects else ("", [])
+
+
+def experience_line_question(skill: str, resume: dict[str, Any]) -> str | None:
+    """Ask which role (or project, for freshers) the candidate used a skill in."""
+    noun, options = _experience_options(resume)
+    if not options:
+        return None
+    if len(options) == 1:
+        return f"{skill} is in your skills. Did you use it {options[0][1]}?"
+    labels = [label for label, _ in options[:3]]
+    listed = f"{', '.join(labels[:-1])} or {labels[-1]}"
+    return f"{skill} is in your skills. Which {noun} did you use it in: {listed}?"

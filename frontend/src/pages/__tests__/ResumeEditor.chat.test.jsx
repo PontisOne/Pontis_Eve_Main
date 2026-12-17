@@ -489,3 +489,90 @@ describe("ResumeEditor: a skill or line is added only once", () => {
     await unmount();
   });
 });
+
+describe("ResumeEditor: an added skill also gets a line in experience", () => {
+  const withRole = { ...resume, work_experience: [{ title: "Backend Engineer", company: "Acme Pay", description: "Built REST APIs." }] };
+  const docker = { change_id: "55555555-5555-4555-8555-555555555555", section: "skills", action: "add_skill", content: "Docker", candidate_evidence: "I use Docker", requires_approval: true };
+  const line = { change_id: "66666666-6666-4666-8666-666666666666", section: "work_experience", action: "add_detail", target_entry_identifier: "Acme Pay", content: "Containerized payment services with Docker.", candidate_evidence: "I use Docker", requires_approval: true };
+  const chatCalls = () => axios.post.mock.calls.filter(([url]) => url.endsWith("/resume-chat"));
+  const offered = (container) => Array.from(container.querySelectorAll('[data-testid="eve-suggestion-change"]')).map((item) => item.textContent);
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    chatPayload = { messages: [{ id: "m1", role: "assistant", content: "Add Docker to your skills. Did you use Docker at Acme Pay?" }], pending_suggestion: { document_changes: [docker] } };
+    axios.get.mockImplementation(async (url) => {
+      if (url.endsWith("/resume-chat")) return { data: chatPayload };
+      return { data: { resume: withRole, match_score: 50, missing_skills: ["Docker"], skill_gaps: [{ skill: "Docker", classification: "missing", requirement_type: "required" }] } };
+    });
+  });
+
+  it("answering yes applies the skill and lets Eve ask for its line", async () => {
+    axios.post.mockImplementation(async (url) => {
+      if (url.endsWith("/resume-chat")) return { data: { message: "What did you use Docker for at Acme Pay?", document_changes: [] } };
+      if (url.endsWith("/resume-fix-credit-claim")) return { data: { claim_id: "claim-next" } };
+      return { data: { match_score: 55, profile: { candidate_id: "candidate-1" } } };
+    });
+    const { container, unmount } = await renderEditor();
+
+    await type(container, "yes");
+    // "yes" also answers Eve's question, so it reaches her.
+    const [[, body]] = chatCalls();
+    expect(body.message).toBe("yes");
+    expect(body.resume.document_changes.map((change) => change.content)).toEqual(["Docker"]);
+    expect(body.interaction_state.applied_change_ids).toContain(docker.change_id);
+    const history = byTestId(container, "eve-chat-history").textContent;
+    expect(history).toContain("What did you use Docker for at Acme Pay?");
+    expect(history).not.toContain("I've applied those changes");
+    expect(byTestId(container, "resume-undo-toast").textContent).toContain('Added "Docker" to your skills');
+    await waitForAutoSave();
+    expect(matchSaves()[0][1].profile_updates.document_changes.map((change) => change.content)).toEqual(["Docker"]);
+    await unmount();
+  });
+
+  it("answering no tells Eve about that role and keeps the skill to approve", async () => {
+    axios.post.mockResolvedValueOnce({ data: { message: "Okay, Docker stays in your skills only. Apply it above?", document_changes: [] } });
+    const { container, unmount } = await renderEditor();
+
+    await type(container, "no");
+    expect(chatCalls()[0][1].message).toBe("no");
+    expect(offered(container)).toEqual([expect.stringContaining("Docker")]);
+    await waitForAutoSave();
+    expect(matchSaves()).toHaveLength(0);
+    await unmount();
+  });
+
+  it("keeps the skill open while Eve asks a follow-up, then offers both", async () => {
+    axios.post
+      .mockResolvedValueOnce({ data: { message: "What did you use Docker for there?", document_changes: [] } })
+      .mockResolvedValueOnce({ data: { message: "Add this line to Acme Pay?", document_changes: [line] } });
+    const { container, unmount } = await renderEditor();
+
+    await type(container, "At Acme Pay");
+    expect(offered(container)).toHaveLength(1);
+    await type(container, "Containerized our payment services");
+    expect(offered(container)).toEqual([expect.stringContaining("Containerized payment services"), expect.stringContaining("Docker")]);
+    await unmount();
+  });
+
+  it("offers the experience line on the gap list once the skill is added", async () => {
+    chatPayload = { messages: [{ id: "m1", role: "assistant", content: "Hi!" }], pending_suggestion: null };
+    axios.get.mockImplementation(async (url) => {
+      if (url.endsWith("/resume-chat")) return { data: chatPayload };
+      return { data: {
+        resume: { ...withRole, skills: ["Python", "Docker"] },
+        match_score: 55,
+        skill_gaps: [{ skill: "Docker", classification: "matched", requirement_type: "required" }],
+        recommendation_resume: { exists: true, applied_document_change_ids: [docker.change_id], applied_document_changes: [docker] },
+      } };
+    });
+    axios.post.mockResolvedValueOnce({ data: { message: "Did you use Docker at Acme Pay?", document_changes: [] } });
+    const { container, unmount } = await renderEditor();
+
+    const gap = Array.from(container.querySelectorAll('[data-testid="skill-gap-item"]')).find((item) => item.textContent.includes("Docker"));
+    expect(gap.querySelector('[data-testid="skill-gap-added"]').textContent).toBe("Added to your skills.");
+    await act(async () => { gap.querySelector('[data-testid="skill-gap-experience"]').click(); });
+    expect(chatCalls()[0][1].message).toBe("Add a short line about Docker to the role where I used it.");
+    expect(byTestId(container, "eve-chat-history").textContent).toContain("Did you use Docker at Acme Pay?");
+    await unmount();
+  });
+});
