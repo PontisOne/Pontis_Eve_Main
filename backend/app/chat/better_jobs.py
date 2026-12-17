@@ -150,7 +150,13 @@ class TurnResult:
     profile_edits: Any = None
 
 
+# "Where can I see new jobs?" asks where the New jobs tab is, not for a search.
+_WHERE_QUESTION = re.compile(r"\bwhere\b", re.I)
+
+
 def asks_for_better_jobs(message: str) -> bool:
+    if _WHERE_QUESTION.search(message or ""):
+        return False
     return any(pattern.search(message or "") for pattern in _BETTER_JOBS)
 
 

@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from sqlalchemy import text
 
+from app.profile import change_log
 from app.profile.persistence import (
     ProfilePersistenceDependencies,
     get_candidate_row,
@@ -251,40 +252,38 @@ async def update_profile(
         previous_raw.get("primary_target_role") or ""
     )
 
-    changes = _manual_edit_changes(
-        fields_set,
-        {
-            "name": (name, existing.get("name") or ""),
-            "headline": (headline, existing.get("current_role") or ""),
-            "location": (location, existing.get("location") or ""),
-            "bio": (bio, existing.get("summary") or ""),
-            "experience_years": (
-                body.experience_years,
-                existing.get("experience_years"),
-            ),
-            "skills": (skills, existing.get("skills") or []),
-            "work_experience": (work_experience, existing.get("work_experience") or []),
-            "education": (education, existing.get("education") or []),
-            "certifications": (
-                certifications,
-                previous_raw.get("certifications") or [],
-            ),
-            "preferred_roles": (preferred_roles, previous_preferred_roles),
-            "hobbies": (
-                hobbies,
-                previous_raw.get("hobbies") or previous_raw.get("interests") or [],
-            ),
-            "availability": (availability, previous_raw.get("availability") or ""),
-            "salary_expectation": (
-                salary_expectation,
-                previous_raw.get("expected_salary") or "",
-            ),
-            "additional_information": (
-                additional_information,
-                previous_raw.get("additional_information") or "",
-            ),
-        },
-    )
+    edited_values = {
+        "name": (name, existing.get("name") or ""),
+        "headline": (headline, existing.get("current_role") or ""),
+        "location": (location, existing.get("location") or ""),
+        "bio": (bio, existing.get("summary") or ""),
+        "experience_years": (
+            body.experience_years,
+            existing.get("experience_years"),
+        ),
+        "skills": (skills, existing.get("skills") or []),
+        "work_experience": (work_experience, existing.get("work_experience") or []),
+        "education": (education, existing.get("education") or []),
+        "certifications": (
+            certifications,
+            previous_raw.get("certifications") or [],
+        ),
+        "preferred_roles": (preferred_roles, previous_preferred_roles),
+        "hobbies": (
+            hobbies,
+            previous_raw.get("hobbies") or previous_raw.get("interests") or [],
+        ),
+        "availability": (availability, previous_raw.get("availability") or ""),
+        "salary_expectation": (
+            salary_expectation,
+            previous_raw.get("expected_salary") or "",
+        ),
+        "additional_information": (
+            additional_information,
+            previous_raw.get("additional_information") or "",
+        ),
+    }
+    changes = _manual_edit_changes(fields_set, edited_values)
     # A manual save is the newest explicit instruction for these fields, so
     # it replaces any earlier chat override of them.
     from app.profile.command_service import drop_overrides_for_manual_edit
@@ -320,6 +319,12 @@ async def update_profile(
     await dependencies.persistence.profile_cache.invalidate(candidate_id)
     if matching_changed:
         asyncio.ensure_future(dependencies.trigger_matching(candidate_id))
+    await change_log.record(
+        dependencies.persistence.session_local,
+        candidate_id,
+        change_log.MANUAL,
+        change_log.manual_changes(edited_values, changes),
+    )
     if changes and dependencies.request_profile_ai is not None:
         # The profile writer is authoritative for the displayed profile, so a
         # manual edit is handed to it as the candidate's own words. Until the

@@ -32,7 +32,15 @@ from fastapi import HTTPException
 from sqlalchemy import text
 
 from app.chat import experience_offer
-from app.profile import command_service, eve_context, eve_prompts, eve_runner
+from app.chat.app_guide import APP_GUIDE
+from app.profile import (
+    change_log,
+    command_service,
+    eve_context,
+    eve_prompts,
+    eve_runner,
+    resume_update,
+)
 from app.profile.role_evaluation import (
     evidence_fingerprint,
     resolve_primary_role,
@@ -1248,6 +1256,16 @@ def _strength(
     return percent, label
 
 
+def chat_system_prompt(rendered_prompt: str) -> str:
+    """The filled chat prompt, then the app guide, then the conversation plan."""
+    return (
+        rendered_prompt
+        + APP_GUIDE
+        + "\n\n# Current conversation plan\n"
+        + SEARCH_PLAN
+    )
+
+
 async def build_context(candidate_id: str) -> ChatContext:
     service = _service()
     candidate = await service._get_candidate_row(candidate_id)
@@ -1324,7 +1342,7 @@ async def build_context(candidate_id: str) -> ChatContext:
                 ensure_ascii=False,
             )
         )
-    system_prompt = (
+    system_prompt = chat_system_prompt(
         eve_prompts.render_chat_prompt(
             current_date=datetime.now(UTC).strftime("%A, %B %d, %Y"),
             candidate_name=str(candidate.get("name") or ""),
@@ -1339,8 +1357,6 @@ async def build_context(candidate_id: str) -> ChatContext:
             system_notes=notes,
             job_matches=job_matches,
         )
-        + "\n\n# Current conversation plan\n"
-        + SEARCH_PLAN
     )
     system_prompt += (
         "\n\n# Saved candidate facts\n"
@@ -1356,6 +1372,8 @@ async def build_context(candidate_id: str) -> ChatContext:
         "not to repeat the question.\n# Questions already discussed\n"
         + (answered_evidence(history, voice) or "None yet.")
     )
+    # A replaced resume: what is new, and what to ask about it.
+    system_prompt += resume_update.note(resume_update.pending(raw))
     return ChatContext(
         system_prompt=system_prompt,
         history=history,
@@ -1423,7 +1441,10 @@ STYLE_NOTES = {
         "answer is enough. Finish the answer first, then end with one short "
         "offer of a next step they can simply say yes to, such as help with a "
         "specific line or a listed match worth a look. Do not add a profile "
-        "question after advice."
+        "question after advice. If they asked where something is or how the app "
+        "works, answer from the app guide in a sentence or two and skip the "
+        "offer. If they asked about something outside their search and this "
+        "app, follow the rules for questions outside the job search."
     ),
 }
 
@@ -1978,6 +1999,41 @@ async def without_false_promises(
 # ---------------------------------------------------------------------------
 
 
+# Eve asks about a big dashboard change only in an ordinary turn: never on top
+# of a question the system already made her ask, and never after advice.
+_BUSY_OUTCOMES = {"clarify", "offer", "undo_options", "refused", "failed"}
+
+
+async def _dashboard_change_turn(
+    context: ChatContext,
+    candidate_id: str,
+    message: str,
+    session_messages: list[dict[str, Any]],
+    outcome: command_service.CommandOutcome,
+    style: str,
+) -> dict[str, Any] | None:
+    """Save the reason for a change Eve asked about, or pick one to ask about.
+
+    Returns the change to ask about in this reply, if any.
+    """
+    session_factory = getattr(_service(), "SessionLocal", None)
+    if session_factory is None:
+        return None
+    answered, change = change_log.asked_change(session_messages)
+    if answered is not None:
+        await change_log.save_reason(session_factory, candidate_id, answered, message)
+        context.system_prompt += change_log.REASON_NOTE.format(change=change)
+        return None
+    if style != CHAT_STYLE or context.turn or outcome.status in _BUSY_OUTCOMES:
+        return None
+    pending = await change_log.next_to_ask(session_factory, candidate_id)
+    note = change_log.ask_note(pending)
+    if not note:
+        return None
+    context.system_prompt += note
+    return pending
+
+
 async def chat_turn(request: Any) -> Any:
     """Answer one candidate message; the caller owns request idempotency."""
     service = _service()
@@ -2062,6 +2118,10 @@ async def chat_turn(request: Any) -> Any:
     style = CHAT_STYLE if context.turn else reply_style(message)
     context.system_prompt += TURN_NOTES.get(context.turn, "")
     context.system_prompt += STYLE_NOTES[style]
+    ask_change = await _dashboard_change_turn(
+        context, candidate_id, message, session_messages, outcome, style
+    )
+    asked_fields: dict[str, Any] = {}
     conversation = context.history[-eve_context.CHAT_HISTORY_MESSAGES :]
     already_saved = bool(
         session_messages
@@ -2136,6 +2196,11 @@ async def chat_turn(request: Any) -> Any:
         # Every reply, including an edit confirmation or advice, ends with a
         # clear next step.
         reply = ensure_next_step(reply, context, message, style=style)
+        if ask_change is not None:
+            await change_log.mark_asked(
+                service.SessionLocal, candidate_id, ask_change["id"]
+            )
+            asked_fields = change_log.asked_fields(ask_change)
 
     updated = list(session_messages)
     if not already_saved:
@@ -2153,12 +2218,15 @@ async def chat_turn(request: Any) -> Any:
                 if outcome.status == "offer" and outcome.offer
                 else {}
             ),
+            **asked_fields,
         }
     )
     await service._save_chat_window(candidate_id, request.session_id, updated)
     # The canonical profile update has already been committed above. Queue the
     # richer resume/voice/chat projection without making the chat response wait
     # for another model call; the client uses this sequence to refresh later.
+    if resume_update.NOTE_HEADING in context.system_prompt:
+        await _mark_resume_update(candidate_id)
     seq = await eve_runner.request_profile_ai(candidate_id, source="chat")
     profile_edits = (
         outcome.public()
@@ -2838,6 +2906,71 @@ async def after_call_message(
     return {"reply": reply, "created": True, "kind": message["kind"]}
 
 
+# ---------------------------------------------------------------------------
+# After a replaced resume: what is new, and one question about it
+# ---------------------------------------------------------------------------
+
+AFTER_RESUME_KIND = "after_resume"
+
+
+async def _mark_resume_update(candidate_id: str, *, introduced: bool = False) -> None:
+    service = _service()
+    await resume_update.mark(service.SessionLocal, candidate_id, introduced=introduced)
+    cache = getattr(service, "profile_cache", None)
+    if cache is not None:
+        try:
+            await cache.invalidate(candidate_id)
+        except Exception:
+            logger.debug("[eve-chat] cache invalidation failed", exc_info=True)
+
+
+async def after_resume_due(candidate_id: str) -> bool:
+    """True when the candidate replaced their resume and Eve has not said so yet."""
+    service = _service()
+    try:
+        candidate = await service._get_candidate_row(candidate_id)
+    except Exception:
+        logger.warning(
+            "[eve-chat] candidate unavailable for resume check", exc_info=True
+        )
+        return False
+    raw = service._parse_raw_data(candidate.get("raw_data"))
+    return resume_update.opening_due(raw)
+
+
+async def after_resume_message(candidate_id: str, session_id: str) -> dict[str, Any]:
+    """Tell the candidate what is new in their resume and ask about it, once."""
+    service = _service()
+    context = await build_context(candidate_id)
+    context.system_prompt += STYLE_NOTES[CHAT_STYLE]
+    reply = await _generate(
+        context,
+        [
+            *context.history[-eve_context.CHAT_HISTORY_MESSAGES :],
+            {"role": "user", "content": resume_update.OPENING_INSTRUCTION},
+        ],
+        latest_message="",
+        candidate_id=candidate_id,
+        session_id=session_id,
+    )
+    message = {"role": "assistant", "content": reply, "kind": AFTER_RESUME_KIND}
+    async with service.SessionLocal() as db:
+        async with db.begin():
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"eve-chat-opening:{candidate_id}"},
+            )
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"eve-chat:{candidate_id}:{session_id}"},
+            )
+            if not await after_resume_due(candidate_id):
+                return {"reply": None, "created": False}
+            await _append_assistant_message(db, candidate_id, session_id, message)
+    await _mark_resume_update(candidate_id, introduced=True)
+    return {"reply": reply, "created": True, "kind": AFTER_RESUME_KIND}
+
+
 async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
     """Return Eve's first message, an after-call message, or a welcome back.
 
@@ -2856,6 +2989,8 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
         call_at = await after_call_due(candidate_id)
         if call_at is not None:
             return await after_call_message(candidate_id, session_id, call_at)
+        if await after_resume_due(candidate_id):
+            return await after_resume_message(candidate_id, session_id)
         return await welcome_back_message(candidate_id, session_id, last_chat_at)
     context = await build_context(candidate_id)
     jobs_ready, sites = await jobs_ready_state(candidate_id)

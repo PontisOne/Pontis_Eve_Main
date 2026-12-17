@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from app.profile.availability import is_start_timing
 from app.profile.experience_text import dedupe_description
+from app.profile.salary import normalize as normalize_salary
 
 
 _EXPERIENCE_OPEN_ENDED_MARKERS = {"present", "current", "ongoing", "now"}
@@ -581,9 +582,8 @@ def normalize_for_frontend(
         }.get(" ".join(remote_preference.casefold().split()), remote_preference)
     salary_expectation = raw_data.get("salary_expectation") or raw_data.get("expected_salary", "")
     if isinstance(salary_expectation, str):
-        salary_expectation = re.sub(
-            r"\b(\d+(?:\.\d+)?)\s*lpa\b", r"\1 LPA", salary_expectation, flags=re.I
-        )
+        # "around 5 lakhs per annum" shows as "₹5 LPA".
+        salary_expectation = normalize_salary(salary_expectation)
     location = candidate.get("location", "")
     if not dependencies.is_actual_location(location):
         location = raw_data.get("location", "")

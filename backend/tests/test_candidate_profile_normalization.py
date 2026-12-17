@@ -234,7 +234,7 @@ def test_profile_projection_repairs_legacy_preference_aliases():
     assert profile["employment_types"] == ["Full-time"]
     assert profile["preferred_locations"] == ["Pune"]
     assert profile["remote_preference"] == "Remote"
-    assert profile["salary_expectation"] == "8 LPA"
+    assert profile["salary_expectation"] == "₹8 LPA"
     assert profile["certifications"] == ["AWS Solution Architect"]
 
 
@@ -670,7 +670,9 @@ async def test_manual_profile_update_preserves_omitted_or_unchanged_preferred_ro
 
         async def execute(self, _statement, params=None):
             assert params is not None
-            self.params = params
+            # Keep the profile UPDATE, not the change-history insert after it.
+            if "raw_data" in params:
+                self.params = params
             return Result()
 
         async def commit(self):

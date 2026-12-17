@@ -1484,3 +1484,126 @@ def test_replace_spans_point_at_each_inserted_text() -> None:
     assert text == "Bug Labs and bug Labs"
     assert spans == [[0, "Bug"]]
     assert commands.undo_spans(text, spans, "Bug Labs") == "Bug and bug Labs"
+
+
+
+# ---------------------------------------------------------------------------
+# Pay expectations: tidy wording, and ask before saving an unclear one
+# ---------------------------------------------------------------------------
+
+
+def _salary_plan(value: str) -> dict[str, Any]:
+    return {
+        "intent": "edit",
+        "operations": [
+            {"op": "set_field", "field": "salary_expectation", "value": value}
+        ],
+    }
+
+
+def _payload_in(db: _FakeDB, location: str):
+    async def get_profile_payload(_candidate_id: str) -> dict[str, Any]:
+        payload = command_service.apply_overrides_to_payload(_payload(), db.row)
+        return {**payload, "location": location}
+
+    return get_profile_payload
+
+
+def _saved_salary(outcome: CommandOutcome) -> Any:
+    return next(
+        change["after"]
+        for change in outcome.changes
+        if change["label"] == "Salary expectation"
+    )
+
+
+@pytest.mark.asyncio
+async def test_clear_pay_expectation_is_saved_without_around() -> None:
+    db = _db()
+    outcome, _ = await _execute(
+        db, _salary_plan("around 5 lakhs per annum"), message="around 5 lakhs per annum"
+    )
+    assert outcome.status == "applied", outcome.problems
+    assert _saved_salary(outcome) == "₹5 LPA"
+
+
+@pytest.mark.asyncio
+async def test_pay_without_a_period_is_asked_about_before_saving() -> None:
+    db = _db()
+    before = copy.deepcopy(db.row)
+    outcome, (revisions, _) = await _execute(
+        db, _salary_plan("around 5lakhs"), message="around 5lakhs"
+    )
+    assert outcome.status == "clarify"
+    assert outcome.clarification == (
+        "Just to confirm, is that ₹5 lakh a year or a month?"
+    )
+    assert db.row == before and revisions == []
+
+
+@pytest.mark.asyncio
+async def test_rupees_for_a_candidate_in_canada_are_confirmed_first() -> None:
+    db = _db()
+    outcome, (revisions, _) = await _execute(
+        db,
+        _salary_plan("1 lakh rupes"),
+        payload_getter=_payload_in(db, "Toronto, Canada"),
+        message="1 lakh rupes",
+    )
+    assert outcome.status == "clarify"
+    assert outcome.clarification == (
+        "Just to confirm, is ₹1 lakh a year or a month, and in Indian rupees "
+        "even for jobs in Canada?"
+    )
+    assert revisions == []
+
+
+@pytest.mark.asyncio
+async def test_short_reply_completes_the_pay_expectation() -> None:
+    db = _db()
+    question = (
+        "Just to confirm, is ₹1 lakh a year or a month, and in Indian rupees "
+        "even for jobs in Canada?"
+    )
+    outcome, _ = await _execute(
+        db,
+        {"intent": "none", "operations": []},
+        payload_getter=_payload_in(db, "Toronto, Canada"),
+        message="a month, rupees is fine",
+        recent=[{"role": "assistant", "content": question}],
+    )
+    assert outcome.status == "applied", outcome.problems
+    assert _saved_salary(outcome) == "₹1 lakh per month"
+
+
+@pytest.mark.asyncio
+async def test_other_currency_after_rupees_asks_for_the_amount() -> None:
+    db = _db()
+    question = (
+        "Just to confirm, do you mean ₹12 LPA in Indian rupees, "
+        "even for jobs in Canada?"
+    )
+    outcome, (revisions, _) = await _execute(
+        db,
+        {"intent": "none", "operations": []},
+        payload_getter=_payload_in(db, "Toronto, Canada"),
+        message="no, canadian dollars",
+        recent=[{"role": "assistant", "content": question}],
+    )
+    assert outcome.status == "clarify"
+    assert outcome.clarification == (
+        "How much would you expect in Canadian dollars, a year or a month?"
+    )
+    assert revisions == []
+
+
+@pytest.mark.asyncio
+async def test_unclear_pay_is_held_back_while_other_edits_save() -> None:
+    db = _db()
+    plan = _salary_plan("around 5lakhs")
+    plan["operations"].append(
+        {"op": "set_field", "field": "availability", "value": "Immediately"}
+    )
+    outcome, _ = await _execute(db, plan, message="around 5lakhs, can join now")
+    assert [change["label"] for change in outcome.changes] == ["Availability"]
+    assert any("a year or a month" in problem for problem in outcome.problems)

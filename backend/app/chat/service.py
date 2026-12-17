@@ -1480,6 +1480,8 @@ async def get_candidate_chat(
             and eve_context.is_returning_after_break(last_chat_at),
             "after_call": bool(messages)
             and await eve_v3.after_call_due(candidate_id) is not None,
+            "after_resume": bool(messages)
+            and await eve_v3.after_resume_due(candidate_id),
         }
     messages = await _load_chat_window(candidate_id, session_id)
     return {"messages": messages}
