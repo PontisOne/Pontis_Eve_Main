@@ -25,6 +25,21 @@ const mentionsSkill = (text, skill) => {
   const name = skillKey(skill);
   return Boolean(name) && new RegExp(`(^|[^a-z0-9+#])${escapeRegExp(name)}($|[^a-z0-9+#])`).test(plain(text).toLowerCase());
 };
+// The text of the candidate's roles and projects, where a skill should also show.
+const experienceText = (resume) => ["work_experience", "projects"]
+  .flatMap((key) => list(resume?.[key]))
+  .map((entry) => (typeof entry === "string" ? entry : Object.values(entry || {}).map((value) => (Array.isArray(value) ? value.join("\n") : plain(value))).join("\n")))
+  .join("\n");
+// A new reply's proposals come first; ones still open from earlier replies
+// stay (a follow-up question must not drop a skill waiting for approval).
+const mergeSuggestion = (previous, next) => {
+  const fresh = list(next?.document_changes);
+  if (!fresh.length) return previous;
+  const keys = new Set(fresh.map(changeKey).filter(Boolean));
+  const ids = new Set(fresh.map((change) => change.change_id));
+  const kept = list(previous?.document_changes).filter((change) => !ids.has(change.change_id) && !keys.has(changeKey(change)));
+  return { ...next, document_changes: [...fresh, ...kept] };
+};
 const parseSkills = (value) => plain(value).split(/[,;|\n•]+/).map((item) => item.trim()).filter(Boolean);
 const score = (value) => value == null || !Number.isFinite(Number(value)) ? null : Math.round(Number(value) * (Number(value) <= 1 ? 100 : 1));
 const newChangeId = () => (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `change-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -358,6 +373,13 @@ export default function ResumeEditor() {
   const addedGapKeys = new Set(list(guidance?.skill_gaps).filter((item) => addedChangeKeys.has(`skill:${skillKey(item?.skill)}`)
     || addedChanges.some((change) => change.action !== "add_skill" && mentionsSkill(change.content, item?.skill)))
     .map((item) => skillKey(item.skill)));
+  // Added as a skill, but no role or project line names it yet: Eve still
+  // asks where the candidate used it, and the gap list offers it too.
+  const lineTexts = [experienceText(resume), ...addedChanges.filter((change) => change.action !== "add_skill").map((change) => plain(change.content))];
+  const needsLineGapKeys = new Set(list(guidance?.skill_gaps)
+    .filter((item) => addedChangeKeys.has(`skill:${skillKey(item?.skill)}`) && !lineTexts.some((text) => mentionsSkill(text, item?.skill)))
+    .map((item) => skillKey(item.skill)));
+  const hasExperienceEntries = list(resume?.work_experience).length > 0 || list(resume?.projects).length > 0;
   // Apply some of Eve's open suggestion. The server turns each approved
   // change into the scored resume, so the editor only records the approval.
   const applyChanges = (ids, { rejectRest }) => {
@@ -370,7 +392,7 @@ export default function ResumeEditor() {
       if (restIds.length) setRejectedChangeIds((old) => new Set([...old, ...restIds]));
     }
     setPendingSuggestion(!rejectRest && rest.length ? { ...pendingSuggestion, document_changes: rest } : null);
-    if (!approved.length) return false;
+    if (!approved.length) return [];
     setResume((old) => ({ ...old, document_changes: [...list(old.document_changes), ...approved] }));
     const skills = approved.filter((change) => change.action === "add_skill").map((change) => change.content);
     // An approved skill is the candidate's confirmation of it.
@@ -379,7 +401,7 @@ export default function ResumeEditor() {
     window.setTimeout(() => setApplyingSuggestion(false), 900);
     showUndo(approved);
     requestSave();
-    return true;
+    return approved;
   };
   const applySuggestion = (ids) => applyChanges(ids ?? openChanges.map((change, index) => change.change_id || `index-${index}`).filter((id) => !previewUnplacedIds.includes(id)), { rejectRest: true });
   const rejectSuggestion = () => {
@@ -410,16 +432,30 @@ export default function ResumeEditor() {
     if (!message || chatBusy) return false;
     const approval = /^(yes|yes please|approve|approved|confirm|confirmed|apply)$/i.test(message);
     const rejection = /^(no|cancel|reject|rejected)$/i.test(message);
+    // With a skill on the card, Eve's question is where the candidate used it
+    // ("Did you use Docker at Acme?"), so yes and no are answers she needs.
+    const asksAboutExperience = hasExperienceEntries && openChanges.some((change) => change.action === "add_skill" && !mentionsSkill(experienceText(resume), change.content));
+    if (openChanges.length && rejection && asksAboutExperience) {
+      // "No" means not in that role: the skill card stays to apply or reject.
+      return askEve(message, { confirmationState });
+    }
     if (openChanges.length && (approval || rejection)) {
       setChatMessages((old) => [...old, { role: "user", content: message }]);
       if (rejection) {
         rejectSuggestion();
         setChatMessages((old) => [...old, { role: "assistant", content: "Okay, I won't apply those changes." }]);
-      } else if (applySuggestion()) {
-        setChatMessages((old) => [...old, { role: "assistant", content: "Done! I've applied those changes and I'm updating your match score." }]);
-      } else {
-        setChatMessages((old) => [...old, { role: "assistant", content: "Those changes don't fit into an existing section of your resume, so I left them out. Tell me where they belong and I'll suggest a different wording." }]);
+        return true;
       }
+      const approved = applySuggestion();
+      if (!approved.length) {
+        setChatMessages((old) => [...old, { role: "assistant", content: "Those changes don't fit into an existing section of your resume, so I left them out. Tell me where they belong and I'll suggest a different wording." }]);
+        return true;
+      }
+      if (asksAboutExperience && approved.some((change) => change.action === "add_skill")) {
+        // The skill is applied; Eve goes on to the line in that role.
+        return askEve(message, { confirmationState, addedChanges: approved, shown: true });
+      }
+      setChatMessages((old) => [...old, { role: "assistant", content: "Done! I've applied those changes and I'm updating your match score." }]);
       return true;
     }
     const removal = message.match(/^(?:remove|delete|drop)\s+(.+?)(?:\s+from\s+(?:the\s+)?skills?(?:\s+section)?)?\.?$/i);
@@ -448,11 +484,19 @@ export default function ResumeEditor() {
       }
       // Anything else ("remove the line about X") is Eve's to handle.
     }
-    setChatMessages((old) => [...old, { role: "user", content: message }]); setChatBusy(true); setChatError("");
+    return askEve(message, { confirmationState });
+  };
+  // One turn with Eve. Changes approved in this same turn (a "yes") are sent
+  // as already added, so she moves on instead of offering them again.
+  const askEve = async (message, { confirmationState = skillConfirmations, addedChanges = [], shown = false } = {}) => {
+    if (!shown) setChatMessages((old) => [...old, { role: "user", content: message }]);
+    setChatBusy(true); setChatError("");
     try {
-      const { data } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-chat`, { resume, message, confirmation_state: confirmationState, interaction_state: { applied_change_ids: [...appliedChangeIds], rejected_change_ids: [...rejectedChangeIds] } });
+      const draft = { ...resume, document_changes: [...list(resume?.document_changes), ...addedChanges] };
+      const applied = [...appliedChangeIds, ...addedChanges.map((change) => change.change_id)];
+      const { data } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-chat`, { resume: draft, message, confirmation_state: confirmationState, interaction_state: { applied_change_ids: applied, rejected_change_ids: [...rejectedChangeIds] } });
       setChatMessages((old) => [...old, { role: "assistant", content: data.message }]);
-      setPendingSuggestion(list(data.document_changes).length ? data : null);
+      setPendingSuggestion((old) => mergeSuggestion(old, data));
       setMobileTab("eve");
       return true;
     } catch (e) {
@@ -734,7 +778,7 @@ export default function ResumeEditor() {
         </details>
       </article>
       <aside className={`order-1 space-y-4 ${mobileTab === "eve" ? "" : "hidden"} lg:block`}>
-        <SkillGapPanel skillGaps={skillGaps.map((item) => ({ ...item, skillKey: skillKey(item.skill) }))} confirmations={skillConfirmations} requests={gapRequests} added={addedGapKeys} onAction={actOnGap} disabled={chatBusy || chatLoading} progress={progress} />
+        <SkillGapPanel skillGaps={skillGaps.map((item) => ({ ...item, skillKey: skillKey(item.skill) }))} confirmations={skillConfirmations} requests={gapRequests} added={addedGapKeys} needsLine={needsLineGapKeys} onAction={actOnGap} disabled={chatBusy || chatLoading} progress={progress} />
         <section className="flex max-h-[75vh] min-h-[480px] flex-col rounded-xl bg-white p-5 shadow-sm" data-testid="eve-chat-panel">
           <div className="flex items-start justify-between gap-3"><div><p className="text-base font-semibold">AI Chat - Eve</p><p className="mt-1 text-xs text-slate-600">Eve suggests changes for this job and previews them on your resume. Nothing is applied until you approve it.</p></div><button type="button" data-testid="eve-chat-reset" onClick={resetChat} disabled={chatBusy || chatLoading} className="shrink-0 rounded-lg bg-black/[.05] px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50">Start over</button></div>
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto py-4" data-testid="eve-chat-history">{chatLoading && chatMessages.length === 0 && <p className="text-xs text-slate-500" data-testid="eve-chat-loading">Eve is comparing your resume with this job…</p>}{!chatLoading && chatMessages.length === 0 && <p className="rounded-lg bg-[#EEEAF8] p-3 text-sm">Tell me which part of your resume you would like to improve for this job.</p>}{chatMessages.map((item, index) => <div key={item.id || index} className={`whitespace-pre-wrap rounded-lg p-3 text-sm ${item.role === "user" ? "ml-6 bg-slate-100" : "mr-6 bg-[#EEEAF8]"}`}>{item.content}</div>)}{chatBusy && <p className="text-xs text-slate-500">Eve is thinking...</p>}</div>

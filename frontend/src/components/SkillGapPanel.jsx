@@ -9,12 +9,14 @@ const RANK = { missing: 0, partially_matched: 1, underrepresented: 2 };
 export function gapActionMessage(skill, kind) {
   if (kind === "lack") return `I don't have experience with ${skill} yet.`;
   if (kind === "strengthen") return `Help me show my ${skill} experience more clearly on my resume.`;
+  if (kind === "experience") return `Add a short line about ${skill} to the role where I used it.`;
   return `I have experience with ${skill}. Please add it to my resume.`;
 }
 
 const REQUEST_LABELS = {
   have: "Sent to Eve. Continue in the chat below.",
   strengthen: "Sent to Eve. Continue in the chat below.",
+  experience: "Sent to Eve. Continue in the chat below.",
   lack: "Noted. Eve won't add this skill.",
 };
 
@@ -27,7 +29,22 @@ export function orderGaps(items) {
     || (RANK[a.classification] ?? 9) - (RANK[b.classification] ?? 9));
 }
 
-function GapActions({ item, confirmation, request, added, onAction, disabled }) {
+function GapActions({ item, confirmation, request, added, needsLine, onAction, disabled }) {
+  const button = "rounded px-2 py-1 font-medium ring-1 disabled:opacity-50";
+  // In the skills list but not yet in any role: offer the experience line.
+  if (needsLine) {
+    if (request === "experience") {
+      return <p className="mt-2 text-[11px] font-medium text-[#62578F]" data-testid="skill-gap-status">{REQUEST_LABELS.experience}</p>;
+    }
+    return (
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <span className="text-[11px] font-medium text-emerald-700" data-testid="skill-gap-added">Added to your skills.</span>
+        <button type="button" disabled={disabled} onClick={() => onAction(item, "experience")} className={`${button} bg-white ring-slate-200`} data-testid="skill-gap-experience">
+          Add to experience
+        </button>
+      </div>
+    );
+  }
   if (item.classification === "matched") return null;
   // Already added (from the chat, a highlight or here): nothing more to do.
   if (added) {
@@ -44,7 +61,6 @@ function GapActions({ item, confirmation, request, added, onAction, disabled }) 
       </p>
     );
   }
-  const button = "rounded px-2 py-1 font-medium ring-1 disabled:opacity-50";
   if (item.classification === "underrepresented") {
     return (
       <div className="mt-2 flex flex-wrap gap-2">
@@ -71,7 +87,7 @@ function GapActions({ item, confirmation, request, added, onAction, disabled }) 
   );
 }
 
-function GapItem({ item, confirmations, requests, added, onAction, disabled }) {
+function GapItem({ item, confirmations, requests, added, needsLine, onAction, disabled }) {
   return (
     <div className="rounded-lg bg-slate-50 p-2 text-xs" data-testid="skill-gap-item">
       <div className="flex justify-between gap-2">
@@ -88,6 +104,7 @@ function GapItem({ item, confirmations, requests, added, onAction, disabled }) {
           confirmation={confirmations[item.skillKey]}
           request={requests[item.skillKey]}
           added={added.has(item.skillKey)}
+          needsLine={needsLine.has(item.skillKey)}
           onAction={onAction}
           disabled={disabled}
         />
@@ -100,12 +117,12 @@ function GapItem({ item, confirmations, requests, added, onAction, disabled }) {
  * This job's skill gaps as a short checklist: the next gap to answer is on
  * top, answered in one click; Eve then proposes the matching change.
  */
-export default function SkillGapPanel({ skillGaps = [], confirmations = {}, requests = {}, added = new Set(), onAction, disabled = false, progress = null }) {
+export default function SkillGapPanel({ skillGaps = [], confirmations = {}, requests = {}, added = new Set(), needsLine = new Set(), onAction, disabled = false, progress = null }) {
   const open = orderGaps(skillGaps.filter((item) => item.classification in RANK));
   const matched = skillGaps.filter((item) => item.classification === "matched");
   const next = open.find((item) => !requests[item.skillKey] && confirmations[item.skillKey]?.status !== "denied" && !added.has(item.skillKey));
   const rest = open.filter((item) => item !== next);
-  const itemProps = { confirmations, requests, added, onAction, disabled };
+  const itemProps = { confirmations, requests, added, needsLine, onAction, disabled };
   const percentDone = progress?.total ? Math.round((progress.addressed / progress.total) * 100) : 0;
   return (
     <section className="rounded-xl bg-white p-5 shadow-sm" data-testid="skill-gap-analysis">

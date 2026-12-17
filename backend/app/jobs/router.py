@@ -51,6 +51,8 @@ from .service import (
 from app.resume_fix.chat_service import (
     append_messages as append_resume_fix_messages,
     change_key as resume_fix_change_key,
+    experience_line_question as resume_fix_experience_line_question,
+    skills_without_experience_line as resume_fix_skills_without_experience_line,
     apply_changes_to_resume as apply_resume_fix_changes,
     clear_messages as clear_resume_fix_messages,
     fallback_opening_message,
@@ -1539,6 +1541,11 @@ async def get_resume_chat(
     context, current_resume, scoped_state = await _resume_chat_context(
         candidate_id, rec_id, None
     )
+    context["skills_without_experience_line"] = (
+        resume_fix_skills_without_experience_line(
+            _saved_document_changes(scoped_state), current_resume
+        )
+    )
     history = await load_resume_fix_messages(SessionLocal, candidate_id, rec_id)
     if not history:
         try:
@@ -1669,6 +1676,33 @@ _ALREADY_ADDED_MESSAGE = (
 )
 
 
+def _saved_document_changes(scoped_state: dict[str, Any] | None) -> list[Any]:
+    """The changes saved into this job's resume."""
+    scoped = _json_value((scoped_state or {}).get("parsed_resume_json"), {})
+    return list(scoped.get("_applied_document_changes") or [])
+
+
+def _already_added_message(
+    proposed: list[Any], needing_line: list[str], resume: dict[str, Any]
+) -> str:
+    """Eve offered a skill that is already added: ask about its line instead.
+
+    Her own reply usually carried that question too, so it must not be lost
+    just because the skill itself is not new.
+    """
+    needing = {canonical_skill_key(skill): skill for skill in needing_line}
+    for change in proposed:
+        if not isinstance(change, dict) or change.get("action") != "add_skill":
+            continue
+        skill = needing.get(canonical_skill_key(str(change.get("content") or "")))
+        question = (
+            resume_fix_experience_line_question(skill, resume) if skill else None
+        )
+        if question:
+            return question
+    return _ALREADY_ADDED_MESSAGE
+
+
 @router.delete("/candidate/{candidate_id}/jobs/{rec_id}/resume-chat")
 async def reset_resume_chat(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
@@ -1703,6 +1737,17 @@ async def resume_chat(
         "applied_change_ids": sorted(applied),
         "rejected_change_ids": sorted(rejected),
     }
+    # Anything already added (saved, or approved in the editor and not saved
+    # yet) is not offered again, whichever place in the editor added it.
+    already_added = [
+        *_saved_document_changes(scoped_state),
+        *list((request.resume or {}).get("document_changes") or []),
+    ]
+    # A skill added from any place still gets its line in experience: Eve
+    # asks where the candidate used it.
+    context["skills_without_experience_line"] = (
+        resume_fix_skills_without_experience_line(already_added, current_resume)
+    )
     try:
         reply = await _ask_eve(candidate_id, rec_id, context, history, request.message)
     except Exception as exc:
@@ -1718,21 +1763,6 @@ async def resume_chat(
         if change.get("change_id") in rejected
     }
     user_messages = [item["content"] for item in history if item.get("role") == "user"]
-    # Anything already added (saved, or approved in the editor and not saved
-    # yet) is not offered again, whichever place in the editor added it.
-    scoped_resume = (
-        _parse_raw_data(scoped_state.get("parsed_resume_json"))
-        if scoped_state
-        else None
-    )
-    already_added = [
-        *(
-            scoped_resume.get("_applied_document_changes") or []
-            if isinstance(scoped_resume, dict)
-            else []
-        ),
-        *list((request.resume or {}).get("document_changes") or []),
-    ]
     changes = finalize_resume_fix_changes(
         reply["document_changes"],
         current_resume,
@@ -1752,7 +1782,11 @@ async def resume_chat(
             resume_fix_change_key(item) for item in reply["document_changes"]
         } - {None}
         message = (
-            _ALREADY_ADDED_MESSAGE
+            _already_added_message(
+                reply["document_changes"],
+                context["skills_without_experience_line"],
+                current_resume,
+            )
             if proposed_keys and proposed_keys <= added_keys
             else _NO_SAFE_CHANGE_MESSAGE
         )

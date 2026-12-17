@@ -371,9 +371,15 @@ def test_skill_or_line_added_elsewhere_is_not_offered_again():
 
 
 @pytest.mark.asyncio
-async def test_reply_says_so_when_eve_offers_what_is_already_added(chat_env):
-    _store, _eve_calls, replies = chat_env
-    replies.append(_reply("Add Kubernetes to your skills?", [_change()]))
+async def test_an_already_added_skill_still_gets_the_experience_question(chat_env):
+    """Re-offering an added skill must not replace Eve's question about where
+    the candidate used it with "nothing new to add"."""
+    _store, eve_calls, replies = chat_env
+    replies.append(
+        _reply(
+            "Add Kubernetes to your skills. Did you use it at Acme Pay?", [_change()]
+        )
+    )
     approved = {**_change(), "change_id": "approved-1", "requires_approval": True}
 
     result = await router.resume_chat(
@@ -386,7 +392,38 @@ async def test_reply_says_so_when_eve_offers_what_is_already_added(chat_env):
     )
 
     assert result["document_changes"] == []
+    assert result["message"] == (
+        "Kubernetes is in your skills. Did you use it at Acme Pay?"
+    )
+    # Eve is told which added skills still need a line in experience.
+    assert eve_calls[0]["context"]["skills_without_experience_line"] == ["Kubernetes"]
+
+
+@pytest.mark.asyncio
+async def test_reply_says_so_when_the_skill_and_its_line_are_already_added(chat_env):
+    _store, eve_calls, replies = chat_env
+    replies.append(_reply("Add Kubernetes to your skills?", [_change()]))
+    approved = {**_change(), "change_id": "approved-1", "requires_approval": True}
+    line = {
+        **_change(),
+        "change_id": "approved-2",
+        "section": "work_experience",
+        "action": "add_detail",
+        "target_entry_identifier": "Acme Pay",
+        "content": "Deployed payment services on Kubernetes.",
+    }
+
+    result = await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(
+            message="I deployed our services on Kubernetes",
+            resume={**RESUME, "document_changes": [approved, line]},
+        ),
+    )
+
     assert result["message"] == router._ALREADY_ADDED_MESSAGE
+    assert eve_calls[0]["context"]["skills_without_experience_line"] == []
 
 
 def test_prompt_asks_where_a_missing_skill_was_used_and_keeps_lines_short():
@@ -664,3 +701,84 @@ async def test_an_undone_change_is_not_offered_again_after_reload(
     result = await router.get_resume_chat("cand", "rec")
 
     assert result["pending_suggestion"] is None
+
+
+def test_skills_without_experience_line_skip_skills_a_role_already_shows():
+    added = [
+        {"action": "add_skill", "content": "Kubernetes"},
+        {"action": "add_skill", "content": "FastAPI"},
+        {"action": "add_skill", "content": "Go"},
+        {"action": "add_skill", "content": "Docker"},
+        {"action": "add_detail", "content": "Packaged services with Docker."},
+        {"action": "add_skill", "content": "kubernetes"},
+    ]
+    resume = {
+        **RESUME,
+        "work_experience": [
+            {"company": "Google", "title": "Engineer", "description": "Used FastAPI."}
+        ],
+    }
+    # FastAPI is in a role, Docker got its own line, and "Go" is not "Google".
+    assert chat.skills_without_experience_line(added, resume) == ["Kubernetes", "Go"]
+
+
+def test_experience_line_question_names_roles_or_projects():
+    two_roles = {
+        "work_experience": [
+            {"company": "Acme Pay", "title": "Backend Engineer"},
+            {"company": "Globex", "title": "Intern"},
+        ]
+    }
+    assert chat.experience_line_question("Docker", two_roles) == (
+        "Docker is in your skills. Which role did you use it in: "
+        "Backend Engineer at Acme Pay or Intern at Globex?"
+    )
+    fresher = {"work_experience": [], "projects": [{"name": "Chat App"}]}
+    assert chat.experience_line_question("Docker", fresher) == (
+        "Docker is in your skills. Did you use it in Chat App?"
+    )
+    assert chat.experience_line_question("Docker", {"work_experience": []}) is None
+
+
+def test_open_skill_stays_pending_after_a_follow_up_question():
+    skill = {
+        "change_id": "s1",
+        "action": "add_skill",
+        "section": "skills",
+        "content": "Docker",
+    }
+    history = [
+        {
+            "role": "assistant",
+            "content": "Add Docker. Which role?",
+            "document_changes": [skill],
+        },
+        {"role": "user", "content": "Acme Pay"},
+        {
+            "role": "assistant",
+            "content": "What did you use it for?",
+            "document_changes": [],
+        },
+    ]
+    pending = chat.pending_suggestion(history, RESUME, set(), set())
+    assert [change["change_id"] for change in pending["document_changes"]] == ["s1"]
+    assert pending["message"] == "What did you use it for?"
+    assert chat.pending_suggestion(history, RESUME, {"s1"}, set()) is None
+
+
+
+@pytest.mark.asyncio
+async def test_opening_asks_about_a_skill_added_before_the_chat(chat_env, monkeypatch):
+    """A skill picked before the editor opened still gets its experience line."""
+    _store, eve_calls, replies = chat_env
+    replies.append(_reply("Hi Asha! Did you use Kubernetes at Acme Pay?"))
+    saved = [{**_change(), "change_id": "saved-1"}]
+
+    async def context(candidate_id, rec_id, draft):
+        scoped = {"parsed_resume_json": {"_applied_document_changes": saved}}
+        return _context(), dict(RESUME), scoped
+
+    monkeypatch.setattr(router, "_resume_chat_context", context)
+    await router.get_resume_chat("cand", "rec")
+
+    assert eve_calls[0]["context"]["skills_without_experience_line"] == ["Kubernetes"]
