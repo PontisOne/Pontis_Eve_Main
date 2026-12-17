@@ -160,7 +160,7 @@ function ProfileStrengthBar({ percent }) {
         id="profile-strength-tooltip"
         role="tooltip"
         data-testid="profile-strength-tooltip"
-        className="pointer-events-none absolute bottom-full left-0 z-20 mb-2 w-max max-w-[260px] rounded-md bg-[#1F1F1F] px-2.5 py-1.5 text-[11px] font-normal leading-snug text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+        className="pointer-events-none absolute left-0 top-full z-50 mt-2 w-max max-w-[min(260px,calc(100vw-2rem))] whitespace-normal rounded-md bg-[#1F1F1F] px-2.5 py-1.5 text-[11px] font-normal leading-snug text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
       >
         Improve your profile strength to get better opportunities.
       </span>

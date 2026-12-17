@@ -107,6 +107,9 @@ describe("LivingProfile meter label", () => {
 
     expect(tooltip.textContent).toBe("Improve your profile strength to get better opportunities.");
     expect(meter.querySelector(".group-hover\\:opacity-100")).toBe(tooltip);
+    expect(tooltip.className).toContain("top-full");
+    expect(tooltip.className).toContain("z-50");
+    expect(tooltip.className).toContain("whitespace-normal");
     expect(progress.getAttribute("aria-describedby")).toBe("profile-strength-tooltip");
     expect(progress.tabIndex).toBe(0);
     view.unmount();
