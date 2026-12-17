@@ -1,6 +1,7 @@
 import React from "react";
 
 const SECTION_LABELS = {
+  header: "contact details",
   summary: "summary",
   skills: "skills",
   work_experience: "experience",
@@ -12,6 +13,7 @@ const SECTION_LABELS = {
 export function describeChange(change) {
   const section = SECTION_LABELS[change?.section] || "resume";
   if (change?.action === "add_skill") return "Add skill";
+  if (change?.action === "remove_text") return `Remove from ${section}`;
   if (change?.action === "replace_text") {
     return change.target_entry_identifier ? `Rewrite in ${change.target_entry_identifier}` : `Rewrite ${section}`;
   }
@@ -30,6 +32,12 @@ export function summarizeChanges(changes) {
   if (items.length !== 1) return `Applied ${items.length} changes to your resume`;
   const [change] = items;
   const label = shortText(change?.content);
+  if (change?.action === "remove_item") return `Removed "${shortText(String(change?.original_text || "").split("\n")[0])}"`;
+  if (change?.action === "move_item") return `Moved "${shortText(String(change?.original_text || "").split("\n")[0], 36)}" ${change?.direction === "up" ? "up" : "down"}`;
+  if (change?.action === "remove_text") return `Removed "${shortText(change?.original_text)}"`;
+  if (change?.action === "replace_text" && change?.direct && change?.original_text) {
+    return `Changed "${shortText(change.original_text, 30)}" to "${shortText(change.content, 30)}"`;
+  }
   if (change?.action === "add_skill") return `Added "${label}" to your skills`;
   if (change?.section === "document") return "Updated a line on your resume";
   if (change?.action === "replace_text") return `Rewrote your ${SECTION_LABELS[change?.section] || "resume"}`;
@@ -77,7 +85,7 @@ export default function ResumeSuggestionCard({ suggestion, onApply, onReject, di
                     checked={selected.has(id) && !misfit}
                     disabled={disabled || misfit}
                     onChange={() => toggle(id)}
-                    aria-label={`Keep: ${change.content}`}
+                    aria-label={`Keep: ${change.action === "remove_text" ? `remove ${change.original_text}` : change.content}`}
                     data-testid="eve-suggestion-toggle"
                   />
                 )}
@@ -86,7 +94,7 @@ export default function ResumeSuggestionCard({ suggestion, onApply, onReject, di
                   {change.action === "replace_text" && change.original_text && (
                     <span className="mt-1 block text-xs text-slate-500 line-through" data-testid="eve-suggestion-before">{change.original_text}</span>
                   )}
-                  <span className="mt-1 block text-slate-900">{change.content}</span>
+                  <span className={`mt-1 block text-slate-900 ${change.action === "remove_text" ? "line-through" : ""}`}>{change.action === "remove_text" ? change.original_text : change.content}</span>
                   {misfit && (
                     <span className="mt-1 block text-[11px] text-amber-800" data-testid="eve-suggestion-misfit">
                       Doesn't fit an existing section of your resume, so it can't be added.

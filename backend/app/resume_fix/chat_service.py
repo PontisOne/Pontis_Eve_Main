@@ -2,9 +2,12 @@
 
 A session belongs to exactly one (candidate, recommendation) pair and is
 stored separately from Eve's main chat. Eve explains how the candidate's
-resume compares with the selected job and proposes resume changes. Nothing
-is applied here: proposals are validated, returned to the editor, and only
-saved after the candidate approves them.
+resume compares with the selected job, proposes resume changes, and carries
+out the candidate's own edit requests (rename, fix a typo, remove a line,
+undo). Nothing is saved here: changes are validated and returned to the
+editor. Eve's suggestions wait for approval; a change the candidate asked
+for word for word is marked ``direct`` and the editor applies it at once,
+with Undo.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ MAX_CHANGE_CHARS = 1200
 MAX_ADDED_LINE_WORDS = 25
 
 DOCUMENT_SECTIONS = (
+    "header",
     "summary",
     "skills",
     "work_experience",
@@ -45,16 +49,31 @@ DOCUMENT_ACTIONS = (
     "add_detail",
     "add_skill",
     "replace_text",
+    "remove_text",
 )
-# Which actions make sense for each section of the editable resume.
+# Which actions make sense for each section of the editable resume. Any
+# existing wording can be rewritten or removed when the candidate asks;
+# additions only go where the section already holds that kind of item.
 SECTION_ACTIONS = {
-    "summary": {"replace_text", "add_detail"},
-    "skills": {"add_skill"},
-    "work_experience": {"add_entry", "update_entry", "add_detail", "replace_text"},
-    "projects": {"add_entry", "update_entry", "add_detail", "replace_text"},
-    "education": {"add_entry"},
-    "certifications": {"add_entry"},
+    "header": {"replace_text", "remove_text"},
+    "summary": {"replace_text", "add_detail", "remove_text"},
+    "skills": {"add_skill", "replace_text", "remove_text"},
+    "work_experience": {
+        "add_entry", "update_entry", "add_detail", "replace_text", "remove_text",
+    },
+    "projects": {
+        "add_entry", "update_entry", "add_detail", "replace_text", "remove_text",
+    },
+    "education": {"add_entry", "replace_text", "remove_text"},
+    "certifications": {"add_entry", "replace_text", "remove_text"},
 }
+# Edits of existing wording: they name the text they change (original_text).
+TEXT_EDIT_ACTIONS = ("replace_text", "remove_text")
+# Section view: a whole section, entry or bullet removed or moved (item_key).
+ITEM_ACTIONS = ("remove_item", "move_item")
+# Contact lines at the top of the resume, in the structured copy.
+HEADER_FIELDS = ("name", "email", "phone", "location", "headline")
+UNDO_SCOPES = ("none", "last", "all", "matching")
 ENTRY_SECTIONS = ("work_experience", "projects", "education")
 ENTRY_LABEL_FIELDS = (
     "company",
@@ -90,6 +109,8 @@ _CHANGE_SCHEMA = {
         "original_text": {"type": ["string", "null"]},
         "content": {"type": "string"},
         "candidate_evidence": {"type": "string"},
+        "direct": {"type": "boolean"},
+        "all_occurrences": {"type": "boolean"},
     },
     "required": [
         "section",
@@ -98,6 +119,8 @@ _CHANGE_SCHEMA = {
         "original_text",
         "content",
         "candidate_evidence",
+        "direct",
+        "all_occurrences",
     ],
     "additionalProperties": False,
 }
@@ -113,8 +136,17 @@ RESPONSE_SCHEMA = {
                 "message": {"type": "string"},
                 "question": {"type": ["string", "null"]},
                 "document_changes": {"type": "array", "items": _CHANGE_SCHEMA},
+                "undo": {
+                    "type": "object",
+                    "properties": {
+                        "scope": {"type": "string", "enum": list(UNDO_SCOPES)},
+                        "text": {"type": ["string", "null"]},
+                    },
+                    "required": ["scope", "text"],
+                    "additionalProperties": False,
+                },
             },
-            "required": ["message", "question", "document_changes"],
+            "required": ["message", "question", "document_changes", "undo"],
             "additionalProperties": False,
         },
     },
@@ -317,12 +349,18 @@ async def generate_reply(
     if not isinstance(message, str) or not message.strip():
         raise ValueError("Eve returned an empty message")
     changes = payload.get("document_changes")
+    undo = payload.get("undo") if isinstance(payload.get("undo"), dict) else {}
+    scope = undo.get("scope") if undo.get("scope") in UNDO_SCOPES else "none"
     return {
         "message": message.strip(),
         "question": payload.get("question")
         if isinstance(payload.get("question"), str)
         else None,
         "document_changes": changes if isinstance(changes, list) else [],
+        "undo": {
+            "scope": scope,
+            "text": undo.get("text") if isinstance(undo.get("text"), str) else None,
+        },
     }
 
 
@@ -426,6 +464,25 @@ def _entry_text(entry: Any) -> str:
     return "\n".join(parts)
 
 
+def _field_texts(resume: dict[str, Any], section: str) -> list[tuple[str, int | None]]:
+    """(text, entry index) pairs of one section of the structured resume."""
+    if section == "header":
+        return [(str(resume.get(key) or ""), None) for key in HEADER_FIELDS]
+    if section == "summary":
+        return [(str(resume.get("bio") or ""), None)]
+    if section == "skills":
+        return [(str(skill or ""), None) for skill in resume.get("skills") or []]
+    if section == "certifications":
+        return [
+            (_entry_text(item), index)
+            for index, item in enumerate(resume.get("certifications") or [])
+        ]
+    return [
+        (_entry_text(entry), index)
+        for index, entry in enumerate(resume.get(section) or [])
+    ]
+
+
 def _locate_replace_target(
     resume: dict[str, Any], section: str, identifier: str | None, original: str
 ) -> tuple[str, int | None] | None:
@@ -436,8 +493,15 @@ def _locate_replace_target(
             if _find_once(str(resume.get("bio") or ""), original)
             else None
         )
+    if section in {"header", "skills"}:
+        found = [
+            text
+            for text, _ in _field_texts(resume, section)
+            if _find_once(text, original)
+        ]
+        return (section, None) if len(found) == 1 else None
     entries = list(resume.get(section) or [])
-    if identifier:
+    if identifier and section in ENTRY_SECTIONS:
         index = find_entry_index(entries, identifier)
         if index is not None and _find_once(_entry_text(entries[index]), original):
             return (section, index)
@@ -446,6 +510,101 @@ def _locate_replace_target(
         i for i, entry in enumerate(entries) if _find_once(_entry_text(entry), original)
     ]
     return (section, found[0]) if len(found) == 1 else None
+
+
+def _count_in(text: str, needle: str) -> int:
+    words = _normalize_space(needle).split(" ")
+    if not words or not words[0]:
+        return 0
+    pattern = r"\s+".join(re.escape(word) for word in words)
+    return len(re.findall(pattern, str(text or ""), re.IGNORECASE))
+
+
+def _searchable_text(resume: dict[str, Any], document_text: str) -> str:
+    """The candidate's own wording: the uploaded file, else the structured copy."""
+    if document_text:
+        return document_text
+    parts = [str(resume.get(key) or "") for key in (*HEADER_FIELDS, "bio")]
+    parts += [str(skill or "") for skill in resume.get("skills") or []]
+    for section in (*ENTRY_SECTIONS, "certifications"):
+        parts += [_entry_text(entry) for entry in resume.get(section) or []]
+    return "\n".join(part for part in parts if part.strip())
+
+
+def _occurrences(resume: dict[str, Any], document_text: str, original: str) -> int:
+    return _count_in(_searchable_text(resume, document_text), original)
+
+
+# A misspelled target ("pontisoen") is matched to the resume's own words only
+# when one place is clearly the closest; short words are never guessed.
+FUZZY_MIN_RATIO = 0.82
+FUZZY_MIN_CHARS = 4
+_EDGE_PUNCTUATION = ",;:.|•·()[]\"'"
+
+
+def fuzzy_locate(needle: str, haystack: str) -> str | None:
+    """The verbatim span of ``haystack`` that ``needle`` most likely means.
+
+    Used when the candidate's words do not appear exactly (a typo, a missing
+    space, different punctuation). Returns None unless one span is a clear,
+    close match.
+    """
+    from difflib import SequenceMatcher
+
+    target = _normalize_space(needle)
+    if len(target.replace(" ", "")) < FUZZY_MIN_CHARS:
+        return None
+    size = len(target.split(" "))
+    key = target.casefold()
+    scored: dict[str, float] = {}
+    for line in str(haystack or "").splitlines():
+        tokens = list(re.finditer(r"\S+", line))
+        for width in {max(1, size - 1), size, size + 1}:
+            for start in range(0, max(0, len(tokens) - width + 1)):
+                first, last = tokens[start], tokens[start + width - 1]
+                span = line[first.start() : last.end()].strip(_EDGE_PUNCTUATION + " ")
+                if not span:
+                    continue
+                ratio = SequenceMatcher(None, key, span.casefold()).ratio()
+                if ratio > scored.get(span, 0.0):
+                    scored[span] = ratio
+    if not scored:
+        return None
+    ranked = sorted(scored.items(), key=lambda item: item[1], reverse=True)
+    best, ratio = ranked[0]
+    if ratio < FUZZY_MIN_RATIO:
+        return None
+    rivals = [
+        span for span, value in ranked[1:]
+        if value >= ratio - 0.04
+        and span.casefold() not in best.casefold()
+        and best.casefold() not in span.casefold()
+    ]
+    return None if rivals else best
+
+
+def trim_to_changed_words(original: str, content: str) -> tuple[str, str]:
+    """Drop the words a rewrite keeps at its start and end.
+
+    "PontisOne Pvt Ltd" -> "Pontis One Pvt Ltd" becomes "PontisOne" ->
+    "Pontis One", so the untouched words are never rewritten (or restyled)
+    in the candidate's document.
+    """
+    old, new = original.split(), content.split()
+    start = 0
+    while start < min(len(old), len(new)) - 1 and old[start] == new[start]:
+        start += 1
+    end = 0
+    while (
+        end < min(len(old), len(new)) - start - 1
+        and old[len(old) - 1 - end] == new[len(new) - 1 - end]
+    ):
+        end += 1
+    trimmed_old = " ".join(old[start : len(old) - end])
+    trimmed_new = " ".join(new[start : len(new) - end])
+    if not trimmed_old or not trimmed_new:
+        return original, content
+    return trimmed_old, trimmed_new
 
 
 def trusted_evidence_text(context: dict[str, Any], user_messages: Iterable[str]) -> str:
@@ -477,11 +636,105 @@ def _in_document(document_text: str, original: str) -> bool:
     return haystack.count(_normalize_space(original).casefold()) == 1
 
 
+def _new_words_supported(original: str, content: str, said: str) -> bool:
+    """A direct edit only brings in words and numbers the candidate typed."""
+    said_key = said.casefold()
+    new_tokens = _tokens(content) - _tokens(original)
+    if any(token not in said_key for token in new_tokens):
+        return False
+    return not (_numbers(content) - _numbers(original) - _numbers(said))
+
+
+def _validate_text_edit(
+    raw: dict[str, Any],
+    section: str,
+    action: str,
+    content: str,
+    current_resume: dict[str, Any],
+    trusted_text: str,
+    document_text: str,
+    latest_message: str,
+) -> dict[str, Any]:
+    """Check a rewrite or removal of existing wording and pin down its text."""
+    identifier = _normalize_space(raw.get("target_entry_identifier")) or None
+    original = _normalize_space(raw.get("original_text"))
+    every = raw.get("all_occurrences") is True
+    direct = raw.get("direct") is True and bool(latest_message.strip())
+    if not original:
+        raise ValueError(f"{action} needs original_text")
+    if action == "replace_text" and original == content:
+        raise ValueError("replacement does not change the text")
+    haystack = _searchable_text(current_resume, document_text)
+    count = _occurrences(current_resume, document_text, original)
+    if count == 0:
+        # The candidate's words were slightly off: use the resume's own.
+        guessed = fuzzy_locate(original, haystack)
+        if guessed is None:
+            raise ValueError("original_text was not found in the resume")
+        if action == "replace_text":
+            content = _respell(original, guessed, content)
+        original = guessed
+        count = _occurrences(current_resume, document_text, original)
+    if action == "replace_text":
+        trimmed_old, trimmed_new = trim_to_changed_words(original, content)
+        trimmed_count = _occurrences(current_resume, document_text, trimmed_old)
+        if trimmed_count == count or (every and trimmed_count >= 1):
+            original, content, count = trimmed_old, trimmed_new, trimmed_count
+    location = _locate_replace_target(current_resume, section, identifier, original)
+    if not every and count != 1 and location is None:
+        raise ValueError("original_text is not unique in the resume")
+    if count == 0:
+        raise ValueError("original_text was not found in the resume")
+    if action == "replace_text":
+        if direct:
+            if not _new_words_supported(original, content, latest_message):
+                raise ValueError("direct edit adds words the candidate did not say")
+        else:
+            # A rewrite may rephrase, but must not introduce new numbers
+            # (dates, metrics, team sizes) the candidate's record lacks.
+            allowed_numbers = _numbers(original) | _numbers(trusted_text)
+            if _numbers(content) - allowed_numbers:
+                raise ValueError("rewrite introduces unsupported numbers")
+    evidence = _normalize_space(raw.get("candidate_evidence"))
+    if direct or not evidence:
+        evidence = _normalize_space(latest_message)[:300] or original
+    return {
+        "change_id": str(uuid.uuid4()),
+        "section": section,
+        "action": action,
+        "target_entry": location[1] if location else None,
+        "target_entry_identifier": identifier,
+        "original_text": original,
+        "content": content if action == "replace_text" else "",
+        "candidate_evidence": evidence,
+        "direct": direct,
+        "all_occurrences": every and count > 1,
+        "requires_approval": True,
+    }
+
+
+def _respell(typed: str, found: str, content: str) -> str:
+    """Keep a rewrite consistent when its target was matched by spelling.
+
+    "change pontisoen pvt to Pontis One pvt": the words kept from the typed
+    target are the resume's own, not the typo.
+    """
+    typed_words, found_words = typed.split(), found.split()
+    if len(typed_words) != len(found_words):
+        return content
+    mapping = {
+        word.casefold(): real
+        for word, real in zip(typed_words, found_words, strict=True)
+    }
+    return " ".join(mapping.get(word.casefold(), word) for word in content.split())
+
+
 def _validate_change(
     raw: Any,
     current_resume: dict[str, Any],
     trusted_text: str,
     document_text: str = "",
+    latest_message: str = "",
 ) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("change is not an object")
@@ -492,62 +745,51 @@ def _validate_change(
     if section not in SECTION_ACTIONS or action not in SECTION_ACTIONS[section]:
         raise ValueError(f"unsupported {action} on {section}")
     content = _normalize_space(raw.get("content"))
+    if action != "remove_text" and (not content or len(content) > MAX_CHANGE_CHARS):
+        raise ValueError("content is empty or too long")
+    if action in TEXT_EDIT_ACTIONS:
+        return _validate_text_edit(
+            raw, section, action, content, current_resume, trusted_text,
+            document_text, latest_message,
+        )
     evidence = _normalize_space(raw.get("candidate_evidence"))
     identifier = _normalize_space(raw.get("target_entry_identifier")) or None
-    original = _normalize_space(raw.get("original_text")) or None
-    if not content or len(content) > MAX_CHANGE_CHARS:
-        raise ValueError("content is empty or too long")
     if not evidence:
         raise ValueError("candidate_evidence is required")
     if action == "add_detail" and len(content.split()) > MAX_ADDED_LINE_WORDS:
         raise ValueError("added line is too long")
     target_entry = None
-    if action == "replace_text":
-        if not original:
-            raise ValueError("replace_text needs original_text")
-        if _normalize_space(original).casefold() == content.casefold():
-            raise ValueError("replacement does not change the text")
-        location = _locate_replace_target(current_resume, section, identifier, original)
-        if location is None and not _in_document(document_text, original):
-            raise ValueError("original_text was not found in the resume")
-        # A line found only in the uploaded document (e.g. a heading-less
-        # line the parser skipped) is rewritten there; no structured target.
-        target_entry = location[1] if location else None
-        # A rewrite may rephrase, but must not introduce new numbers (dates,
-        # metrics, team sizes) that appear nowhere in the candidate's record.
-        allowed_numbers = _numbers(original) | _numbers(trusted_text)
-        if _numbers(content) - allowed_numbers:
-            raise ValueError("rewrite introduces unsupported numbers")
-    else:
-        if not _evidence_supported(evidence, trusted_text):
-            raise ValueError("evidence is not supported by the candidate's record")
-        if _numbers(content) - _numbers(trusted_text):
-            raise ValueError("change introduces unsupported numbers")
-        if action == "add_detail" and section in ENTRY_SECTIONS:
-            target_entry = find_entry_index(
-                list(current_resume.get(section) or []), identifier
-            )
-            if target_entry is None:
-                raise ValueError("target entry is ambiguous or missing")
-            entry = list(current_resume.get(section) or [])[target_entry]
-            if _find_once(_entry_text(entry), content):
-                raise ValueError("line is already in that entry")
-        if action == "add_skill":
-            existing = {
-                canonical_skill_key(skill)
-                for skill in current_resume.get("skills") or []
-            }
-            if canonical_skill_key(content) in existing:
-                raise ValueError("skill is already on the resume")
+    if not _evidence_supported(evidence, trusted_text):
+        raise ValueError("evidence is not supported by the candidate's record")
+    if _numbers(content) - _numbers(trusted_text):
+        raise ValueError("change introduces unsupported numbers")
+    if action == "add_detail" and section in ENTRY_SECTIONS:
+        target_entry = find_entry_index(
+            list(current_resume.get(section) or []), identifier
+        )
+        if target_entry is None:
+            raise ValueError("target entry is ambiguous or missing")
+        entry = list(current_resume.get(section) or [])[target_entry]
+        if _find_once(_entry_text(entry), content):
+            raise ValueError("line is already in that entry")
+    if action == "add_skill":
+        existing = {
+            canonical_skill_key(skill)
+            for skill in current_resume.get("skills") or []
+        }
+        if canonical_skill_key(content) in existing:
+            raise ValueError("skill is already on the resume")
     return {
         "change_id": str(uuid.uuid4()),
         "section": section,
         "action": action,
         "target_entry": target_entry,
         "target_entry_identifier": identifier,
-        "original_text": original if action == "replace_text" else None,
+        "original_text": None,
         "content": content,
         "candidate_evidence": evidence,
+        "direct": False,
+        "all_occurrences": False,
         "requires_approval": True,
     }
 
@@ -560,6 +802,12 @@ def change_key(change: Any) -> tuple[str, str] | None:
     """
     if not isinstance(change, dict):
         return None
+    if change.get("action") in TEXT_EDIT_ACTIONS:
+        original = _normalize_space(change.get("original_text")).casefold()
+        content = _normalize_space(change.get("content")).casefold()
+        if not original:
+            return None
+        return (str(change.get("action")), f"{original}->{content}")
     content = _normalize_space(change.get("content"))
     if not content:
         return None
@@ -577,6 +825,7 @@ def finalize_changes(
     document_text: str = "",
     document_sections: Iterable[str] | None = None,
     existing_changes: Iterable[Any] | None = None,
+    latest_message: str = "",
 ) -> list[dict[str, Any]]:
     """Keep only safe, well-targeted changes and give each a server id.
 
@@ -594,13 +843,15 @@ def finalize_changes(
     rejected = {item.casefold() for item in (rejected_contents or set())}
     for raw in changes or []:
         try:
-            change = _validate_change(raw, current_resume, trusted_text, document_text)
+            change = _validate_change(
+                raw, current_resume, trusted_text, document_text, latest_message
+            )
         except ValueError as exc:
             logger.info("resume_fix_change_dropped reason=%s", exc)
             continue
         if (
             sections
-            and change["action"] != "replace_text"
+            and change["action"] not in TEXT_EDIT_ACTIONS
             and change["section"] not in sections
         ):
             logger.info(
@@ -612,7 +863,8 @@ def finalize_changes(
         if key in existing:
             logger.info("resume_fix_change_dropped reason=already added")
             continue
-        if key in seen or change["content"].casefold() in rejected:
+        content = change["content"]
+        if key in seen or (content and content.casefold() in rejected):
             continue
         seen.add(key)
         accepted.append(change)
@@ -691,6 +943,138 @@ def _document_edit_section(
     return found[0] if len(found) == 1 else None
 
 
+_SEPARATOR = r"[ \t]*(?:,|;|\||•|·|/)[ \t]*"
+
+
+def _text_pattern(text: str) -> re.Pattern[str] | None:
+    words = _normalize_space(text).split(" ")
+    if not words or not words[0]:
+        return None
+    return re.compile(r"\s+".join(re.escape(word) for word in words), re.IGNORECASE)
+
+
+def _remove_from_string(value: str, pattern: re.Pattern[str], every: bool) -> str:
+    """``value`` without the matched words, their bullet line or separator."""
+    result = value
+    for _ in range(50 if every else 1):
+        match = pattern.search(result)
+        if not match:
+            break
+        start, end = match.start(), match.end()
+        line_start = result.rfind("\n", 0, start) + 1
+        line_end = result.find("\n", end)
+        line_end = len(result) if line_end == -1 else line_end
+        before = result[line_start:start]
+        after = result[end:line_end]
+        if not re.sub(r"[\s•\-–*·]", "", before) and not after.strip(" .;,"):
+            # The whole line (a bullet): drop it with its line break.
+            start, end = line_start, line_end
+            if end < len(result):
+                end += 1
+            elif start > 0:
+                start -= 1
+        else:
+            following = re.match(_SEPARATOR, result[end:])
+            preceding = re.search(_SEPARATOR + r"$", result[:start])
+            if following:
+                end += following.end()
+            elif preceding:
+                start = preceding.start()
+        result = result[:start] + result[end:]
+    return re.sub(r"[ \t]{2,}", " ", result).strip()
+
+
+def _edit_value(
+    value: Any, pattern: re.Pattern[str], content: str, remove: bool, every: bool
+) -> tuple[Any, int]:
+    """Rewrite or remove the matched words inside one field; count edits."""
+    if isinstance(value, str):
+        if not pattern.search(value):
+            return value, 0
+        if remove:
+            return _remove_from_string(value, pattern, every), 1
+        return pattern.sub(lambda _m: content, value, count=0 if every else 1), 1
+    if isinstance(value, list):
+        items, edits = [], 0
+        for item in value:
+            if edits and not every:
+                items.append(item)
+                continue
+            if (
+                remove
+                and isinstance(item, str)
+                and pattern.fullmatch(_normalize_space(item).strip(" •-"))
+            ):
+                edits += 1
+                continue
+            new, count = _edit_value(item, pattern, content, remove, every)
+            items.append(new)
+            edits += count
+        return items, edits
+    if isinstance(value, dict):
+        updated, edits = dict(value), 0
+        known = (*ENTRY_LABEL_FIELDS, *DETAIL_FIELDS)
+        for field in (*known, *[key for key in value if key not in known]):
+            if field not in updated or (edits and not every):
+                continue
+            new, count = _edit_value(updated[field], pattern, content, remove, every)
+            if count:
+                updated[field] = new
+                edits += count
+        return updated, edits
+    return value, 0
+
+
+_SECTION_KEYS = {
+    "header": HEADER_FIELDS,
+    "summary": ("bio",),
+    "skills": ("skills",),
+    "work_experience": ("work_experience",),
+    "projects": ("projects",),
+    "education": ("education",),
+    "certifications": ("certifications",),
+}
+_ALL_TEXT_KEYS = (*HEADER_FIELDS, "bio", "skills", *ENTRY_SECTIONS, "certifications")
+
+
+def _apply_text_edit(updated: dict[str, Any], change: dict[str, Any]) -> set[str]:
+    """Apply a rewrite/removal of existing wording; return the touched keys.
+
+    The change's own section is searched first, then the rest of the resume
+    (a line on the page may sit in another parsed field).
+    """
+    pattern = _text_pattern(change.get("original_text") or "")
+    if pattern is None:
+        return set()
+    remove = change.get("action") == "remove_text"
+    every = change.get("all_occurrences") is True
+    content = _normalize_space(change.get("content"))
+    preferred = _SECTION_KEYS.get(str(change.get("section")), ())
+    touched: set[str] = set()
+    for key in dict.fromkeys([*preferred, *_ALL_TEXT_KEYS]):
+        if key not in updated or updated.get(key) in (None, ""):
+            continue
+        value = updated[key]
+        if key in ENTRY_SECTIONS and isinstance(change.get("target_entry"), int):
+            index = change["target_entry"]
+            entries = list(value or [])
+            if key == change.get("section") and 0 <= index < len(entries) and not every:
+                new, count = _edit_value(
+                    entries[index], pattern, content, remove, False
+                )
+                if count:
+                    entries[index] = new
+                    updated[key] = entries
+                    return {key}
+        new, count = _edit_value(value, pattern, content, remove, every)
+        if count:
+            updated[key] = new
+            touched.add(key)
+            if not every:
+                break
+    return touched
+
+
 def apply_changes_to_resume(
     resume: dict[str, Any], changes: Iterable[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -720,6 +1104,14 @@ def apply_changes_to_resume(
                     touched.add("headline")
                 continue
             change = {**change, "section": section}
+        if action in TEXT_EDIT_ACTIONS and section != "document":
+            touched |= _apply_text_edit(updated, change)
+            continue
+        if action == "move_item":
+            continue  # order does not change what the resume shows for matching
+        if action == "remove_item":
+            touched |= _remove_item(updated, change)
+            continue
         content = _normalize_space(change.get("content"))
         if not content:
             continue
@@ -810,6 +1202,14 @@ def revert_changes_from_resume(
     for change in changes:
         section = change.get("section")
         action = change.get("action")
+        if action == "remove_text":
+            touched |= _restore_removed(updated, change)
+            continue
+        if action == "move_item":
+            continue
+        if action == "remove_item":
+            touched |= _restore_item(updated, change)
+            continue
         content = _normalize_space(change.get("content"))
         if not content:
             continue
@@ -817,7 +1217,7 @@ def revert_changes_from_resume(
             original = _normalize_space(change.get("original_text"))
             if not original:
                 continue
-            for key in ("bio", "headline", *ENTRY_SECTIONS):
+            for key in _ALL_TEXT_KEYS:
                 before = updated.get(key)
                 after = _undo_replace(before, original, content)
                 if after != before:
@@ -876,6 +1276,110 @@ def revert_changes_from_resume(
     return {key: updated[key] for key in touched}
 
 
+def _best_entry(entries: list[Any], text_value: str) -> int | None:
+    """The entry a section-view item's first line names (most shared words)."""
+    wanted = _tokens(text_value.splitlines()[0] if text_value else "")
+    best, score = None, 0.0
+    for index, entry in enumerate(entries):
+        label = _tokens(entry_label(entry))
+        if not label:
+            continue
+        overlap = len(label & wanted) / len(label)
+        if overlap > score:
+            best, score = index, overlap
+    return best if score >= 0.5 else None
+
+
+def _remove_item(updated: dict[str, Any], change: dict[str, Any]) -> set[str]:
+    """A removed section, entry or bullet leaves the copy used for matching.
+
+    What is taken out is kept on the change (``_restore``), so undoing it
+    puts back exactly that.
+    """
+    kind = change.get("item_kind")
+    section = str(change.get("section") or "")
+    text_value = str(change.get("original_text") or "")
+    key = {"summary": "bio"}.get(section, section)
+    if kind == "section" and key in updated:
+        change["_restore"] = {"key": key, "index": None, "value": updated[key]}
+        updated[key] = "" if key == "bio" else []
+        return {key}
+    if kind == "entry" and section in (*ENTRY_SECTIONS, "certifications"):
+        entries = list(updated.get(section) or [])
+        index = _best_entry(entries, text_value)
+        if index is None:
+            return set()
+        change["_restore"] = {"key": section, "index": index, "value": entries[index]}
+        del entries[index]
+        updated[section] = entries
+        return {section}
+    if kind == "bullet" and text_value:
+        before = copy.deepcopy(updated.get(section))
+        touched = _apply_text_edit(
+            updated,
+            {"action": "remove_text", "section": section, "original_text": text_value},
+        )
+        if touched:
+            change["_restore"] = {"key": section, "index": None, "value": before}
+        return touched
+    return set()
+
+
+def _restore_item(updated: dict[str, Any], change: dict[str, Any]) -> set[str]:
+    restore = change.get("_restore")
+    if not isinstance(restore, dict) or not restore.get("key"):
+        return set()
+    key, index, value = restore["key"], restore.get("index"), restore.get("value")
+    if index is None:
+        updated[key] = value
+        return {key}
+    entries = list(updated.get(key) or [])
+    entries.insert(min(int(index), len(entries)), value)
+    updated[key] = entries
+    return {key}
+
+
+def _restore_removed(updated: dict[str, Any], change: dict[str, Any]) -> set[str]:
+    """Put removed wording back into the structured copy used for matching.
+
+    The document itself is always rebuilt from the original upload, so only
+    the copy used for scoring needs the text again (its exact spot there
+    does not matter for matching).
+    """
+    original = _normalize_space(change.get("original_text"))
+    section = change.get("section")
+    if not original:
+        return set()
+    if section == "skills":
+        skills = list(updated.get("skills") or [])
+        keys = {canonical_skill_key(skill) for skill in skills}
+        if canonical_skill_key(original) not in keys:
+            updated["skills"] = [*skills, original]
+            return {"skills"}
+        return set()
+    if section == "summary":
+        bio = str(updated.get("bio") or "")
+        if not _find_once(bio, original):
+            updated["bio"] = f"{bio.rstrip()} {original}".strip()
+            return {"bio"}
+        return set()
+    if section == "certifications":
+        certifications = list(updated.get("certifications") or [])
+        updated["certifications"] = [*certifications, original]
+        return {"certifications"}
+    if section in ENTRY_SECTIONS:
+        entries = list(updated.get(section) or [])
+        index = change.get("target_entry")
+        if not isinstance(index, int):
+            index = find_entry_index(entries, change.get("target_entry_identifier"))
+        if isinstance(index, int) and 0 <= index < len(entries):
+            if not _find_once(_entry_text(entries[index]), original):
+                entries[index] = _append_detail(entries[index], original)
+                updated[section] = entries
+                return {section}
+    return set()
+
+
 # Eve's recent replies whose unresolved proposals stay open: a follow-up
 # question ("What did you use Docker for there?") must not drop the skill
 # change still waiting for approval.
@@ -898,6 +1402,9 @@ def pending_suggestion(
     keys: set[tuple[str, str]] = set()
     for reply in replies[:PENDING_LOOKBACK]:
         for change in reply.get("document_changes") or []:
+            if change.get("direct"):
+                # Applied the moment the candidate asked; never a suggestion.
+                continue
             if (
                 change.get("change_id") in applied_ids
                 or change.get("change_id") in rejected_ids
@@ -997,3 +1504,111 @@ def experience_line_question(skill: str, resume: dict[str, Any]) -> str | None:
     labels = [label for label, _ in options[:3]]
     listed = f"{', '.join(labels[:-1])} or {labels[-1]}"
     return f"{skill} is in your skills. Which {noun} did you use it in: {listed}?"
+
+
+def describe_change(change: dict[str, Any]) -> str:
+    """A few words naming a change, for Eve's confirmation messages."""
+    action = change.get("action")
+    content = _normalize_space(change.get("content"))
+    original = _normalize_space(change.get("original_text"))
+    if action == "remove_item":
+        lines = str(change.get("original_text") or "").splitlines()
+        return f'removed "{lines[0].strip()}"' if lines else "removed that part"
+    if action == "move_item":
+        return f"moved that part {change.get('direction') or ''}".strip()
+    if action == "remove_text":
+        return f'removed "{original}"'
+    if action == "replace_text":
+        return f'changed "{original}" to "{content}"'
+    if action == "add_skill":
+        return f"added {content} to your skills"
+    return f'added "{content}"'
+
+
+def resolve_undo(undo: Any, changes: Iterable[Any]) -> list[str]:
+    """The ids of the changes the candidate asked Eve to take back.
+
+    ``changes`` are this job's changes, oldest first. "last" is the newest
+    one, "all" is every one, "matching" those naming the given words.
+    """
+    if not isinstance(undo, dict):
+        return []
+    scope = undo.get("scope")
+    items, seen = [], set()
+    for change in changes or []:
+        if isinstance(change, dict) and change.get("change_id"):
+            if str(change["change_id"]) not in seen:
+                seen.add(str(change["change_id"]))
+                items.append(change)
+    if not items or scope not in {"last", "all", "matching"}:
+        return []
+    if scope == "all":
+        return [str(change["change_id"]) for change in items]
+    if scope == "last":
+        return [str(items[-1]["change_id"])]
+    wanted = _tokens(undo.get("text"))
+    if not wanted:
+        return []
+    matched = []
+    for change in items:
+        words = _tokens(
+            f"{change.get('content') or ''} {change.get('original_text') or ''}"
+        )
+        overlap = len(wanted & words) / len(wanted)
+        if wanted <= words or (len(wanted) > 1 and overlap >= 0.6):
+            matched.append(str(change["change_id"]))
+    return matched
+
+
+def _literal(value: str) -> Callable[[re.Match[str]], str]:
+    return lambda _match: value
+
+
+def document_text_with_changes(document_text: str, changes: Iterable[Any]) -> str:
+    """The uploaded resume's text as it reads with this job's changes.
+
+    Eve quotes, and edits are checked against, the current wording: a second
+    edit of a renamed company must find the new name, not the old one.
+    """
+    text_value = str(document_text or "")
+    if not text_value:
+        return text_value
+    added: list[str] = []
+    seen: set[str] = set()
+    for change in changes or []:
+        if not isinstance(change, dict):
+            continue
+        change_id = str(change.get("change_id") or "")
+        if change_id and change_id in seen:
+            continue
+        seen.add(change_id)
+        action = change.get("action")
+        if action == "move_item":
+            continue
+        if action == "remove_item":
+            for line in str(change.get("original_text") or "").splitlines():
+                pattern = _text_pattern(line)
+                if pattern is not None:
+                    text_value = _remove_from_string(text_value, pattern, False)
+            continue
+        if action in TEXT_EDIT_ACTIONS:
+            pattern = _text_pattern(change.get("original_text") or "")
+            if pattern is None:
+                continue
+            every = change.get("all_occurrences") is True
+            if action == "remove_text":
+                text_value = _remove_from_string(text_value, pattern, every)
+            else:
+                # A function, so backslashes in the new wording stay literal.
+                replacement = _literal(_normalize_space(change.get("content")))
+                if pattern.search(text_value):
+                    text_value = pattern.sub(
+                        replacement, text_value, count=0 if every else 1
+                    )
+                else:
+                    added = [pattern.sub(replacement, line, count=1) for line in added]
+        else:
+            content = _normalize_space(change.get("content"))
+            if content:
+                added.append(content)
+    return "\n".join([text_value, *added]) if added else text_value

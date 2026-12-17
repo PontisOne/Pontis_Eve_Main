@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import axios from "axios";
 import ResumeEditor, { AUTO_SAVE_DELAY_MS, UNDO_WINDOW_MS } from "../ResumeEditor";
 
+// The section view has its own tests; here it would add its own request.
+vi.mock("../../components/ResumeSections", () => ({ default: () => null }));
 vi.mock("react-router-dom", () => {
   const stableSearchParams = new URLSearchParams(
     `candidate_id=candidate-1&recommendation_id=rec-1&fix_credit_claim_id=claim-initial&selected_skills=${encodeURIComponent(JSON.stringify(["Docker", "Python"]))}`,
