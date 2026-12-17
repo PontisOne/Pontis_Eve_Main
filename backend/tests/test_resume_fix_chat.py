@@ -277,7 +277,11 @@ def test_summary_rewrite_replaces_original_text():
     )
     [change] = chat.finalize_changes([rewrite], RESUME, _trusted())
 
-    assert change["original_text"].startswith("Backend engineer")
+    # Only the changed words are rewritten; the rest of the sentence stays.
+    assert (change["original_text"], change["content"]) == (
+        "services",
+        "platform services",
+    )
     assert chat.apply_changes_to_resume(RESUME, [change]) == {
         "bio": "Backend engineer building Python platform services for payments."
     }
@@ -544,7 +548,12 @@ async def test_generate_reply_parses_fenced_json():
     client = type("Client", (), {"chat": type("Chat", (), {"completions": Completions()})})
     reply = await chat.generate_reply(client, "model", _context(), [], "hello")
 
-    assert reply == {"message": "Hi", "question": None, "document_changes": []}
+    assert reply == {
+        "message": "Hi",
+        "question": None,
+        "document_changes": [],
+        "undo": {"scope": "none", "text": None},
+    }
 
 
 # --- documents and scoring ----------------------------------------------------

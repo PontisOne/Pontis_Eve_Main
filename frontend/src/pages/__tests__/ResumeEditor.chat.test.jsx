@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import axios from "axios";
 import ResumeEditor, { AUTO_SAVE_DELAY_MS } from "../ResumeEditor";
 
+// The section view has its own tests; here it would add its own request.
+vi.mock("../../components/ResumeSections", () => ({ default: () => null }));
 vi.mock("react-router-dom", () => {
   const stableSearchParams = new URLSearchParams("candidate_id=candidate-1&recommendation_id=rec-1&fix_credit_claim_id=claim-initial");
   return { useSearchParams: () => [stableSearchParams] };
@@ -242,6 +244,44 @@ describe("ResumeEditor Fix My Resume chat", () => {
     expect(matchSaves()).toHaveLength(1);
     expect(matchSaves()[0][1].profile_updates.document_changes).toEqual([rewrite]);
     expect(byTestId(container, "eve-chat-history").textContent).toContain("updating your match score");
+    await unmount();
+  });
+
+  it("applies an edit the candidate spelled out at once, with Undo and no approval card", async () => {
+    const rename = { ...rewrite, change_id: "55555555-5555-4555-8555-555555555555", section: "header", original_text: "Asha", content: "Asha Rao", direct: true };
+    axios.post
+      .mockResolvedValueOnce({ data: { message: 'Done: changed "Asha" to "Asha Rao".', document_changes: [rename], direct_change_ids: [rename.change_id], undo_change_ids: [], approval_required: false } })
+      .mockResolvedValueOnce({ data: { match_score: 50, profile: { candidate_id: "candidate-1" } } })
+      .mockResolvedValueOnce({ data: { claim_id: "claim-next" } });
+    const { container, unmount } = await renderEditor();
+
+    await type(container, "change my name to Asha Rao");
+
+    expect(byTestId(container, "eve-suggestion")).toBeNull();
+    expect(byTestId(container, "resume-undo-toast").textContent).toContain('Changed "Asha" to "Asha Rao"');
+    await waitForAutoSave();
+    expect(matchSaves()).toHaveLength(1);
+    expect(matchSaves()[0][1].profile_updates.document_changes).toEqual([rename]);
+    await unmount();
+  });
+
+  it("takes saved changes back out when Eve is asked to undo them", async () => {
+    axios.get.mockImplementation(async (url) => {
+      if (url.endsWith("/resume-chat")) return { data: chatPayload };
+      return { data: { resume, match_score: 58, missing_skills: [], recommendation_resume: { exists: true, applied_document_change_ids: [rewrite.change_id], applied_document_changes: [rewrite] } } };
+    });
+    axios.post
+      .mockResolvedValueOnce({ data: { message: "I've undone all changes for this job.", document_changes: [], direct_change_ids: [], undo_change_ids: [rewrite.change_id], approval_required: false } })
+      .mockResolvedValueOnce({ data: { match_score: 50, profile: { candidate_id: "candidate-1" } } })
+      .mockResolvedValueOnce({ data: { claim_id: "claim-next" } });
+    const { container, unmount } = await renderEditor();
+
+    await type(container, "undo all");
+    await waitForAutoSave();
+
+    expect(matchSaves()).toHaveLength(1);
+    expect(matchSaves()[0][1].removed_change_ids).toEqual([rewrite.change_id]);
+    expect(byTestId(container, "eve-chat-history").textContent).toContain("undone all changes");
     await unmount();
   });
 

@@ -71,6 +71,9 @@ from app.resume_fix.chat_service import (
     skills_without_experience_line as resume_fix_skills_without_experience_line,
     apply_changes_to_resume as apply_resume_fix_changes,
     clear_messages as clear_resume_fix_messages,
+    describe_change as describe_resume_fix_change,
+    document_text_with_changes as resume_fix_document_text_with_changes,
+    resolve_undo as resolve_resume_fix_undo,
     fallback_opening_message,
     finalize_changes as finalize_resume_fix_changes,
     generate_reply as generate_resume_fix_reply,
@@ -270,6 +273,7 @@ class ResumeDraftRequest(BaseModel):
 
 _DRAFT_ACTIONS = {
     "add_skill", "add_detail", "add_entry", "update_entry", "replace_text",
+    "remove_text", "remove_item", "move_item",
 }
 _DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
@@ -291,11 +295,20 @@ def _draft_changes(changes: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 detail="Each document change requires a valid change_id.",
             ) from None
         content = str(item.get("content") or "").strip()
+        removal = item.get("action") == "remove_text"
+        # Section view: a whole section, entry or bullet removed or moved.
+        section_view = item.get("action") in {"remove_item", "move_item"}
         if (
             item.get("requires_approval") is not True
             or not str(item.get("candidate_evidence") or "").strip()
             or item.get("action") not in _DRAFT_ACTIONS
-            or not content
+            or (not content and not removal and not section_view)
+            or (removal and not str(item.get("original_text") or "").strip())
+            or (section_view and not str(item.get("item_key") or "").strip())
+            or (
+                item.get("action") == "move_item"
+                and item.get("direction") not in {"up", "down"}
+            )
             or len(content) > 2000
         ):
             raise HTTPException(
@@ -1719,11 +1732,62 @@ async def render_resume_draft(
     return result
 
 
+@router.post("/candidate/{candidate_id}/jobs/{rec_id}/resume/outline")
+async def resume_outline(
+    candidate_id: str,
+    rec_id: str,
+    request: ResumeDraftRequest,
+    authorization: str | None = Header(default=None),
+):
+    """The candidate's own resume as sections, entries, bullets and skills.
+
+    Shown in the section view with remove and up/down: what each item allows
+    is decided by the document itself (an item moves only where the layout
+    stays intact). Saved changes come from the server, unsaved ones from the
+    body. Uses no credits and stores nothing.
+    """
+    from app.resume_fix.outline_service import resume_outline as build_outline
+
+    _authorize_candidate(candidate_id, authorization)
+    candidate = await _get_candidate_row(candidate_id)
+    await _get_job_match_improvement_row(candidate_id, rec_id)  # ownership check
+    original = await _original_resume_file(candidate_id, candidate)
+    if not original or original.suffix.casefold() not in {".pdf", ".docx"}:
+        return {"supported": False, "sections": []}
+    scoped = await get_recommendation_resume_state(candidate_id, rec_id)
+    parsed = _parse_raw_data(scoped.get("parsed_resume_json")) if scoped else {}
+    saved = parsed.get("_applied_document_changes") if isinstance(parsed, dict) else []
+    removed = {str(item) for item in request.removed_change_ids}
+    saved = [
+        item for item in (saved or [])
+        if isinstance(item, dict) and str(item.get("change_id")) not in removed
+    ]
+    saved_ids = {str(item.get("change_id")) for item in saved}
+    unsaved = [
+        item for item in _draft_changes(request.document_changes)
+        if item["change_id"] not in saved_ids
+    ]
+    try:
+        sections = await asyncio.to_thread(build_outline, original, [*saved, *unsaved])
+    except Exception as exc:  # noqa: BLE001 - the view is optional; editing still works
+        logger.warning(
+            "resume_outline_failed candidate=%s rec=%s: %s",
+            candidate_id, rec_id, type(exc).__name__,
+        )
+        return {"supported": False, "sections": []}
+    return {"supported": True, "sections": sections}
+
+
 _NO_SAFE_CHANGE_MESSAGE = (
     "I couldn't turn that into a change that fits an existing section of your "
     "resume, so nothing was changed. Where did you use it, and in which section "
     "should it go?"
 )
+_TEXT_NOT_FOUND_MESSAGE = (
+    "I couldn't find that wording in your resume, so nothing changed. "
+    "Which line is it? You can copy a few words of it."
+)
+_NOTHING_TO_UNDO_MESSAGE = "There's nothing to undo for this job yet."
 _ALREADY_ADDED_MESSAGE = (
     "That's already on your resume for this job, so there's nothing new to add. "
     "What would you like to improve next?"
@@ -1797,6 +1861,10 @@ async def resume_chat(
         *_saved_document_changes(scoped_state),
         *list((request.resume or {}).get("document_changes") or []),
     ]
+    if context.get("document_text"):
+        context["document_text"] = resume_fix_document_text_with_changes(
+            context["document_text"], already_added
+        )
     # A skill added from any place still gets its line in experience: Eve
     # asks where the candidate used it.
     context["skills_without_experience_line"] = (
@@ -1825,9 +1893,16 @@ async def resume_chat(
         document_text=str(context.get("document_text") or ""),
         document_sections=context.get("document_sections") or None,
         existing_changes=already_added,
+        latest_message=request.message,
     )
     message = reply["message"]
-    if reply["document_changes"] and not changes:
+    # "Undo that", "undo everything": Eve names what to take back; the
+    # server picks the matching changes of this job, newest last.
+    undo_scope = (reply.get("undo") or {}).get("scope") or "none"
+    undo_ids = resolve_resume_fix_undo(reply.get("undo"), already_added)
+    if undo_scope != "none" and not undo_ids and not changes:
+        message = _NOTHING_TO_UNDO_MESSAGE
+    if reply["document_changes"] and not changes and not undo_ids:
         # Eve's words describe a change that cannot be made safely (no
         # matching section, or not backed by what the candidate said): do not
         # let the reply promise a suggestion that is not there.
@@ -1835,15 +1910,25 @@ async def resume_chat(
         proposed_keys = {
             resume_fix_change_key(item) for item in reply["document_changes"]
         } - {None}
-        message = (
-            _already_added_message(
+        edits_text = any(
+            isinstance(item, dict)
+            and item.get("action") in {"replace_text", "remove_text"}
+            for item in reply["document_changes"]
+        )
+        if proposed_keys and proposed_keys <= added_keys:
+            message = _already_added_message(
                 reply["document_changes"],
                 context["skills_without_experience_line"],
                 current_resume,
             )
-            if proposed_keys and proposed_keys <= added_keys
-            else _NO_SAFE_CHANGE_MESSAGE
-        )
+        else:
+            message = _TEXT_NOT_FOUND_MESSAGE if edits_text else _NO_SAFE_CHANGE_MESSAGE
+    direct = [change for change in changes if change.get("direct")]
+    if direct and not [change for change in changes if not change.get("direct")]:
+        # What the candidate asked for is done right away: say exactly what
+        # changed, so a misread target is noticed at once (Undo is shown).
+        done = "; ".join(describe_resume_fix_change(change) for change in direct)
+        message = f"Done: {done}. Say \"undo\" if that's not what you wanted."
     await append_resume_fix_messages(
         SessionLocal,
         candidate_id,
@@ -1863,7 +1948,9 @@ async def resume_chat(
         "affected_sections": sorted({change["section"] for change in changes}),
         "resume_changes": apply_resume_fix_changes(current_resume, changes) or None,
         "document_changes": changes,
-        "approval_required": bool(changes),
+        "direct_change_ids": [change["change_id"] for change in direct],
+        "undo_change_ids": undo_ids,
+        "approval_required": any(not change.get("direct") for change in changes),
     }
 
 @router.post("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")

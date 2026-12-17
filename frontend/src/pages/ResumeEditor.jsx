@@ -6,6 +6,7 @@ import { useApplicationFollowUp } from "../components/ApplicationFollowUp";
 import SkillGapPanel, { gapActionMessage } from "../components/SkillGapPanel";
 import ResumeSuggestionCard, { summarizeChanges } from "../components/ResumeSuggestionCard";
 import ResumeCanvas from "../components/ResumeCanvas";
+import ResumeSections from "../components/ResumeSections";
 const plain = (value) => (value == null ? "" : String(value));
 const list = (value) => Array.isArray(value) ? value : [];
 const skillKey = (value) => plain(value).trim().toLowerCase();
@@ -152,7 +153,7 @@ function sectionText(item) {
 }
 
 const changeLabel = (change) => {
-  const text = plain(change?.content).trim();
+  const text = (plain(change?.content).trim() || plain(change?.original_text).split("\n")[0]).trim();
   return text.length > 60 ? `${text.slice(0, 57)}…` : text;
 };
 
@@ -425,6 +426,33 @@ export default function ResumeEditor() {
     setUndoneIds((old) => new Set([...old, ...wanted]));
     requestSave();
   };
+  // What the candidate asked Eve to change, applied straight away.
+  const applyDirect = (changes) => {
+    setResume((old) => ({ ...old, document_changes: [...list(old.document_changes), ...changes] }));
+    showUndo(changes);
+    requestSave();
+  };
+  // The section view: remove (✕) or move (↑ ↓) a part of the candidate's
+  // own file. Removing something added for this job undoes that change.
+  const sectionChange = (node, fields) => ({
+    change_id: newChangeId(),
+    section: node.section,
+    target_entry_identifier: null,
+    original_text: plain(node.text),
+    content: "",
+    candidate_evidence: "Changed by the candidate in the section view",
+    requires_approval: true,
+    direct: true,
+    all_occurrences: false,
+    ...fields,
+  });
+  const removeSectionItem = (node) => {
+    if (node.kind === "added") { undo([node.change_id]); return; }
+    applyDirect([node.kind === "skill"
+      ? sectionChange(node, { action: "remove_text", original_text: plain(node.label) })
+      : sectionChange(node, { action: "remove_item", item_key: node.key, item_kind: node.kind })]);
+  };
+  const moveSectionItem = (node, direction) => applyDirect([sectionChange(node, { action: "move_item", item_key: node.key, item_kind: node.kind, direction })]);
   const appliedSkillChange = (target) => [...appliedDocumentChanges, ...list(resume?.document_changes)]
     .find((change) => change?.action === "add_skill" && skillKey(change.content) === skillKey(target) && !removedIds.includes(change.change_id));
   const sendMessage = async (raw, confirmationState = skillConfirmations) => {
@@ -496,7 +524,17 @@ export default function ResumeEditor() {
       const applied = [...appliedChangeIds, ...addedChanges.map((change) => change.change_id)];
       const { data } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-chat`, { resume: draft, message, confirmation_state: confirmationState, interaction_state: { applied_change_ids: applied, rejected_change_ids: [...rejectedChangeIds] } });
       setChatMessages((old) => [...old, { role: "assistant", content: data.message }]);
-      setPendingSuggestion((old) => mergeSuggestion(old, data));
+      // "Undo that" / "undo all": Eve names the changes; they come out
+      // exactly as with the Undo button.
+      const undoIds = list(data?.undo_change_ids);
+      if (undoIds.length) undo(undoIds);
+      // An edit the candidate spelled out (rename, fix a typo, remove a
+      // line) is done at once, with Undo; Eve's own ideas wait for approval.
+      const directIds = new Set(list(data?.direct_change_ids));
+      const direct = list(data?.document_changes).filter((change) => directIds.has(change.change_id));
+      if (direct.length) applyDirect(direct);
+      const suggested = list(data?.document_changes).filter((change) => !directIds.has(change.change_id));
+      setPendingSuggestion((old) => mergeSuggestion(old, { ...data, document_changes: suggested }));
       setMobileTab("eve");
       return true;
     } catch (e) {
@@ -778,6 +816,7 @@ export default function ResumeEditor() {
         </details>
       </article>
       <aside className={`order-1 space-y-4 ${mobileTab === "eve" ? "" : "hidden"} lg:block`}>
+        {hasOriginal && <ResumeSections candidateId={candidateId} recommendationId={recommendationId} changes={unsavedChanges} removedIds={removedIds} refreshKey={result} disabled={saving} onRemove={removeSectionItem} onMove={moveSectionItem} />}
         <SkillGapPanel skillGaps={skillGaps.map((item) => ({ ...item, skillKey: skillKey(item.skill) }))} confirmations={skillConfirmations} requests={gapRequests} added={addedGapKeys} needsLine={needsLineGapKeys} onAction={actOnGap} disabled={chatBusy || chatLoading} progress={progress} />
         <section className="flex max-h-[75vh] min-h-[480px] flex-col rounded-xl bg-white p-5 shadow-sm" data-testid="eve-chat-panel">
           <div className="flex items-start justify-between gap-3"><div><p className="text-base font-semibold">AI Chat - Eve</p><p className="mt-1 text-xs text-slate-600">Eve suggests changes for this job and previews them on your resume. Nothing is applied until you approve it.</p></div><button type="button" data-testid="eve-chat-reset" onClick={resetChat} disabled={chatBusy || chatLoading} className="shrink-0 rounded-lg bg-black/[.05] px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50">Start over</button></div>

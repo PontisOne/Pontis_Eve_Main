@@ -46,6 +46,7 @@ import fitz
 import pypdf
 
 from .section_mapper import SECTION_ALIASES
+from .text_diff import narrow_edit
 
 # Includes the private-use Symbol/Wingdings bullets Word exports and the
 # replacement character some generators produce for an unmapped bullet.
@@ -226,6 +227,8 @@ class Block:
     replaces: list[Line] = field(default_factory=list)
     space_width: float | None = None
     laid_out: list[list[tuple[float, str, Style]]] = field(default_factory=list)
+    # An added line the candidate later removed: not placed or drawn.
+    hidden: bool = False
 
     @property
     def text(self) -> str:
@@ -607,6 +610,10 @@ class PdfModel:
 # ---------------------------------------------------------------------------
 
 
+# A list separator next to a removed skill ("Python, Docker, SQL").
+_REMOVE_SEPARATOR = r"[ \t]*(?:,|;|\||•|·|/)[ \t]*"
+
+
 def _pattern(text: str) -> re.Pattern[str] | None:
     words = re.sub(
         r"^[\s" + re.escape("".join(BULLET_CHARS)) + r"]+", "", str(text or "")
@@ -649,13 +656,18 @@ class _Resolver:
         self.used: set[int] = set()
         self.block_texts: dict[str, str] = {}
 
-    def resolve(self, change: dict[str, Any]) -> _Op:
+    def resolve(self, change: dict[str, Any]) -> _Op | list[_Op]:
         action = change.get("action")
         section = change.get("section")
         if action == "update_entry":
             action = "add_detail"
-        if action == "replace_text":
+        if action in {"replace_text", "remove_text"}:
             return self._replace(change, section)
+        if action in {"remove_item", "move_item"}:
+            # Resolved against the outline once the page flows are built.
+            if not change.get("item_key"):
+                raise InplaceEditError("item change needs an item key")
+            return _Op("item", change)
         if action == "add_skill":
             return self._skill(change)
         if action == "add_detail" and section in {"work_experience", "projects"}:
@@ -674,28 +686,41 @@ class _Resolver:
             if line.page in self.model.unsafe_pages:
                 raise InplaceEditError("page layout cannot be edited safely")
 
-    def _replace(self, change: dict[str, Any], section: str | None) -> _Op:
+    def _replace(
+        self, change: dict[str, Any], section: str | None
+    ) -> _Op | list[_Op]:
+        removal = change.get("action") == "remove_text"
+        every = change.get("all_occurrences") is True
         pattern = _pattern(change.get("original_text") or "")
         if pattern is None:
             raise InplaceEditError("rewrite needs original text")
         for change_id, text in self.block_texts.items():
             if pattern.search(text):
-                return _Op("replace_block", change, block_target=change_id)
-        candidates = self.model.section_lines(section) if section in _SECTIONS else []
+                kind = "remove_block" if removal else "replace_block"
+                return _Op(kind, change, block_target=change_id)
+        # "Everywhere" means the whole resume, not just the change's section.
+        candidates = (
+            self.model.section_lines(section)
+            if section in _SECTIONS and not every
+            else []
+        )
         matches = self._search(pattern, candidates) if candidates else []
         if not matches:
             matches = self._search(pattern, self.model.reading_order())
-        if len(matches) != 1:
+        if not matches or (len(matches) != 1 and not every):
             raise InplaceEditError("text to rewrite was not found exactly once")
-        lines, start, end = matches[0]
-        self._check_page(*lines)
-        if len({line.page for line in lines}) > 1:
-            raise InplaceEditError("rewrite spans a page break")
-        for line in lines:
-            if line.id in self.used:
-                raise InplaceEditError("text was already changed")
-        self.used.update(line.id for line in lines)
-        return _Op("replace", change, lines=lines, start=start, end=end)
+        ops = []
+        for lines, start, end in matches:
+            self._check_page(*lines)
+            if len({line.page for line in lines}) > 1:
+                raise InplaceEditError("rewrite spans a page break")
+            for line in lines:
+                if line.id in self.used:
+                    raise InplaceEditError("text was already changed")
+            self.used.update(line.id for line in lines)
+            kind = "remove" if removal else "replace"
+            ops.append(_Op(kind, change, lines=lines, start=start, end=end))
+        return ops if every else ops[0]
 
     def _search(
         self, pattern: re.Pattern[str], lines: list[Line]
@@ -968,6 +993,15 @@ class _Composer:
         self.added_text: list[str] = []
         self.removed_text: list[str] = []
         self._drawing_cache: dict[int, list[dict[str, Any]]] = {}
+        self._outline: Any = None
+
+    def outline(self) -> Any:
+        """Sections, entries and bullets of this document (built once)."""
+        if self._outline is None:
+            from .pdf_outline import OutlineState
+
+            self._outline = OutlineState(self)
+        return self._outline
 
     # -- flows -----------------------------------------------------------------
 
@@ -1114,10 +1148,89 @@ class _Composer:
         self.all_blocks.append(block)
         return block
 
+    def _apply_item(self, change: dict[str, Any]) -> None:
+        """Remove or move a whole section, entry or bullet of the outline."""
+        state = self.outline()
+        item = state.by_key.get(str(change.get("item_key") or ""))
+        if item is None or item.key in state.removed or item.kind == "skill":
+            raise InplaceEditError("that part of the resume was not found")
+        if change.get("action") == "move_item":
+            if not state.move(item, str(change.get("direction") or "")):
+                raise InplaceEditError("that part cannot be moved there safely")
+            return
+        rows = state.remove(item)
+        if not rows:
+            raise InplaceEditError("that part cannot be removed safely")
+        for row in rows:
+            row.removed = True
+        self.removed_text.extend(line.text for line in item.lines)
+
+    def _remove_whole_lines(self, op: _Op) -> bool:
+        """Drop the rows of a removed line (a bullet, a one-line entry).
+
+        Only when the removal covers each line's whole text and every row
+        holds just that line; the flow below then moves up.
+        """
+        first, last = op.lines[0], op.lines[-1]
+        before = "".join(ch.c for ch in first.chars[first.text_start() : op.start])
+        after = "".join(ch.c for ch in last.chars[op.end :])
+        if before.strip() or after.strip(" .;,"):
+            return False
+        rows = [self._row_of(line) for line in op.lines]
+        if any(len(row.lines) != 1 for row in rows):
+            return False
+        for row in rows:
+            row.removed = True
+        self.removed_text.extend(line.text for line in op.lines)
+        return True
+
+    @staticmethod
+    def _widen_to_separator(op: _Op) -> None:
+        """Take one neighbouring list separator with a removed skill/phrase."""
+        first, last = op.lines[0], op.lines[-1]
+        tail = "".join(ch.c for ch in last.chars[op.end :])
+        following = re.match(_REMOVE_SEPARATOR, tail)
+        if following:
+            op.end += following.end()
+            return
+        head = "".join(ch.c for ch in first.chars[: op.start])
+        preceding = re.search(_REMOVE_SEPARATOR + r"$", head)
+        if preceding and preceding.start() > first.text_start():
+            op.start = preceding.start()
+
     def apply(self, op: _Op) -> None:
         change = op.change
         change_id = str(change.get("change_id"))
         content = re.sub(r"\s+", " ", str(change.get("content") or "")).strip()
+        if op.kind == "item":
+            self._apply_item(change)
+            return
+        if op.kind == "remove":
+            if self._remove_whole_lines(op):
+                return
+            self._widen_to_separator(op)
+            op.kind, content = "replace", ""
+        if op.kind == "remove_block":
+            block = self.blocks[op.block_target]
+            pattern = _pattern(change.get("original_text") or "")
+            match = pattern.search(block.text) if pattern else None
+            if not match:
+                raise InplaceEditError("text to remove was not found")
+            text = block.text
+            start, end = match.start(), match.end()
+            following = re.match(_REMOVE_SEPARATOR, text[end:])
+            preceding = re.search(_REMOVE_SEPARATOR + r"$", text[:start])
+            if following:
+                end += following.end()
+            elif preceding:
+                start = preceding.start()
+            self.removed_text.append(text[start:end])
+            remaining = (text[:start] + text[end:]).strip()
+            if not remaining and block.share is None and not block.replaces:
+                block.hidden = True
+            block.runs = [Run(remaining, block.runs[0].style)]
+            self.blocks[change_id] = block
+            return
         if op.kind == "replace_block":
             block = self.blocks[op.block_target]
             pattern = _pattern(change.get("original_text") or "")
@@ -1135,6 +1248,13 @@ class _Composer:
             ]
             self.blocks[change_id] = block
             return
+        if op.kind == "replace" and content and len(op.lines) == 1:
+            # Rewrite only the words that change; the rest of the line keeps
+            # its own glyphs untouched.
+            line_text = "".join(ch.c for ch in op.lines[0].chars)
+            op.start, op.end, content = narrow_edit(
+                line_text, op.start, op.end, content
+            )
         if op.kind == "replace":
             first, last = op.lines[0], op.lines[-1]
             rows = [self._row_of(line) for line in op.lines]
@@ -1275,7 +1395,11 @@ class _Composer:
 
     def _items(self, pno: int, chain: str) -> list[Row | Block]:
         items: list[Row | Block] = []
-        for row in self.rows.get((pno, chain), []):
+        rows = self.rows.get((pno, chain), [])
+        if self._outline is not None:
+            # Rows in the order the candidate arranged them (moves).
+            rows = self._outline.order.get((pno, chain), rows)
+        for row in rows:
             items.append(row)
             items.extend(row.inserts)
         return items
@@ -1289,6 +1413,12 @@ class _Composer:
             for row in rows
             if row.replaced or row.appended or row.removed or row.inserts
         }
+        if self._outline is not None:
+            affected |= {
+                key
+                for key, order in self._outline.order.items()
+                if any(a is not b for a, b in zip(order, self.rows.get(key, []), strict=False))
+            }
         # Every chain of an edited page is laid out (most in place), so the
         # rebuilt page can be written in reading order.
         affected_pages = {page for page, _chain in affected}
@@ -1313,15 +1443,32 @@ class _Composer:
                     continue
                 own_rows = [item for item in own if isinstance(item, Row)]
                 cursor = (
-                    own_rows[0].top if own_rows else self.model.continuation_top - 1.0
+                    min(row.top for row in own_rows)
+                    if own_rows
+                    else self.model.continuation_top - 1.0
                 )
                 if incoming:
                     cursor = min(cursor, self.model.continuation_top - 1.0)
                 first = True
                 last_baseline: float | None = None
                 queue = incoming + own
+                previous_row: Row | None = None
                 for position, item in enumerate(queue):
                     if isinstance(item, Row) and item.removed:
+                        # A removed line takes away its own line spacing
+                        # only: the larger gap that followed it (before the
+                        # next entry or heading) stays as it was.
+                        if previous_row is not None and previous_row.page == item.page:
+                            pitch = max(ln.baseline for ln in item.lines) - max(
+                                ln.baseline for ln in previous_row.lines
+                            )
+                            if 0 < pitch < item.strip_height:
+                                cursor += item.strip_height - pitch
+                        previous_row = item
+                        continue
+                    if isinstance(item, Row):
+                        previous_row = item
+                    if isinstance(item, Block) and item.hidden:
                         continue
                     height = item.height()
                     if cursor + height > bottom and not first:
@@ -1788,11 +1935,11 @@ def _attempt(
         failed: list[str] = []
         for change in changes:
             try:
-                op = resolver.resolve(change)
+                resolved = resolver.resolve(change)
             except InplaceEditError:
                 failed.append(str(change.get("change_id")))
                 continue
-            ops.append(op)
+            ops.extend(resolved if isinstance(resolved, list) else [resolved])
             resolver.block_texts[str(change.get("change_id"))] = re.sub(
                 r"\s+", " ", str(change.get("content") or "")
             )

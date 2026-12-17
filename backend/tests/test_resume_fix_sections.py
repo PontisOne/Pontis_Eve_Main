@@ -1,0 +1,378 @@
+"""Fix My Resume section view: remove and move parts of the candidate's file."""
+
+import uuid
+
+import pytest
+from docx import Document
+
+import app.jobs.router as router
+import app.resume_fix.chat_service as chat
+from app.documents.docx_editor import apply_changes as apply_docx_changes
+from app.documents.pdf_inplace_editor import edit_pdf_in_place
+from app.resume_fix.outline_service import resume_outline
+from tests.test_pdf_inplace_editor import (
+    change,
+    line_at,
+    parsed_lines,
+    single_column,
+    two_column,
+)
+
+
+def _flat(nodes, depth=0):
+    for node in nodes:
+        yield depth, node
+        yield from _flat(node["children"], depth + 1)
+
+
+def _key(nodes, kind, needle):
+    return next(
+        node["key"]
+        for _depth, node in _flat(nodes)
+        if node["kind"] == kind and needle in node["label"]
+    )
+
+
+@pytest.fixture
+def pdf_path(tmp_path):
+    path = tmp_path / "resume.pdf"
+    path.write_bytes(single_column())
+    return path
+
+
+def test_outline_lists_sections_entries_bullets_and_skills(pdf_path):
+    nodes = resume_outline(pdf_path, [])
+    shape = [(depth, node["kind"], node["label"][:22]) for depth, node in _flat(nodes)]
+    assert shape[:7] == [
+        (0, "section", "SUMMARY"),
+        (0, "section", "SKILLS"),
+        (1, "skill", "Python"),
+        (1, "skill", "FastAPI"),
+        (1, "skill", "PostgreSQL"),
+        (1, "skill", "Redis"),
+        (0, "section", "EXPERIENCE"),
+    ]
+    entry = next(node for _d, node in _flat(nodes) if node["kind"] == "entry")
+    assert entry["label"] == "Backend Engineer, Company0 Pay"
+    assert [child["kind"] for child in entry["children"]] == ["bullet", "bullet"]
+    # The first entry can go down, not up; its first bullet likewise.
+    assert (entry["can_move_up"], entry["can_move_down"]) == (False, True)
+    assert entry["children"][0]["can_move_down"] is True
+    assert all(node["can_remove"] for _d, node in _flat(nodes))
+
+
+def test_outline_follows_this_jobs_changes(pdf_path):
+    nodes = resume_outline(pdf_path, [])
+    first = _key(nodes, "entry", "Company0")
+    changes = [
+        change(
+            section="work_experience",
+            action="move_item",
+            item_key=first,
+            direction="down",
+            content="",
+        ),
+        change(
+            section="skills", action="remove_text", original_text="Redis", content=""
+        ),
+        change(
+            section="work_experience",
+            action="replace_text",
+            original_text="Company1",
+            content="Globex",
+        ),
+        change(section="skills", action="add_skill", content="Kubernetes"),
+    ]
+    after = resume_outline(pdf_path, changes)
+    entries = [node["label"] for _d, node in _flat(after) if node["kind"] == "entry"][
+        :2
+    ]
+    assert entries == ["Backend Engineer, Globex Pay", "Backend Engineer, Company0 Pay"]
+    skills = [
+        node["label"]
+        for _d, node in _flat(after)
+        if node["section"] == "skills" and _d == 1
+    ]
+    assert skills == ["Python", "FastAPI", "PostgreSQL", "Kubernetes"]
+    added = next(node for _d, node in _flat(after) if node["kind"] == "added")
+    assert added["change_id"] == changes[3]["change_id"]
+
+
+def test_two_column_sections_do_not_move_across_columns(tmp_path):
+    path = tmp_path / "two.pdf"
+    path.write_bytes(two_column())
+    nodes = resume_outline(path, [])
+    education = next(node for node in nodes if node["label"] == "EDUCATION")
+    assert education["can_move_up"] is True  # above it in its own column
+    assert education["can_move_down"] is False  # the next one is in the other column
+    assert education["move_note"]
+
+
+def test_pdf_moves_an_entry_and_a_bullet_in_place(pdf_path):
+    source = pdf_path.read_bytes()
+    nodes = resume_outline(pdf_path, [])
+    entry = _key(nodes, "entry", "Company0")
+    bullet = _key(nodes, "bullet", "team 1 item 0")
+    result = edit_pdf_in_place(
+        source,
+        [
+            change(
+                section="work_experience",
+                action="move_item",
+                item_key=entry,
+                direction="down",
+                content="",
+            ),
+            change(
+                section="work_experience",
+                action="move_item",
+                item_key=bullet,
+                direction="down",
+                content="",
+            ),
+        ],
+    )
+    assert result.fallback_ids == []
+    assert (
+        line_at(result.pdf, "Company1 Pay").y0 < line_at(result.pdf, "Company0 Pay").y0
+    )
+    assert (
+        line_at(result.pdf, "team 1 item 1").y0
+        < line_at(result.pdf, "team 1 item 0").y0
+    )
+    # Nothing is lost or doubled, and the rest of the page stays put.
+    assert sorted(parsed_lines(result.pdf)) == sorted(parsed_lines(source))
+    assert line_at(result.pdf, "EDUCATION").y0 == pytest.approx(
+        line_at(source, "EDUCATION").y0, abs=0.5
+    )
+
+
+def test_pdf_removes_a_whole_entry_and_section(pdf_path):
+    source = pdf_path.read_bytes()
+    nodes = resume_outline(pdf_path, [])
+    result = edit_pdf_in_place(
+        source,
+        [
+            change(
+                section="work_experience",
+                action="remove_item",
+                item_key=_key(nodes, "entry", "Company0"),
+                content="",
+            ),
+            change(
+                section="skills",
+                action="remove_item",
+                item_key=_key(nodes, "section", "SKILLS"),
+                content="",
+            ),
+        ],
+    )
+    assert result.fallback_ids == []
+    text = " ".join(parsed_lines(result.pdf))
+    assert "Company0" not in text and "team 0" not in text
+    assert "SKILLS" not in text and "PostgreSQL" not in text
+    assert "Company1 Pay" in text and "EDUCATION" in text
+    assert line_at(result.pdf, "EDUCATION").y0 < line_at(source, "EDUCATION").y0 - 80
+
+
+def test_pdf_unknown_or_impossible_item_is_left_out(pdf_path):
+    source = pdf_path.read_bytes()
+    nodes = resume_outline(pdf_path, [])
+    edge = change(
+        section="work_experience",
+        action="move_item",
+        item_key=_key(nodes, "entry", "Company0"),
+        direction="up",
+        content="",
+    )
+    missing = change(
+        section="work_experience",
+        action="remove_item",
+        item_key="entry:999",
+        content="",
+    )
+    result = edit_pdf_in_place(source, [edge, missing])
+    assert set(result.fallback_ids) == {edge["change_id"], missing["change_id"]}
+
+
+def test_docx_removes_and_moves_paragraphs(tmp_path):
+    document = Document()
+    for text in (
+        "Asha Rao",
+        "SUMMARY",
+        "Engineer.",
+        "SKILLS",
+        "Python, Docker",
+        "EXPERIENCE",
+        "Engineer, Acme | 2020",
+    ):
+        document.add_paragraph(text)
+    document.add_paragraph("Built APIs", style="List Bullet")
+    document.add_paragraph("Led releases", style="List Bullet")
+    document.add_paragraph("Intern, Globex | 2019")
+    document.add_paragraph("Wrote tests", style="List Bullet")
+    document.add_paragraph("EDUCATION")
+    document.add_paragraph("B.Tech, VTU")
+    source = tmp_path / "resume.docx"
+    document.save(source)
+    nodes = resume_outline(source, [])
+    edits = [
+        change(
+            section="work_experience",
+            action="move_item",
+            item_key=_key(nodes, "bullet", "Built APIs"),
+            direction="down",
+            content="",
+        ),
+        change(
+            section="work_experience",
+            action="move_item",
+            item_key=_key(nodes, "entry", "Acme"),
+            direction="down",
+            content="",
+        ),
+        change(
+            section="summary",
+            action="remove_item",
+            item_key=_key(nodes, "section", "SUMMARY"),
+            content="",
+        ),
+        change(
+            section="education",
+            action="move_item",
+            item_key=_key(nodes, "section", "EDUCATION"),
+            direction="up",
+            content="",
+        ),
+    ]
+    apply_docx_changes(source, tmp_path / "out.docx", edits)
+    assert [p.text for p in Document(tmp_path / "out.docx").paragraphs] == [
+        "Asha Rao",
+        "SKILLS",
+        "Python, Docker",
+        "EDUCATION",
+        "B.Tech, VTU",
+        "EXPERIENCE",
+        "Intern, Globex | 2019",
+        "Wrote tests",
+        "Engineer, Acme | 2020",
+        "Led releases",
+        "Built APIs",
+    ]
+    after = resume_outline(source, edits)
+    assert [node["label"] for node in after] == ["SKILLS", "EDUCATION", "EXPERIENCE"]
+
+
+def test_removed_entry_leaves_the_scored_copy_and_comes_back_on_undo():
+    resume = {
+        "skills": ["Python"],
+        "bio": "Engineer.",
+        "work_experience": [
+            {
+                "title": "Backend Engineer",
+                "company": "Company0 Pay",
+                "description": ["Built APIs"],
+            },
+            {"title": "Intern", "company": "Globex", "description": ["Wrote tests"]},
+        ],
+    }
+    entry = change(
+        section="work_experience",
+        action="remove_item",
+        item_kind="entry",
+        item_key="entry:8",
+        original_text="Backend Engineer, Company0 Pay\nBuilt APIs",
+        content="",
+    )
+    summary = change(
+        section="summary",
+        action="remove_item",
+        item_kind="section",
+        item_key="section:2",
+        original_text="SUMMARY\nEngineer.",
+        content="",
+    )
+    applied = chat.apply_changes_to_resume(resume, [entry, summary])
+    assert [item["company"] for item in applied["work_experience"]] == ["Globex"]
+    assert applied["bio"] == ""
+    restored = chat.revert_changes_from_resume({**resume, **applied}, [entry, summary])
+    assert restored["work_experience"] == resume["work_experience"]
+    assert restored["bio"] == "Engineer."
+    assert chat.describe_change(entry) == 'removed "Backend Engineer, Company0 Pay"'
+
+
+def test_draft_accepts_section_view_changes_and_rejects_bad_ones():
+    base = {
+        "section": "work_experience",
+        "content": "",
+        "candidate_evidence": "section view",
+        "requires_approval": True,
+    }
+    ok = router._draft_changes(
+        [
+            {
+                **base,
+                "change_id": str(uuid.uuid4()),
+                "action": "remove_item",
+                "item_key": "entry:8",
+            },
+            {
+                **base,
+                "change_id": str(uuid.uuid4()),
+                "action": "move_item",
+                "item_key": "entry:8",
+                "direction": "up",
+            },
+        ]
+    )
+    assert [item["action"] for item in ok] == ["remove_item", "move_item"]
+    for bad in (
+        {**base, "change_id": str(uuid.uuid4()), "action": "remove_item"},
+        {
+            **base,
+            "change_id": str(uuid.uuid4()),
+            "action": "move_item",
+            "item_key": "entry:8",
+            "direction": "left",
+        },
+    ):
+        with pytest.raises(router.HTTPException):
+            router._draft_changes([bad])
+
+
+@pytest.mark.asyncio
+async def test_outline_route_uses_saved_and_unsaved_changes(monkeypatch, pdf_path):
+    monkeypatch.setattr(router, "_authorize_candidate", lambda *_: None)
+
+    async def candidate(_cid):
+        return {}
+
+    async def job(*_):
+        return {"id": "job-1"}
+
+    async def original(*_):
+        return pdf_path
+
+    removed = change(
+        section="skills", action="remove_text", original_text="Redis", content=""
+    )
+
+    async def scoped(*_):
+        return {"parsed_resume_json": {"_applied_document_changes": [removed]}}
+
+    monkeypatch.setattr(router, "_get_candidate_row", candidate)
+    monkeypatch.setattr(router, "_get_job_match_improvement_row", job)
+    monkeypatch.setattr(router, "_original_resume_file", original)
+    monkeypatch.setattr(router, "get_recommendation_resume_state", scoped)
+    monkeypatch.setattr(router, "_parse_raw_data", lambda value: value or {})
+    unsaved = change(
+        section="skills", action="remove_text", original_text="FastAPI", content=""
+    )
+
+    result = await router.resume_outline(
+        "cand", "rec", router.ResumeDraftRequest(document_changes=[unsaved])
+    )
+
+    assert result["supported"] is True
+    skills = next(node for node in result["sections"] if node["section"] == "skills")
+    assert [child["label"] for child in skills["children"]] == ["Python", "PostgreSQL"]

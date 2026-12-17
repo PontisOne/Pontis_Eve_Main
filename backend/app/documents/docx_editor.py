@@ -16,9 +16,12 @@ from docx import Document
 from docx.oxml import OxmlElement
 from docx.text.paragraph import Paragraph
 
+from .docx_outline import DocxOutlineState
 from .section_mapper import section_for_heading
+from .text_diff import narrow_edit
 
 SUPPORTED_SECTIONS = {
+    "header",
     "summary",
     "skills",
     "work_experience",
@@ -32,7 +35,12 @@ SUPPORTED_ACTIONS = {
     "add_detail",
     "add_skill",
     "replace_text",
+    "remove_text",
+    "remove_item",
+    "move_item",
 }
+# A list separator next to a removed skill ("Python, Docker, SQL").
+_SEPARATOR = r"[ \t]*(?:,|;|\||•|·|/)[ \t]*"
 
 
 class UnsupportedDocxEdit(ValueError):
@@ -112,44 +120,126 @@ def _collapse_space(value: str) -> str:
     return " ".join(str(value or "").split())
 
 
+def _text_pattern(original: str) -> re.Pattern[str]:
+    words = _collapse_space(original).split(" ")
+    return re.compile(r"\s+".join(re.escape(word) for word in words), re.IGNORECASE)
+
+
+def _whole_paragraph(paragraph: Paragraph, match: re.Match[str], text: str) -> bool:
+    """The match is the paragraph's whole text (apart from a bullet)."""
+    before = re.sub(r"[\s•\-–*·]", "", text[: match.start()])
+    return not before and not text[match.end() :].strip(" .;,")
+
+
+def _remove_paragraph(paragraph: Paragraph) -> None:
+    element = paragraph._p
+    element.getparent().remove(element)
+
+
+def _edit_in_runs(
+    paragraph: Paragraph, pattern: re.Pattern[str], content: str, remove: bool
+) -> bool:
+    """Edit inside the one run holding the match, so other runs keep their
+    own formatting (a bold company name next to plain dates)."""
+    for run in paragraph.runs:
+        match = pattern.search(run.text)
+        if not match:
+            continue
+        start, end = match.start(), match.end()
+        if remove:
+            following = re.match(_SEPARATOR, run.text[end:])
+            preceding = re.search(_SEPARATOR + r"$", run.text[:start])
+            if following:
+                end += following.end()
+            elif preceding:
+                start = preceding.start()
+            content = ""
+        else:
+            start, end, content = narrow_edit(run.text, start, end, content)
+        run.text = run.text[:start] + content + run.text[end:]
+        return True
+    if not remove:
+        # The match spans runs: the words that change may still sit in one.
+        current = _collapse_space(paragraph.text)
+        match = pattern.search(current)
+        if match:
+            start, end, narrowed = narrow_edit(
+                current, match.start(), match.end(), content
+            )
+            piece = current[start:end]
+            holders = [run for run in paragraph.runs if piece in run.text]
+            if piece and len(holders) == 1 and current.count(piece) == 1:
+                run = holders[0]
+                at = run.text.index(piece)
+                run.text = run.text[:at] + narrowed + run.text[at + len(piece) :]
+                return True
+    return False
+
+
+def _edit_paragraph_text(
+    paragraph: Paragraph, pattern: re.Pattern[str], content: str, remove: bool
+) -> None:
+    current = _collapse_space(paragraph.text)
+    match = pattern.search(current)
+    if match is None:
+        return
+    if remove and _whole_paragraph(paragraph, match, current):
+        _remove_paragraph(paragraph)
+        return
+    if _edit_in_runs(paragraph, pattern, content, remove):
+        return
+    start, end = match.start(), match.end()
+    if remove:
+        following = re.match(_SEPARATOR, current[end:])
+        preceding = re.search(_SEPARATOR + r"$", current[:start])
+        if following:
+            end += following.end()
+        elif preceding:
+            start = preceding.start()
+        content = ""
+    replaced = current[:start] + content + current[end:]
+    runs = list(paragraph.runs)
+    if not runs:
+        paragraph.add_run(replaced)
+        return
+    # The match spans runs: keep the first run (and therefore its font) and
+    # drop the rest; the paragraph keeps its style, indentation and bullet.
+    runs[0].text = replaced
+    for run in runs[1:]:
+        run._r.getparent().remove(run._r)
+
+
 def _replace_paragraph_text(
     document: Document, heading: Paragraph | None, change: dict[str, Any]
 ) -> None:
-    """Rewrite one paragraph, keeping its paragraph and run style.
+    """Rewrite or remove wording in one paragraph (or every one, when asked).
 
     The original text must occur in exactly one paragraph of the section, or
     (when the section has none, or is unknown) of the whole document;
     otherwise the edit is ambiguous and the save is refused.
     """
     original = _collapse_space(change.get("original_text"))
-    content = str(change.get("content") or "").strip()
+    remove = change.get("action") == "remove_text"
+    every = change.get("all_occurrences") is True
+    content = "" if remove else str(change.get("content") or "").strip()
     if not original:
         raise UnsupportedDocxEdit("A rewrite needs the original text it replaces.")
-    pattern = re.compile(re.escape(original), re.IGNORECASE)
+    pattern = _text_pattern(original)
+
     def matching(paragraphs: list[Paragraph]) -> list[Paragraph]:
         return [p for p in paragraphs if pattern.search(_collapse_space(p.text))]
 
     matches = []
-    if heading is not None:
+    if heading is not None and not every:
         matches = matching(_section_paragraphs(document, heading))
     if not matches:
         matches = matching(list(_paragraphs(document)))
-    if len(matches) != 1:
+    if not matches or (len(matches) != 1 and not every):
         raise UnsupportedDocxEdit(
             "The text to rewrite was not found exactly once in the DOCX section."
         )
-    paragraph = matches[0]
-    current = _collapse_space(paragraph.text)
-    replaced = pattern.sub(lambda _match: content, current, count=1)
-    runs = list(paragraph.runs)
-    if not runs:
-        paragraph.add_run(replaced)
-        return
-    # Keep the first run (and therefore its font) and drop the rest; the
-    # paragraph itself keeps its style, indentation and bullet numbering.
-    runs[0].text = replaced
-    for run in runs[1:]:
-        run._r.getparent().remove(run._r)
+    for paragraph in matches:
+        _edit_paragraph_text(paragraph, pattern, content, remove)
 
 
 def locate_sections(document: Document) -> dict[str, Paragraph]:
@@ -173,19 +263,33 @@ def apply_changes(source: Path, destination: Path, changes: list[dict[str, Any]]
         shutil.copy2(source, working)
         document = Document(str(working))
         sections = locate_sections(document)
+        # Keys of the section view point at the original paragraphs.
+        outline = DocxOutlineState(document)
         existing_text = {paragraph.text.strip().casefold() for paragraph in _paragraphs(document)}
         for change in changes:
             section = str(change.get("section") or "")
             content = str(change.get("content") or "").strip()
             action = str(change.get("action") or "add_skill" if section == "skills" else change.get("action") or "add_entry")
-            rewrite = action == "replace_text"
+            if action in {"remove_item", "move_item"}:
+                item = outline.by_key.get(str(change.get("item_key") or ""))
+                if item is None or item.key in outline.removed:
+                    raise UnsupportedDocxEdit("That part of the resume was not found.")
+                done = (
+                    outline.move(item, str(change.get("direction") or ""))
+                    if action == "move_item"
+                    else outline.remove(item)
+                )
+                if not done:
+                    raise UnsupportedDocxEdit("That part cannot be changed safely.")
+                continue
+            rewrite = action in {"replace_text", "remove_text"}
             if (
                 (
                     section not in SUPPORTED_SECTIONS
                     and not (rewrite and section == "document")
                 )
                 or action not in SUPPORTED_ACTIONS
-                or not content
+                or (not content and action != "remove_text")
             ):
                 raise UnsupportedDocxEdit("Invalid DOCX section change.")
             if not rewrite and content.casefold() in existing_text:
