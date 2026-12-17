@@ -18,6 +18,7 @@ from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from sqlalchemy import text
 
+from app.profile import change_log
 from app.storage.documents import (
     CERTIFICATE_EXTENSIONS,
     MAX_CERTIFICATE_BYTES,
@@ -518,6 +519,21 @@ async def delete_certificate(
             stored_file_path.unlink(missing_ok=True)
         except Exception as exc:
             logger.warning("Could not delete certificate file %s: %s", file_path, exc)
+    certificate = Path(str(file_path or "certificate")).name
+    await change_log.record(
+        deps.session_local,
+        candidate_id,
+        change_log.DOCUMENTS,
+        [
+            change_log.Change(
+                field="certificate",
+                before=certificate,
+                after=None,
+                label="Certificate deleted",
+                big_change=change_log.big_change("certificate", certificate, None),
+            )
+        ],
+    )
     return {"status": "deleted"}
 
 

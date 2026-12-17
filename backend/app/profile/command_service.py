@@ -18,7 +18,7 @@ from typing import Any
 
 from sqlalchemy import text
 
-from app.profile import command_planner, commands, edit_requests
+from app.profile import change_log, command_planner, commands, edit_requests, salary
 
 logger = logging.getLogger(__name__)
 
@@ -467,6 +467,37 @@ def drop_overrides_for_manual_edit(
     ]
 
 
+def _is_salary_op(operation: dict[str, Any]) -> bool:
+    return (
+        operation.get("op") == "set_field"
+        and operation.get("field") == "salary_expectation"
+    )
+
+
+def _check_salary_ops(
+    planned: dict[str, Any], view: dict[str, Any], recent: list[dict[str, str]]
+) -> str | None:
+    """Tidy planned pay expectations; hold back any that are unclear.
+
+    Returns the question to ask when a pay expectation was held back.
+    """
+    question = None
+    kept = []
+    for item in planned["operations"]:
+        parsed = salary.parse(item.get("value")) if _is_salary_op(item) else None
+        if parsed is None:
+            kept.append(item)
+            continue
+        parsed = salary.with_question_context(parsed, recent)
+        doubt = salary.doubt(parsed, view)
+        if doubt:
+            question = question or doubt
+            continue
+        kept.append({**item, "value": parsed.text()})
+    planned["operations"] = kept
+    return question
+
+
 async def execute_chat_commands(
     candidate_id: str,
     message: str,
@@ -528,6 +559,29 @@ async def execute_chat_commands(
                 {**item, "selected": item["id"] in meant} for item in options
             ],
         )
+    pay_answer = salary.follow_up(message, recent)
+    if pay_answer is not None:
+        # The candidate answered Eve's question about their pay expectation.
+        if pay_answer.clarification:
+            return CommandOutcome(
+                status="clarify", clarification=pay_answer.clarification
+            )
+        planned["intent"] = "edit"
+        planned["refusal"] = None
+        planned["operations"] = [
+            item for item in planned["operations"] if not _is_salary_op(item)
+        ] + [
+            {
+                "op": "set_field",
+                "field": "salary_expectation",
+                "value": pay_answer.value,
+            }
+        ]
+        pay_question = None
+    else:
+        pay_question = _check_salary_ops(planned, view, recent)
+        if pay_question and not planned["operations"]:
+            return CommandOutcome(status="clarify", clarification=pay_question)
     if planned["intent"] == "offer":
         return experience_offer(planned, view)
     vague_question = edit_requests.vague_edit_request(message)
@@ -568,6 +622,8 @@ async def execute_chat_commands(
         + edit_requests.operation_clarification(item)
         for item in placeholders[:1]
     ]
+    if pay_question:
+        problems.append("The pay expectation was not saved yet. " + pay_question)
     for item in planned["operations"]:
         try:
             command = commands.resolve(item, view)
@@ -684,6 +740,16 @@ async def _save_resolved(
     changes = [
         command.change for command in resolved if not command.change.get("unchanged")
     ]
+    await change_log.record(
+        session_factory,
+        candidate_id,
+        change_log.CHAT,
+        change_log.chat_changes(
+            (command.op, command.change)
+            for command in resolved
+            if not command.change.get("unchanged")
+        ),
+    )
     unchanged = [
         command.change for command in resolved if command.change.get("unchanged")
     ]

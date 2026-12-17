@@ -707,7 +707,7 @@ function Dashboard() {
       .then((res) => {
         const msgs = res.data?.messages;
         if (applyRestoredChat(msgs)) {
-          if (!res.data?.returning_after_break && !res.data?.after_call) return undefined;
+          if (!res.data?.returning_after_break && !res.data?.after_call && !res.data?.after_resume) return undefined;
           // Back after a break, or after a voice call made since the chat
           // started: Eve writes first. Best-effort; the restored conversation
           // stays usable if this fails.
@@ -760,7 +760,8 @@ function Dashboard() {
   }, [candidateId, getChatSessionId]);
 
   // After a call from the Voice tab, Eve thanks them in the chat and asks one
-  // detail still missing. The backend writes it once per call; best-effort.
+  // detail still missing; after a replaced resume she says what is new and
+  // asks about it. The backend writes each once; best-effort.
   const askEveAboutCall = React.useCallback(() => {
     if (!candidateId) return;
     axios
@@ -1439,7 +1440,9 @@ function Dashboard() {
     setDocuments((prev) => ({ ...prev, resume: { filename } }));
     refreshProfile();
     refreshDocuments();
-  }, [refreshProfile, refreshDocuments]);
+    // Eve says what is new in the resume and asks about it, once.
+    askEveAboutCall();
+  }, [refreshProfile, refreshDocuments, askEveAboutCall]);
 
   const handleCertUploaded = React.useCallback((cert) => {
     setDocuments((prev) => ({ ...prev, certificates: [...prev.certificates, cert] }));

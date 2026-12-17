@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable
 from fastapi import APIRouter, BackgroundTasks, Cookie, File, Header, HTTPException, UploadFile
 from sqlalchemy import text
 
+from app.profile import change_log
 from app.resumes.service import ResumeProcessingDependencies, run_resume_parse_in_background
 from app.storage.paths import DOCS_DIR
 
@@ -127,6 +128,21 @@ async def delete_resume(candidate_id: str, authorization: str | None = Header(de
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("Could not delete resume file %s: %s", source_path, exc)
+    deleted_name = Path(source_path or "resume").name
+    await change_log.record(
+        deps.session_local,
+        candidate_id,
+        change_log.DOCUMENTS,
+        [
+            change_log.Change(
+                field="resume",
+                before=deleted_name,
+                after=None,
+                label="Resume deleted",
+                big_change=change_log.big_change("resume", deleted_name, None),
+            )
+        ],
+    )
     return {"status": "deleted"}
 
 
@@ -148,7 +164,7 @@ async def verify_resume_identity(candidate_id: str, file: UploadFile = File(...)
 async def replace_resume(candidate_id: str, file: UploadFile = File(...), authorization: str | None = Header(default=None)):
     deps = _deps().processing
     deps.verify_candidate_session(deps.get_bearer_token(authorization), candidate_id)
-    await deps.get_candidate_row(candidate_id)
+    old_row = await deps.get_candidate_row(candidate_id)
     if not (file.filename or "").lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
     file_bytes = await file.read()
@@ -158,6 +174,36 @@ async def replace_resume(candidate_id: str, file: UploadFile = File(...), author
     parsed = await _deps().parse_resume_with_llm(resume_text, candidate_id=candidate_id, endpoint=f"/api/candidate/{candidate_id}/resume/replace")
     await deps.upsert_candidate(parsed, hashlib.sha256(file_bytes).hexdigest(), file_bytes, file.filename or "resume.pdf", resume_text=resume_text, existing_id=candidate_id)
     asyncio.ensure_future(deps.trigger_matching(candidate_id))
+    await _after_resume_replaced(
+        deps, candidate_id, old_row, parsed, file.filename or "resume.pdf"
+    )
     profile_row = {**parsed, "id": candidate_id}
     profile_row["candidate_certificates"] = await deps.load_candidate_certificates(candidate_id)
     return {"status": "replaced", "filename": file.filename, "profile": deps.normalize_for_frontend(profile_row)}
+
+
+async def _after_resume_replaced(
+    deps: Any, candidate_id: str, old_row: dict, parsed: dict, filename: str
+) -> None:
+    """Compare the new resume with the old one, then rebuild the profile from it.
+
+    Eve asks about what is new in the chat; nothing missing from the new
+    resume leaves the profile until the candidate says so. Best-effort: the
+    replacement itself is already saved.
+    """
+    from app.profile import eve_runner, resume_update
+
+    try:
+        diff = resume_update.compare(resume_update.snapshot(old_row or {}), parsed)
+        if resume_update.has_changes(diff):
+            await resume_update.save(deps.session_local, candidate_id, diff, filename)
+        await deps.profile_cache.invalidate(candidate_id)
+        await eve_runner.request_profile_ai(candidate_id, source="resume")
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "[resume] follow-up after replacement failed candidate=%s",
+            candidate_id,
+            exc_info=True,
+        )

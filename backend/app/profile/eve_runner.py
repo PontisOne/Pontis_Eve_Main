@@ -25,7 +25,13 @@ from typing import Any
 
 from sqlalchemy import text
 
-from app.profile import command_service, eve_ai, eve_context, role_evidence
+from app.profile import (
+    command_service,
+    eve_ai,
+    eve_context,
+    resume_update,
+    role_evidence,
+)
 from app.profile.role_evaluation import (
     evidence_fingerprint,
     resolve_primary_role,
@@ -524,6 +530,9 @@ async def run_latest(candidate_id: str) -> None:
             # A chat message never rewords experience; explicit chat edits
             # are re-applied on top of these lines when the run is saved.
             keep_previous_experience(writer, previous_writer)
+        # A replaced resume never drops a role or skill on its own: it stays
+        # until the candidate tells Eve to remove it.
+        resume_update.keep_unconfirmed(writer, previous_writer, raw)
     if isinstance(role_evaluation, BaseException):
         role_evaluation = None
 

@@ -24,6 +24,7 @@ from embedding_service import (
     EMBEDDING_VERSION,
     generate_embedding,
 )
+from app.profile.salary import parse as parse_salary
 from location_matching import (
     candidate_location,
     country_eligible,
@@ -2072,18 +2073,29 @@ def _apply_location_pool_policy(
 
 
 def _salary_number(value: Any) -> float | None:
-    text = _normalize_text(value).lower().replace(",", "")
-    if not text:
-        return None
-    numbers = re.findall(r"\d+(?:\.\d+)?", text)
-    if not numbers:
-        return None
-    amount = max(float(n) for n in numbers)
-    if "lpa" in text or "lakh" in text:
-        amount *= 100000
-    elif re.search(r"\b(?:k|thousand)\b", text):
-        amount *= 1000
-    return amount
+    return _salary_amount(value)[0]
+
+
+# Months and hours become a yearly figure so pay stated either way compares.
+_SALARY_PERIOD_FACTOR = {"month": 12, "hour": 2080}
+
+
+def _salary_amount(value: Any) -> tuple[float | None, str | None]:
+    """The yearly amount and currency ("$" when only a dollar sign is given)."""
+    parsed = parse_salary(_normalize_text(value))
+    if parsed is None or not parsed.low:
+        return None, None
+    amount = (parsed.high or parsed.low) * _SALARY_PERIOD_FACTOR.get(
+        parsed.period or "", 1
+    )
+    return amount, parsed.currency or ("$" if parsed.dollar else None)
+
+
+def _same_salary_currency(first: str | None, second: str | None) -> bool:
+    """False only when both currencies are known and differ: never convert."""
+    if not first or not second or first == second:
+        return True
+    return "$" in (first, second) and {first, second} - {"$"} <= {"USD", "CAD"}
 
 
 def _preference_eligibility(
@@ -2229,11 +2241,16 @@ def _preference_score(
             if _preference_text_match(signals["preferred_companies"], company_type)
             else 0.0
         )
-    expected, offered = (
-        _salary_number(signals.get("expected_salary")),
-        _salary_number(job.get("salary_range")),
+    (expected, expected_currency), (offered, offered_currency) = (
+        _salary_amount(signals.get("expected_salary")),
+        _salary_amount(job.get("salary_range")),
     )
-    if expected and offered:
+    # Rupees against Canadian dollars says nothing about fit: skip it.
+    if (
+        expected
+        and offered
+        and _same_salary_currency(expected_currency, offered_currency)
+    ):
         scored["salary"] = 1.0 if offered >= expected else max(0.0, offered / expected)
     return (sum(scored.values()) / len(scored) if scored else 0.5), scored
 
