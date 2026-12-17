@@ -20,6 +20,7 @@ export default function Sidebar({
   userProfile,
   footerIdentity,
   jobsCount,
+  trackedJobsCount,
   opportunitiesCount,
   onLogout,
   onSettings,
@@ -57,7 +58,7 @@ export default function Sidebar({
   }, [collapsed]);
   const tabs = [
     { id: "jobs", label: "New jobs", icon: Briefcase, badge: jobsCount },
-    { id: "tracked", label: "Tracked jobs", icon: BookmarkCheck },
+    { id: "tracked", label: "Tracked jobs", icon: BookmarkCheck, badge: trackedJobsCount },
     { id: "profile", label: "Profile", icon: User },
     { id: "documents", label: "Documents", icon: FileText },
     { id: "opportunities", label: "Notifications", icon: Bell, badge: opportunitiesCount || 0 },

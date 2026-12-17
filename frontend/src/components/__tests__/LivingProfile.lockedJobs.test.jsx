@@ -33,7 +33,7 @@ function renderJobs(jobs, onLockedJobClick = jest.fn()) {
 }
 
 describe("JobsTab locked recommendations", () => {
-  it("stacks every ranked match vertically, keeping the first three accessible and later matches redacted", () => {
+  it("stacks every ranked match vertically, keeping the first three accessible and later matches identity-redacted", () => {
     const view = renderJobs(Array.from({ length: 6 }, (_, index) => ({
       id: `job-${index + 1}`,
       title: index < 3 ? `Engineer ${index + 1}` : "Locked Engineer",
@@ -63,8 +63,10 @@ describe("JobsTab locked recommendations", () => {
     expect(locked.textContent).toContain("86%");
     expect(locked.textContent).toContain("Unlock this match");
     expect(locked.textContent).not.toContain("Acme");
-    expect(locked.textContent).not.toContain("Build products");
-    expect(locked.querySelector(".blur-\\[7px\\]")).toBeTruthy();
+    expect(locked.textContent).toContain("Build products");
+    expect(locked.querySelector(".blur-\\[7px\\]")).toBeNull();
+    expect(locked.querySelector("img")).toBeNull();
+    expect(locked.getAttribute("aria-label")).not.toContain("Acme");
     expect(locked.className).toContain("w-full");
     view.unmount();
   });

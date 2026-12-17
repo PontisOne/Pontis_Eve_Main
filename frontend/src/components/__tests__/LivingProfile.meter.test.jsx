@@ -82,19 +82,33 @@ describe("LivingProfile meter label", () => {
     });
     const meter = view.container.querySelector('[data-testid="profile-strength-bar"]');
     expect(meter).toBeTruthy();
-    expect(meter.textContent).toContain("Profile Meter");
+    expect(meter.textContent).toContain("Profile Strength");
+    expect(meter.textContent).not.toContain("Profile Meter");
     expect(meter.textContent).toContain(label);
     expect(meter.textContent).not.toContain(`${percent}%`);
     view.unmount();
   });
 
-  it("renders Profile Meter without displaying the numerical score", () => {
+  it("renders Profile Strength without displaying the numerical score", () => {
     const view = renderLivingProfile();
     const meter = view.container.querySelector('[data-testid="profile-strength-bar"]');
     expect(meter).toBeTruthy();
-    expect(meter.textContent).toContain("Profile Meter");
+    expect(meter.textContent).toContain("Profile Strength");
     expect(meter.textContent).toContain("Strong");
     expect(meter.textContent).not.toContain("82%");
+    view.unmount();
+  });
+
+  it("provides the strength tooltip for the label and keyboard-focusable progress bar", () => {
+    const view = renderLivingProfile();
+    const meter = view.container.querySelector('[data-testid="profile-strength-bar"]');
+    const progress = meter.querySelector('[role="progressbar"]');
+    const tooltip = meter.querySelector('[role="tooltip"]');
+
+    expect(tooltip.textContent).toBe("Improve your profile strength to get better opportunities.");
+    expect(meter.querySelector(".group-hover\\:opacity-100")).toBe(tooltip);
+    expect(progress.getAttribute("aria-describedby")).toBe("profile-strength-tooltip");
+    expect(progress.tabIndex).toBe(0);
     view.unmount();
   });
 

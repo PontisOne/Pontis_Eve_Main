@@ -132,6 +132,27 @@ describe("Sidebar user footer", () => {
   });
 });
 
+describe("Sidebar tracked jobs badge", () => {
+  let renderResult;
+
+  afterEach(() => {
+    renderResult?.unmount?.();
+    renderResult = null;
+  });
+
+  it("renders the tracked jobs count with the same navigation badge pattern", () => {
+    renderResult = renderSidebar({ trackedJobsCount: 5 });
+
+    expect(renderResult.container.querySelector('[data-testid="nav-badge-tracked"]')?.textContent).toBe("5");
+  });
+
+  it("does not render a tracked jobs badge when the count is zero", () => {
+    renderResult = renderSidebar({ trackedJobsCount: 0 });
+
+    expect(renderResult.container.querySelector('[data-testid="nav-badge-tracked"]')).toBeNull();
+  });
+});
+
 describe("Sidebar profile guidance", () => {
   let renderResult;
 

@@ -397,6 +397,7 @@ function Dashboard() {
   const [composerFocusToken, setComposerFocusToken] = React.useState(0);
   const [availableJobs, setAvailableJobs] = React.useState([]);
   const [matchingJobsTotal, setMatchingJobsTotal] = React.useState(0);
+  const [trackedJobsCount, setTrackedJobsCount] = React.useState(0);
   const [recommendationFreshness, setRecommendationFreshness] = React.useState(null);
   const [documents, setDocuments] = React.useState({ resume: null, certificates: [], application_resumes: [] });
   const [docsLoading, setDocsLoading] = React.useState(false);
@@ -417,6 +418,7 @@ function Dashboard() {
   const [couponApplying, setCouponApplying] = React.useState(false);
   const [resumeFixCreditBalance, setResumeFixCreditBalance] = React.useState(null);
   const jobsRequestSequenceRef = React.useRef(0);
+  const trackingRequestsRef = React.useRef(new Set());
   const [jobsResponseTick, setJobsResponseTick] = React.useState(0);
   const userProfileRef = React.useRef(userProfile);
   userProfileRef.current = userProfile;
@@ -964,6 +966,29 @@ function Dashboard() {
     fetchJobs();
   }, [fetchJobs, hasJobsAccess]);
 
+  React.useEffect(() => {
+    if (!candidateId) {
+      setTrackedJobsCount(0);
+      return undefined;
+    }
+
+    let cancelled = false;
+    axios
+      .get(`${API}/candidate/${candidateId}/tracked-jobs`)
+      .then((res) => {
+        if (!cancelled) {
+          setTrackedJobsCount(Array.isArray(res.data) ? res.data.length : 0);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTrackedJobsCount(0);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [candidateId]);
+
   // Each response (jobsResponseTick) schedules at most one follow-up poll
   // while the backend reports a pending refresh, so a repeated header value
   // keeps polling instead of stalling.
@@ -1471,6 +1496,8 @@ function Dashboard() {
   const handleTrackJob = async (jobId) => {
     const job = availableJobs.find((j) => j.id === jobId);
     if (!job || job.locked || !candidateId) return;
+    if (trackingRequestsRef.current.has(jobId)) return;
+    trackingRequestsRef.current.add(jobId);
     const willTrack = !job.tracked;
     setAvailableJobs((prev) =>
       prev.map((j) => (j.id === jobId ? { ...j, tracked: willTrack } : j))
@@ -1478,9 +1505,11 @@ function Dashboard() {
     try {
       if (willTrack) {
         await axios.post(`${API}/candidate/${candidateId}/jobs/${jobId}/track`);
+        setTrackedJobsCount((count) => count + 1);
         toast.success(`Tracking ${job.company}`);
       } else {
         await axios.delete(`${API}/candidate/${candidateId}/jobs/${jobId}/track`);
+        setTrackedJobsCount((count) => Math.max(0, count - 1));
         toast("Untracked");
       }
     } catch {
@@ -1488,20 +1517,24 @@ function Dashboard() {
         prev.map((j) => (j.id === jobId ? { ...j, tracked: !willTrack } : j))
       );
       toast.error("Could not update tracking.");
+    } finally {
+      trackingRequestsRef.current.delete(jobId);
     }
   };
 
   const handleApplicationApplied = React.useCallback((jobId) => {
+    const job = availableJobs.find((candidateJob) => candidateJob.id === jobId);
     setAvailableJobs((prev) => prev.map((job) => (
       job.id === jobId ? { ...job, tracked: true, applied: true } : job
     )));
+    if (job && !job.tracked) setTrackedJobsCount((count) => count + 1);
     setSelectedJob((prev) => (
       prev?.id === jobId ? { ...prev, tracked: true, applied: true } : prev
     ));
     // Reconcile server metadata in the background without making the local UI
     // wait for a refresh before moving the job to Tracked Jobs.
     fetchJobs();
-  }, [fetchJobs]);
+  }, [availableJobs, fetchJobs]);
 
   const handleDismissJob = async (jobId, reason = null) => {
     const job = availableJobs.find((j) => j.id === jobId);
@@ -1717,6 +1750,7 @@ function Dashboard() {
             userProfile={userProfile}
             footerIdentity={footerIdentity.name || footerIdentity.email ? footerIdentity : undefined}
             jobsCount={matchingJobsTotal}
+            trackedJobsCount={trackedJobsCount}
             opportunitiesCount={opportunitiesCount}
             onLogout={handleLogout}
             onSettings={() => setSettingsOpen(true)}

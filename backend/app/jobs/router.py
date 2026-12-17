@@ -1271,11 +1271,26 @@ async def get_candidate_jobs(
     def serialize_job(r):
         accessible = not limited or str(r["rec_id"]) in accessible_ids
         if not accessible:
-            # Deliberately omit all job metadata.  These identifiers exist
-            # only to keep the UI list stable; the locked card renders generic
-            # content and cannot invoke job actions.
+            # Keep the access boundary intact: locked rows may expose useful
+            # role details, but never company identity or a direct application
+            # link.  The client renders these fields without a company/logo.
             return {
                 "id": str(r["rec_id"]),
+                "title": r["title"] or "",
+                "location": r["location"] or "",
+                "salary": r["salary_range"] or "",
+                "employment_type": r["employment_type"] or None,
+                "remote_policy": r["remote_policy"] or None,
+                "experience_level": r["experience_level"]
+                or r["experience_required"]
+                or None,
+                "posted_at": r["created_at"].isoformat()
+                if r["created_at"] is not None and hasattr(r["created_at"], "isoformat")
+                else r["created_at"],
+                "skills_required": r["skills_required"] or r["skills"] or [],
+                "description": r["description"] or "",
+                "requirements": r["requirements"] or "",
+                "skills": r["skills"] or [],
                 "locked": True,
                 "match_score": float(r["match_score"])
                 if r["match_score"] is not None

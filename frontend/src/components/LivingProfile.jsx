@@ -129,20 +129,23 @@ function ProfileStrengthBar({ percent }) {
   return (
     <div
       data-testid="profile-strength-bar"
-      className={`profile-strength-meter flex items-center gap-2.5 ${isImproving ? "profile-strength-meter--improving" : ""}`}
+      className={`profile-strength-meter group relative flex items-center gap-2.5 ${isImproving ? "profile-strength-meter--improving" : ""}`}
     >
       <span
         aria-live="polite"
+        aria-describedby="profile-strength-tooltip"
         className="profile-strength-meter__label text-[11.5px] text-[#62578F] font-medium"
       >
-        Profile Meter:{" "}
+        Profile Strength:{" "}
         <span className="text-[#1F1F1F] font-medium">
           {meterLabel}
         </span>
       </span>
       <div
         role="progressbar"
-        aria-label="Profile Meter"
+        aria-label="Profile Strength"
+        aria-describedby="profile-strength-tooltip"
+        tabIndex={0}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent}
@@ -153,6 +156,14 @@ function ProfileStrengthBar({ percent }) {
           style={{ width: `${percent}%` }}
         />
       </div>
+      <span
+        id="profile-strength-tooltip"
+        role="tooltip"
+        data-testid="profile-strength-tooltip"
+        className="pointer-events-none absolute bottom-full left-0 z-20 mb-2 w-max max-w-[260px] rounded-md bg-[#1F1F1F] px-2.5 py-1.5 text-[11px] font-normal leading-snug text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+      >
+        Improve your profile strength to get better opportunities.
+      </span>
     </div>
   );
 }
@@ -1461,46 +1472,38 @@ export function JobsTab({
                   ? Math.round(job.match_score * (job.match_score <= 1 ? 100 : 1))
                   : null;
               const lockedRingValue = Math.min(Math.max(lockedMatchValue ?? 0, 0), 100);
+              const lockedSkills = (Array.isArray(job.skills || job.skills_required)
+                ? (job.skills || job.skills_required)
+                : String(job.skills || job.skills_required || "").split(/[,\n]/))
+                .map((skill) => typeof skill === "string" ? skill.trim() : skill?.name || skill?.skill || "")
+                .filter(Boolean)
+                .slice(0, 6);
+              const lockedDescription = typeof (job.description || job.requirements) === "string"
+                ? (job.description || job.requirements).replace(/<[^>]*>/g, "").trim()
+                : "";
               return (
                 <button
                   key={job.id}
                   type="button"
                   data-testid={`locked-job-card-${job.id}`}
-                  aria-label="Locked job match. View plans to unlock."
+                  aria-label="Locked job details. View plans to unlock."
                   onClick={onLockedJobClick}
-                  className="relative min-h-[104px] w-full overflow-hidden rounded-xl border border-black/[0.06] bg-white text-left shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#62578F]"
+                  className="relative w-full overflow-hidden rounded-xl border border-black/[0.06] bg-white text-left shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#62578F]"
                 >
-                  <div
-                    className="pointer-events-none select-none p-2.5 blur-[7px]"
-                    aria-hidden="true"
-                  >
-                    <div className="h-8 w-8 rounded-lg bg-[#E7E3F0]" />
-                    <div className="mt-2 h-3 w-36 rounded bg-black/[0.12]" />
-                    <div className="mt-2 h-3 w-24 rounded bg-black/[0.08]" />
-                    <div className="mt-3 h-3 w-full rounded bg-black/[0.07]" />
-                    <div className="mt-2 h-3 w-5/6 rounded bg-black/[0.07]" />
-                    <div className="mt-3 flex gap-2">
-                      <span className="h-6 w-20 rounded-full bg-black/[0.08]" />
-                      <span className="h-6 w-20 rounded-full bg-black/[0.08]" />
-                    </div>
-                  </div>
-                  <span className="absolute inset-0 flex items-center justify-between gap-3 bg-white/25 p-2.5 text-left">
-                    <span className="flex min-w-0 flex-1 flex-col justify-center">
-                      <span className="truncate text-[13px] font-semibold text-[#3E394E]">
-                        {job.title}
+                  <span className="block p-3">
+                    <span className="flex items-start justify-between gap-3">
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[15px] font-semibold text-[#1F1F1F]">{job.title || "Role"}</span>
+                        <span className="mt-1 block text-[12px] text-[#4A4A48]">{job.location || "Location not specified"}</span>
                       </span>
-                      <span className="mt-2 flex items-center gap-2">
-                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/95 text-[#62578F] shadow-sm">
-                          <LockKeyhole className="h-3.5 w-3.5" />
-                        </span>
-                        <span className="flex flex-col">
-                          <span className="text-[12px] font-semibold text-[#3E394E]">
-                            Unlock this match
-                          </span>
-                          <span className="text-[11px] text-[#62578F]">View plans</span>
-                        </span>
-                      </span>
+                      <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-[#F2F0F8] px-2.5 py-1 text-[11px] font-semibold text-[#62578F]"><LockKeyhole className="h-3 w-3" />Unlock</span>
                     </span>
+                    {job.salary && <span className="mt-2 block text-[12px] font-medium text-[#1F1F1F]">{job.salary}</span>}
+                    {lockedDescription && <span className="mt-2 block line-clamp-3 text-[12px] leading-relaxed text-[#4A4A48]">{lockedDescription}</span>}
+                    {lockedSkills.length > 0 && <span className="mt-2 flex flex-wrap gap-1.5">{lockedSkills.map((skill) => <span key={skill} className="rounded-full bg-black/[0.04] px-2 py-1 text-[10.5px] text-[#4A4A48]">{skill}</span>)}</span>}
+                    <span className="mt-3 flex items-center gap-2 text-[11px] text-[#62578F]">Unlock this match · View plans</span>
+                  </span>
+                  <span className="absolute right-3 top-3">
                     {lockedMatchValue != null && (
                       <span className="relative flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-[#1F2621] shadow-sm">
                         <svg
