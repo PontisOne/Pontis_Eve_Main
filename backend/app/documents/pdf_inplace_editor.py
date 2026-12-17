@@ -363,6 +363,27 @@ def _heading_section(text: str) -> str | None:
     return _HEADING_KEYS.get(key)
 
 
+_ICON_FONT = re.compile(r"dingbat|symbol|wingding|awesome|icon|material|glyph", re.I)
+
+
+def heading_text(line: Line) -> str:
+    """A line's text without an icon drawn in front of it ("✈ EXPERIENCE")."""
+    chars = [ch for ch in line.chars]
+    index = 0
+    while index < len(chars) and not chars[index].c.strip():
+        index += 1
+    if index < len(chars):
+        first = chars[index]
+        rest = [ch for ch in chars[index + 1 :] if ch.c.strip()]
+        lone = index + 1 < len(chars) and not chars[index + 1].c.strip()
+        if rest and (
+            _ICON_FONT.search(first.style.font)
+            or (lone and first.style.font != rest[0].style.font)
+        ):
+            return "".join(ch.c for ch in chars[index + 1 :]).strip()
+    return line.text
+
+
 class PdfModel:
     """Read-only model of the source PDF: lines, regions, sections."""
 
@@ -458,10 +479,17 @@ class PdfModel:
         best_score, best_xs = 0, []
         for percent in range(20, 81):
             x = width * percent / 100
-            if any(line.x0 < x < line.x1 for line in narrow):
+            # Lines across x are allowed only above both columns (a name or
+            # contact line over a sidebar layout): they are the header.
+            crossing = [line for line in narrow if line.x0 < x < line.x1]
+            band = max((line.y1 for line in crossing), default=-1.0)
+            below = [line for line in narrow if line.y0 > band]
+            left = [line for line in below if line.x1 <= x]
+            right = [line for line in below if line.x0 >= x]
+            if crossing and any(
+                line.y0 < band for line in [*left, *right]
+            ):
                 continue
-            left = [line for line in narrow if line.x1 <= x]
-            right = [line for line in narrow if line.x0 >= x]
             if len(left) < 3 or len(right) < 3:
                 continue
             left_span = (min(ln.y0 for ln in left), max(ln.y1 for ln in left))
@@ -482,6 +510,15 @@ class PdfModel:
                 if any(abs(r.baseline - b) < 1.0 for b in left_baselines)
             )
             if shared > 0.5 * len(right):
+                continue
+            # A column has text of its own, not only dates or contact
+            # details on the rows of the left side.
+            left_shared = sum(
+                1
+                for ln in left
+                if any(abs(ln.baseline - r.baseline) < 1.0 for r in right)
+            )
+            if len(right) - shared < 3 or len(left) - left_shared < 3:
                 continue
             score = min(len(left), len(right))
             if score > best_score:
@@ -584,7 +621,10 @@ class PdfModel:
         last_global: str | None = None
         for line in self.reading_order():
             key = line.region if line.region in {"L", "R"} else "C"
-            section = _heading_section(line.text)
+            section = _heading_section(heading_text(line))
+            if section and self._shares_row(line):
+                # "Tools:" before a list on its row is a label, not a heading.
+                section = None
             if section:
                 line.heading = section
                 current[key] = section
@@ -594,6 +634,17 @@ class PdfModel:
             if key not in current:
                 current[key] = last_global if key == "C" else None
             line.section = current[key]
+
+    def _shares_row(self, line: Line) -> bool:
+        return any(
+            other.id != line.id
+            and other.page == line.page
+            and other.region == line.region
+            and abs(other.baseline - line.baseline) < 1.6
+            and other.text.strip()
+            and _heading_section(heading_text(other)) is None
+            for other in self.lines
+        )
 
     def section_lines(self, section: str) -> list[Line]:
         return [
@@ -1161,9 +1212,12 @@ class _Composer:
             return False
         start = line.chars[line.text_start()].x0
         area = fitz.Rect(start - 20, line.y0 - 1, start - 0.5, line.y1 + 1)
+        # A bullet mark is small next to its text; a bigger dot is a
+        # timeline marker or an icon, not a bullet.
+        limit = 0.6 * line.size
         return any(
-            fitz.Rect(d.get("rect")).width < 12
-            and fitz.Rect(d.get("rect")).height < 12
+            fitz.Rect(d.get("rect")).width <= limit
+            and fitz.Rect(d.get("rect")).height <= limit
             and area.contains(fitz.Rect(d.get("rect")))
             for d in self._drawings(line.page)
         )
