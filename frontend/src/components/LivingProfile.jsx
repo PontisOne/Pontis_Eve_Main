@@ -1627,7 +1627,9 @@ export function JobsTab({
                           {job.title || job.job_title}
                         </h4>
                         <p className="text-[11.5px] text-[#9A9A98] mt-0.5 truncate font-normal">
-                          {job.company} ┬╖ {job.location}
+                          {job.company}
+                          {job.company && job.location ? " " : ""}
+                          {job.location}
                         </p>
                         {job.opportunity_type === "intern" && (
                           <span
@@ -1949,7 +1951,9 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
               <div className="min-w-0">
                 <p className="text-[13px] font-medium text-[#1F1F1F] truncate">{job.title}</p>
                 <p className="text-[11.5px] text-[#9A9A98] truncate font-normal">
-                  {job.company} ┬╖ {job.location}
+                  {job.company}
+                  {job.company && job.location ? " " : ""}
+                  {job.location}
                 </p>
               </div>
             </div>
@@ -2604,7 +2608,8 @@ function OpportunitiesTab({ candidateId, onInterested }) {
           <h2 className="text-[16px] font-semibold text-[#1F1F1F]">{job.title || "Role"}</h2>
           <p className="text-[13px] text-[#4A4A48]">
             {job.company && <span className="font-medium">{job.company}</span>}
-            {job.location && <span> ┬╖ {job.location}</span>}
+            {job.company && job.location && " "}
+            {job.location && <span>{job.location}</span>}
           </p>
         </div>
         {selected.recruiter_message && (
@@ -2699,7 +2704,8 @@ function OpportunitiesTab({ candidateId, onInterested }) {
             </p>
             <p className="text-[12px] text-[#9A9A98] mt-0.5 truncate">
               {job.company}
-              {job.location ? ` ┬╖ ${job.location}` : ""}
+              {job.company && job.location ? " " : ""}
+              {job.location || ""}
             </p>
           </div>
           {!resp && (
