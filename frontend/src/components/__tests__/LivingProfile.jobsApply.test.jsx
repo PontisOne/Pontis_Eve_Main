@@ -108,8 +108,10 @@ describe("JobsTab Apply Now", () => {
 
     act(() => Array.from(container.querySelectorAll("button")).find((button) => button.textContent.includes("Not Applied Yet")).dispatchEvent(new MouseEvent("click", { bubbles: true })));
     expect(container.querySelector('[data-testid="application-follow-up-modal"]')).toBeNull();
+    expect(container.querySelector('[data-testid="jobs-detail-backdrop"]')).toBeNull();
     expect(container.textContent).toContain("Why are you passing on this role?");
     expect(container.textContent).toContain(job.title);
+    expect(dismissSpy).not.toHaveBeenCalled();
     act(() => Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "OK").dispatchEvent(new MouseEvent("click", { bubbles: true })));
     expect(dismissSpy).not.toHaveBeenCalled();
     expect(sessionStorage.getItem("eve:application-follow-up:cand-1")).toBeNull();

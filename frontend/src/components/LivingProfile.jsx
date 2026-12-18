@@ -1245,6 +1245,10 @@ export function JobsTab({
   const [improvementJob, setImprovementJob] = React.useState(null);
   const [improvementData, setImprovementData] = React.useState(null);
   const handleFollowUpNotApplied = React.useCallback((job) => {
+    // The follow-up is opened from the job details flow. Close that layer in
+    // the same transition so it cannot cover the reason modal after the
+    // application follow-up unmounts.
+    setDetailJob(null);
     setFollowUpReasonOnly(true);
     setPendingDismissJob(job);
   }, []);
@@ -1778,6 +1782,8 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
   const [improvementJob, setImprovementJob] = React.useState(null);
   const [improvementData, setImprovementData] = React.useState(null);
   const handleFollowUpNotApplied = React.useCallback((job) => {
+    // Keep the reason modal as the only active modal when the follow-up closes.
+    setDetailJob(null);
     setFollowUpReasonOnly(true);
     setPendingDismissJob(job);
   }, []);
