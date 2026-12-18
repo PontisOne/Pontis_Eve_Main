@@ -177,19 +177,24 @@ def has_sufficient_deterministic_metadata(job: dict[str, Any]) -> bool:
 
 
 def has_sufficient_global_provider_metadata(job: dict[str, Any]) -> bool:
-    """Whether Fantastic or TheirStack retained both usable provider skill arrays."""
+    """Whether a global-provider job has a completed skill split.
+
+    Provider ``skills`` are general discovery metadata and do not prove that
+    the description was analyzed for mandatory/preferred skills.  The
+    persisted ``skill_extraction`` payload is written only after a successful
+    extraction and deliberately records an empty ``must_have_skills`` list
+    when no mandatory skills were found.
+    """
     if job.get("ats_type") not in {"fantastic", "theirstack"}:
         return False
-    return bool(
-        _clean_extracted_skills(
-            merge_skills(
-                job.get("skills"),
-                job.get("skills_required"),
-                job.get("technologies"),
-                job.get("technology_slugs"),
-            ),
-            job,
-        )
+    structured = job.get("structured_data")
+    if not isinstance(structured, dict):
+        return False
+    if structured.get("metadata_extraction_status") != "complete":
+        return False
+    extraction = structured.get("skill_extraction")
+    return isinstance(extraction, dict) and isinstance(
+        extraction.get("must_have_skills"), list
     )
 
 

@@ -24,9 +24,11 @@ def _isolate_embedding_and_qdrant(monkeypatch):
     """Keep URL-sync unit tests independent of configured external services."""
     embedding = ModuleType("app.job_ingestion.embedding_service")
     embedding.generate_job_embedding = lambda job: [0.0] * 384
+    embedding.build_job_text = lambda job: str(job)
     qdrant = ModuleType("app.job_ingestion.qdrant_service")
     qdrant.ensure_collection = lambda: None
     qdrant.upsert_job_embedding = lambda *args, **kwargs: True
+    qdrant.delete_job_embedding = lambda *args, **kwargs: True
     monkeypatch.setitem(sys.modules, "app.job_ingestion.embedding_service", embedding)
     monkeypatch.setitem(sys.modules, "app.job_ingestion.qdrant_service", qdrant)
 
@@ -102,6 +104,13 @@ class FakeSession:
                     ]
                 )
             return FakeResult([])
+
+        if (
+            "from job_descriptions" in sql_lower
+            and "select id, ats_job_id, ats_type, title" in sql_lower
+        ):
+            row = self.state.get("job_row")
+            return FakeResult([row] if row else [{"id": params.get("id")}])
 
         if "update job_descriptions" in sql_lower:
             # Existing ATS rows are intentionally refreshed on every
@@ -195,6 +204,12 @@ class FakeSession:
         if "insert into job_descriptions" in sql_lower:
             self.state["insert_called"] = True
             return FakeResult([("new-job-id",)])
+
+        if "insert into job_change_events" in sql_lower:
+            return FakeResult([])
+
+        if "update job_change_events" in sql_lower:
+            return FakeResult([])
 
         raise AssertionError(f"Unexpected SQL: {sql}")
 

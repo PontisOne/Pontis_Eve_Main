@@ -143,7 +143,10 @@ async def test_theirstack_url_match_never_overrides_provider_stable_identity(
         "description": "Old",
         "skills": ["Python"],
         "skills_required": ["Python"],
-        "structured_data": {"metadata_extraction_status": "complete"},
+        "structured_data": {
+            "metadata_extraction_status": "complete",
+            "skill_extraction": {"must_have_skills": ["Python"]},
+        },
     }
     persisted = []
 
