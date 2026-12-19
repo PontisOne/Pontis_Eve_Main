@@ -109,11 +109,11 @@ function MatchScoreBar({ baseline, previous, current, updating, impact, progress
           {updating
             ? <span className="inline-flex items-center gap-1.5" data-testid="match-score-updating"><span className="inline-block h-2 w-2 animate-pulse rounded-full bg-[#70659A]" />Updating your score…</span>
             : impact
-              ? <span data-testid="match-score-impact">Last update: <strong>{impact.delta == null ? "score unchanged" : `${signed(impact.delta)} points`}</strong> · {impact.label}</span>
+              ? <span data-testid="match-score-impact">Last change: <strong>{impact.delta == null || impact.delta === 0 ? "score unchanged" : `${signed(impact.delta)} points`}</strong> · {impact.label}</span>
               : "Your score updates automatically each time your resume changes."}
         </p>
         {result?.eligibility_warning && <p className="text-xs font-medium text-amber-800" data-testid="resume-eligibility-warning">{result.eligibility_warning}</p>}
-        {result && !result.eligibility_warning && result.score_delta === 0 && <p className="text-xs text-slate-500" data-testid="match-score-flat">The score did not change; the job may need stronger evidence for this skill.</p>}
+        {result && !result.eligibility_warning && result.score_delta === 0 && impact?.addedSkill && <p className="text-xs text-slate-500" data-testid="match-score-flat">A skill counts more once a line in your experience shows where you used it.</p>}
         <p className="text-xs text-slate-500">
           {experienceRequirement ? `Experience required: ${experienceRequirement} · Your resume: ${experienceYears ? `${experienceYears} years` : "not specified"}` : "No specific experience requirement for this job."}
         </p>
@@ -200,6 +200,7 @@ export default function ResumeEditor() {
   const [chatMessages, setChatMessages] = React.useState([]);
   const [chatLoading, setChatLoading] = React.useState(true);
   const [chatInput, setChatInput] = React.useState("");
+  const chatInputRef = React.useRef(null);
   const [chatBusy, setChatBusy] = React.useState(false);
   const [chatError, setChatError] = React.useState("");
   const [pendingSuggestion, setPendingSuggestion] = React.useState(null);
@@ -449,8 +450,20 @@ export default function ResumeEditor() {
   const removeSectionItem = (node) => {
     if (node.kind === "added") { undo([node.change_id]); return; }
     applyDirect([node.kind === "skill"
-      ? sectionChange(node, { action: "remove_text", original_text: plain(node.label), item_key: node.key })
+      ? sectionChange(node, { action: "remove_text", original_text: plain(node.label), item_key: node.item_key ?? node.key })
       : sectionChange(node, { action: "remove_item", item_key: node.key, item_kind: node.kind })]);
+  };
+  // "Edit on resume": a box on the page edited or removed in place. The
+  // wording is quoted from the page, so the change finds it in the file.
+  const editPart = (part, text) => editLine({ kind: "replace", original: plain(part.text), content: text });
+  const removePart = (part) => applyDirect([sectionChange(
+    { section: part.kind === "skill" ? "skills" : "document", text: part.text },
+    { action: "remove_text", original_text: plain(part.text) },
+  )]);
+  const askEveAbout = (part) => {
+    const label = plain(part.label || part.text).slice(0, 80);
+    setChatInput(`About "${label}" on my resume: `);
+    chatInputRef.current?.focus();
   };
   const moveSectionItem = (node, direction) => applyDirect([sectionChange(node, { action: "move_item", item_key: node.key, item_kind: node.kind, direction })]);
   const appliedSkillChange = (target) => [...appliedDocumentChanges, ...list(resume?.document_changes)]
@@ -648,6 +661,9 @@ export default function ResumeEditor() {
       const before = state.scores.current;
       setImpact({
         delta: nextScore != null && before != null ? nextScore - before : null,
+        // Only an added skill can need more evidence; a removal or a rewrite
+        // that leaves the score flat needs no explanation.
+        addedSkill: placed.some((change) => change.action === "add_skill"),
         label: placed.length ? summarizeChanges(placed) : sentRemoved.length ? (sentRemoved.length === 1 ? "Undid a change" : `Undid ${sentRemoved.length} changes`) : "Saved your edits",
       });
       // The claim used above is consumed by the successful save.
@@ -801,7 +817,7 @@ export default function ResumeEditor() {
       <article className={`order-2 bg-white shadow-lg transition-shadow ${mobileTab === "resume" ? "" : "hidden"} lg:block ${hasOriginal ? "p-4 md:p-6" : "min-h-[1056px] px-8 py-12 md:px-16"} ${applyingSuggestion ? "ring-2 ring-[#70659A] shadow-xl" : ""}`} data-testid="resume-document">
         {applyingSuggestion && <div className="mb-4 flex items-center gap-2 rounded-lg bg-violet-50 px-3 py-2 text-xs text-violet-800" role="status"><span className="inline-block h-2 w-2 animate-pulse rounded-full bg-violet-600" /> Eve is placing the approved update in the correct section…</div>}
         {unplacedNotice.length > 0 && <p className="mb-4 rounded bg-amber-50 p-3 text-sm text-amber-900" data-testid="resume-unplaced-notice">{unplacedNotice.length === 1 ? `"${unplacedNotice[0]}" doesn't fit into an existing section of your resume, so it was left out.` : `${unplacedNotice.length} changes don't fit into existing sections of your resume, so they were left out: ${unplacedNotice.map((item) => `"${item}"`).join(", ")}.`} Ask Eve for a shorter wording or a different place for it.</p>}
-        {hasOriginal && <ResumeCanvas candidateId={candidateId} recommendationId={recommendationId} changes={unsavedChanges} previewChanges={openChanges} removedIds={removedIds} savedChanges={appliedDocumentChanges} refreshKey={result} onEditLine={editLine} onUnavailable={() => setOriginalMissing(true)} onUndo={undo} onAcceptPreview={(id) => applyChanges([id], { rejectRest: false })} onRejectPreview={rejectOne} onRendered={(draft) => setPreviewUnplacedIds(list(draft?.unplaced_change_ids))} />}
+        {hasOriginal && <ResumeCanvas candidateId={candidateId} recommendationId={recommendationId} changes={unsavedChanges} previewChanges={openChanges} removedIds={removedIds} savedChanges={appliedDocumentChanges} refreshKey={result} onEditLine={editLine} onUnavailable={() => setOriginalMissing(true)} onUndo={undo} onAcceptPreview={(id) => applyChanges([id], { rejectRest: false })} onRejectPreview={rejectOne} onRendered={(draft) => setPreviewUnplacedIds(list(draft?.unplaced_change_ids))} onEditPart={editPart} onRemovePart={removePart} onAskEve={askEveAbout} />}
         {originalMissing && <p className="mb-4 rounded bg-amber-50 p-3 text-sm text-amber-800" data-testid="resume-original-missing">We couldn't find your uploaded resume file, so it can't be edited directly. Upload your resume again from your profile to edit it here; until then you can edit the text below.</p>}
         <details open={!hasOriginal} className={hasOriginal ? "mt-6 rounded-lg border bg-slate-50 p-4" : ""} data-testid="resume-text-editor">
         <summary className={hasOriginal ? "cursor-pointer text-sm font-medium text-slate-700" : "sr-only"}>What Eve reads from your resume (used for job matching)</summary>
@@ -816,14 +832,14 @@ export default function ResumeEditor() {
         </details>
       </article>
       <aside className={`order-1 space-y-4 ${mobileTab === "eve" ? "" : "hidden"} lg:block`}>
-        {hasOriginal && <ResumeSections candidateId={candidateId} recommendationId={recommendationId} changes={unsavedChanges} removedIds={removedIds} refreshKey={result} disabled={saving} onRemove={removeSectionItem} onMove={moveSectionItem} />}
+        {hasOriginal && <ResumeSections candidateId={candidateId} recommendationId={recommendationId} changes={unsavedChanges} removedIds={removedIds} refreshKey={result} disabled={saving} onRemove={removeSectionItem} onMove={moveSectionItem} onEditField={editPart} onRemoveField={removePart} />}
         <SkillGapPanel skillGaps={skillGaps.map((item) => ({ ...item, skillKey: skillKey(item.skill) }))} confirmations={skillConfirmations} requests={gapRequests} added={addedGapKeys} needsLine={needsLineGapKeys} onAction={actOnGap} disabled={chatBusy || chatLoading} progress={progress} />
         <section className="flex max-h-[75vh] min-h-[480px] flex-col rounded-xl bg-white p-5 shadow-sm" data-testid="eve-chat-panel">
           <div className="flex items-start justify-between gap-3"><div><p className="text-base font-semibold">AI Chat - Eve</p><p className="mt-1 text-xs text-slate-600">Eve suggests changes for this job and previews them on your resume. Nothing is applied until you approve it.</p></div><button type="button" data-testid="eve-chat-reset" onClick={resetChat} disabled={chatBusy || chatLoading} className="shrink-0 rounded-lg bg-black/[.05] px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50">Start over</button></div>
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto py-4" data-testid="eve-chat-history">{chatLoading && chatMessages.length === 0 && <p className="text-xs text-slate-500" data-testid="eve-chat-loading">Eve is comparing your resume with this job…</p>}{!chatLoading && chatMessages.length === 0 && <p className="rounded-lg bg-[#EEEAF8] p-3 text-sm">Tell me which part of your resume you would like to improve for this job.</p>}{chatMessages.map((item, index) => <div key={item.id || index} className={`whitespace-pre-wrap rounded-lg p-3 text-sm ${item.role === "user" ? "ml-6 bg-slate-100" : "mr-6 bg-[#EEEAF8]"}`}>{item.content}</div>)}{chatBusy && <p className="text-xs text-slate-500">Eve is thinking...</p>}</div>
           {openChanges.length > 0 && <ResumeSuggestionCard suggestion={{ ...pendingSuggestion, document_changes: openChanges }} onApply={(ids) => applySuggestion(ids)} onReject={rejectSuggestion} disabled={chatBusy} unplacedIds={previewUnplacedIds} />}
           {showQuickReplies && <div className="mb-2 flex flex-wrap gap-2" data-testid="eve-quick-replies">{QUICK_REPLIES.map((reply) => <button type="button" key={reply} onClick={() => sendMessage(reply)} className="rounded-full bg-[#EEEAF8] px-3 py-1 text-xs font-medium text-[#2E2650] hover:bg-[#E0DAF3]">{reply}</button>)}</div>}
-          <form onSubmit={sendChat} className="flex gap-2"><input value={chatInput} onChange={(event) => setChatInput(event.target.value)} placeholder="Ask Eve about this job or your resume..." className="min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm" aria-label="Message Eve" /><button type="submit" disabled={chatBusy || !chatInput.trim()} className="rounded-lg bg-[#70659A] px-4 py-2 text-sm text-white disabled:opacity-50">Send</button></form>
+          <form onSubmit={sendChat} className="flex gap-2"><input ref={chatInputRef} value={chatInput} onChange={(event) => setChatInput(event.target.value)} placeholder="Ask Eve about this job or your resume..." className="min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm" aria-label="Message Eve" /><button type="submit" disabled={chatBusy || !chatInput.trim()} className="rounded-lg bg-[#70659A] px-4 py-2 text-sm text-white disabled:opacity-50">Send</button></form>
           {chatError && <p className="mt-2 text-xs text-red-700">{chatError}</p>}
         </section>
         {result && (result.newly_matched_skills?.length > 0 || result.remaining_missing_skills?.length > 0) && <section className="rounded-xl bg-emerald-50 p-4 text-xs text-slate-700" data-testid="resume-save-result">{result.newly_matched_skills?.length > 0 && <p>Newly matched: {result.newly_matched_skills.join(", ")}</p>}{result.remaining_missing_skills?.length > 0 && <p className="mt-1">Remaining gaps: {result.remaining_missing_skills.join(", ")}</p>}</section>}

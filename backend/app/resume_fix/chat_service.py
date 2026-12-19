@@ -287,15 +287,65 @@ async def clear_messages(
 # ---------------------------------------------------------------------------
 
 
+def _close_json(text: str) -> str:
+    """A reply cut off mid-object, closed where it stopped.
+
+    The model sometimes stops writing a change part-way and pads the rest of
+    its tokens with whitespace. Everything it wrote before is kept: an open
+    string is dropped (a cut word such as "Ka" for "Kafka" is never kept),
+    so is a dangling comma, key or colon, and the
+    open objects and lists are closed. Missing fields fall back to their
+    defaults (a change without "direct" stays a suggestion that needs a yes).
+    """
+    stack: list[str] = []
+    in_string = escaped = False
+    string_start = 0
+    for index, ch in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string, string_start = True, index
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]" and stack:
+            stack.pop()
+    out = text[:string_start] if in_string else text
+    while True:
+        trimmed = out.rstrip()
+        if trimmed.endswith(","):
+            trimmed = trimmed[:-1]
+        # A key with no value yet: drop it ("direct": / "direct").
+        trimmed = (
+            re.sub(r',?\s*"[^"]*"\s*:?\s*$', "", trimmed)
+            if re.search(r'[{,]\s*"[^"]*"\s*:?\s*$', trimmed)
+            else trimmed
+        )
+        if trimmed == out:
+            break
+        out = trimmed
+    return out + "".join(reversed(stack))
+
+
 def _parse_json_object(raw: str) -> dict[str, Any]:
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(raw or "").strip())
     try:
         payload = json.loads(cleaned)
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-        if not match:
-            raise ValueError("Eve returned no JSON object") from None
-        payload = json.loads(match.group())
+        try:
+            payload = json.loads(match.group()) if match else None
+        except json.JSONDecodeError:
+            payload = None
+        if payload is None:
+            start = cleaned.find("{")
+            if start < 0:
+                raise ValueError("Eve returned no JSON object") from None
+            payload = json.loads(_close_json(cleaned[start:]))
     if not isinstance(payload, dict):
         raise ValueError("Eve returned a non-object payload")
     return payload
@@ -341,7 +391,7 @@ async def generate_reply(
         model=model,
         messages=build_llm_messages(context, history, latest_message),
         temperature=0.3,
-        max_tokens=1500,
+        max_tokens=1000,
         response_format=RESPONSE_SCHEMA,
         _telemetry=telemetry or {},
     )
@@ -447,7 +497,29 @@ def find_entry_index(entries: list[Any], identifier: str | None) -> int | None:
         label = _normalize_space(entry_label(entry)).casefold()
         if label and (target in label or label in target):
             matches.append(index)
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        return None
+    # "Acme Pay, Backend Engineer" or "Backend Engineer at Acme Pay": the
+    # entry most of whose own fields the identifier names, if only one does.
+    scores = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        named = sum(
+            1
+            for field in ENTRY_LABEL_FIELDS
+            if (value := _normalize_space(entry.get(field)).casefold())
+            and re.search(rf"(?<!\w){re.escape(value)}(?!\w)", target)
+        )
+        if named:
+            scores.append((named, index))
+    if not scores:
+        return None
+    best = max(score for score, _index in scores)
+    top = [index for score, index in scores if score == best]
+    return top[0] if len(top) == 1 else None
 
 
 def _entry_text(entry: Any) -> str:
@@ -741,6 +813,8 @@ def _validate_change(
     action = raw.get("action")
     if action == "update_entry":
         action = "add_detail"
+    if action == "replace_text" and not _normalize_space(raw.get("content")):
+        action = "remove_text"  # "replace my name with nothing" is a removal
     if section not in SECTION_ACTIONS or action not in SECTION_ACTIONS[section]:
         raise ValueError(f"unsupported {action} on {section}")
     content = _normalize_space(raw.get("content"))
@@ -1548,6 +1622,206 @@ def describe_change(change: dict[str, Any]) -> str:
     if action == "add_skill":
         return f"added {content} to your skills"
     return f'added "{content}"'
+
+
+# Removing these leaves a recruiter with no way to know or reach the
+# candidate: Eve asks once and removes them only after a yes.
+RISKY_HEADER_PARTS = {
+    "name": "your name",
+    "email": "your email",
+    "phone": "your phone number",
+}
+_YES = re.compile(
+    r"^\W*(?:yes|yeah|yep|yup|sure|ok|okay|confirm(?:ed)?|go ahead|do it|"
+    r"please do|remove it|delete it|haan|ha)\b",
+    re.IGNORECASE,
+)
+
+
+def hold_risky_removals(
+    changes: list[dict[str, Any]],
+    header: Iterable[dict[str, Any]],
+    last_assistant_message: str,
+    latest_message: str | None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Keep a removal of the name, email or phone until the candidate said
+    yes to Eve asking about it; return the changes to make and the question
+    to ask instead, if any."""
+    risky = [
+        field
+        for field in header
+        if field.get("kind") in RISKY_HEADER_PARTS and str(field.get("text") or "")
+    ]
+    if not risky:
+        return changes, None
+    asked = _normalize_space(last_assistant_message).casefold()
+    confirmed = bool(_YES.match(latest_message or ""))
+    kept: list[dict[str, Any]] = []
+    held: list[dict[str, Any]] = []
+    for change in changes:
+        target = _normalize_space(change.get("original_text")).casefold()
+        field = next(
+            (
+                f
+                for f in risky
+                if change.get("action") == "remove_text"
+                and target
+                and _normalize_space(f["text"]).casefold() in target
+            ),
+            None,
+        )
+        if field is not None:
+            if not (confirmed and _normalize_space(field["text"]).casefold() in asked):
+                held.append(field)
+                continue
+            # The candidate said yes to removing exactly this: do it now.
+            change = {**change, "direct": True}
+        kept.append(change)
+    if not held:
+        return kept, None
+    field = held[0]
+    question = (
+        f"Just checking before I do that: remove {RISKY_HEADER_PARTS[field['kind']]}"
+        f' ("{_normalize_space(field["text"])}") from this resume? Recruiters use it'
+        " to know and reach you. Say yes and I'll remove it."
+    )
+    return kept, question
+
+
+_FOLLOW_UPS = (
+    "You can undo it anytime. What else should we change?",
+    "What's next?",
+    "Anything else you'd like to adjust?",
+    "Want to work on another part?",
+)
+
+
+def direct_edit_message(done: str, follow_up: str | None, turn: int = 0) -> str:
+    """What Eve says after making an edit the candidate asked for: what she
+    did, in her own voice, then the next question if there is one. The
+    closing words change from turn to turn, as a person's would."""
+    message = f"Done, I {done}."
+    if follow_up:
+        return f"{message} {follow_up.strip()}"
+    return f"{message} {_FOLLOW_UPS[turn % len(_FOLLOW_UPS)]}"
+
+
+_CLAIMS_DONE = re.compile(
+    r"^\W*(?:done|added|removed|changed|updated|renamed|replaced|deleted)\b"
+    r"|\b(?:i've|i have|i)\s+(?:just\s+)?(?:added|removed|changed|updated|"
+    r"renamed|replaced|rewrote|deleted)\b"
+    r"|\bi(?:'ll| will)\s+(?:now\s+)?(?:add|remove|change|update|rename|put)\b",
+    re.IGNORECASE,
+)
+
+
+_ASKS_WHAT_THEY_DID = re.compile(
+    r"\b(?:what|which|how)\b[^?]{0,80}\b(?:did|do|have)\s+you\b[^?]*\?",
+    re.IGNORECASE,
+)
+
+
+def drop_lines_still_asked(
+    changes: list[dict[str, Any]], message: str
+) -> list[dict[str, Any]]:
+    """While Eve is still asking what the candidate did, she has no line to
+    offer yet: a suggested experience line in the same reply would be built
+    from the job's words, not the candidate's."""
+    if not _ASKS_WHAT_THEY_DID.search(message or ""):
+        return changes
+    return [
+        change
+        for change in changes
+        if change.get("direct")
+        or change.get("action") not in {"add_detail", "add_entry"}
+    ]
+
+
+_REMOVE_VERB = re.compile(
+    r"\b(?:remove|delete|drop|take\s+out|get\s+rid\s+of|erase)\b", re.IGNORECASE
+)
+_CHANGE_VERB = re.compile(
+    r"\b(?:change|rename|replace|update|correct|fix|make|set|switch)\b", re.IGNORECASE
+)
+
+
+def promote_spelled_out(
+    changes: list[dict[str, Any]], latest_message: str | None
+) -> list[dict[str, Any]]:
+    """An edit the candidate spelled out in this message is done at once,
+    even when Eve marked it a suggestion: "remove AWS from my skills" needs
+    no second approval. Only removals of words they quoted and rewrites to
+    words they typed qualify; everything else still waits for a yes."""
+    said = _normalize_space(latest_message).casefold()
+    if not said:
+        return changes
+    promoted = []
+    for change in changes:
+        action = change.get("action")
+        original = _normalize_space(change.get("original_text")).casefold()
+        content = _normalize_space(change.get("content")).casefold()
+        spelled = (
+            action == "remove_text"
+            and original
+            and original in said
+            and _REMOVE_VERB.search(said)
+        ) or (
+            action == "replace_text"
+            and content
+            and content in said
+            and _CHANGE_VERB.search(said)
+        )
+        promoted.append({**change, "direct": True} if spelled else change)
+    return promoted
+
+
+def suggestion_message(changes: list[dict[str, Any]], message: str) -> str:
+    """Eve's words for changes that still need the candidate's approval:
+    never "done" for something that is not applied yet."""
+    if not changes or not _CLAIMS_DONE.search(message or ""):
+        return message
+    if len(changes) > 1:
+        return (
+            f"Here are {len(changes)} changes I'd make for this job. Approve the"
+            " ones you like below, or tell me what to change."
+        )
+    change = changes[0]
+    content = _normalize_space(change.get("content")).lstrip("•-* ")
+    original = _normalize_space(change.get("original_text"))
+    action = change.get("action")
+    if action == "remove_text":
+        return f'Shall I remove "{original}"? Approve it below if you want it gone.'
+    if action == "replace_text":
+        return (
+            f'I\'d change "{original}" to "{content}". Approve it below if it'
+            " looks right."
+        )
+    where = _normalize_space(change.get("target_entry_identifier"))
+    place = f" for your {where} role" if where else ""
+    return (
+        f'How about this line{place}: "{content}"? Approve it below if it looks'
+        " right, or tell me how you'd put it."
+    )
+
+
+def undo_message(undone: list[dict[str, Any]]) -> str:
+    """What came back after an undo, in a few words."""
+    if len(undone) != 1:
+        return f"Undone: I took back {len(undone)} changes. What would you like next?"
+    change = undone[0]
+    action = change.get("action")
+    content = _normalize_space(change.get("content"))
+    original = _normalize_space(change.get("original_text"))
+    if action == "replace_text":
+        return f'Undone: "{original}" is back as it was.'
+    if action in {"remove_text", "remove_item"}:
+        first = original.splitlines()[0] if original else "that part"
+        return f'Undone: "{first}" is back on your resume.'
+    if action == "add_skill":
+        return f"Undone: {content} is off your skills again."
+    if action == "move_item":
+        return "Undone: that part is back in its place."
+    return "Undone: that line is gone again."
 
 
 def resolve_undo(undo: Any, changes: Iterable[Any]) -> list[str]:

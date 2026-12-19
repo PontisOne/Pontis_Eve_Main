@@ -98,6 +98,10 @@ EXTRA_HEADINGS = {
         "experience summary",
         "internships",
         "internship",
+        "internship experience",
+        "relevant experience",
+        "freelance experience",
+        "industry experience",
     ),
     "projects": ("academic projects", "key projects", "project experience", "project"),
     "education": (
@@ -114,6 +118,9 @@ EXTRA_HEADINGS = {
         "licenses and certifications",
         "training",
         "certification",
+        "certifications and courses",
+        "courses and certifications",
+        "licenses",
     ),
 }
 _HEADING_KEYS = {
@@ -356,8 +363,14 @@ def _split_on_gaps(chars: list[Char]) -> list[list[Char]]:
 _PAGE_NUMBER = re.compile(r"^\s*(page\s*)?\d+(\s*(of|/)\s*\d+)?\s*$", re.IGNORECASE)
 
 
+def heading_key(text: str) -> str:
+    """One key for "Skills & Tools", "SKILLS AND TOOLS" and "Skills\xa0Tools"."""
+    text = re.sub(r"\s*&\s*", " and ", text.replace("\xa0", " "))
+    return re.sub(r"[^a-z]", "", text.casefold())
+
+
 def _heading_section(text: str) -> str | None:
-    key = re.sub(r"[^a-z]", "", text.casefold())
+    key = heading_key(text)
     if not 3 <= len(key) <= 45:
         return None
     return _HEADING_KEYS.get(key)
@@ -486,9 +499,7 @@ class PdfModel:
             below = [line for line in narrow if line.y0 > band]
             left = [line for line in below if line.x1 <= x]
             right = [line for line in below if line.x0 >= x]
-            if crossing and any(
-                line.y0 < band for line in [*left, *right]
-            ):
+            if crossing and any(line.y0 < band for line in [*left, *right]):
                 continue
             if len(left) < 3 or len(right) < 3:
                 continue
@@ -753,9 +764,7 @@ class _Resolver:
             if line.page in self.model.unsafe_pages:
                 raise InplaceEditError("page layout cannot be edited safely")
 
-    def _replace(
-        self, change: dict[str, Any], section: str | None
-    ) -> _Op | list[_Op]:
+    def _replace(self, change: dict[str, Any], section: str | None) -> _Op | list[_Op]:
         removal = change.get("action") == "remove_text"
         every = change.get("all_occurrences") is True
         pattern = _pattern(change.get("original_text") or "")
@@ -769,7 +778,20 @@ class _Resolver:
         if skill_line is not None:
             # The section view names the exact skills line of the token.
             token = _token(change.get("original_text") or "")
+            # A wrapped skill ("Basic REST API" / "development") goes on to
+            # the next line of the same column.
+            order = self.model.reading_order()
+            at = next(i for i, ln in enumerate(order) if ln.id == skill_line.id)
+            lines = [skill_line]
+            if at + 1 < len(order) and (
+                order[at + 1].page == skill_line.page
+                and order[at + 1].region == skill_line.region
+                and not order[at + 1].heading
+            ):
+                lines.append(order[at + 1])
             matches = self._search(token, [skill_line])[:1] if token else []
+            if token and not matches and len(lines) > 1:
+                matches = self._search(token, lines)[:1]
             if not matches:
                 raise InplaceEditError("skill was not found on its line")
             lines, start, end = matches[0]
@@ -1533,7 +1555,10 @@ class _Composer:
             affected |= {
                 key
                 for key, order in self._outline.order.items()
-                if any(a is not b for a, b in zip(order, self.rows.get(key, []), strict=False))
+                if any(
+                    a is not b
+                    for a, b in zip(order, self.rows.get(key, []), strict=False)
+                )
             }
         # Every chain of an edited page is laid out (most in place), so the
         # rebuilt page can be written in reading order.

@@ -23,6 +23,11 @@ const outline = [
   ] }),
 ];
 
+const header = [
+  { key: "name", kind: "name", section: "document", label: "Name", text: "Asha Rao", risky: true, sure: true },
+  { key: "email:3:0", kind: "email", section: "document", label: "Email", text: "asha@mail.com", risky: true, sure: true },
+];
+
 let saves;
 let outlineBodies;
 function routeRequests() {
@@ -32,7 +37,7 @@ function routeRequests() {
   });
   axios.post.mockImplementation(async (url, body) => {
     if (url.endsWith("/resume/draft")) return { data: { pages: [page], unplaced_change_ids: [] } };
-    if (url.endsWith("/resume/outline")) { outlineBodies.push(body); return { data: { supported: true, sections: outline } }; }
+    if (url.endsWith("/resume/outline")) { outlineBodies.push(body); return { data: { supported: true, sections: outline, header } }; }
     if (url.endsWith("/resume-fix-credit-claim")) return { data: { claim_id: `claim-${saves.length}` } };
     saves.push(body.profile_updates);
     return { data: { match_score: 50, profile: { candidate_id: "candidate-1" }, recommendation_resume: { applied_document_change_ids: [], applied_document_changes: [] } } };
@@ -95,6 +100,30 @@ describe("ResumeEditor section view", () => {
     expect(sent.every((change) => change.direct && change.requires_approval && change.candidate_evidence)).toBe(true);
     // The outline is read again with the unsaved changes applied.
     expect(outlineBodies.at(-1).document_changes.length).toBeGreaterThan(0);
+    await unmount();
+  });
+
+  it("edits personal info in place and asks before removing the name", async () => {
+    const { container, unmount } = await renderEditor();
+    const fields = container.querySelectorAll('[data-testid="resume-personal-field"]');
+    expect(Array.from(fields).map((item) => item.dataset.kind)).toEqual(["name", "email"]);
+
+    await act(async () => { byLabel(container, "Edit email: asha@mail.com").click(); });
+    const input = byLabel(container, "Edit email");
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+    await act(async () => { setter.call(input, "asha.rao@mail.com"); input.dispatchEvent(new Event("input", { bubbles: true })); });
+    await act(async () => { byLabel(container, "Save email").click(); });
+
+    await act(async () => { byLabel(container, "Remove name: Asha Rao").click(); });
+    expect(container.querySelector('[data-testid="resume-section-confirm"]').textContent).toContain("Remove your name?");
+    await act(async () => { byLabel(container, "Yes, remove name: Asha Rao").click(); });
+    await waitForAutoSave();
+
+    const sent = saves.at(-1).document_changes;
+    expect(sent.map((change) => [change.action, change.original_text, change.content])).toEqual([
+      ["replace_text", "asha@mail.com", "asha.rao@mail.com"],
+      ["remove_text", "Asha Rao", ""],
+    ]);
     await unmount();
   });
 });

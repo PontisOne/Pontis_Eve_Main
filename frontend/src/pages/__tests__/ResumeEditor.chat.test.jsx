@@ -207,6 +207,7 @@ describe("ResumeEditor Fix My Resume chat", () => {
 
     expect(byTestId(container, "resume-canvas")).not.toBeNull();
     expect(byTestId(container, "resume-text-editor").open).toBe(false);
+    await act(async () => { byTestId(container, "resume-edit-toggle").click(); });
     await act(async () => { byTestId(container, "resume-canvas-line").click(); });
     const area = container.querySelector('textarea[aria-label="Edit this line"]');
     const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;

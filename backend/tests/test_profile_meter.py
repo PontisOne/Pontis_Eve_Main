@@ -433,7 +433,9 @@ def test_runner_merge_respects_editor_removal_until_mentioned_again() -> None:
 LONG = (
     "That's a really interesting move from payments into platform work, and it "
     "says a lot about how you think about reliability. I'd love to understand "
-    "more about it. Could you tell me about the kinds of roles you are "
+    "more about it. Platform teams value exactly that kind of judgement, and "
+    "your payments background gives you a story most platform engineers do "
+    "not have. Could you tell me about the kinds of roles you are "
     "considering, the level you are aiming for and which industries you would "
     "prefer?"
 )
@@ -493,12 +495,14 @@ async def test_generate_rewrites_a_long_reply(monkeypatch) -> None:
     assert calls and calls[0][-1]["content"] == eve_v3.BREVITY_CORRECTION
 
 
-def test_chat_prompt_asks_for_one_line_questions() -> None:
+def test_chat_prompt_is_human_with_one_line_questions() -> None:
     from app.profile import eve_prompts
 
-    assert "two short lines at most" in eve_prompts.CHAT_PROMPT
-    assert "one simple, clear line of under 15 words" in eve_prompts.CHAT_PROMPT
-    assert "two to four short sentences" not in eve_prompts.CHAT_PROMPT
+    assert "usually one to three short sentences" in eve_prompts.CHAT_PROMPT
+    assert "Each question is one simple, clear line" in eve_prompts.CHAT_PROMPT
+    assert "At most one question per message" in eve_prompts.CHAT_PROMPT
+    assert "two short lines at most" not in eve_prompts.CHAT_PROMPT
+    assert "about twelve questions" not in eve_prompts.CHAT_PROMPT
 
 
 def _context() -> eve_v3.ChatContext:

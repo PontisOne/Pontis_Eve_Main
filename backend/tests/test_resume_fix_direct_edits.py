@@ -402,7 +402,7 @@ async def test_route_applies_a_direct_edit_without_approval(chat_env):  # noqa: 
     # "Pay" is a whole word only once ("payments" is another word), so only
     # the changed word is rewritten; "Acme" is never touched.
     assert (edit["original_text"], edit["content"]) == ("Pay", "Payments")
-    assert result["message"].startswith('Done: changed "Pay" to "Payments"')
+    assert result["message"].startswith('Done, I changed "Pay" to "Payments".')
     assert result["resume_changes"]["work_experience"][0]["company"] == "Acme Payments"
 
 
@@ -426,7 +426,7 @@ async def test_a_skill_the_candidate_names_is_added_and_eve_asks_the_role(
     assert result["approval_required"] is False
     # The reply says what was done and asks where the skill was used.
     assert result["message"] == (
-        "Done: added Kafka to your skills. Did you use Kafka at Acme Pay?"
+        "Done, I added Kafka to your skills. Did you use Kafka at Acme Pay?"
     )
 
 
@@ -481,7 +481,10 @@ async def test_route_undo_returns_the_changes_to_take_back(chat_env):  # noqa: F
     result = await router.resume_chat("cand", "rec", request)
 
     assert result["undo_change_ids"] == [item["change_id"] for item in added]
-    assert result["message"] == "Undone."
+    # The reply says what came back, not just "Undone."
+    assert result["message"] == (
+        "Undone: I took back 2 changes. What would you like next?"
+    )
 
 
 @pytest.mark.asyncio
@@ -527,3 +530,16 @@ def test_draft_accepts_a_removal_without_content():
         ]
     )
     assert item["action"] == "remove_text"
+
+
+def test_replacing_with_nothing_is_a_removal():
+    [change] = chat.finalize_changes(
+        [_raw(section="header", original_text="Asha Rao", content="")],
+        RESUME,
+        "remove my name Asha Rao",
+        set(),
+        document_text="Asha Rao\nBackend Engineer",
+        latest_message="remove my name",
+    )
+
+    assert change["action"] == "remove_text" and change["original_text"] == "Asha Rao"

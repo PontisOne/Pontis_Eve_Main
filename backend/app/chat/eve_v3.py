@@ -14,7 +14,8 @@ draft still repeats, the repeating question is removed from the reply.
 
 The first message is not generated: it is fixed wording (one of four per
 kind) that thanks the candidate and asks the most useful detail they have not
-given yet. Every later reply ends with a next step, never a bare "Got it".
+given yet. Later replies are Eve's own words: stock filler such as "Got it"
+is dropped, and no canned question is added to them.
 """
 
 from __future__ import annotations
@@ -69,30 +70,25 @@ WELCOME_BACK_INSTRUCTION = (
 )
 
 SEARCH_PLAN = (
-    "Before writing, privately decide what the candidate needs from this "
-    "message. If they asked something or want help, answering it well is the "
-    "whole job for this message: be specific to their background and their "
-    "listed matches, and only then, if it fits, ask one useful question. "
-    "Otherwise, react to what they just shared first. Compare their latest "
-    "answer with the resume, voice transcript, saved facts and every answered "
-    "exchange. Treat each specific detail as known if stated in any of those "
-    "sources, even if the profile writer has not saved it yet. Treat 'I don't "
-    "know', refusal, deflection and a changed subject as closed for this "
-    "visit. Never ask the same information again through a paraphrase or "
-    "another angle. A missing detail hint is stale if the conversation "
-    "already answered or declined it. Ask a question only if its answer would "
-    "genuinely help their search. While they are still unknown, prioritize "
-    "next roles or concrete directions, locations and work mode, work "
-    "authorization where relevant, compensation, employment type, "
-    "availability and deal-breakers. Do not turn one achievement into a chain "
-    "of implementation, tuning and metric questions; after one useful "
-    "follow-up, move on. Once their roles and where they want to work are "
-    "known, act mainly as a helping hand: respond to what they share, now and "
-    "then offer one concrete next step (a listed match worth a look, how to "
-    "pitch their background for it, interview preparation), and ask only "
-    "when it helps. If they want something new, explore their next direction. "
-    "If they are unsure, offer grounded directions once, then move on. If "
-    "nothing useful remains unknown, respond naturally without a question. "
+    "Before writing, privately work out what this person needs from you right "
+    "now, the way a good recruiter on the other side of the chat would. Read "
+    "their latest message in the light of everything you know: the resume, the "
+    "voice call, the saved profile, their matches, the jobs they saved or "
+    "applied to and the whole chat so far. If they asked for something, doing "
+    "it well is the whole message: answer with specifics from their own "
+    "information, never a generic line. If they shared a worry or a doubt, "
+    "respond to that first, honestly and specifically, before anything else. "
+    "If they answered a question, react to the answer itself like a person "
+    "would, and if the answer does not fit what you asked (for example 'any "
+    "time' to a question about full-time or contract), check lightly what they "
+    "meant instead of guessing. Treat 'I don't know', a refusal or a change of "
+    "subject as closed for this visit, and never ask the same thing again "
+    "through a paraphrase. You still need the details that matter for their "
+    "search (roles, where they want to work, work mode, availability, pay, "
+    "employment type, work authorization when relevant), but get them the way "
+    "a person does: one at a time, when the conversation gives you an opening, "
+    "in your own words and tied to what they just said. Never tack a question "
+    "onto a reply just to have one; a reply that simply responds is fine. "
     "Write only the conversational reply, never your analysis."
 )
 
@@ -988,6 +984,7 @@ async def _load_certificates(candidate_id: str) -> list[dict[str, Any]]:
 
 MAX_CONTEXT_JOBS = 8
 MAX_CONTEXT_PASSED_JOBS = 5
+MAX_CONTEXT_TRACKED_JOBS = 8
 _JOB_REASON_CHARS = 220
 _JOB_REQUIREMENTS_CHARS = 260
 _JOB_SKILLS = 8
@@ -1146,7 +1143,41 @@ async def load_job_rows(
     except Exception:
         logger.warning("[eve-chat] passed-job context unavailable", exc_info=True)
         passed_rows = []
+    # Jobs they saved or applied to are theirs whatever their rank, so Eve can
+    # talk about them even when they fall outside the top matches.
+    try:
+        async with service.SessionLocal() as db:
+            tracked = await db.execute(
+                text(f"""
+                    SELECT jd.title, jd.company_name, jd.location, jd.remote_policy,
+                           jd.employment_type, jd.salary_range, cjr.match_reason,
+                           cjr.applied_at, cjr.tracked_at,
+                           jd.experience_required, jd.experience_level,
+                           jd.skills_required, jd.requirements,
+                           jd.responsibilities, jd.description, jd.structured_data
+                    FROM candidate_job_recommendations cjr
+                    JOIN job_descriptions jd ON jd.id = cjr.job_id
+                    WHERE cjr.candidate_id = :cid
+                      AND (cjr.applied_at IS NOT NULL OR cjr.tracked_at IS NOT NULL)
+                    ORDER BY COALESCE(cjr.applied_at, cjr.tracked_at) DESC
+                    LIMIT {MAX_CONTEXT_TRACKED_JOBS}
+                """),
+                {"cid": candidate_id},
+            )
+            tracked_rows = [dict(row) for row in tracked.mappings().fetchall()]
+    except Exception:
+        logger.warning("[eve-chat] saved-job context unavailable", exc_info=True)
+        tracked_rows = []
+    seen = {_job_key(row) for row in match_rows}
+    match_rows.extend(row for row in tracked_rows if _job_key(row) not in seen)
     return match_rows, passed_rows
+
+
+def _job_key(row: dict[str, Any]) -> tuple[str, str]:
+    return (
+        str(row.get("title") or "").strip().lower(),
+        str(row.get("company_name") or "").strip().lower(),
+    )
 
 
 def format_job_context(
@@ -1388,34 +1419,35 @@ async def build_context(candidate_id: str) -> ChatContext:
 
 
 # ---------------------------------------------------------------------------
-# Brevity: every message fits in two lines of the chat panel
+# Length: a reply is as long as a person would make it
 # ---------------------------------------------------------------------------
 
-# The chat panel shows roughly 80 characters per line. A message may be at
-# most two lines; the question in it must fit on one.
-MAX_REPLY_CHARS = 180
-MAX_QUESTION_CHARS = 110
-MAX_REPLY_SENTENCES = 2
+# A conversational reply is a few short sentences at most, the way someone
+# types in a chat. These limits only catch drafts that run away; they are not
+# a target, and short messages from the candidate still get short replies.
+MAX_REPLY_CHARS = 360
+MAX_QUESTION_CHARS = 150
+MAX_REPLY_SENTENCES = 4
 BREVITY_CORRECTION = (
-    "Your draft is too long. Rewrite it in at most two short lines (under "
-    f"{MAX_REPLY_CHARS} characters in total): at most one short reaction, then "
-    "one simple, clear question of one line (under 15 words) with no lists, "
-    "options or sub-questions. Keep the same meaning and the same question topic."
+    "Your draft is too long for a chat message. Rewrite it the way a person "
+    f"would type it: at most three short sentences (under {MAX_REPLY_CHARS} "
+    "characters), plain words, no lists, and at most one question. Keep what "
+    "responds to them and keep the same meaning."
 )
 
 
-# Help style: the candidate asked Eve something or wants advice. A real answer
-# needs room, so the two-line limit is lifted to a short paragraph; there is
-# still at most one question, and it must still fit on one line.
+# Help style: the candidate asked Eve something, wants advice or shared a
+# worry. A real answer needs room, so it may be a short paragraph; there is
+# still at most one question.
 CHAT_STYLE = "chat"
 HELP_STYLE = "help"
-MAX_HELP_REPLY_CHARS = 650
-MAX_HELP_REPLY_SENTENCES = 6
+MAX_HELP_REPLY_CHARS = 750
+MAX_HELP_REPLY_SENTENCES = 7
 HELP_BREVITY_CORRECTION = (
-    "Your draft is too long. Rewrite it as a short paragraph of at most five "
+    "Your draft is too long. Rewrite it as a short paragraph of at most six "
     f"sentences (under {MAX_HELP_REPLY_CHARS} characters in total), plain text "
-    "with no lists or headings. Keep the most useful, specific advice, answer "
-    "fully before any question, and ask at most one short optional question."
+    "with no lists or headings. Keep the most useful, specific parts, finish "
+    "the answer before any question, and ask at most one question."
 )
 _HELP_REQUEST = re.compile(
     r"\b(help|advice|advise|suggest\w*|recommend\w*|tips?|guide me|explain"
@@ -1428,26 +1460,31 @@ _HELP_REQUEST = re.compile(
 STYLE_NOTES = {
     CHAT_STYLE: (
         "\n\n# Reply style for this message: conversation\n"
-        "Two short lines at most (under 180 characters). React in a few natural "
-        "words only when it adds something; never use a stock opener such as "
-        "Got it, Noted, Good to know, Nice to know or Sounds good, and never "
-        "restate an answer they already gave. End with one simple question of "
-        "one line that moves the conversation forward."
+        "Reply like a person typing in a chat: usually one to three short "
+        f"sentences (under {MAX_REPLY_CHARS} characters), matched to how much "
+        "they wrote. Respond to what they actually said, in your own words. "
+        "Never use a stock opener such as Got it, Noted, Good to know, Sounds "
+        "good or Fair enough, never parrot their words back, and never use a "
+        "line you have already used in this chat. Ask a question only if it "
+        "follows naturally from what they said or gets a detail their search "
+        "really needs, and then only one, in plain words."
     ),
     HELP_STYLE: (
         "\n\n# Reply style for this message: help\n"
-        "The candidate asked you something or wants help. Give a real, specific "
-        "answer grounded in their resume, profile, conversation and listed "
-        "matches, the way a sharp career coach would. Use as many sentences as "
-        f"the answer needs, up to five (under {MAX_HELP_REPLY_CHARS} characters), "
-        "plain text, no lists or headings. A short answer is best when a short "
-        "answer is enough. Finish the answer first, then end with one short "
-        "offer of a next step they can simply say yes to, such as help with a "
-        "specific line or a listed match worth a look. Do not add a profile "
-        "question after advice. If they asked where something is or how the app "
-        "works, answer from the app guide in a sentence or two and skip the "
-        "offer. If they asked about something outside their search and this "
-        "app, follow the rules for questions outside the job search."
+        "They asked you something, want help or shared a worry. Deal with it "
+        "properly, the way someone who knows their whole account would: use "
+        "their resume, profile, voice call, matches, saved and applied jobs and "
+        "the chat so far, and name specifics (their real skills, employers, "
+        "projects, matches). Never give a generic answer that would fit anyone. "
+        "Use as many sentences as it needs, up to six (under "
+        f"{MAX_HELP_REPLY_CHARS} characters), plain text, no lists or headings. "
+        "A short answer is best when a short answer is enough. Finish the "
+        "answer first. Then, only if it helps, offer one concrete thing you can "
+        "do next for them, in your own words. Do not add a profile question "
+        "after advice. If they asked where something is or how the app works, "
+        "answer from the app guide in a sentence or two. If they asked about "
+        "something outside their search and this app, follow the rules for "
+        "questions outside the job search."
     ),
 }
 
@@ -1470,6 +1507,24 @@ def reply_style(message: str) -> str:
 
 CONFUSED_TURN = "confused"
 CONTINUE_TURN = "continue"
+FEELING_TURN = "feeling"
+# Doubts and worries about themselves or the search: "my profile is not
+# strong", "no one will hire me", "I'm stuck". A person stops and deals with
+# these instead of moving on to the next question.
+_FEELING = re.compile(
+    r"\b(?:my\s+)?(?:profile|resume|cv|experience|background|skills?)\s+"
+    r"(?:is|are|isn'?t|aren'?t|seems?|looks?|feels?)\s+(?:\w+\s+){0,2}?"
+    r"(?:not\s+\w+|weak|bad|poor|average|enough|useless|nothing)\b"
+    r"|\b(?:not|never)\s+(?:good|strong|qualified|experienced|skilled)\s+enough\b"
+    r"|\bno\s*(?:one|body)\s+(?:will|would|is\s+going\s+to)\s+(?:hire|pick|select)\b"
+    r"|\bi(?:'?m|\s+am)\s+(?:so\s+|really\s+|very\s+|a\s+bit\s+|kind\s+of\s+)?"
+    r"(?:worried|nervous|scared|anxious|stressed|stuck|lost|frustrated|tired"
+    r"|demotivated|hopeless|confused\s+about\s+my|not\s+confident)\b"
+    r"|\b(?:not\s+getting|never\s+get|can'?t\s+get|cannot\s+get)\s+"
+    r"(?:any\s+)?(?:calls?|interviews?|jobs?|responses?|replies|shortlisted)\b"
+    r"|\b(?:rejected|rejections)\b",
+    re.I,
+)
 _CONFUSED = re.compile(
     r"\b(?:did\s*n[o']?t|didnt|do\s*n[o']?t|dont|not|can'?t|cannot)\s+"
     r"(?:get|understand|follow|catch)\b"
@@ -1491,28 +1546,48 @@ _CONTINUE = re.compile(
 TURN_NOTES = {
     CONFUSED_TURN: (
         "\n\n# About this message\n"
-        "They did not understand your last message. Ask the same thing again "
-        "in simpler, everyday words, with a short example of the kind of answer "
-        "you mean. Keep any apology to one word and do not change the topic."
+        "They did not understand your last message. Say it again in simpler, "
+        "everyday words, with a short example of the kind of answer you mean. "
+        "Keep any apology to one word and do not change the topic."
     ),
     CONTINUE_TURN: (
         "\n\n# About this message\n"
-        "They have nothing to add and want to move on. Do not thank, "
-        "acknowledge, summarise or restate earlier answers. Go straight to the "
-        "next step: one new question about the most useful detail that is still "
-        "unclear, or, if nothing important is missing, one concrete next step "
-        "such as a listed match worth a look."
+        "This is a short reply such as ok, yes, sure, anything or no "
+        "preference. If it answers your last question, take it as their answer "
+        "(anything or no preference means they are open) and acknowledge it in "
+        "a few natural words, not a stock phrase. Then keep the conversation "
+        "going the way a person would: pick up the most useful thing still "
+        "unclear for their search, or offer one concrete thing you can do for "
+        "them now, tied to their own matches or profile. Do not summarise "
+        "earlier answers."
+    ),
+    FEELING_TURN: (
+        "\n\n# About this message\n"
+        "They shared a doubt or a worry about themselves or their search. Stop "
+        "the profile questions and deal with it like a person who cares and "
+        "knows their whole account. Do not brush it off with general "
+        "reassurance. First, if it is not clear what is behind it, it is fine "
+        "to ask what makes them feel that way. Otherwise be honest and "
+        "specific: name one or two things that are genuinely strong for the "
+        "roles they want (real skills, projects or employers from their "
+        "resume or call), and the one thing that would make the biggest "
+        "difference (a gap for their target role, a missing result in their "
+        "latest role, a detail recruiters look for). Then offer one concrete "
+        "step you can take together right now. Never call their profile weak, "
+        "never quote a score, and never promise jobs or interviews."
     ),
 }
 
 
 def turn_type(message: str) -> str:
-    """Classify the latest message as confused, move-on, or ordinary ("")."""
+    """Classify the latest message as confused, a worry, move-on or ordinary."""
     text_value = (message or "").strip()
     if not text_value:
         return ""
     if _CONFUSED.search(text_value):
         return CONFUSED_TURN
+    if _FEELING.search(text_value):
+        return FEELING_TURN
     if _CONTINUE.match(text_value):
         return CONTINUE_TURN
     return ""
@@ -1675,28 +1750,37 @@ def ensure_next_step(
     *,
     style: str = CHAT_STYLE,
 ) -> str:
-    """Every reply ends with something the candidate can answer or act on.
+    """Drop stock filler; never bolt a canned question onto Eve's reply.
 
-    Stock openers ("Got it, ...") are dropped and a reply made only of them
-    becomes the next question. A reply that ends without a question gets one:
-    the next missing search detail, or after advice a gentle offer of more
-    help, so the chat never stalls on a dead end.
+    Stock openers ("Got it, ...") are dropped. A reply made only of them says
+    nothing, so it becomes the most useful next question. Any other reply is
+    sent as Eve wrote it: a reply that simply responds, with no question, is
+    how a person talks. ``style`` is kept for callers; it no longer changes
+    the result.
     """
+    del style
     text_value = strip_stock_openers(reply)
     if _FILLER_ONLY.match(text_value):
         return next_step_question(context, latest_message)
-    if _questions(text_value):
-        return text_value
-    if style == HELP_STYLE:
-        next_step = closing_offer(context, _HELP_OFFERS)
-    elif context.turn == CONTINUE_TURN and len(text_value) <= 90:
-        # Restating "anything works for you" adds nothing; move on.
-        return next_step_question(context, latest_message)
-    else:
-        next_step = next_step_question(context, latest_message)
-    if text_value[-1] not in ".!":
-        text_value += "."
-    return f"{text_value} {next_step}"
+    return text_value
+
+
+def missing_details_note(context: ChatContext, latest_message: str) -> str:
+    """The search details still unknown, for Eve to raise in her own words."""
+    missing = [topic for topic, _ in missing_questions(context, latest_message)]
+    if not missing:
+        return (
+            "\n\n# Search details still unknown\nNone: the details their search "
+            "needs are known. Do not ask for more profile details unless they "
+            "bring something up; just help."
+        )
+    return (
+        "\n\n# Search details still unknown\nMost useful first: "
+        + ", ".join(missing[:4])
+        + ". If this message gives you a natural opening, ask about the first "
+        "one that fits, in your own words and tied to what they just said. If "
+        "it does not fit this message, leave it for later."
+    )
 
 
 def _sentences(reply: str) -> list[str]:
@@ -2124,8 +2208,17 @@ async def chat_turn(request: Any) -> Any:
     context.system_prompt += profile_command_note(outcome)
     context.system_prompt += focused_job_note(focused_job(context.jobs, message))
     context.turn = turn_type(message)
-    # "what's next" or "I didn't get you" is conversation, not a help request.
-    style = CHAT_STYLE if context.turn else reply_style(message)
+    # A worry gets a real answer; "what's next" or "I didn't get you" is
+    # conversation, not a help request.
+    style = (
+        HELP_STYLE
+        if context.turn == FEELING_TURN
+        else CHAT_STYLE
+        if context.turn
+        else reply_style(message)
+    )
+    if style == CHAT_STYLE:
+        context.system_prompt += missing_details_note(context, message)
     context.system_prompt += TURN_NOTES.get(context.turn, "")
     context.system_prompt += STYLE_NOTES[style]
     ask_change = await _dashboard_change_turn(
@@ -2203,8 +2296,7 @@ async def chat_turn(request: Any) -> Any:
             # The offer question is the reply's only question, word for word,
             # so the candidate's yes or no clearly answers it.
             reply = with_offer_question(reply, outcome.offer)
-        # Every reply, including an edit confirmation or advice, ends with a
-        # clear next step.
+        # Drop stock filler; the reply itself is Eve's, never a canned add-on.
         reply = ensure_next_step(reply, context, message, style=style)
         if ask_change is not None:
             await change_log.mark_asked(

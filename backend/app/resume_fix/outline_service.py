@@ -19,6 +19,18 @@ from app.resume_fix.chat_service import (
 )
 
 ADDED_ACTIONS = ("add_skill", "add_detail", "add_entry", "update_entry")
+# Header fields a candidate can edit or remove, and the ones Eve and the
+# section view confirm before removing (a recruiter needs them).
+HEADER_KINDS = ("name", "headline", "email", "phone", "location", "link")
+RISKY_KINDS = {"name", "email", "phone"}
+HEADER_LABELS = {
+    "name": "Name",
+    "headline": "Headline",
+    "email": "Email",
+    "phone": "Phone",
+    "location": "Location",
+    "link": "Link",
+}
 
 
 def _replay(state: Any, changes: list[dict[str, Any]], *, pdf: bool) -> None:
@@ -72,6 +84,146 @@ def _prune(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return kept
 
 
+def _edits_for(edits: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
+    """Text edits that apply to one part: unkeyed ones, or keyed to it."""
+    return [c for c in edits if not c.get("item_key") or str(c["item_key"]) == key]
+
+
+def _map_parts(original: Path) -> list[Any]:
+    if original.suffix.casefold() == ".docx":
+        from docx import Document
+
+        from app.documents.docx_map import build_docx_map
+
+        return build_docx_map(Document(str(original)))
+    from app.documents.resume_map import build_pdf_map
+
+    return build_pdf_map(original.read_bytes())
+
+
+def _editor_key(part: Any, docx: bool) -> str:
+    """The key the document editors resolve for a skill part: the PDF one
+    names the line (``skill:<line>:<n>``); the DOCX one names the body
+    paragraph the same way the DOCX outline does (``skill:<n>:0``)."""
+    if not docx:
+        return str(part.id)
+    pieces = str(part.id).split(":")  # skill:p:<n>:<i>
+    if len(pieces) == 4 and pieces[1] == "p":
+        return f"skill:{pieces[2]}:0"
+    return ""
+
+
+def resume_parts(
+    original: Path, changes: list[dict[str, Any]]
+) -> dict[str, list[dict[str, Any]]]:
+    """Personal info and skills from the resume map, as they read with this
+    job's changes. Every value carries the key and wording an edit needs."""
+    docx = original.suffix.casefold() == ".docx"
+    parts = _map_parts(original)
+    edits = [c for c in changes if c.get("action") in TEXT_EDIT_ACTIONS]
+    header: list[dict[str, Any]] = []
+    skills: list[dict[str, Any]] = []
+    group = ""
+    for part in parts:
+        if part.kind == "header":
+            for child in part.children:
+                if child.kind not in HEADER_KINDS or not child.text.strip():
+                    continue
+                text = document_text_with_changes(
+                    child.text, _edits_for(edits, child.id)
+                ).strip()
+                if not text:
+                    continue
+                header.append(
+                    {
+                        "key": child.id,
+                        "kind": child.kind,
+                        "section": "document",
+                        "label": HEADER_LABELS[child.kind],
+                        "text": text,
+                        "risky": child.kind in RISKY_KINDS,
+                        "sure": child.sure,
+                    }
+                )
+        elif part.kind == "section" and part.section == "skills":
+            for child in part.children:
+                if child.kind == "skill_group":
+                    group = child.text.strip()
+                    continue
+                if child.kind != "skill":
+                    continue
+                item_key = _editor_key(child, docx)
+                text = document_text_with_changes(
+                    child.text, _edits_for(edits, item_key or child.id)
+                ).strip()
+                if not text:
+                    continue  # removed for this job
+                skills.append(
+                    {
+                        "key": child.id,
+                        "item_key": item_key,
+                        "kind": "skill",
+                        "section": "skills",
+                        "group": group,
+                        "label": text,
+                        "text": text,
+                        "can_remove": True,
+                        "can_move_up": False,
+                        "can_move_down": False,
+                        "move_note": None,
+                        "children": [],
+                    }
+                )
+    return {"header": header, "skills": skills}
+
+
+def resume_map_context(original: Path) -> dict[str, Any]:
+    """The resume split into its parts, compact, for Eve's CONTEXT: which
+    words are the name, the email or each skill, and every role with its
+    lines, so a request like "remove my name" finds the right words."""
+    header: list[dict[str, str]] = []
+    sections: list[dict[str, Any]] = []
+    for part in _map_parts(original):
+        if part.kind == "header":
+            header = [
+                {"kind": child.kind, "text": child.text.strip()}
+                for child in part.children
+                if child.kind in HEADER_KINDS and child.text.strip()
+            ]
+            continue
+        if part.kind != "section":
+            continue
+        section: dict[str, Any] = {
+            "section": part.section,
+            "heading": part.text.strip(),
+        }
+        entries = [c for c in part.children if c.kind == "entry"]
+        if entries:
+            section["entries"] = [
+                {
+                    "label": (entry.label or entry.text)[:120],
+                    "lines": [
+                        c.text.strip()[:160]
+                        for c in entry.children
+                        if c.kind in {"bullet", "text"} and c.text.strip()
+                    ],
+                }
+                for entry in entries
+            ]
+        skills = [c.text.strip() for c in part.children if c.kind == "skill"]
+        if skills:
+            section["skills"] = skills
+        items = [
+            c.text.strip()[:160]
+            for c in part.children
+            if c.kind in {"item", "text"} and c.text.strip()
+        ]
+        if items:
+            section["items"] = items
+        sections.append(section)
+    return {"header": header, "sections": sections}
+
+
 def resume_outline(
     original: Path, changes: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -92,7 +244,7 @@ def resume_outline(
 
         from app.documents.docx_outline import DocxOutlineState
 
-        state = DocxOutlineState(Document(str(original)))
+        state: Any = DocxOutlineState(Document(str(original)))
         _replay(state, changes, pdf=False)
     else:
         import fitz

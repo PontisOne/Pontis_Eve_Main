@@ -1494,6 +1494,115 @@ def canva_band() -> Sample:
 PDF_SAMPLES += [canva_band]
 
 
+def real_world_quirks() -> Sample:
+    """Cases met in real uploads: "●" glyphs set as their own tiny lines,
+    "Roles and Responsibilities:" labels, a date row in the company's style,
+    a title-case company in the headings' font, flush-wrapped labelled skills
+    with brackets, and a "B.S." degree above its school and years."""
+    p = Pen()
+    y = H - 55
+    p.text(50, y, "PRIYA NAIR", "name", "Helvetica-Bold", 20)
+    y -= 16
+    p.pieces(
+        50,
+        y,
+        [
+            ("Kochi, Kerala", "location"),
+            ("priya.nair@mail.com", "email"),
+            ("+91 99887 66554", "phone"),
+            ("priya-nair.netlify.app", "link"),
+        ],
+        size=9.5,
+    )
+    y -= 24
+
+    def heading(y: float, text: str, key: str) -> float:
+        p.text(50, y, text, f"heading:{key}", "Helvetica-Bold", 11)
+        p.rule(50, W - 50, y - 3)
+        return y - 16
+
+    def glyph_bullet(y: float, lines: list[str], label: str) -> float:
+        # The glyph is a line of its own: tiny, its baseline 3pt higher.
+        p.text(58, y + 3, "\u2022", None, "Helvetica", 5)
+        for index, line in enumerate(lines):
+            p.text(70, y - index * 13, line, label, size=10)
+        return y - len(lines) * 13 - 3
+
+    y = heading(y, "WORK EXPERIENCE", "work_experience")
+    p.text(50, y, "Acme Pay", "entry:work_experience:0", "Helvetica-Bold", 10)
+    y -= 13
+    p.text(50, y, "Backend Engineer", "entry:work_experience:0", "Helvetica-Bold", 10)
+    y -= 13
+    p.text(
+        50,
+        y,
+        "Jan 2021 \u2013 Present",
+        "entry:work_experience:0",
+        "Helvetica-Bold",
+        10,
+    )
+    y -= 15
+    p.text(50, y, "Roles and Responsibilities:", "body:work_experience:0", size=10)
+    y -= 15
+    y = glyph_bullet(
+        y,
+        [
+            "Built the payments ledger in Python and PostgreSQL for 2M daily",
+            "transactions across four regions.",
+        ],
+        "bullet:work_experience:0:0",
+    )
+    y = glyph_bullet(
+        y, ["Cut API latency by 40% with Redis caching."], "bullet:work_experience:0:1"
+    )
+    y -= 6
+    p.text(50, y, "Freelance", "entry:work_experience:1", "Helvetica-Bold", 11)
+    y -= 13
+    p.text(50, y, "N8N Workflow Developer", "entry:work_experience:1", size=10)
+    p.text(
+        W - 50,
+        y,
+        "Oct 2019 \u2013 Dec 2020",
+        "entry:work_experience:1",
+        size=10,
+        right=True,
+    )
+    y -= 15
+    y = glyph_bullet(
+        y,
+        ["Automated renewal reminders for two insurance clients."],
+        "bullet:work_experience:1:0",
+    )
+    y = heading(y - 8, "TECHNICAL SKILLS", "skills")
+    for group, first, wrap in (
+        (
+            "AI & LLM:",
+            ["Large Language Models (LLMs)", "OpenAI"],
+            ["API", "Gemini API"],
+        ),
+        (
+            "Working Knowledge:",
+            ["Python", "AWS (EC2, S3, IAM)", "Basic REST API"],
+            ["development", "FastAPI"],
+        ),
+    ):
+        end = p.text(50, y, group, "group", size=9.5)
+        p.pieces(end + 3, y, [(s, "skill") for s in first], sep=", ", size=9.5)
+        y -= 11.5  # a flush wrap, tight under its line
+        p.pieces(50, y, [(s, "skill") for s in wrap], sep=", ", size=9.5)
+        y -= 14
+    y = heading(y - 6, "EDUCATION", "education")
+    p.text(50, y, "B.S., Computer Science", "entry:education:0", "Helvetica-Bold", 10)
+    y -= 13
+    p.text(50, y, "State University", "entry:education:0", size=10)
+    y -= 13
+    p.text(50, y, "2015 \u2013 2019", "entry:education:0", size=10)
+    return p.done("real_world_quirks")
+
+
+PDF_SAMPLES += [real_world_quirks]
+
+
 # -- Word files ------------------------------------------------------------------------
 
 
