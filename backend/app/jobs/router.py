@@ -77,6 +77,13 @@ from app.resume_fix.chat_service import (
     hold_risky_removals as resume_fix_hold_risky_removals,
     drop_lines_still_asked as resume_fix_drop_lines_still_asked,
     promote_spelled_out as resume_fix_promote_spelled_out,
+    correction_change as resume_fix_correction_change,
+    everywhere_change as resume_fix_everywhere_change,
+    is_plain_question as resume_fix_is_question,
+    claims_done as resume_fix_claims_done,
+    undo_from_words as resume_fix_undo_from_words,
+    place_question as resume_fix_place_question,
+    own_question as resume_fix_own_question,
     suggestion_message as resume_fix_suggestion_message,
     undo_message as resume_fix_undo_message,
     document_text_with_changes as resume_fix_document_text_with_changes,
@@ -1540,7 +1547,25 @@ async def _resume_chat_context(
         resume_map = await asyncio.to_thread(_resume_map_context, original)
         if resume_map:
             context["resume_map"] = resume_map
+        # For moving or removing whole parts; never sent to the model.
+        context["_source_path"] = original
     return context, current_resume, scoped_state
+
+
+def _resume_chat_outline(
+    path: Any, changes: list[dict[str, Any]]
+) -> list[dict[str, Any]] | None:
+    """The resume's parts as the section view shows them, with this job's
+    changes, so Eve can move or remove a whole role or section."""
+    from app.resume_fix.outline_service import resume_outline as build_outline
+
+    if not path or Path(path).suffix.casefold() not in {".pdf", ".docx"}:
+        return None
+    try:
+        return build_outline(Path(path), changes)
+    except Exception:  # noqa: BLE001 - moving parts is optional; edits still work
+        logger.warning("Resume chat outline unavailable", exc_info=True)
+        return None
 
 
 def _resume_map_context(path: Path) -> dict[str, Any] | None:
@@ -1831,6 +1856,10 @@ _NO_SAFE_CHANGE_MESSAGE = (
     "resume, so nothing was changed. Where did you use it, and in which section "
     "should it go?"
 )
+_NOTHING_CHANGED_MESSAGE = (
+    "I haven't changed anything yet. What should I change? Tell me the words or"
+    " the line, and what it should say."
+)
 _TEXT_NOT_FOUND_MESSAGE = (
     "I couldn't find that wording in your resume, so nothing changed. "
     "Which line is it? You can copy a few words of it."
@@ -1930,6 +1959,7 @@ async def resume_chat(
         context["document_text"] = resume_fix_document_text_with_changes(
             context["document_text"], already_added
         )
+    source_path = context.pop("_source_path", None)
     # A skill added from any place still gets its line in experience: Eve
     # asks where the candidate used it.
     context["skills_without_experience_line"] = (
@@ -1950,16 +1980,75 @@ async def resume_chat(
         if change.get("change_id") in rejected
     }
     user_messages = [item["content"] for item in history if item.get("role") == "user"]
-    changes = finalize_resume_fix_changes(
-        reply["document_changes"],
-        current_resume,
-        resume_fix_trusted_text(context, [*user_messages, request.message]),
-        rejected_contents,
-        document_text=str(context.get("document_text") or ""),
-        document_sections=context.get("document_sections") or None,
-        existing_changes=already_added,
-        latest_message=request.message,
+    last_assistant = next(
+        (
+            str(item.get("content") or "")
+            for item in reversed(history)
+            if item.get("role") == "assistant"
+        ),
+        "",
     )
+    wants_part = any(
+        isinstance(item, dict) and item.get("action") in {"move_item", "remove_item"}
+        for item in reply["document_changes"]
+    )
+    outline = (
+        await asyncio.to_thread(_resume_chat_outline, source_path, already_added)
+        if wants_part
+        else None
+    )
+    # What Eve would ask instead of guessing: which place, which words.
+    questions: list[str] = []
+    checks = {
+        "current_resume": current_resume,
+        "trusted_text": resume_fix_trusted_text(
+            context, [*user_messages, request.message]
+        ),
+        "rejected_contents": rejected_contents,
+        "document_text": str(context.get("document_text") or ""),
+        "document_sections": context.get("document_sections") or None,
+        "existing_changes": already_added,
+        "latest_message": request.message,
+        # An answer to Eve's question ("just in my skills") goes with the
+        # message that asked for the edit.
+        "said_before": user_messages[-1] if user_messages else "",
+        "outline": outline,
+        "last_assistant": last_assistant,
+    }
+    proposed = reply["document_changes"]
+    everywhere = resume_fix_everywhere_change(
+        request.message,
+        user_messages[-1] if user_messages else "",
+        last_assistant,
+        current_resume,
+        checks["document_text"],
+    )
+    which_place = resume_fix_place_question(
+        request.message, current_resume, checks["document_text"]
+    )
+    if everywhere is not None:
+        proposed = [everywhere]  # "everywhere", after Eve asked which place
+    elif which_place:
+        # "Change Python to Python 3" and Python is in four places: ask first.
+        proposed, questions = [], [which_place]
+    changes = finalize_resume_fix_changes(proposed, questions=questions, **checks)
+    # "Undo that", "revert it", "go back": the candidate's words decide,
+    # even when Eve's reply missed it.
+    reply["undo"] = resume_fix_undo_from_words(request.message, reply.get("undo"))
+    undo_requested = (reply.get("undo") or {}).get("scope") not in {None, "none"}
+    if not changes and not undo_requested and not which_place:
+        # "It's not viralbug, it's viral bug": a correction Eve's reply missed
+        # is still made, checked like any other edit.
+        spelled = resume_fix_correction_change(
+            request.message, current_resume, checks["document_text"]
+        )
+        if spelled is not None:
+            fallback_questions: list[str] = []
+            fixed = finalize_resume_fix_changes(
+                [spelled], questions=fallback_questions, **checks
+            )
+            if fixed or fallback_questions:
+                changes, questions = fixed, fallback_questions
     # Removing the name, email or phone waits for a yes to Eve asking first.
     header = [
         {
@@ -1970,14 +2059,6 @@ async def resume_chat(
         }
         for field in (context.get("resume_map") or {}).get("header") or []
     ]
-    last_assistant = next(
-        (
-            str(item.get("content") or "")
-            for item in reversed(history)
-            if item.get("role") == "assistant"
-        ),
-        "",
-    )
     changes, held_question = resume_fix_hold_risky_removals(
         changes, header, last_assistant, request.message
     )
@@ -2000,8 +2081,16 @@ async def resume_chat(
         message = resume_fix_undo_message(undone or [{}] * len(undo_ids))
     if held_question and not changes:
         message = held_question
+    elif questions and not changes and not undo_ids:
+        # Unsure what they mean: ask, the way a person would.
+        message = questions[0]
     elif (
-        reply["document_changes"] and not changes and not undo_ids and not still_asking
+        reply["document_changes"]
+        and not changes
+        and not undo_ids
+        and not still_asking
+        # A question gets Eve's answer, not a note about a change.
+        and not resume_fix_is_question(request.message)
     ):
         # Eve's words describe a change that cannot be made safely (no
         # matching section, or not backed by what the candidate said): do not
@@ -2031,9 +2120,28 @@ async def resume_chat(
     if direct and not [change for change in changes if not change.get("direct")]:
         # What the candidate asked for is done right away: say exactly what
         # changed, so a misread target is noticed at once (Undo is shown).
-        done = "; ".join(describe_resume_fix_change(change) for change in direct)
+        done = "; ".join(
+            dict.fromkeys(
+                describe_resume_fix_change(change)
+                + (", in your resume's capitals" if change.get("_styled") else "")
+                for change in direct
+            )
+        )
         turn = sum(1 for item in history if item.get("role") == "assistant")
-        message = resume_fix_direct_edit_message(done, held_question, turn)
+        follow_up = (
+            held_question
+            or (questions[0] if questions else None)
+            or resume_fix_own_question(
+                reply["message"],
+                reply.get("question"),
+                [
+                    str(item.get("content") or "")
+                    for item in history[-6:]
+                    if item.get("role") == "assistant"
+                ],
+            )
+        )
+        message = resume_fix_direct_edit_message(done, follow_up, turn)
         # A skill the candidate added also goes into a role: ask which one.
         added = {
             canonical_skill_key(str(change.get("content") or ""))
@@ -2054,6 +2162,20 @@ async def resume_chat(
         )
         if question:
             message = resume_fix_direct_edit_message(done, question, turn)
+    if (
+        message == reply["message"]
+        and not changes
+        and not undo_ids
+        and resume_fix_claims_done(message)
+    ):
+        # Eve said she did something, but nothing changed: never let that
+        # stand. Ask what to change instead.
+        message = _NOTHING_CHANGED_MESSAGE
+    # Notes for this reply only; the stored and returned change stays clean.
+    for change in changes:
+        change.pop("_styled", None)
+        change.pop("_unsure", None)
+        change.pop("_shown", None)
     await append_resume_fix_messages(
         SessionLocal,
         candidate_id,

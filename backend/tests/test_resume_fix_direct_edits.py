@@ -402,7 +402,10 @@ async def test_route_applies_a_direct_edit_without_approval(chat_env):  # noqa: 
     # "Pay" is a whole word only once ("payments" is another word), so only
     # the changed word is rewritten; "Acme" is never touched.
     assert (edit["original_text"], edit["content"]) == ("Pay", "Payments")
-    assert result["message"].startswith('Done, I changed "Pay" to "Payments".')
+    # The reply names the words as the candidate knows them.
+    assert result["message"].startswith(
+        'Done, I changed "Acme Pay" to "Acme Payments".'
+    )
     assert result["resume_changes"]["work_experience"][0]["company"] == "Acme Payments"
 
 
@@ -512,7 +515,11 @@ async def test_route_reports_an_edit_target_it_cannot_find(chat_env):  # noqa: F
     result = await router.resume_chat("cand", "rec", request)
 
     assert result["document_changes"] == []
-    assert result["message"] == router._TEXT_NOT_FOUND_MESSAGE
+    # Eve names the words she looked for and asks which line is meant.
+    assert result["message"] == (
+        'I couldn\'t find "Globex Corp" on your resume, so nothing changed.'
+        " Which line do you mean? You can copy a few words of it."
+    )
 
 
 def test_draft_accepts_a_removal_without_content():
