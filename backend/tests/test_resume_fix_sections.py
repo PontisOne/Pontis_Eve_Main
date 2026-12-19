@@ -376,3 +376,86 @@ async def test_outline_route_uses_saved_and_unsaved_changes(monkeypatch, pdf_pat
     assert result["supported"] is True
     skills = next(node for node in result["sections"] if node["section"] == "skills")
     assert [child["label"] for child in skills["children"]] == ["Python", "PostgreSQL"]
+
+
+def _after(pdf: bytes, label: str) -> str:
+    """The values printed after a bold "Databases:" style label."""
+    lines = parsed_lines(pdf)
+    return lines[lines.index(label) + 1]
+
+
+def test_pdf_removes_sql_without_touching_postgresql(tmp_path):
+    # "SQL" is a word of "PostgreSQL": it used to match twice, so the
+    # removal was left out ("doesn't fit into an existing section").
+    from tests.test_pdf_inplace_editor import categorised_skills
+
+    source = categorised_skills()
+    path = tmp_path / "resume.pdf"
+    path.write_bytes(source)
+    nodes = resume_outline(path, [])
+    by_text = change(
+        section="skills", action="remove_text", original_text="SQL", content=""
+    )
+    result = edit_pdf_in_place(source, [by_text])
+    assert result.fallback_ids == []
+    assert _after(result.pdf, "Databases:") == "PostgreSQL"
+    keyed = change(
+        section="skills",
+        action="remove_text",
+        original_text="SQL",
+        content="",
+        item_key=next(
+            node["key"]
+            for _d, node in _flat(nodes)
+            if node["kind"] == "skill" and node["label"] == "SQL"
+        ),
+    )
+    result = edit_pdf_in_place(source, [keyed])
+    assert result.fallback_ids == []
+    assert _after(result.pdf, "Databases:") == "PostgreSQL"
+    skills = [
+        node["label"]
+        for _d, node in _flat(resume_outline(path, [keyed]))
+        if node["kind"] == "skill"
+    ]
+    assert "SQL" not in skills and "PostgreSQL" in skills
+
+
+def test_docx_skill_key_removes_that_token_only(tmp_path):
+    document = Document()
+    for text in ("SKILLS", "SQL Server, SQL, Python", "EDUCATION", "B.Tech, VTU"):
+        document.add_paragraph(text)
+    source = tmp_path / "resume.docx"
+    document.save(source)
+    nodes = resume_outline(source, [])
+    key = next(
+        node["key"]
+        for _d, node in _flat(nodes)
+        if node["kind"] == "skill" and node["label"] == "SQL"
+    )
+    edit = change(
+        section="skills",
+        action="remove_text",
+        original_text="SQL",
+        content="",
+        item_key=key,
+    )
+    destination = tmp_path / "edited.docx"
+    apply_docx_changes(source, destination, [edit])
+    texts = [p.text for p in Document(str(destination)).paragraphs]
+    assert "SQL Server, Python" in texts
+
+
+def test_scored_copy_removes_the_whole_skill_not_part_of_another():
+    resume = {"skills": ["PostgreSQL", "SQL Server", "SQL", "Python"]}
+    edit = change(
+        section="skills", action="remove_text", original_text="SQL", content=""
+    )
+    updated = chat.apply_changes_to_resume(resume, [edit])
+    assert updated["skills"] == ["PostgreSQL", "SQL Server", "Python"]
+    # Only an exact item is taken; "Java" never trims "JavaScript".
+    edit = change(
+        section="skills", action="remove_text", original_text="Java", content=""
+    )
+    untouched = chat.apply_changes_to_resume({"skills": ["JavaScript"]}, [edit])
+    assert untouched.get("skills", ["JavaScript"]) == ["JavaScript"]

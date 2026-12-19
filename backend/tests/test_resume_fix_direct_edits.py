@@ -89,7 +89,8 @@ def test_a_misspelled_target_is_matched_to_the_resume_wording():
 
 
 def test_a_guess_between_two_places_is_not_made():
-    resume = {**DOC_RESUME, "skills": ["Docker", "Dockerfile"]}
+    # "Docker" is a whole word of two skills: removing it is a guess.
+    resume = {**DOC_RESUME, "skills": ["Docker", "Docker Compose"]}
     raw = {
         "section": "skills",
         "action": "remove_text",
@@ -100,14 +101,14 @@ def test_a_guess_between_two_places_is_not_made():
         "direct": True,
         "all_occurrences": False,
     }
-    assert chat.fuzzy_locate("Dockr", "Docker, Dockerfile") == "Docker"
+    assert chat.fuzzy_locate("Dockr", "Docker, Docker Compose") == "Docker"
     assert chat.fuzzy_locate("Dok", "Docker") is None  # too short to guess
     assert (
         chat.finalize_changes(
             [raw],
             resume,
             "t",
-            document_text="Docker\nDocker",
+            document_text="Docker\nDocker Compose",
             latest_message="remove dockr",
         )
         == []
@@ -398,11 +399,61 @@ async def test_route_applies_a_direct_edit_without_approval(chat_env):  # noqa: 
     [edit] = result["document_changes"]
     assert result["direct_change_ids"] == [edit["change_id"]]
     assert result["approval_required"] is False
-    # "Pay" alone also appears in "payments", so the unique span is kept;
-    # the document editors still rewrite only the changed word.
-    assert (edit["original_text"], edit["content"]) == ("Acme Pay", "Acme Payments")
-    assert result["message"].startswith('Done: changed "Acme Pay" to "Acme Payments"')
+    # "Pay" is a whole word only once ("payments" is another word), so only
+    # the changed word is rewritten; "Acme" is never touched.
+    assert (edit["original_text"], edit["content"]) == ("Pay", "Payments")
+    assert result["message"].startswith('Done: changed "Pay" to "Payments"')
     assert result["resume_changes"]["work_experience"][0]["company"] == "Acme Payments"
+
+
+@pytest.mark.asyncio
+async def test_a_skill_the_candidate_names_is_added_and_eve_asks_the_role(
+    chat_env,  # noqa: F811
+):
+    _store, _calls, replies = chat_env
+    replies.append(
+        _reply(
+            "Added Kafka.",
+            [_raw(section="skills", action="add_skill", content="Kafka")],
+        )
+    )
+    request = router.ResumeChatRequest(message="add kafka to my skills", resume=RESUME)
+
+    result = await router.resume_chat("cand", "rec", request)
+
+    [edit] = result["document_changes"]
+    assert result["direct_change_ids"] == [edit["change_id"]]
+    assert result["approval_required"] is False
+    # The reply says what was done and asks where the skill was used.
+    assert result["message"] == (
+        "Done: added Kafka to your skills. Did you use Kafka at Acme Pay?"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_skill_eve_suggests_still_needs_a_yes(chat_env):  # noqa: F811
+    _store, _calls, replies = chat_env
+    replies.append(
+        _reply(
+            "Add Kafka? Did you use Kafka at Acme Pay?",
+            [
+                _raw(
+                    section="skills",
+                    action="add_skill",
+                    content="Kafka",
+                    candidate_evidence="what else is missing",
+                )
+            ],
+        )
+    )
+    request = router.ResumeChatRequest(message="what else is missing?", resume=RESUME)
+
+    result = await router.resume_chat("cand", "rec", request)
+
+    # Eve's own suggestion: shown as a card for the candidate to approve.
+    assert len(result["document_changes"]) == 1
+    assert result["direct_change_ids"] == []
+    assert result["approval_required"] is True
 
 
 @pytest.mark.asyncio

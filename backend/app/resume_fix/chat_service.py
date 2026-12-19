@@ -23,6 +23,7 @@ from typing import Any
 
 from sqlalchemy import text
 
+from app.documents.text_diff import words_pattern
 from skill_normalization import canonical_skill_key
 
 logger = logging.getLogger(__name__)
@@ -414,8 +415,7 @@ def _find_once(haystack: str, needle: str) -> re.Match[str] | None:
     words = _normalize_space(needle).split(" ")
     if not words or not words[0]:
         return None
-    pattern = r"\s+".join(re.escape(word) for word in words)
-    return re.search(pattern, str(haystack or ""), re.IGNORECASE)
+    return re.search(words_pattern(words), str(haystack or ""), re.IGNORECASE)
 
 
 def _replace_once(haystack: str, needle: str, replacement: str) -> str | None:
@@ -516,8 +516,7 @@ def _count_in(text: str, needle: str) -> int:
     words = _normalize_space(needle).split(" ")
     if not words or not words[0]:
         return 0
-    pattern = r"\s+".join(re.escape(word) for word in words)
-    return len(re.findall(pattern, str(text or ""), re.IGNORECASE))
+    return len(re.findall(words_pattern(words), str(text or ""), re.IGNORECASE))
 
 
 def _searchable_text(resume: dict[str, Any], document_text: str) -> str:
@@ -754,6 +753,15 @@ def _validate_change(
         )
     evidence = _normalize_space(raw.get("candidate_evidence"))
     identifier = _normalize_space(raw.get("target_entry_identifier")) or None
+    # "Add Kafka to my skills": a skill the candidate names in this message
+    # is added at once, like any edit they spelled out.
+    direct = (
+        action == "add_skill"
+        and raw.get("direct") is True
+        and _mentions_skill(latest_message, content)
+    )
+    if direct:
+        evidence = _normalize_space(latest_message)[:300]
     if not evidence:
         raise ValueError("candidate_evidence is required")
     if action == "add_detail" and len(content.split()) > MAX_ADDED_LINE_WORDS:
@@ -788,7 +796,7 @@ def _validate_change(
         "original_text": None,
         "content": content,
         "candidate_evidence": evidence,
-        "direct": False,
+        "direct": direct,
         "all_occurrences": False,
         "requires_approval": True,
     }
@@ -950,7 +958,7 @@ def _text_pattern(text: str) -> re.Pattern[str] | None:
     words = _normalize_space(text).split(" ")
     if not words or not words[0]:
         return None
-    return re.compile(r"\s+".join(re.escape(word) for word in words), re.IGNORECASE)
+    return re.compile(words_pattern(words), re.IGNORECASE)
 
 
 def _remove_from_string(value: str, pattern: re.Pattern[str], every: bool) -> str:
@@ -995,6 +1003,15 @@ def _edit_value(
             return _remove_from_string(value, pattern, every), 1
         return pattern.sub(lambda _m: content, value, count=0 if every else 1), 1
     if isinstance(value, list):
+        whole = [
+            index
+            for index, item in enumerate(value)
+            if isinstance(item, str)
+            and pattern.fullmatch(_normalize_space(item).strip(" •-"))
+        ]
+        if remove and whole and not every:
+            # "SQL" removes the "SQL" item itself, not a word of "SQL Server".
+            return [item for index, item in enumerate(value) if index != whole[0]], 1
         items, edits = [], 0
         for item in value:
             if edits and not every:
@@ -1494,16 +1511,24 @@ def _experience_options(resume: dict[str, Any]) -> tuple[str, list[tuple[str, st
     return ("project", projects) if projects else ("", [])
 
 
-def experience_line_question(skill: str, resume: dict[str, Any]) -> str | None:
-    """Ask which role (or project, for freshers) the candidate used a skill in."""
+def experience_line_question(
+    skill: str, resume: dict[str, Any], *, lead: bool = True
+) -> str | None:
+    """Ask which role (or project, for freshers) the candidate used a skill in.
+
+    ``lead`` opens with "X is in your skills."; without it the question
+    names the skill itself (after a "Done: added X" line).
+    """
     noun, options = _experience_options(resume)
     if not options:
         return None
+    it = "it" if lead else skill
+    opening = f"{skill} is in your skills. " if lead else ""
     if len(options) == 1:
-        return f"{skill} is in your skills. Did you use it {options[0][1]}?"
+        return f"{opening}Did you use {it} {options[0][1]}?"
     labels = [label for label, _ in options[:3]]
     listed = f"{', '.join(labels[:-1])} or {labels[-1]}"
-    return f"{skill} is in your skills. Which {noun} did you use it in: {listed}?"
+    return f"{opening}Which {noun} did you use {it} in: {listed}?"
 
 
 def describe_change(change: dict[str, Any]) -> str:

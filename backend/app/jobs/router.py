@@ -1935,6 +1935,26 @@ async def resume_chat(
         # changed, so a misread target is noticed at once (Undo is shown).
         done = "; ".join(describe_resume_fix_change(change) for change in direct)
         message = f"Done: {done}. Say \"undo\" if that's not what you wanted."
+        # A skill the candidate added also goes into a role: ask which one.
+        added = {
+            canonical_skill_key(str(change.get("content") or ""))
+            for change in direct
+            if change.get("action") == "add_skill"
+        }
+        needing = [
+            skill
+            for skill in resume_fix_skills_without_experience_line(
+                [*already_added, *changes], current_resume
+            )
+            if canonical_skill_key(skill) in added
+        ]
+        question = (
+            resume_fix_experience_line_question(needing[0], current_resume, lead=False)
+            if needing
+            else None
+        )
+        if question:
+            message = f"Done: {done}. {question}"
     await append_resume_fix_messages(
         SessionLocal,
         candidate_id,

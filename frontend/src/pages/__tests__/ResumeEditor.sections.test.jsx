@@ -87,8 +87,11 @@ describe("ResumeEditor section view", () => {
     expect(sent.map((change) => [change.action, change.item_key ?? change.original_text, change.direction ?? null])).toEqual([
       ["remove_item", "bullet:10", null],
       ["move_item", "entry:8", "down"],
-      ["remove_text", "Docker", null],
+      ["remove_text", "skill:6:1", null],
     ]);
+    // A skill is removed by its own words on its own line, never a word of
+    // another skill ("SQL" in "PostgreSQL").
+    expect(sent[2].original_text).toBe("Docker");
     expect(sent.every((change) => change.direct && change.requires_approval && change.candidate_evidence)).toBe(true);
     // The outline is read again with the unsaved changes applied.
     expect(outlineBodies.at(-1).document_changes.length).toBeGreaterThan(0);

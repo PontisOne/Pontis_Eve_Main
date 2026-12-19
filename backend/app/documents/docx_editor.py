@@ -14,11 +14,12 @@ from typing import Any
 
 from docx import Document
 from docx.oxml import OxmlElement
+from docx.document import Document as DocumentType
 from docx.text.paragraph import Paragraph
 
-from .docx_outline import DocxOutlineState
+from .docx_outline import DocxOutlineState, _is_bullet
 from .section_mapper import section_for_heading
-from .text_diff import narrow_edit
+from .text_diff import narrow_edit, token_pattern, words_pattern
 
 SUPPORTED_SECTIONS = {
     "header",
@@ -116,13 +117,39 @@ def _resolve_entry(
     raise UnsupportedDocxEdit("A stable DOCX entry target is required.")
 
 
+# A new experience line goes after this many of the role's own bullets (or
+# after the last one of a shorter role).
+DETAIL_AFTER_BULLETS = 2
+
+
+def _detail_anchor(
+    document: DocumentType, heading: Paragraph, entry: Paragraph
+) -> Paragraph:
+    """The paragraph a new bullet of ``entry`` is inserted after."""
+    paragraphs = _section_paragraphs(document, heading)
+    index = next((i for i, p in enumerate(paragraphs) if p._p is entry._p), None)
+    if index is None or _is_bullet(entry):
+        # A list of one-line entries: the next bullet is another entry.
+        return entry
+    bullets = []
+    for paragraph in paragraphs[index + 1 :]:
+        if not paragraph.text.strip():
+            continue
+        if not _is_bullet(paragraph):
+            break
+        bullets.append(paragraph)
+    if not bullets:
+        return entry
+    return bullets[min(DETAIL_AFTER_BULLETS, len(bullets)) - 1]
+
+
 def _collapse_space(value: str) -> str:
     return " ".join(str(value or "").split())
 
 
 def _text_pattern(original: str) -> re.Pattern[str]:
     words = _collapse_space(original).split(" ")
-    return re.compile(r"\s+".join(re.escape(word) for word in words), re.IGNORECASE)
+    return re.compile(words_pattern(words), re.IGNORECASE)
 
 
 def _whole_paragraph(paragraph: Paragraph, match: re.Match[str], text: str) -> bool:
@@ -295,6 +322,18 @@ def apply_changes(source: Path, destination: Path, changes: list[dict[str, Any]]
             if not rewrite and content.casefold() in existing_text:
                 continue
             heading = sections.get(section)
+            skill = outline.by_key.get(str(change.get("item_key") or ""))
+            if action == "remove_text" and skill is not None and skill.kind == "skill":
+                # The section view names the exact paragraph of the token.
+                paragraph = skill.paragraphs[0]
+                words = _collapse_space(str(change.get("original_text") or "")).split(" ")
+                pattern = re.compile(token_pattern(words), re.IGNORECASE)
+                if paragraph._p.getparent() is None or not pattern.search(
+                    _collapse_space(paragraph.text)
+                ):
+                    raise UnsupportedDocxEdit("That skill was not found.")
+                _edit_paragraph_text(paragraph, pattern, "", True)
+                continue
             if rewrite:
                 # A rewrite may target any line (the candidate can edit the
                 # page directly); the section only narrows the search.
@@ -303,7 +342,9 @@ def apply_changes(source: Path, destination: Path, changes: list[dict[str, Any]]
             if heading is None:
                 raise UnsupportedDocxEdit(f"No recognizable {section} heading was found.")
             if action in {"update_entry", "add_detail"}:
-                target = _resolve_entry(document, heading, change)
+                target = _detail_anchor(
+                    document, heading, _resolve_entry(document, heading, change)
+                )
                 _insert_after(target, content, bullet=section in {"work_experience", "projects", "certifications"})
             elif action == "add_entry":
                 section_paragraphs = _section_paragraphs(document, heading)

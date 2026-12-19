@@ -327,6 +327,33 @@ def test_new_bullet_goes_under_its_entry_and_pushes_the_rest_down():
     assert_no_duplicates(pdf)
 
 
+def test_new_bullet_goes_after_the_roles_second_bullet():
+    source = single_column(bullets=4)
+    result = edit_pdf_in_place(
+        source,
+        [
+            change(
+                section="work_experience",
+                action="add_detail",
+                target_entry_identifier="Company0 Pay",
+                content="Shipped Docker images for every service.",
+            )
+        ],
+    )
+    assert result.fallback_ids == []
+    # Bullet glyphs parse as lines of their own; only the text matters.
+    lines = [line for line in parsed_lines(result.pdf) if len(line) > 2]
+    added = lines.index("Shipped Docker images for every service.")
+    assert lines[added - 1].endswith("team 0 item 1.")
+    assert lines[added + 1].endswith("team 0 item 2.")
+    # The rest of the role moves down by one line.
+    moved = "Built REST APIs in FastAPI for team 0 item 2."
+    assert line_at(result.pdf, moved).y0 - line_at(source, moved).y0 == pytest.approx(
+        13, abs=1
+    )
+    assert_no_duplicates(result.pdf)
+
+
 def test_two_column_edit_stays_in_its_column():
     source = two_column()
     result = edit_pdf_in_place(

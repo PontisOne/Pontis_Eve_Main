@@ -79,7 +79,13 @@ def resume_outline(
     edits = [c for c in changes if c.get("action") in TEXT_EDIT_ACTIONS]
 
     def label(item: Any) -> str:
-        return document_text_with_changes(item.label, edits) if edits else item.label
+        # An edit keyed to one item (the section view's skill) changes only it.
+        own = [
+            c
+            for c in edits
+            if not c.get("item_key") or str(c.get("item_key")) == item.key
+        ]
+        return document_text_with_changes(item.label, own) if own else item.label
 
     if original.suffix.casefold() == ".docx":
         from docx import Document

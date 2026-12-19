@@ -39,6 +39,7 @@ import re
 import statistics
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -46,7 +47,7 @@ import fitz
 import pypdf
 
 from .section_mapper import SECTION_ALIASES
-from .text_diff import narrow_edit
+from .text_diff import narrow_edit, token_pattern, words_pattern
 
 # Includes the private-use Symbol/Wingdings bullets Word exports and the
 # replacement character some generators produce for an unmapped bullet.
@@ -362,6 +363,27 @@ def _heading_section(text: str) -> str | None:
     return _HEADING_KEYS.get(key)
 
 
+_ICON_FONT = re.compile(r"dingbat|symbol|wingding|awesome|icon|material|glyph", re.I)
+
+
+def heading_text(line: Line) -> str:
+    """A line's text without an icon drawn in front of it ("✈ EXPERIENCE")."""
+    chars = [ch for ch in line.chars]
+    index = 0
+    while index < len(chars) and not chars[index].c.strip():
+        index += 1
+    if index < len(chars):
+        first = chars[index]
+        rest = [ch for ch in chars[index + 1 :] if ch.c.strip()]
+        lone = index + 1 < len(chars) and not chars[index + 1].c.strip()
+        if rest and (
+            _ICON_FONT.search(first.style.font)
+            or (lone and first.style.font != rest[0].style.font)
+        ):
+            return "".join(ch.c for ch in chars[index + 1 :]).strip()
+    return line.text
+
+
 class PdfModel:
     """Read-only model of the source PDF: lines, regions, sections."""
 
@@ -457,10 +479,17 @@ class PdfModel:
         best_score, best_xs = 0, []
         for percent in range(20, 81):
             x = width * percent / 100
-            if any(line.x0 < x < line.x1 for line in narrow):
+            # Lines across x are allowed only above both columns (a name or
+            # contact line over a sidebar layout): they are the header.
+            crossing = [line for line in narrow if line.x0 < x < line.x1]
+            band = max((line.y1 for line in crossing), default=-1.0)
+            below = [line for line in narrow if line.y0 > band]
+            left = [line for line in below if line.x1 <= x]
+            right = [line for line in below if line.x0 >= x]
+            if crossing and any(
+                line.y0 < band for line in [*left, *right]
+            ):
                 continue
-            left = [line for line in narrow if line.x1 <= x]
-            right = [line for line in narrow if line.x0 >= x]
             if len(left) < 3 or len(right) < 3:
                 continue
             left_span = (min(ln.y0 for ln in left), max(ln.y1 for ln in left))
@@ -481,6 +510,15 @@ class PdfModel:
                 if any(abs(r.baseline - b) < 1.0 for b in left_baselines)
             )
             if shared > 0.5 * len(right):
+                continue
+            # A column has text of its own, not only dates or contact
+            # details on the rows of the left side.
+            left_shared = sum(
+                1
+                for ln in left
+                if any(abs(ln.baseline - r.baseline) < 1.0 for r in right)
+            )
+            if len(right) - shared < 3 or len(left) - left_shared < 3:
                 continue
             score = min(len(left), len(right))
             if score > best_score:
@@ -583,7 +621,10 @@ class PdfModel:
         last_global: str | None = None
         for line in self.reading_order():
             key = line.region if line.region in {"L", "R"} else "C"
-            section = _heading_section(line.text)
+            section = _heading_section(heading_text(line))
+            if section and self._shares_row(line):
+                # "Tools:" before a list on its row is a label, not a heading.
+                section = None
             if section:
                 line.heading = section
                 current[key] = section
@@ -593,6 +634,17 @@ class PdfModel:
             if key not in current:
                 current[key] = last_global if key == "C" else None
             line.section = current[key]
+
+    def _shares_row(self, line: Line) -> bool:
+        return any(
+            other.id != line.id
+            and other.page == line.page
+            and other.region == line.region
+            and abs(other.baseline - line.baseline) < 1.6
+            and other.text.strip()
+            and _heading_section(heading_text(other)) is None
+            for other in self.lines
+        )
 
     def section_lines(self, section: str) -> list[Line]:
         return [
@@ -620,7 +672,13 @@ def _pattern(text: str) -> re.Pattern[str] | None:
     ).split()
     if not words:
         return None
-    return re.compile(r"\s+".join(re.escape(word) for word in words), re.IGNORECASE)
+    return re.compile(words_pattern(words), re.IGNORECASE)
+
+
+def _token(text: str) -> re.Pattern[str] | None:
+    """``text`` as one whole item of a skills line (see ``token_pattern``)."""
+    words = str(text or "").split()
+    return re.compile(token_pattern(words), re.IGNORECASE) if words else None
 
 
 def _norm(text: str) -> str:
@@ -650,9 +708,18 @@ class _Op:
     block_target: str | None = None
 
 
+# A new experience line goes after this many of the role's own bullets (or
+# at the end of a shorter role), where a reader sees it without scrolling
+# past the whole role.
+DETAIL_AFTER_BULLETS = 2
+
+
 class _Resolver:
-    def __init__(self, model: PdfModel):
+    def __init__(
+        self, model: PdfModel, bullet_of: Callable[[Line], bool] | None = None
+    ):
         self.model = model
+        self.bullet_of = bullet_of or (lambda line: line.has_text_bullet())
         self.used: set[int] = set()
         self.block_texts: dict[str, str] = {}
 
@@ -698,6 +765,20 @@ class _Resolver:
             if pattern.search(text):
                 kind = "remove_block" if removal else "replace_block"
                 return _Op(kind, change, block_target=change_id)
+        skill_line = self._keyed_skill_line(change)
+        if skill_line is not None:
+            # The section view names the exact skills line of the token.
+            token = _token(change.get("original_text") or "")
+            matches = self._search(token, [skill_line])[:1] if token else []
+            if not matches:
+                raise InplaceEditError("skill was not found on its line")
+            lines, start, end = matches[0]
+            self._check_page(*lines)
+            if any(line.id in self.used for line in lines):
+                raise InplaceEditError("text was already changed")
+            self.used.update(line.id for line in lines)
+            kind = "remove" if removal else "replace"
+            return _Op(kind, change, lines=lines, start=start, end=end)
         # "Everywhere" means the whole resume, not just the change's section.
         candidates = (
             self.model.section_lines(section)
@@ -721,6 +802,17 @@ class _Resolver:
             kind = "remove" if removal else "replace"
             ops.append(_Op(kind, change, lines=lines, start=start, end=end))
         return ops if every else ops[0]
+
+    def _keyed_skill_line(self, change: dict[str, Any]) -> Line | None:
+        """The line a section-view skill key ("skill:<line id>:<n>") names."""
+        parts = str(change.get("item_key") or "").split(":")
+        if len(parts) != 3 or parts[0] != "skill" or not parts[1].isdigit():
+            return None
+        line_id = int(parts[1])
+        return next(
+            (line for line in self.model.reading_order() if line.id == line_id),
+            None,
+        )
 
     def _search(
         self, pattern: re.Pattern[str], lines: list[Line]
@@ -847,6 +939,11 @@ class _Resolver:
         while index + 1 < len(lines) and is_body(lines[index + 1]):
             index += 1
             anchor = lines[index]
+        # Lines before the first bullet (dates, location) stay above it.
+        starts = [i for i in range(start + 1, index + 1) if self.bullet_of(lines[i])]
+        if len(starts) > DETAIL_AFTER_BULLETS:
+            # Right after the role's second bullet (and its wrapped lines).
+            anchor = lines[starts[DETAIL_AFTER_BULLETS] - 1]
         bodies = [line for line in lines[start : index + 1] if is_body(line)]
         style_line = next(
             (ln for ln in reversed(bodies) if ln.has_text_bullet()), None
@@ -1105,6 +1202,25 @@ class _Composer:
             if other.id != line.id and other.x0 > line.x1:
                 right = min(right, other.x0 - 0.6 * line.size)
         return max(right, line.x1)
+
+    def starts_bullet(self, line: Line) -> bool:
+        """A line that begins a bullet: a text bullet or a small drawn mark
+        just left of its text (needs no rows, so changes can use it)."""
+        if line.has_text_bullet():
+            return True
+        if not line.chars:
+            return False
+        start = line.chars[line.text_start()].x0
+        area = fitz.Rect(start - 20, line.y0 - 1, start - 0.5, line.y1 + 1)
+        # A bullet mark is small next to its text; a bigger dot is a
+        # timeline marker or an icon, not a bullet.
+        limit = 0.6 * line.size
+        return any(
+            fitz.Rect(d.get("rect")).width <= limit
+            and fitz.Rect(d.get("rect")).height <= limit
+            and area.contains(fitz.Rect(d.get("rect")))
+            for d in self._drawings(line.page)
+        )
 
     def _bullet_for(
         self, line: Line
@@ -1930,7 +2046,7 @@ def _attempt(
     modes: dict[int, str] = {}
     for _ in range(4):
         composer = _Composer(source, fitz.open(stream=source, filetype="pdf"), modes)
-        resolver = _Resolver(composer.model)
+        resolver = _Resolver(composer.model, composer.starts_bullet)
         ops: list[_Op] = []
         failed: list[str] = []
         for change in changes:
