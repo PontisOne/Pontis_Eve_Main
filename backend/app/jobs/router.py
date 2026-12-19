@@ -72,6 +72,8 @@ from app.resume_fix.chat_service import (
     apply_changes_to_resume as apply_resume_fix_changes,
     clear_messages as clear_resume_fix_messages,
     describe_change as describe_resume_fix_change,
+    direct_edit_message as resume_fix_direct_edit_message,
+    hold_risky_removals as resume_fix_hold_risky_removals,
     document_text_with_changes as resume_fix_document_text_with_changes,
     resolve_undo as resolve_resume_fix_undo,
     fallback_opening_message,
@@ -1529,7 +1531,21 @@ async def _resume_chat_context(
         context["document_sections"] = await asyncio.to_thread(
             _resume_document_sections, original
         )
+        # Which words are the name, each skill, each role and its lines.
+        resume_map = await asyncio.to_thread(_resume_map_context, original)
+        if resume_map:
+            context["resume_map"] = resume_map
     return context, current_resume, scoped_state
+
+
+def _resume_map_context(path: Path) -> dict[str, Any] | None:
+    from app.resume_fix.outline_service import resume_map_context
+
+    try:
+        return resume_map_context(path)
+    except Exception:  # noqa: BLE001 - Eve still has the resume's text
+        logger.info("resume_fix_map_unavailable", exc_info=True)
+        return None
 
 
 _DOCUMENT_TEXT_LIMIT = 12000
@@ -1753,6 +1769,7 @@ async def resume_outline(
     body. Uses no credits and stores nothing.
     """
     from app.resume_fix.outline_service import resume_outline as build_outline
+    from app.resume_fix.outline_service import resume_parts as build_parts
 
     _authorize_candidate(candidate_id, authorization)
     candidate = await _get_candidate_row(candidate_id)
@@ -1780,8 +1797,28 @@ async def resume_outline(
             "resume_outline_failed candidate=%s rec=%s: %s",
             candidate_id, rec_id, type(exc).__name__,
         )
-        return {"supported": False, "sections": []}
-    return {"supported": True, "sections": sections}
+        return {"supported": False, "sections": [], "header": []}
+    header: list[dict[str, Any]] = []
+    try:
+        parts = await asyncio.to_thread(build_parts, original, [*saved, *unsaved])
+    except Exception as exc:  # noqa: BLE001 - the outline alone still works
+        logger.warning(
+            "resume_parts_failed candidate=%s rec=%s: %s",
+            candidate_id, rec_id, type(exc).__name__,
+        )
+    else:
+        header = parts["header"]
+        if parts["skills"]:
+            # The map reads skills whole ("AWS (EC2, S3)", wrapped lines);
+            # lines added for this job stay listed after them.
+            for section in sections:
+                if section.get("section") == "skills":
+                    added = [
+                        node for node in section.get("children") or []
+                        if node.get("kind") == "added"
+                    ]
+                    section["children"] = [*parts["skills"], *added]
+    return {"supported": True, "sections": sections, "header": header}
 
 
 _NO_SAFE_CHANGE_MESSAGE = (
@@ -1901,6 +1938,27 @@ async def resume_chat(
         existing_changes=already_added,
         latest_message=request.message,
     )
+    # Removing the name, email or phone waits for a yes to Eve asking first.
+    header = [
+        {
+            **field,
+            "text": resume_fix_document_text_with_changes(
+                str(field.get("text") or ""), already_added
+            ),
+        }
+        for field in (context.get("resume_map") or {}).get("header") or []
+    ]
+    last_assistant = next(
+        (
+            str(item.get("content") or "")
+            for item in reversed(history)
+            if item.get("role") == "assistant"
+        ),
+        "",
+    )
+    changes, held_question = resume_fix_hold_risky_removals(
+        changes, header, last_assistant, request.message
+    )
     message = reply["message"]
     # "Undo that", "undo everything": Eve names what to take back; the
     # server picks the matching changes of this job, newest last.
@@ -1908,7 +1966,9 @@ async def resume_chat(
     undo_ids = resolve_resume_fix_undo(reply.get("undo"), already_added)
     if undo_scope != "none" and not undo_ids and not changes:
         message = _NOTHING_TO_UNDO_MESSAGE
-    if reply["document_changes"] and not changes and not undo_ids:
+    if held_question and not changes:
+        message = held_question
+    elif reply["document_changes"] and not changes and not undo_ids:
         # Eve's words describe a change that cannot be made safely (no
         # matching section, or not backed by what the candidate said): do not
         # let the reply promise a suggestion that is not there.
@@ -1934,7 +1994,7 @@ async def resume_chat(
         # What the candidate asked for is done right away: say exactly what
         # changed, so a misread target is noticed at once (Undo is shown).
         done = "; ".join(describe_resume_fix_change(change) for change in direct)
-        message = f"Done: {done}. Say \"undo\" if that's not what you wanted."
+        message = resume_fix_direct_edit_message(done, held_question)
         # A skill the candidate added also goes into a role: ask which one.
         added = {
             canonical_skill_key(str(change.get("content") or ""))
@@ -1954,7 +2014,7 @@ async def resume_chat(
             else None
         )
         if question:
-            message = f"Done: {done}. {question}"
+            message = resume_fix_direct_edit_message(done, question)
     await append_resume_fix_messages(
         SessionLocal,
         candidate_id,

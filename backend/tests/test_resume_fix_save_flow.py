@@ -33,6 +33,7 @@ class _Db:
 
     async def execute(self, statement, params=None):
         sql = str(statement)
+        self.store.setdefault("sql", []).append(sql)
         if "INSERT INTO candidate_recommendation_resumes" in sql:
             row = dict(params)
             for key in (
@@ -260,3 +261,28 @@ def test_docx_save_with_nothing_new_keeps_the_document(save_env, monkeypatch, tm
     row = store["row"]
     assert row["edited_resume_mime_type"] == server._DOCX_MIME_TYPE
     assert row["edited_resume_storage_key"].endswith(".docx")
+
+
+def test_a_save_changes_only_this_jobs_copy(save_env, tmp_path):
+    """Back in Eve's main chat everything is as before: the candidate's
+    profile and their uploaded file are never written by Fix My Resume."""
+    store, base = save_env
+    original = tmp_path / "uploads" / "resume.pdf"
+    before = original.read_bytes()
+    name = change(
+        section="document", action="remove_text", original_text="Asha", content=""
+    )
+    skill = change(
+        section="skills", action="remove_text", original_text="Redis", content=""
+    )
+
+    _save({**base, "document_changes": [name, skill]})
+
+    writes = [
+        sql
+        for sql in store["sql"]
+        if any(word in sql.upper() for word in ("INSERT", "UPDATE", "DELETE"))
+    ]
+    assert writes and all("candidate_recommendation_resumes" in sql for sql in writes)
+    assert original.read_bytes() == before
+

@@ -58,6 +58,85 @@ function LineEditor({ line, page, error, onSave, onCancel }) {
   );
 }
 
+// Removing these leaves a recruiter with no way to know or reach the
+// candidate, so the box asks first.
+const RISKY_PARTS = {
+  name: "your name",
+  email: "your email",
+  phone: "your phone number",
+};
+
+const EDITABLE_PARTS = new Set(["name", "headline", "email", "phone", "location", "link", "section", "bullet", "text", "item", "skill"]);
+const REMOVABLE_PARTS = new Set(["name", "headline", "email", "phone", "location", "link", "bullet", "text", "item", "skill"]);
+
+function PartEditor({ part, page, onSave, onRemove, onAskEve, onCancel }) {
+  const editable = EDITABLE_PARTS.has(part.kind);
+  const [text, setText] = React.useState(part.text);
+  const [confirming, setConfirming] = React.useState(false);
+  const [x0, , , y1] = part.bbox;
+  const risky = RISKY_PARTS[part.kind];
+  const remove = () => {
+    if (risky && !confirming) {
+      setConfirming(true);
+      return;
+    }
+    onRemove(part);
+  };
+  return (
+    <div
+      className="absolute z-30 w-[min(520px,92%)] rounded-xl border border-[#70659A]/40 bg-white p-3 text-sm shadow-xl"
+      style={{ left: percent(Math.min(x0, page.width * 0.4), page.width), top: percent(y1 + 3, page.height) }}
+      data-testid="resume-part-editor"
+    >
+      <p className="text-[11px] font-semibold uppercase tracking-wide text-[#70659A]">{part.name}</p>
+      {editable ? (
+        <textarea
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          rows={Math.min(5, Math.max(1, Math.ceil(text.length / 70)))}
+          className="mt-1 w-full resize-y rounded-lg border px-2 py-1.5 text-sm"
+          aria-label={`Edit ${part.name.toLowerCase()}`}
+          // biome-ignore lint/a11y/noAutofocus: the editor opens on an explicit click
+          autoFocus
+        />
+      ) : (
+        <p className="mt-1 text-slate-800">{part.label || part.text}</p>
+      )}
+      {confirming && (
+        <p className="mt-2 rounded-lg bg-amber-50 p-2 text-xs text-amber-900" data-testid="resume-part-confirm">
+          Remove {risky} from this resume? Recruiters use it to know and reach you.
+        </p>
+      )}
+      <div className="mt-2 flex flex-wrap justify-end gap-2">
+        <button type="button" onClick={onCancel} className="rounded-lg px-3 py-1 text-xs text-slate-600 hover:bg-slate-100">
+          Cancel
+        </button>
+        {onAskEve && (
+          <button type="button" onClick={() => onAskEve(part)} className="rounded-lg bg-[#EEEAF8] px-3 py-1 text-xs font-medium text-[#2E2650]" data-testid="resume-part-ask">
+            Ask Eve
+          </button>
+        )}
+        {REMOVABLE_PARTS.has(part.kind) && onRemove && (
+          <button type="button" onClick={remove} className="rounded-lg bg-red-50 px-3 py-1 text-xs font-medium text-red-700 hover:bg-red-100" data-testid="resume-part-remove">
+            {confirming ? "Yes, remove it" : "Remove"}
+          </button>
+        )}
+        {editable && (
+          <button
+            type="button"
+            onClick={() => onSave(part, text.trim())}
+            disabled={!text.trim() || text.trim() === part.text}
+            className="rounded-lg bg-[#70659A] px-3 py-1 text-xs font-medium text-white disabled:opacity-50"
+            data-testid="resume-part-save"
+          >
+            Save
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function PageSkeleton() {
   return (
     <div
@@ -102,7 +181,13 @@ export default function ResumeCanvas({
   onAcceptPreview,
   onRejectPreview,
   onRendered,
+  onEditPart,
+  onRemovePart,
+  onAskEve,
 }) {
+  // "Edit on resume": boxes around every part, and editing, only when on.
+  const [editMode, setEditMode] = React.useState(false);
+  const [selectedPart, setSelectedPart] = React.useState(null);
   const [draft, setDraft] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -169,6 +254,7 @@ export default function ResumeCanvas({
   const openEditor = (pageIndex, index) => {
     setEditError("");
     setSelectedMark(null);
+    setSelectedPart(null);
     setEditing({ pageIndex, index });
   };
   const saveLine = (page, line, text) => {
@@ -222,9 +308,24 @@ export default function ResumeCanvas({
     <div data-testid="resume-canvas">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Your resume</p>
-        <p className="text-xs text-slate-500">
-          {busy ? "Updating…" : "Click a highlight to see or undo a change. Click any other line to edit it."}
-        </p>
+        <div className="flex items-center gap-3">
+          <p className="text-xs text-slate-500">
+            {busy ? "Updating…" : editMode ? "Click any box to edit or remove that part." : "Turn on Edit on resume to change any part."}
+          </p>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={editMode}
+            onClick={() => { setEditMode((value) => !value); setEditing(null); setSelectedPart(null); }}
+            className={`inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-medium ring-1 transition ${editMode ? "bg-[#70659A] text-white ring-[#70659A]" : "bg-white text-slate-700 ring-slate-300 hover:bg-slate-50"}`}
+            data-testid="resume-edit-toggle"
+          >
+            <span className={`inline-block h-3 w-6 rounded-full p-0.5 transition ${editMode ? "bg-white/40" : "bg-slate-200"}`}>
+              <span className={`block h-2 w-2 rounded-full bg-white shadow transition ${editMode ? "translate-x-3" : ""}`} />
+            </span>
+            Edit on resume
+          </button>
+        </div>
       </div>
       {hasHighlights && (
         <div className="mb-2 flex flex-wrap gap-4 text-[11px] text-slate-600" data-testid="resume-canvas-legend">
@@ -273,7 +374,25 @@ export default function ResumeCanvas({
               className="absolute inset-0 h-full w-full select-none"
               draggable={false}
             />
-            {list(page.lines).map((line, index) => (
+            {editMode && list(page.parts).length > 0 && [...list(page.parts)].sort((a, b) => a.depth - b.depth).map((part, index) => {
+              const active = selectedPart?.pageIndex === pageIndex && selectedPart.part === part;
+              return (
+                <button
+                  key={`${part.id}-${index}`}
+                  type="button"
+                  title={`${part.name}: ${part.label || part.text}`}
+                  aria-label={`Edit ${part.name.toLowerCase()}: ${part.label || part.text}`}
+                  onClick={(event) => { event.stopPropagation(); setEditing(null); setSelectedMark(null); setSelectedPart({ pageIndex, part }); }}
+                  className={`group absolute rounded-sm border border-dashed transition ${active ? "border-[#70659A] bg-[#70659A]/10" : "border-[#70659A]/35 hover:border-[#70659A] hover:bg-[#70659A]/5"}`}
+                  style={{ ...boxStyle([part.bbox[0] - 2, part.bbox[1] - 1, part.bbox[2] + 2, part.bbox[3] + 1], page), zIndex: 5 + part.depth }}
+                  data-testid="resume-canvas-part"
+                  data-kind={part.kind}
+                >
+                  <span className="pointer-events-none absolute -top-3.5 left-0 hidden rounded bg-[#70659A] px-1 text-[9px] font-medium leading-3 text-white group-hover:block">{part.name}</span>
+                </button>
+              );
+            })}
+            {editMode && list(page.parts).length === 0 && list(page.lines).map((line, index) => (
               <button
                 key={index}
                 type="button"
@@ -301,6 +420,17 @@ export default function ResumeCanvas({
                 />
               );
             })}
+            {selectedPart?.pageIndex === pageIndex && (
+              <PartEditor
+                key={`${selectedPart.part.id}-${selectedPart.part.bbox.join(",")}`}
+                part={selectedPart.part}
+                page={page}
+                onCancel={() => setSelectedPart(null)}
+                onSave={(part, text) => { setSelectedPart(null); onEditPart?.(part, text); }}
+                onRemove={onRemovePart ? (part) => { setSelectedPart(null); onRemovePart(part); } : null}
+                onAskEve={onAskEve ? (part) => { setSelectedPart(null); onAskEve(part); } : null}
+              />
+            )}
             {selectedMark?.pageIndex === pageIndex && page.highlights?.[selectedMark.index]
               && markPopover(page, pageIndex, page.highlights[selectedMark.index])}
             {editing?.pageIndex === pageIndex && page.lines[editing.index] && (

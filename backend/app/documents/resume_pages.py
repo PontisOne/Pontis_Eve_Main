@@ -59,6 +59,12 @@ def render_pages(
 ) -> list[dict[str, Any]]:
     """PNG pages plus clickable lines and change highlights in PDF points."""
     doc = fitz.open(stream=pdf, filetype="pdf")
+    try:
+        from .resume_map import page_boxes
+
+        parts = page_boxes(pdf)
+    except Exception:  # noqa: BLE001 - boxes are optional; line editing still works
+        parts = {}
     marks = list(highlights or [])
     located = {change_id for _page, _rect, change_id in marks}
     marks += _search_highlights(doc, changes or [], located)
@@ -84,6 +90,7 @@ def render_pages(
                 "image": "data:image/png;base64,"
                 + base64.b64encode(pixmap.tobytes("png")).decode("ascii"),
                 "lines": lines,
+                "parts": parts.get(index, []),
                 "highlights": [
                     {"bbox": [round(v, 2) for v in rect], "change_id": change_id}
                     for page_index, rect, change_id in marks

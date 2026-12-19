@@ -811,7 +811,7 @@ class _Mapper:
                 and not _GROUP_LABEL.match(bare)
                 and self.rows_of[line.id] is not self.rows_of[previous.id]
                 and line.page == previous.page
-                and -0.5 <= line.y0 - previous.y1 < 0.9 * line.size
+                and -0.3 * line.size <= line.y0 - previous.y1 < 0.9 * line.size
                 and (
                     previous.text.rstrip().endswith((",", ";", "|", "("))
                     or bare[:1].islower()
@@ -1018,6 +1018,76 @@ def build_pdf_map(source: bytes, hints: dict[str, Any] | None = None) -> list[Pa
     """The resume map of a PDF upload (``hints``: its parsed resume)."""
     composer = _Composer(source, fitz.open(stream=source, filetype="pdf"), {})
     return _Mapper(composer, hints).build()
+
+
+# Parts the "Edit on resume" view draws a box around, with the name shown on
+# the box. Entries box their whole role; bullets and skills box themselves.
+BOX_KINDS = {
+    "name": "Name",
+    "headline": "Headline",
+    "email": "Email",
+    "phone": "Phone",
+    "location": "Location",
+    "link": "Link",
+    "section": "Section",
+    "entry": "Entry",
+    "bullet": "Line",
+    "text": "Text",
+    "item": "Item",
+    "skill": "Skill",
+}
+
+
+def page_boxes(source: bytes) -> dict[int, list[dict[str, Any]]]:
+    """Boxes of the resume's parts in page points, by page index.
+
+    Read from the PDF that is shown, so boxes sit on the text the candidate
+    sees, with this job's changes in place. A part over two pages gets a box
+    on each. ``text`` is the part's wording, which an edit quotes.
+    """
+    composer = _Composer(source, fitz.open(stream=source, filetype="pdf"), {})
+    mapper = _Mapper(composer, None)
+    lines = {line.id: line for line in composer.model.lines}
+    boxes: dict[int, list[dict[str, Any]]] = {}
+
+    def add(part: Part, depth: int) -> None:
+        if part.kind in BOX_KINDS and part.spans:
+            by_page: dict[int, list[float]] = {}
+            for line_id, start, end in part.spans:
+                line = lines.get(line_id)
+                if line is None:
+                    continue
+                chars = [ch for ch in line.chars[start:end] if ch.c.strip()]
+                if not chars:
+                    continue
+                x0 = min(ch.x0 for ch in chars)
+                x1 = max(ch.x1 for ch in chars)
+                box = by_page.setdefault(line.page, [x0, line.y0, x1, line.y1])
+                box[:] = [
+                    min(box[0], x0),
+                    min(box[1], line.y0),
+                    max(box[2], x1),
+                    max(box[3], line.y1),
+                ]
+            for page, box in by_page.items():
+                boxes.setdefault(page, []).append(
+                    {
+                        "id": part.id,
+                        "kind": part.kind,
+                        "name": BOX_KINDS[part.kind],
+                        "section": part.section,
+                        "text": _clean(part.text),
+                        "label": _clean(part.label or part.text)[:90],
+                        "depth": depth,
+                        "bbox": [round(v, 2) for v in box],
+                    }
+                )
+        for child in part.children:
+            add(child, depth + 1)
+
+    for part in mapper.build():
+        add(part, 0)
+    return boxes
 
 
 def iter_parts(parts: list[Part]):

@@ -778,7 +778,20 @@ class _Resolver:
         if skill_line is not None:
             # The section view names the exact skills line of the token.
             token = _token(change.get("original_text") or "")
+            # A wrapped skill ("Basic REST API" / "development") goes on to
+            # the next line of the same column.
+            order = self.model.reading_order()
+            at = next(i for i, ln in enumerate(order) if ln.id == skill_line.id)
+            lines = [skill_line]
+            if at + 1 < len(order) and (
+                order[at + 1].page == skill_line.page
+                and order[at + 1].region == skill_line.region
+                and not order[at + 1].heading
+            ):
+                lines.append(order[at + 1])
             matches = self._search(token, [skill_line])[:1] if token else []
+            if token and not matches and len(lines) > 1:
+                matches = self._search(token, lines)[:1]
             if not matches:
                 raise InplaceEditError("skill was not found on its line")
             lines, start, end = matches[0]

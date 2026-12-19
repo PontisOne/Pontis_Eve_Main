@@ -51,7 +51,13 @@ async function renderCanvas(props = {}) {
 const byTestId = (container, id) => container.querySelector(`[data-testid="${id}"]`);
 const all = (container, id) => Array.from(container.querySelectorAll(`[data-testid="${id}"]`));
 
+async function turnOnEditing(container) {
+  const toggle = byTestId(container, "resume-edit-toggle");
+  if (toggle.getAttribute("aria-checked") !== "true") await act(async () => { toggle.click(); });
+}
+
 async function editLine(container, index, text) {
+  await turnOnEditing(container);
   await act(async () => { all(container, "resume-canvas-line")[index].click(); });
   const area = container.querySelector('textarea[aria-label="Edit this line"]');
   const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
@@ -78,6 +84,9 @@ describe("ResumeCanvas", () => {
     );
     expect(view.container.querySelector("img").getAttribute("alt")).toBe("Resume page 1");
     expect(all(view.container, "resume-canvas-highlight")).toHaveLength(2);
+    // Lines are editable only with Edit on resume turned on.
+    expect(all(view.container, "resume-canvas-line")).toHaveLength(0);
+    await turnOnEditing(view.container);
     expect(all(view.container, "resume-canvas-line")).toHaveLength(3);
     const highlight = all(view.container, "resume-canvas-highlight")[0];
     expect(highlight.style.left).toBe("30%");
@@ -234,5 +243,66 @@ describe("ResumeCanvas highlights", () => {
     expect(byTestId(container, "resume-canvas-skeleton")).not.toBeNull();
     await act(async () => { root.unmount(); });
     container.remove();
+  });
+});
+
+describe("ResumeCanvas Edit on resume boxes", () => {
+  const parts = [
+    { id: "name", kind: "name", name: "Name", section: "header", text: "Asha Rao", label: "Asha Rao", depth: 1, bbox: [50, 40, 200, 60] },
+    { id: "entry:8", kind: "entry", name: "Entry", section: "work_experience", text: "Engineer Acme Pay Built REST APIs in FastAPI.", label: "Engineer, Acme Pay", depth: 1, bbox: [50, 180, 400, 220] },
+    { id: "bullet:9", kind: "bullet", name: "Line", section: "work_experience", text: "Built REST APIs in FastAPI.", label: "Built REST APIs in FastAPI.", depth: 2, bbox: [50, 200, 300, 212] },
+  ];
+  beforeEach(() => {
+    axios.post.mockReset();
+    axios.post.mockResolvedValue({ data: { pages: [{ ...page, parts }], unplaced_change_ids: [] } });
+  });
+  const openPart = async (container, kind) => {
+    await turnOnEditing(container);
+    const box = all(container, "resume-canvas-part").find((item) => item.dataset.kind === kind);
+    await act(async () => { box.click(); });
+  };
+
+  it("boxes every part only when Edit on resume is on, instead of bare lines", async () => {
+    const view = await renderCanvas();
+    expect(all(view.container, "resume-canvas-part")).toHaveLength(0);
+    await turnOnEditing(view.container);
+    expect(all(view.container, "resume-canvas-part").map((item) => item.dataset.kind)).toEqual(["name", "entry", "bullet"]);
+    expect(all(view.container, "resume-canvas-line")).toHaveLength(0);
+    await view.unmount();
+  });
+
+  it("edits a line's wording from its box", async () => {
+    const onEditPart = vi.fn();
+    const view = await renderCanvas({ onEditPart });
+    await openPart(view.container, "bullet");
+    const area = view.container.querySelector('textarea[aria-label="Edit line"]');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+    await act(async () => { setter.call(area, "Built REST and gRPC APIs in FastAPI."); area.dispatchEvent(new Event("input", { bubbles: true })); });
+    await act(async () => { byTestId(view.container, "resume-part-save").click(); });
+    expect(onEditPart).toHaveBeenCalledWith(parts[2], "Built REST and gRPC APIs in FastAPI.");
+    await view.unmount();
+  });
+
+  it("asks before removing the candidate's name", async () => {
+    const onRemovePart = vi.fn();
+    const view = await renderCanvas({ onRemovePart });
+    await openPart(view.container, "name");
+    await act(async () => { byTestId(view.container, "resume-part-remove").click(); });
+    expect(onRemovePart).not.toHaveBeenCalled();
+    expect(byTestId(view.container, "resume-part-confirm").textContent).toContain("Remove your name");
+    await act(async () => { byTestId(view.container, "resume-part-remove").click(); });
+    expect(onRemovePart).toHaveBeenCalledWith(parts[0]);
+    await view.unmount();
+  });
+
+  it("hands a whole role to Eve rather than editing it as one block", async () => {
+    const onAskEve = vi.fn();
+    const view = await renderCanvas({ onAskEve });
+    await openPart(view.container, "entry");
+    expect(view.container.querySelector('[data-testid="resume-part-editor"] textarea')).toBeNull();
+    expect(byTestId(view.container, "resume-part-remove")).toBeNull();
+    await act(async () => { byTestId(view.container, "resume-part-ask").click(); });
+    expect(onAskEve).toHaveBeenCalledWith(parts[1]);
+    await view.unmount();
   });
 });

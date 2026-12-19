@@ -402,7 +402,7 @@ async def test_route_applies_a_direct_edit_without_approval(chat_env):  # noqa: 
     # "Pay" is a whole word only once ("payments" is another word), so only
     # the changed word is rewritten; "Acme" is never touched.
     assert (edit["original_text"], edit["content"]) == ("Pay", "Payments")
-    assert result["message"].startswith('Done: changed "Pay" to "Payments"')
+    assert result["message"].startswith('Done, I changed "Pay" to "Payments".')
     assert result["resume_changes"]["work_experience"][0]["company"] == "Acme Payments"
 
 
@@ -426,7 +426,7 @@ async def test_a_skill_the_candidate_names_is_added_and_eve_asks_the_role(
     assert result["approval_required"] is False
     # The reply says what was done and asks where the skill was used.
     assert result["message"] == (
-        "Done: added Kafka to your skills. Did you use Kafka at Acme Pay?"
+        "Done, I added Kafka to your skills. Did you use Kafka at Acme Pay?"
     )
 
 

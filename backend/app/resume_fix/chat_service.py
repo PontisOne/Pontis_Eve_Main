@@ -1550,6 +1550,78 @@ def describe_change(change: dict[str, Any]) -> str:
     return f'added "{content}"'
 
 
+# Removing these leaves a recruiter with no way to know or reach the
+# candidate: Eve asks once and removes them only after a yes.
+RISKY_HEADER_PARTS = {
+    "name": "your name",
+    "email": "your email",
+    "phone": "your phone number",
+}
+_YES = re.compile(
+    r"^\W*(?:yes|yeah|yep|yup|sure|ok|okay|confirm(?:ed)?|go ahead|do it|"
+    r"please do|remove it|delete it|haan|ha)\b",
+    re.IGNORECASE,
+)
+
+
+def hold_risky_removals(
+    changes: list[dict[str, Any]],
+    header: Iterable[dict[str, Any]],
+    last_assistant_message: str,
+    latest_message: str | None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Keep a removal of the name, email or phone until the candidate said
+    yes to Eve asking about it; return the changes to make and the question
+    to ask instead, if any."""
+    risky = [
+        field
+        for field in header
+        if field.get("kind") in RISKY_HEADER_PARTS and str(field.get("text") or "")
+    ]
+    if not risky:
+        return changes, None
+    asked = _normalize_space(last_assistant_message).casefold()
+    confirmed = bool(_YES.match(latest_message or ""))
+    kept: list[dict[str, Any]] = []
+    held: list[dict[str, Any]] = []
+    for change in changes:
+        target = _normalize_space(change.get("original_text")).casefold()
+        field = next(
+            (
+                f
+                for f in risky
+                if change.get("action") == "remove_text"
+                and target
+                and _normalize_space(f["text"]).casefold() in target
+            ),
+            None,
+        )
+        if field is not None and not (
+            confirmed and _normalize_space(field["text"]).casefold() in asked
+        ):
+            held.append(field)
+            continue
+        kept.append(change)
+    if not held:
+        return kept, None
+    field = held[0]
+    question = (
+        f"Just checking before I do that: remove {RISKY_HEADER_PARTS[field['kind']]}"
+        f' ("{_normalize_space(field["text"])}") from this resume? Recruiters use it'
+        " to know and reach you. Say yes and I'll remove it."
+    )
+    return kept, question
+
+
+def direct_edit_message(done: str, follow_up: str | None) -> str:
+    """What Eve says after making an edit the candidate asked for: what she
+    did, in her own voice, then the next question if there is one."""
+    message = f"Done, I {done}."
+    if follow_up:
+        return f"{message} {follow_up.strip()}"
+    return f"{message} You can undo it anytime. What else should we change?"
+
+
 def resolve_undo(undo: Any, changes: Iterable[Any]) -> list[str]:
     """The ids of the changes the candidate asked Eve to take back.
 
