@@ -1663,22 +1663,30 @@ async def _write_skill_line(
     picked; None when no good line came back."""
     from app.providers.registry import SARVAM_MODEL, openai_client
 
-    line = await resume_fix_write_skill_line(
-        openai_client,
-        SARVAM_MODEL,
-        skill,
-        entry,
-        telemetry={
-            "workflow": "resume_chat_line",
-            "candidate_id": candidate_id,
-            "job_id": rec_id,
-        },
-    )
-    if not line:
-        return None
+    try:
+        line = await resume_fix_write_skill_line(
+            openai_client,
+            SARVAM_MODEL,
+            skill,
+            entry,
+            telemetry={
+                "workflow": "resume_chat_line",
+                "candidate_id": candidate_id,
+                "job_id": rec_id,
+            },
+        )
+    except Exception as exc:
+        logger.warning("Resume skill line generation failed: %s", type(exc).__name__)
+        line = None
     identifier = str(
         entry.get("company") or entry.get("title") or entry.get("name") or ""
     )
+    # Naming a role confirms use of the skill there. Keep the line factual
+    # even when the small writing call fails or returns unsupported detail.
+    from app.resume_fix.chat_service import _line_supported
+
+    if not line or not _line_supported(line, skill, str(entry)):
+        line = f"Used {skill} at {identifier}." if identifier else f"Used {skill} in this role."
     return {
         "message": "",
         "question": None,
