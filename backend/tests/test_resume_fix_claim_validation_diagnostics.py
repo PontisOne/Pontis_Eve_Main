@@ -83,8 +83,9 @@ def test_missing_claim_id(monkeypatch, caplog):
 def test_wrong_candidate_claim(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="server")
     claim = str(uuid.uuid4())
-    with pytest.raises(server.HTTPException):
+    with pytest.raises(server.HTTPException) as raised:
         run(monkeypatch, ("other-candidate", None), False, claim)
+    assert raised.value.detail["code"] == "resume_fix_credits_insufficient"
     assert_diag(
         caplog,
         claim_present=True,
@@ -98,8 +99,11 @@ def test_wrong_candidate_claim(monkeypatch, caplog):
 def test_already_consumed_claim(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="server")
     claim = str(uuid.uuid4())
-    with pytest.raises(server.HTTPException):
+    with pytest.raises(server.HTTPException) as raised:
         run(monkeypatch, ("candidate-1", "2026-10-03T04:05:44"), False, claim)
+    # A claim used by an earlier save is not a lack of credits: the editor
+    # gets a fresh claim and saves again.
+    assert raised.value.detail["code"] == "resume_fix_claim_used"
     assert_diag(
         caplog,
         claim_present=True,

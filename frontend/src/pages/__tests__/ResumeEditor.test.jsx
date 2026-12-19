@@ -256,7 +256,7 @@ describe("ResumeEditor skills and profile refresh", () => {
     await waitForAutoSave();
     expect(axios.post).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
       profile_updates: expect.objectContaining({ skills: ["HTML5 Express.js FlaskCSS3"] }),
-    }));
+    }), expect.objectContaining({ __eveSilentError: true }));
     expect(skills.textContent).toBe(canonicalSkills.join(" • "));
     await unmount();
   });
@@ -269,7 +269,7 @@ describe("ResumeEditor skills and profile refresh", () => {
     await waitForAutoSave();
     expect(axios.post).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
       profile_updates: expect.objectContaining({ skills: ["CSS3", "OpenCV", "Computer Vision"] }),
-    }));
+    }), expect.objectContaining({ __eveSilentError: true }));
     expect(skills.textContent).toBe("CSS3 • OpenCV • Computer Vision");
     await unmount();
   });

@@ -654,8 +654,26 @@ export default function ResumeEditor() {
       const sentSkills = skillsDraftRef.current;
       const sentRemoved = list(state.removedIds);
       const newChanges = sentChanges.filter((change) => !state.appliedChangeIds.has(change.change_id));
-      const { data } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/match-improvement`, { profile_updates: { ...state.resume, skills: sentSkills, document_changes: sentChanges }, fix_credit_claim_id: claimId, confirmed_skills: validConfirmedSkills, confirmation_state: state.skillConfirmations, rejected_change_ids: [...state.rejectedChangeIds], removed_change_ids: sentRemoved });
+      const postSave = (claim, config) => axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/match-improvement`, { profile_updates: { ...state.resume, skills: sentSkills, document_changes: sentChanges }, fix_credit_claim_id: claim, confirmed_skills: validConfirmedSkills, confirmation_state: state.skillConfirmations, rejected_change_ids: [...state.rejectedChangeIds], removed_change_ids: sentRemoved }, config);
+      let data;
+      try {
+        ({ data } = await postSave(claimId, { __eveSilentError: true }));
+      } catch (e) {
+        // A claim an earlier save already used (a reopened or refreshed
+        // editor): get a fresh one, free for this job, and save again.
+        if (e?.response?.status !== 403 || e.response.data?.detail?.code !== "resume_fix_claim_used") throw e;
+        const { data: fresh } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-fix-credit-claim`);
+        claimId = fresh?.claim_id;
+        setFixCreditClaimId(claimId);
+        ({ data } = await postSave(claimId));
+      }
       saved = true;
+      // The claim in the editor's link is used now; a reload must not send it again.
+      if (window.location.search.includes("fix_credit_claim_id")) {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("fix_credit_claim_id");
+        window.history.replaceState(window.history.state, "", url.toString());
+      }
       // Resume edits are recommendation-scoped. The returned scoped metadata
       // is the authoritative post-save editor state.
       setAppliedDocumentChanges(list(data?.recommendation_resume?.applied_document_changes));

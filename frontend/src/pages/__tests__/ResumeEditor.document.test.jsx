@@ -155,6 +155,32 @@ describe("ResumeEditor on the candidate's own document", () => {
     await unmount();
   });
 
+  it("saves again with a fresh claim when the old one was already used", async () => {
+    routeRequests();
+    const route = axios.post.getMockImplementation();
+    const sentClaims = [];
+    let refusedOnce = false;
+    axios.post.mockImplementation(async (url, body, config) => {
+      if (url.endsWith("/match-improvement")) {
+        sentClaims.push(body.fix_credit_claim_id);
+        if (!refusedOnce) {
+          refusedOnce = true;
+          expect(config?.__eveSilentError).toBe(true);
+          throw Object.assign(new Error("used"), { response: { status: 403, data: { detail: { code: "resume_fix_claim_used" } } } });
+        }
+      }
+      return route(url, body, config);
+    });
+    const { container, unmount } = await renderEditor();
+    await waitForAutoSave();
+
+    expect(sentClaims).toHaveLength(2);
+    expect(sentClaims[1]).not.toBe(sentClaims[0]);
+    expect(saves).toHaveLength(1);
+    expect(byTestId(container, "resume-save-error")).toBeNull();
+    await unmount();
+  });
+
   it("shows no yes or no buttons for open questions", async () => {
     chatPayload = { messages: [{ id: "m1", role: "assistant", content: "Done, I changed \"VIRALBUG\" to \"VIRAL BUG\". What's next?" }], pending_suggestion: null };
     const { container, unmount } = await renderEditor();

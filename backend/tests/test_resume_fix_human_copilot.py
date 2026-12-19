@@ -648,3 +648,217 @@ async def test_route_removes_the_picked_skill(chat_env):  # noqa: F811
 def test_a_clarifying_question_is_not_kept_after_the_edit_is_made():
     assert chat.own_question("Done. Did you mean the project name?", None) is None
     assert chat.own_question("Done. Which part do you want removed?", None) is None
+
+
+ROLES = {
+    **RESUME,
+    "skills": ["Python", "Kubernetes"],
+    "work_experience": [
+        {
+            "company": "PONTISONE",
+            "title": "AI Engineer",
+            "description": "• Built agents.",
+        },
+        {
+            "company": "Freelance",
+            "title": "N8N Workflow Developer",
+            "description": "• Built n8n workflows for clients.",
+        },
+        {
+            "company": "Infoz IT Solutions",
+            "title": "AWS DevOps Intern",
+            "description": "• Set up CI pipelines.",
+        },
+    ],
+}
+ROLE_QUESTION = (
+    "Which role did you use Kubernetes in: AI Engineer at PONTISONE, N8N Workflow"
+    " Developer at Freelance or AWS DevOps Intern at Infoz IT Solutions?"
+)
+
+
+@pytest.mark.parametrize("answer", ["at free...", "freelance", "the freelnce one"])
+def test_a_short_or_misspelt_role_answer_finds_the_role(answer):
+    named = chat.role_answer(answer, ROLE_QUESTION, ROLES)
+
+    assert named is not None
+    assert (named["section"], named["entry"]) == ("work_experience", 1)
+    assert named["message"] == (
+        "Got it: N8N Workflow Developer at Freelance. What did you do with"
+        " Kubernetes there? Tell me in a few words and I'll write the line."
+    )
+
+
+def test_role_answer_leaves_unclear_or_full_answers_to_eve():
+    assert chat.role_answer("at free...", "Add Kubernetes?", ROLES) is None
+    assert chat.role_answer("not sure", ROLE_QUESTION, ROLES) is None
+    # They already said what they did: Eve writes the line from it.
+    assert (
+        chat.role_answer(
+            "freelance, I deployed client workflows on clusters", ROLE_QUESTION, ROLES
+        )
+        is None
+    )
+
+
+def test_only_a_past_claim_without_a_question_counts_as_done():
+    assert chat.claims_done("Done, I've removed SQL from your skills.")
+    assert not chat.claims_done("Got it. I'll add a Kubernetes line there.")
+    assert not chat.claims_done("I added it before. Which role was it?")
+
+
+def test_eve_cannot_invent_what_the_candidate_did():
+    detail = {
+        "section": "work_experience",
+        "action": "add_detail",
+        "target_entry_identifier": "Freelance",
+        "original_text": None,
+        "content": "Managed Kubernetes clusters for container orchestration.",
+        "candidate_evidence": "add a line regarding kubernetes in freelance",
+        "direct": False,
+        "all_occurrences": False,
+    }
+    questions: list[str] = []
+    said = "add a line regarding kubernetes in freelance"
+
+    assert (
+        chat.finalize_changes(
+            [detail], ROLES, said, latest_message=said, questions=questions
+        )
+        == []
+    )
+    assert len(questions) == 1
+    assert questions[0].startswith("What did you do with Kubernetes in ")
+
+    told = "I deployed client n8n workflows on kubernetes clusters"
+    [line] = chat.finalize_changes(
+        [
+            {
+                **detail,
+                "content": "Deployed client n8n workflows on Kubernetes clusters.",
+                "candidate_evidence": told,
+            }
+        ],
+        ROLES,
+        told,
+        latest_message=told,
+    )
+    assert line["target_entry"] == 1
+
+
+@pytest.mark.asyncio
+async def test_route_confirms_the_role_without_asking_the_model(chat_env):  # noqa: F811
+    store, calls, _replies = chat_env
+    store.append(
+        {
+            "id": "q",
+            "role": "assistant",
+            "content": ROLE_QUESTION,
+            "document_changes": [],
+        }
+    )
+
+    result = await router.resume_chat(
+        "cand", "rec", router.ResumeChatRequest(message="at free...", resume=ROLES)
+    )
+
+    assert calls == []
+    assert result["document_changes"] == []
+    assert result["message"].startswith("Got it: N8N Workflow Developer at Freelance.")
+
+
+def test_a_yes_applies_the_line_eve_offered():
+    offered = {
+        "change_id": "x",
+        "section": "work_experience",
+        "action": "add_detail",
+        "target_entry": 1,
+        "content": "Ran n8n workers on a small Kubernetes cluster.",
+        "direct": False,
+    }
+    again = {
+        **offered,
+        "change_id": "y",
+        "content": "• Ran n8n workers on a small Kubernetes cluster.",
+    }
+
+    [line] = chat.promote_confirmed([again], "yes", "Approve it below?", [offered])
+    assert line["direct"] is True
+    [line] = chat.promote_confirmed([again], "hmm, not sure", "Approve it?", [offered])
+    assert line["direct"] is False
+
+
+def test_a_line_from_what_they_just_told_eve_goes_in_at_once():
+    asked = (
+        "Got it: N8N Workflow Developer at Freelance. What did you do with"
+        " Kubernetes there? Tell me in a few words and I'll write the line."
+    )
+    told = "I deployed the client n8n workflows on kubernetes"
+    line = {
+        "section": "work_experience",
+        "action": "add_detail",
+        "content": "Deployed client n8n workflows on Kubernetes.",
+        "direct": False,
+    }
+    invented = {
+        **line,
+        "content": "Managed Kubernetes clusters for container orchestration.",
+    }
+
+    promoted = chat.promote_confirmed([line, invented], told, asked, [])
+    assert [change["direct"] for change in promoted] == [True, False]
+    assert chat.describe_change({**line, "content": "• Ran it."}) == 'added "Ran it."'
+
+
+def test_a_named_role_skips_the_which_role_question():
+    assert chat.experience_line_question(
+        "Kubernetes",
+        ROLES,
+        lead=False,
+        said="add a line regarding kubernetes in freelance",
+    ) == (
+        "Got it: N8N Workflow Developer at Freelance. What did you do with"
+        " Kubernetes there? Tell me in a few words and I'll write the line."
+    )
+    assert chat.experience_line_question(
+        "Kubernetes", ROLES, lead=False, said="add kubernetes"
+    ).startswith("Which role did you use Kubernetes in:")
+    assert chat.direct_edit_message('added "Ran it."', None).startswith(
+        'Done, I added "Ran it." '
+    )
+
+
+def test_the_question_names_a_skill_not_listed_yet():
+    resume = {**ROLES, "skills": ["Python"]}
+    said = "add a line regarding kubernetes in freelance"
+    detail = {
+        "section": "work_experience",
+        "action": "add_detail",
+        "target_entry_identifier": "Freelance",
+        "original_text": None,
+        "content": "Managed Kubernetes clusters for container orchestration.",
+        "candidate_evidence": said,
+        "direct": False,
+        "all_occurrences": False,
+    }
+    questions: list[str] = []
+
+    chat.finalize_changes(
+        [detail],
+        resume,
+        said,
+        latest_message=said,
+        questions=questions,
+        candidate_said=said,
+    )
+
+    assert questions == [
+        "What did you do with Kubernetes in your Freelance role? Tell me in a few"
+        " words and I'll write the line from that."
+    ]
+    assert (
+        chat.suggestion_message(
+            [{"action": "add_skill", "content": "Kubernetes", "_unsure": True}], ""
+        )
+        == "Add Kubernetes to your skills? Approve it below if that's right."
+    )

@@ -76,6 +76,7 @@ from app.resume_fix.chat_service import (
     direct_edit_message as resume_fix_direct_edit_message,
     hold_risky_removals as resume_fix_hold_risky_removals,
     drop_lines_still_asked as resume_fix_drop_lines_still_asked,
+    promote_confirmed as resume_fix_promote_confirmed,
     promote_spelled_out as resume_fix_promote_spelled_out,
     correction_change as resume_fix_correction_change,
     everywhere_change as resume_fix_everywhere_change,
@@ -91,6 +92,7 @@ from app.resume_fix.chat_service import (
     picked_for_undo as resume_fix_picked_for_undo,
     focus_message as resume_fix_focus_message,
     focus_change as resume_fix_focus_change,
+    role_answer as resume_fix_role_answer,
     document_text_with_changes as resume_fix_document_text_with_changes,
     resolve_undo as resolve_resume_fix_undo,
     fallback_opening_message,
@@ -1991,11 +1993,41 @@ async def resume_chat(
         resume_fix_skills_without_experience_line(already_added, current_resume)
     )
     focus = _chat_focus(request.focus)
-    if request.undo_change_ids or (focus and focus.get("ask_only")):
+    # "At free...", in answer to "Which role did you use Kubernetes in?": the
+    # role it most nearly names, confirmed back, then what they did there.
+    named_role = (
+        None
+        if focus or request.undo_change_ids
+        else resume_fix_role_answer(
+            request.message,
+            next(
+                (
+                    str(item.get("content") or "")
+                    for item in reversed(history)
+                    if item.get("role") == "assistant"
+                ),
+                "",
+            ),
+            current_resume,
+            next(
+                (
+                    str(change.get("content") or "")
+                    for item in reversed(history)
+                    if item.get("role") == "assistant"
+                    for change in item.get("document_changes") or []
+                    if change.get("action") == "add_skill"
+                ),
+                None,
+            ),
+        )
+    )
+    if request.undo_change_ids or (focus and focus.get("ask_only")) or named_role:
         # Ticked changes to undo, or "Ask Eve" on a part with nothing more
         # asked: answered from the resume itself, no model needed.
         undone = resume_fix_picked_for_undo(request.undo_change_ids, already_added)
-        if request.undo_change_ids:
+        if named_role:
+            message = named_role["message"]
+        elif request.undo_change_ids:
             message = (
                 resume_fix_undo_message(undone)
                 if undone
@@ -2075,6 +2107,9 @@ async def resume_chat(
         "said_before": user_messages[-1] if user_messages else "",
         "outline": outline,
         "last_assistant": last_assistant,
+        # Everything the candidate said here: an experience line Eve writes
+        # may only say what they told her.
+        "candidate_said": "\n".join(user_messages[-8:]),
     }
     proposed = reply["document_changes"]
     everywhere = resume_fix_everywhere_change(
@@ -2136,6 +2171,15 @@ async def resume_chat(
     # question is the reply, not a failure.
     still_asking = len(asking) < len(changes)
     changes = resume_fix_promote_spelled_out(asking, request.message)
+    last_reply = next(
+        (item for item in reversed(history) if item.get("role") == "assistant"), {}
+    )
+    changes = resume_fix_promote_confirmed(
+        changes,
+        request.message,
+        last_assistant,
+        last_reply.get("document_changes") or [],
+    )
     message = reply["message"]
     # "Undo that", "undo everything": the candidate picks what to take back.
     # Eve lists this job's changes with the ones their words named ticked;
@@ -2191,9 +2235,15 @@ async def resume_chat(
             message = _TEXT_NOT_FOUND_MESSAGE if edits_text else _NO_SAFE_CHANGE_MESSAGE
     direct = [change for change in changes if change.get("direct")]
     suggested = [change for change in changes if not change.get("direct")]
-    if suggested and not direct:
+    if suggested:
         message = resume_fix_suggestion_message(suggested, message)
-    if direct and not [change for change in changes if not change.get("direct")]:
+    if direct and suggested:
+        # Some done, some waiting: say which is which, never "done" for all.
+        done = "; ".join(
+            dict.fromkeys(describe_resume_fix_change(change) for change in direct)
+        )
+        message = f"Done: {done}. {message}"
+    if direct and not suggested:
         # What the candidate asked for is done right away: say exactly what
         # changed, so a misread target is noticed at once (Undo is shown).
         done = "; ".join(
@@ -2231,7 +2281,9 @@ async def resume_chat(
             if canonical_skill_key(skill) in added
         ]
         question = (
-            resume_fix_experience_line_question(needing[0], current_resume, lead=False)
+            resume_fix_experience_line_question(
+                needing[0], current_resume, lead=False, said=request.message
+            )
             if needing
             else None
         )
