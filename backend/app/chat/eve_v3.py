@@ -89,6 +89,19 @@ SEARCH_PLAN = (
     "a person does: one at a time, when the conversation gives you an opening, "
     "in your own words and tied to what they just said. Never tack a question "
     "onto a reply just to have one; a reply that simply responds is fine. "
+    "For any work or education history, inspect every available date carefully. "
+    "Normalize month/year values before comparing them. Never silently create a "
+    "record with an inferred, contradictory, or overlapping timeline. If a new "
+    "role overlaps an existing role, or a date is missing, vague, ambiguous, or "
+    "conflicts with another source, pause the change and ask the candidate to "
+    "confirm the exact dates and whether the roles really happened concurrently. "
+    "Do not claim that anything was added until the profile update is confirmed "
+    "as persisted. Once the candidate has provided the missing details, summarize "
+    "the exact record you are about to save and ask for confirmation when the "
+    "timeline is not fully certain. When the profile is sufficiently complete and "
+    "jobs are available, naturally offer to walk them through the Jobs section. "
+    "Keep the conversation warm and open-ended: after answering, continue with "
+    "one useful next step unless the candidate clearly says they are done. "
     "Write only the conversational reply, never your analysis."
 )
 
@@ -2329,7 +2342,13 @@ async def chat_turn(request: Any) -> Any:
     # for another model call; the client uses this sequence to refresh later.
     if resume_update.NOTE_HEADING in context.system_prompt:
         await _mark_resume_update(candidate_id)
-    seq = await eve_runner.request_profile_ai(candidate_id, source="chat")
+    # The profile refresh is part of the edit's correctness contract. Waiting
+    # here prevents the UI from showing a successful chat turn while the
+    # background writer has not yet persisted (or has failed to persist) the
+    # candidate's confirmed experience.
+    seq = await eve_runner.request_profile_ai(
+        candidate_id, source="chat", wait=bool(outcome.applied)
+    )
     profile_edits = (
         outcome.public()
         if outcome.status not in {"none", "offer", "declined", "unsupported"}
