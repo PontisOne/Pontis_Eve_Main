@@ -4787,6 +4787,56 @@ async def _release_refresh_lease_safely(
         )
 
 
+def _with_written_job_skills(
+    resume: dict[str, Any] | None, *job_skill_lists: Any
+) -> dict[str, Any] | None:
+    """A job skill the resume shows in a role, project or summary line
+    ("Deployed services on Kubernetes") counts as one of its skills too."""
+    if not isinstance(resume, dict):
+        return resume
+    listed = {
+        canonical_skill_key(
+            str(skill.get("name") if isinstance(skill, dict) else skill)
+        )
+        for skill in resume.get("skills") or []
+    }
+    text_parts = [str(resume.get("summary") or resume.get("bio") or "")]
+    for field_name in ("work_experience", "projects"):
+        for entry in resume.get(field_name) or []:
+            if isinstance(entry, dict):
+                text_parts.append(
+                    " ".join(
+                        str(entry.get(key) or "")
+                        for key in (
+                            "description",
+                            "highlights",
+                            "bullets",
+                            "achievements",
+                        )
+                    )
+                )
+    resume_text = _normalize(" ".join(text_parts))
+    # "on Docker." ends a sentence: the full stop is not part of the skill.
+    tokens = {token.rstrip(".") for token in _phrase_set(resume_text)}
+    added: list[str] = []
+    for skills in job_skill_lists:
+        for skill in skills or []:
+            name = str(
+                (skill.get("name") or skill.get("skill") or "")
+                if isinstance(skill, dict)
+                else skill
+            ).strip()
+            key = canonical_skill_key(name)
+            if not name or key in listed:
+                continue
+            if _term_in_text(_normalize(canonical_skill(name)), resume_text, tokens):
+                added.append(name)
+                listed.add(key)
+    if not added:
+        return resume
+    return {**resume, "skills": [*(resume.get("skills") or []), *added]}
+
+
 def _candidate_with_recommendation_resume(
     candidate: dict[str, Any], recommendation_resume: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -4840,8 +4890,16 @@ async def refresh_candidate_job_match(
     SessionLocal: async_sessionmaker,
     recommendation_resume: dict[str, Any] | None = None,
     hide_when_ineligible: bool = True,
+    baseline_resume: dict[str, Any] | None = None,
+    allow_decrease: bool = False,
 ) -> dict[str, Any] | None:
     """Re-score one existing recommendation without retrieval or insertion.
+
+    With ``baseline_resume`` (this job's resume before a Fix My Resume save),
+    the stored score moves by exactly what the edit changed: both versions are
+    scored the same way here, so a related addition always shows as a gain
+    and recalculation noise never hides it. It only goes down when
+    ``allow_decrease`` (an undo or a removal).
 
     This intentionally reuses the established hybrid scorer and the semantic
     component recorded on the recommendation. It never changes daily access,
@@ -4883,10 +4941,6 @@ async def refresh_candidate_job_match(
     # as current evidence.
     semantic_score = None
     semantic_role_score = None
-    match_candidate = _candidate_with_recommendation_resume(
-        candidate, recommendation_resume
-    )
-    signals = _build_candidate_signals(match_candidate)
     # Use the same normalized job inputs as the full recommendation refresh.
     # Omitting metadata here reset preference/experience components whenever a
     # resume was saved, which could make a genuinely added required skill look
@@ -4923,6 +4977,11 @@ async def refresh_candidate_job_match(
         "country": selected["country"] or "",
         "structured_data": selected["structured_data"] or {},
     }
+    match_candidate = _candidate_with_recommendation_resume(
+        candidate,
+        _with_written_job_skills(recommendation_resume, job_skills, required_skills),
+    )
+    signals = _build_candidate_signals(match_candidate)
     if signals.get("target_roles"):
         semantic_role_score = _semantic_role_score(
             signals["target_roles"],
@@ -5039,6 +5098,43 @@ async def refresh_candidate_job_match(
         if previous_match_score is not None
         else score
     )
+    if isinstance(baseline_resume, dict) and previous_match_score is not None:
+        before_candidate = _candidate_with_recommendation_resume(
+            candidate,
+            _with_written_job_skills(baseline_resume, job_skills, required_skills),
+        )
+        before_signals = _build_candidate_signals(before_candidate)
+        before_role = (
+            _semantic_role_score(
+                before_signals["target_roles"],
+                build_job_text(job_metadata),
+                before_signals.get("_target_role_query"),
+            )
+            if before_signals.get("target_roles")
+            else None
+        )
+        before_score, _ = _hybrid_score(
+            before_signals,
+            selected["title"] or "",
+            selected["description"] or "",
+            job_requirements,
+            job_skills,
+            _semantic_similarity_score(
+                build_candidate_text(before_candidate), build_job_text(job_metadata)
+            ),
+            intelligence=_get_candidate_intelligence(before_candidate),
+            job_metadata=job_metadata,
+            candidate_years=_candidate_experience_reconciliation(before_candidate)[
+                "reconciled_experience_years"
+            ],
+            semantic_role_score=before_role,
+        )
+        delta = float(score) - float(before_score)
+        if delta < 0 and not allow_decrease:
+            delta = 0.0
+        persisted_score = round(
+            min(1.0, max(0.0, float(previous_match_score) + delta)), 4
+        )
     async with SessionLocal() as db:
         await db.execute(
             text("""

@@ -2542,6 +2542,20 @@ async def improve_job_match(
             # Keep the job the candidate is tailoring for visible; report
             # ineligibility instead of silently removing the recommendation.
             hide_when_ineligible=False,
+            # Scored against this job's resume as it was before the save, so
+            # the score moves by what the edit did, not by recalculation noise.
+            baseline_resume=(
+                _parse_raw_data(scoped_state.get("parsed_resume_json"))
+                if scoped_state
+                else {}
+            ),
+            allow_decrease=bool(request.removed_change_ids)
+            or any(
+                isinstance(change, dict)
+                and change.get("action") in {"remove_text", "remove_item"}
+                for change in (request.profile_updates or {}).get("document_changes")
+                or []
+            ),
         )
     except Exception as exc:
         logger.warning(
