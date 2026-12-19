@@ -83,6 +83,48 @@ def _insert_after(paragraph: Paragraph, text: str, *, bullet: bool = False) -> P
     return inserted
 
 
+_SKILL_SEPARATORS = (" | ", " • ", " · ", ", ", "; ", ",", "|")
+
+
+def _add_skill(document: Document, heading: Paragraph, skill: str) -> None:
+    """Put a skill in the group it belongs to ("Cloud: AWS, Docker" gains
+    ", Kubernetes"), else at the end of the list; never above the others."""
+    from app.resume_fix.skill_place import best_group
+
+    lines = [p for p in _section_paragraphs(document, heading) if p.text.strip()]
+    if not lines:
+        _insert_after(heading, skill, bullet=True)
+        return
+    groups = [
+        (head, rest)
+        for head, colon, rest in (p.text.partition(":") for p in lines)
+        if colon and head.strip() and len(head.strip()) <= 40
+    ]
+    grouped = [
+        p for p in lines if ":" in p.text and len(p.text.partition(":")[0].strip()) <= 40
+    ]
+    index = best_group(skill, groups) if len(groups) == len(grouped) else None
+    target = grouped[index] if index is not None and grouped else lines[-1]
+    body = target.text.partition(":")[2] if index is not None else target.text
+    separator = next((sep for sep in _SKILL_SEPARATORS if sep in body), None)
+    if separator is None and index is None:
+        _insert_after(target, skill, bullet="List" in target.style.name)
+        return
+    separator = separator or ", "
+    if not separator.endswith(" "):
+        separator += " "
+    if not body.strip():
+        separator = " "
+    last_run = next((run for run in reversed(target.runs) if run.text.strip()), None)
+    run = target.add_run(f"{separator}{skill}")
+    if last_run is not None:
+        run.font.name = last_run.font.name
+        run.font.size = last_run.font.size
+        run.font.bold = last_run.font.bold
+        run.font.italic = last_run.font.italic
+        run.font.color.rgb = last_run.font.color.rgb
+
+
 def _paragraphs(document: Document) -> list[Paragraph]:
     return list(document.paragraphs)
 
@@ -351,7 +393,7 @@ def apply_changes(source: Path, destination: Path, changes: list[dict[str, Any]]
                 anchor = section_paragraphs[-1] if section_paragraphs else heading
                 _insert_after(anchor, content, bullet=False)
             else:
-                _insert_after(heading, content, bullet=True)
+                _add_skill(document, heading, content)
             existing_text.add(content.casefold())
         temporary_destination = destination.with_name(f".{destination.name}.tmp")
         document.save(str(temporary_destination))

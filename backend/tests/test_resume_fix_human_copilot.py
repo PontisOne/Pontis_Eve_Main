@@ -747,7 +747,10 @@ def test_eve_cannot_invent_what_the_candidate_did():
 
 
 @pytest.mark.asyncio
-async def test_route_confirms_the_role_without_asking_the_model(chat_env):  # noqa: F811
+async def test_route_adds_the_line_eve_writes_for_the_picked_role(
+    chat_env,  # noqa: F811
+    monkeypatch,
+):
     store, calls, _replies = chat_env
     store.append(
         {
@@ -757,6 +760,50 @@ async def test_route_confirms_the_role_without_asking_the_model(chat_env):  # no
             "document_changes": [],
         }
     )
+    asked = []
+
+    async def write(_client, _model, skill, entry, telemetry=None):
+        asked.append((skill, entry["company"]))
+        return "Deployed n8n workflows on Kubernetes for client automations."
+
+    monkeypatch.setattr(router, "resume_fix_write_skill_line", write)
+
+    result = await router.resume_chat(
+        "cand", "rec", router.ResumeChatRequest(message="at free...", resume=ROLES)
+    )
+
+    assert calls == []  # no full Eve turn: one small call wrote the line
+    assert asked == [("Kubernetes", "Freelance")]
+    [line] = result["document_changes"]
+    assert (line["action"], line["target_entry"], line["direct"]) == (
+        "add_detail",
+        1,
+        True,
+    )
+    assert result["message"].startswith(
+        'Done, I added "Deployed n8n workflows on Kubernetes for client automations."'
+    )
+
+
+@pytest.mark.asyncio
+async def test_route_asks_what_they_did_when_no_line_comes_back(
+    chat_env,  # noqa: F811
+    monkeypatch,
+):
+    store, calls, _replies = chat_env
+    store.append(
+        {
+            "id": "q",
+            "role": "assistant",
+            "content": ROLE_QUESTION,
+            "document_changes": [],
+        }
+    )
+
+    async def write(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(router, "resume_fix_write_skill_line", write)
 
     result = await router.resume_chat(
         "cand", "rec", router.ResumeChatRequest(message="at free...", resume=ROLES)
@@ -862,3 +909,17 @@ def test_the_question_names_a_skill_not_listed_yet():
         )
         == "Add Kubernetes to your skills? Approve it below if that's right."
     )
+
+
+def test_a_line_request_naming_skill_and_role_is_read():
+    named = chat.line_request("add a line regarding kubernetes in freelance", ROLES)
+    assert (named["skill"], named["entry"]) == ("Kubernetes", 1)
+    assert chat.line_request("add kubernetes", ROLES) is None
+    assert chat.line_request("add a line about kubernetes", ROLES) is None
+
+
+def test_a_line_request_for_an_unlisted_skill_names_it():
+    resume = {**ROLES, "skills": ["Python"]}
+    named = chat.line_request("add a line regarding kubernetes in freelance", resume)
+    assert (named["skill"], named["entry"]) == ("Kubernetes", 1)
+    assert chat.line_request("add a line about it in freelance", resume) is None

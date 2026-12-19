@@ -92,7 +92,9 @@ from app.resume_fix.chat_service import (
     picked_for_undo as resume_fix_picked_for_undo,
     focus_message as resume_fix_focus_message,
     focus_change as resume_fix_focus_change,
+    line_request as resume_fix_line_request,
     role_answer as resume_fix_role_answer,
+    write_skill_line as resume_fix_write_skill_line,
     document_text_with_changes as resume_fix_document_text_with_changes,
     resolve_undo as resolve_resume_fix_undo,
     fallback_opening_message,
@@ -1654,6 +1656,49 @@ def _validated_confirmations(
     return validated
 
 
+async def _write_skill_line(
+    candidate_id: str, rec_id: str, skill: str, section: str, entry: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Eve's reply adding one line she wrote for the role the candidate
+    picked; None when no good line came back."""
+    from app.providers.registry import SARVAM_MODEL, openai_client
+
+    line = await resume_fix_write_skill_line(
+        openai_client,
+        SARVAM_MODEL,
+        skill,
+        entry,
+        telemetry={
+            "workflow": "resume_chat_line",
+            "candidate_id": candidate_id,
+            "job_id": rec_id,
+        },
+    )
+    if not line:
+        return None
+    identifier = str(
+        entry.get("company") or entry.get("title") or entry.get("name") or ""
+    )
+    return {
+        "message": "",
+        "question": None,
+        "document_changes": [
+            {
+                "section": section,
+                "action": "add_detail",
+                "target_entry_identifier": identifier,
+                "original_text": None,
+                "content": line,
+                "candidate_evidence": skill,
+                "direct": True,
+                "all_occurrences": False,
+                "_eve_wrote": True,
+            }
+        ],
+        "undo": {"scope": "none", "text": None},
+    }
+
+
 async def _ask_eve(
     candidate_id: str,
     rec_id: str,
@@ -2021,6 +2066,45 @@ async def resume_chat(
             ),
         )
     )
+    if named_role is None and not focus and not request.undo_change_ids:
+        named_role = resume_fix_line_request(request.message, current_resume)
+    written = None
+    if named_role and named_role["skill"].casefold() not in {"it", "this", "that"}:
+        # The candidate picked the role: Eve writes the line and adds it.
+        entry = (current_resume.get(named_role["section"]) or [])[named_role["entry"]]
+        try:
+            written = await _write_skill_line(
+                candidate_id, rec_id, named_role["skill"], named_role["section"], entry
+            )
+            listed = {
+                canonical_skill_key(str(skill))
+                for skill in [
+                    *(current_resume.get("skills") or []),
+                    *(
+                        change.get("content")
+                        for change in already_added
+                        if change.get("action") == "add_skill"
+                    ),
+                ]
+            }
+            if written and canonical_skill_key(named_role["skill"]) not in listed:
+                # Not in the skills yet: it goes into its group there too.
+                written["document_changes"].insert(
+                    0,
+                    {
+                        **written["document_changes"][0],
+                        "section": "skills",
+                        "action": "add_skill",
+                        "target_entry_identifier": None,
+                        "content": named_role["skill"],
+                        "candidate_evidence": request.message,
+                        "_eve_wrote": False,
+                    },
+                )
+        except Exception as exc:
+            logger.warning("Resume skill line fell back: %s", type(exc).__name__)
+        if written:
+            named_role = None
     if request.undo_change_ids or (focus and focus.get("ask_only")) or named_role:
         # Ticked changes to undo, or "Ask Eve" on a part with nothing more
         # asked: answered from the resume itself, no model needed.
@@ -2059,7 +2143,10 @@ async def resume_chat(
         # "Fix this", "reword it": the part they pointed at is what they mean.
         context["focused_part"] = {k: focus[k] for k in ("kind", "section", "text")}
     try:
-        reply = await _ask_eve(candidate_id, rec_id, context, history, request.message)
+        reply = (
+            written
+            or await _ask_eve(candidate_id, rec_id, context, history, request.message)
+        )
     except Exception as exc:
         logger.warning("Resume chat unavailable for candidate %s: %s", candidate_id, type(exc).__name__)
         raise HTTPException(

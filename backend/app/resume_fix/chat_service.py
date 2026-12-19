@@ -432,6 +432,50 @@ async def generate_reply(
     }
 
 
+async def write_skill_line(
+    client: Any,
+    model: str,
+    skill: str,
+    entry: dict[str, Any],
+    telemetry: dict[str, Any] | None = None,
+) -> str | None:
+    """One short resume line on how the skill was used in this role, in the
+    voice of the role's own lines. A small call: the role and skill only."""
+    role = entry_label(entry)
+    lines = _normalize_space(_entry_text(entry))[:600]
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Write ONE resume bullet, 8-16 words, past tense, starting with"
+                    " a verb, saying how the skill was used in this role. Fit the"
+                    " role's existing lines. No numbers, no names not given, no"
+                    " quotes. Reply with the bullet only."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Role: {role}\nLines: {lines}\nSkill: {skill}",
+            },
+        ],
+        temperature=0.3,
+        max_tokens=300,
+        _telemetry=telemetry or {},
+    )
+    text = str(response.choices[0].message.content or "")
+    text = re.sub(r"(?s)<think>.*?</think>", "", text).strip()
+    line = next((ln for ln in text.splitlines() if ln.strip()), "")
+    line = line.strip().lstrip("•-*· ").strip().strip('"\'')
+    words = line.split()
+    if not 4 <= len(words) <= MAX_ADDED_LINE_WORDS:
+        return None
+    if not _mentions_skill(line, skill):
+        return None
+    return line if line.endswith(".") else f"{line}."
+
+
 def fallback_opening_message(
     job_title: str | None, gap_report: list[dict[str, Any]]
 ) -> str:
@@ -1141,6 +1185,44 @@ def role_answer(
     }
 
 
+_LINE_REQUEST = re.compile(
+    r"\b(?:add|write|put|create|make)\b.*\b(?:line|bullet|point)\b", re.IGNORECASE
+)
+
+
+_LINE_SKILL = re.compile(
+    r"\b(?:line|bullet|point)\s+(?:regarding|about|on|for|with|using|of|mentioning)"
+    r"\s+(?P<skill>[\w.+#/-]{1,30}(?:\s[\w.+#/-]{1,20})?)\s+(?:in|at|to|for|under)\s",
+    re.IGNORECASE,
+)
+
+
+def line_request(message: str | None, resume: dict[str, Any]) -> dict[str, Any] | None:
+    """ "Add a line about Kubernetes in freelance": a listed skill and the
+    role it goes in, both named; None unless both are clear."""
+    if not _LINE_REQUEST.search(message or ""):
+        return None
+    skill = next(
+        (
+            str(name)
+            for name in resume.get("skills") or []
+            if str(name).strip() and _mentions_skill(message or "", str(name))
+        ),
+        None,
+    )
+    if not skill:
+        # Not listed yet: "a line about Kubernetes in freelance".
+        named = _LINE_SKILL.search(message or "")
+        word = named["skill"].strip() if named else ""
+        if not word or words_of(word) & (_COMMON_WORDS | _ANSWER_FILLER):
+            return None
+        skill = word if word[:1].isupper() or not word.isalpha() else word.title()
+    noun = "role" if resume.get("work_experience") else "project"
+    return role_answer(
+        message, f"Which {noun} did you use {skill} in", resume, within=True
+    )
+
+
 _ADD_VERB = re.compile(r"\b(?:add|put|include|insert|write|mention)\b", re.I)
 
 
@@ -1377,7 +1459,9 @@ def _validate_change(
     identifier = _normalize_space(raw.get("target_entry_identifier")) or None
     # "Add Kafka to my skills": a skill the candidate names in this message
     # is added at once, like any edit they spelled out.
-    direct = raw.get("direct") is True and (
+    # A line Eve wrote for the role the candidate picked for a skill.
+    eve_wrote = raw.get("_eve_wrote") is True and action == "add_detail"
+    direct = eve_wrote or raw.get("direct") is True and (
         (action == "add_skill" and _mentions_skill(latest_message, content))
         # "Add a line to Acme Pay: Mentored two interns": their own line.
         or (action == "add_detail" and _spells_out_line(latest_message, content))
@@ -1389,9 +1473,12 @@ def _validate_change(
     if action == "add_detail" and len(content.split()) > MAX_ADDED_LINE_WORDS:
         raise ValueError("added line is too long")
     target_entry = None
-    if not _evidence_supported(evidence, trusted_text):
+    if not eve_wrote and not _evidence_supported(evidence, trusted_text):
         raise ValueError("evidence is not supported by the candidate's record")
-    if _numbers(content) - _numbers(trusted_text):
+    known_numbers = _numbers(trusted_text)
+    if eve_wrote:
+        known_numbers |= _numbers(json.dumps(current_resume, ensure_ascii=False))
+    if _numbers(content) - known_numbers:
         raise ValueError("change introduces unsupported numbers")
     if action == "add_detail" and section in ENTRY_SECTIONS:
         target_entry = find_entry_index(

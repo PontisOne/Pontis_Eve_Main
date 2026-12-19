@@ -884,7 +884,10 @@ class _Resolver:
             # Never invent a second Skills section: the change is reported as
             # unplaced and the candidate is told instead.
             raise InplaceEditError("the resume has no skills section")
-        last = self._skill_line(lines, change.get("target_entry_identifier"))
+        category = change.get("target_entry_identifier") or self._skill_group(
+            lines, str(change.get("content") or "")
+        )
+        last = self._skill_line(lines, category)
         self._check_page(last)
         if _skill_label(last) is not None:
             return _Op("append", change, anchor=last)
@@ -897,6 +900,22 @@ class _Resolver:
         if any(sep.strip() in last.text for sep in SKILL_SEPARATORS):
             return _Op("append", change, anchor=last)
         return _Op("insert", change, anchor=last, style_line=last)
+
+    @staticmethod
+    def _skill_group(lines: list[Line], skill: str) -> str | None:
+        """The "Cloud: AWS, Docker" group a new skill belongs to, by name."""
+        from app.resume_fix.skill_place import best_group
+
+        groups: list[tuple[str, str]] = []
+        for line in lines:
+            label = _skill_label(line)
+            if label is not None:
+                groups.append((label, line.text.partition(":")[2]))
+            elif groups:
+                name, text = groups[-1]
+                groups[-1] = (name, f"{text}, {line.text}")
+        index = best_group(skill, groups)
+        return groups[index][0] if index is not None else None
 
     @staticmethod
     def _skill_line(lines: list[Line], category: Any) -> Line:
