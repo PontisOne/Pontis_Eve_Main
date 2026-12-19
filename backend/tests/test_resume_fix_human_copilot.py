@@ -780,13 +780,12 @@ async def test_route_adds_the_line_eve_writes_for_the_picked_role(
         1,
         True,
     )
-    assert result["message"].startswith(
-        'Done, I added "Deployed n8n workflows on Kubernetes for client automations."'
-    )
+    assert line["content"] == "Used Kubernetes at Freelance."
+    assert result["message"].startswith('Done, I added "Used Kubernetes at Freelance."')
 
 
 @pytest.mark.asyncio
-async def test_route_asks_what_they_did_when_no_line_comes_back(
+async def test_route_adds_a_factual_line_when_no_line_comes_back(
     chat_env,  # noqa: F811
     monkeypatch,
 ):
@@ -810,8 +809,9 @@ async def test_route_asks_what_they_did_when_no_line_comes_back(
     )
 
     assert calls == []
-    assert result["document_changes"] == []
-    assert result["message"].startswith("Got it: N8N Workflow Developer at Freelance.")
+    [line] = result["document_changes"]
+    assert line["content"] == "Used Kubernetes at Freelance."
+    assert line["direct"] is True
 
 
 def test_a_yes_applies_the_line_eve_offered():

@@ -1663,22 +1663,30 @@ async def _write_skill_line(
     picked; None when no good line came back."""
     from app.providers.registry import SARVAM_MODEL, openai_client
 
-    line = await resume_fix_write_skill_line(
-        openai_client,
-        SARVAM_MODEL,
-        skill,
-        entry,
-        telemetry={
-            "workflow": "resume_chat_line",
-            "candidate_id": candidate_id,
-            "job_id": rec_id,
-        },
-    )
-    if not line:
-        return None
+    try:
+        line = await resume_fix_write_skill_line(
+            openai_client,
+            SARVAM_MODEL,
+            skill,
+            entry,
+            telemetry={
+                "workflow": "resume_chat_line",
+                "candidate_id": candidate_id,
+                "job_id": rec_id,
+            },
+        )
+    except Exception as exc:
+        logger.warning("Resume skill line generation failed: %s", type(exc).__name__)
+        line = None
     identifier = str(
         entry.get("company") or entry.get("title") or entry.get("name") or ""
     )
+    # Naming a role confirms use of the skill there. Keep the line factual
+    # even when the small writing call fails or returns unsupported detail.
+    from app.resume_fix.chat_service import _line_supported
+
+    if not line or not _line_supported(line, skill, str(entry)):
+        line = f"Used {skill} at {identifier}." if identifier else f"Used {skill} in this role."
     return {
         "message": "",
         "question": None,
@@ -2542,6 +2550,20 @@ async def improve_job_match(
             # Keep the job the candidate is tailoring for visible; report
             # ineligibility instead of silently removing the recommendation.
             hide_when_ineligible=False,
+            # Scored against this job's resume as it was before the save, so
+            # the score moves by what the edit did, not by recalculation noise.
+            baseline_resume=(
+                _parse_raw_data(scoped_state.get("parsed_resume_json"))
+                if scoped_state
+                else {}
+            ),
+            allow_decrease=bool(request.removed_change_ids)
+            or any(
+                isinstance(change, dict)
+                and change.get("action") in {"remove_text", "remove_item"}
+                for change in (request.profile_updates or {}).get("document_changes")
+                or []
+            ),
         )
     except Exception as exc:
         logger.warning(
