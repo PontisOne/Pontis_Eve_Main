@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import axios from "axios";
-import ResumeEditor, { AUTO_SAVE_DELAY_MS, UNDO_WINDOW_MS } from "../ResumeEditor";
+import ResumeEditor, { AUTO_SAVE_DELAY_MS, UNDO_WINDOW_MS, isYesNoQuestion } from "../ResumeEditor";
 
 // The section view has its own tests; here it would add its own request.
 vi.mock("../../components/ResumeSections", () => ({ default: () => null }));
@@ -153,6 +153,23 @@ describe("ResumeEditor on the candidate's own document", () => {
     await waitForAutoSave();
     expect(saves.flatMap((item) => item.document_changes).map((item) => item.change_id)).not.toContain(award.change_id);
     await unmount();
+  });
+
+  it("shows no yes or no buttons for open questions", async () => {
+    chatPayload = { messages: [{ id: "m1", role: "assistant", content: "Done, I changed \"VIRALBUG\" to \"VIRAL BUG\". What's next?" }], pending_suggestion: null };
+    const { container, unmount } = await renderEditor();
+    expect(byTestId(container, "eve-quick-replies")).toBeNull();
+    await unmount();
+  });
+
+  it("tells yes-or-no questions from open ones", () => {
+    expect(isYesNoQuestion("Did you use Kafka at Acme Pay?")).toBe(true);
+    expect(isYesNoQuestion('Just checking before I do that: remove your name ("Asha Rao") from this resume? Recruiters use it to reach you. Say yes and I\'ll remove it.')).toBe(true);
+    expect(isYesNoQuestion("Which role did you use Kafka in: Backend Engineer at Acme Pay or Intern at Globex?")).toBe(false);
+    expect(isYesNoQuestion("What did you use it for there?")).toBe(false);
+    expect(isYesNoQuestion("Anything else you'd like to adjust?")).toBe(false);
+    expect(isYesNoQuestion('"Python" is in your skills and summary. Should I change it everywhere, or just in one place? Tell me which.')).toBe(false);
+    expect(isYesNoQuestion("Done, I added Kafka.")).toBe(false);
   });
 
   it("offers one-tap answers when Eve asks a question", async () => {

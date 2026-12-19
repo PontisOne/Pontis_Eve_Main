@@ -24,6 +24,16 @@ from typing import Any
 from sqlalchemy import text
 
 from app.documents.text_diff import words_pattern
+from app.resume_fix.corrections import (
+    EVERY_PLACE,
+    SECTION_WORDS,
+    listed,
+    match_style,
+    parse_correction,
+    place_name,
+    talks_about_case,
+    words_of,
+)
 from skill_normalization import canonical_skill_key
 
 logger = logging.getLogger(__name__)
@@ -51,6 +61,9 @@ DOCUMENT_ACTIONS = (
     "add_skill",
     "replace_text",
     "remove_text",
+    # A whole role, project, entry or section, found in the resume's outline.
+    "move_item",
+    "remove_item",
 )
 # Which actions make sense for each section of the editable resume. Any
 # existing wording can be rewritten or removed when the candidate asks;
@@ -360,7 +373,11 @@ def build_llm_messages(
     system = (
         SYSTEM_PROMPT
         + "\n\nCONTEXT (authoritative JSON):\n"
-        + json.dumps(context, ensure_ascii=False, default=str)
+        + json.dumps(
+            {k: v for k, v in context.items() if not str(k).startswith("_")},
+            ensure_ascii=False,
+            default=str,
+        )
     )
     messages = [{"role": "system", "content": system}]
     turns = [item for item in history if item.get("role") in {"user", "assistant"}]
@@ -716,6 +733,93 @@ def _new_words_supported(original: str, content: str, said: str) -> bool:
     return not (_numbers(content) - _numbers(original) - _numbers(said))
 
 
+class NeedsAnswer(ValueError):
+    """A change Eve cannot make without asking the candidate first."""
+
+    def __init__(self, question: str) -> None:
+        super().__init__("needs the candidate's answer")
+        self.question = question
+
+
+_EDIT_REQUEST = re.compile(
+    r"\b(?:change|rename|replace|update|correct|fix|make|set|switch|edit|"
+    r"remove|delete|drop|erase|move|put|add|swap|turn)\b"
+    r"|\b(?:not|isn'?t|wrong|typo|misspel\w*|spelt|spelled|spelling)\b"
+    r"|\bshould\s+be\b|\bsupposed\s+to\s+be\b|\bactually\b|\binstead\s+of\b",
+    re.IGNORECASE,
+)
+
+
+def asks_for_edit(message: str | None) -> bool:
+    """The candidate's message asks for (or corrects) an edit."""
+    return bool(_EDIT_REQUEST.search(message or ""))
+
+
+def _cut_part(original: str, content: str) -> str:
+    """What a "rewrite" drops when it keeps only the start or end of the text.
+
+    "transactions. • Cut API latency by 40%." -> "transactions." removes
+    "Cut API latency by 40%."; returns "" for any other rewrite.
+    """
+    if not content or len(content) >= len(original):
+        return ""
+    if original.startswith(content) and not original[len(content)].isalnum():
+        rest = original[len(content) :]
+    elif original.endswith(content) and not original[-len(content) - 1].isalnum():
+        rest = original[: -len(content)]
+    else:
+        return ""
+    return rest.strip(" •·-–|,;:")
+
+
+def _places(resume: dict[str, Any], text_value: str) -> list[str]:
+    """Where ``text_value`` sits on the resume, in words a person uses."""
+    found: list[str] = []
+    for section in ("header", "summary", "skills"):
+        values = [value for value, _ in _field_texts(resume, section)]
+        if any(_find_once(value, text_value) for value in values):
+            found.append(place_name(section, None))
+    for section in (*ENTRY_SECTIONS, "certifications"):
+        for entry in resume.get(section) or []:
+            if _find_once(_entry_text(entry), text_value):
+                found.append(place_name(section, entry))
+    return list(dict.fromkeys(found))
+
+
+def _which_place_question(
+    action: str, original: str, count: int, resume: dict[str, Any]
+) -> str:
+    places = _places(resume, original)
+    verb = "remove" if action == "remove_text" else "change"
+    where = (
+        f"in {listed(places)}" if len(places) > 1 else f"{count} times on your resume"
+    )
+    return (
+        f'"{original}" is {where}. Should I {verb} it everywhere, or just in one'
+        " place? Tell me which."
+    )
+
+
+def _names_place(
+    message: str,
+    section: str,
+    resume: dict[str, Any],
+    location: tuple[str, int | None] | None,
+    original: str,
+    content: str,
+) -> bool:
+    """The candidate's message says where the edit goes ("in my skills",
+    "at Acme Pay"), beyond the words being changed."""
+    said = words_of(message)
+    named = set(SECTION_WORDS.get(section, set()))
+    if location and location[1] is not None:
+        entries = list(resume.get(location[0]) or [])
+        if 0 <= location[1] < len(entries):
+            named |= words_of(entry_label(entries[location[1]]))
+    named -= words_of(original) | words_of(content)
+    return bool(named & said)
+
+
 def _validate_text_edit(
     raw: dict[str, Any],
     section: str,
@@ -725,51 +829,152 @@ def _validate_text_edit(
     trusted_text: str,
     document_text: str,
     latest_message: str,
+    said_before: str = "",
 ) -> dict[str, Any]:
-    """Check a rewrite or removal of existing wording and pin down its text."""
+    """Check a rewrite or removal of existing wording and pin down its text.
+
+    When the candidate asked for the edit and something is unclear (the
+    words are not on the resume, they are in several places, or only the
+    capitals would change), Eve asks them instead of guessing: the question
+    is raised as ``NeedsAnswer``.
+    """
     identifier = _normalize_space(raw.get("target_entry_identifier")) or None
     original = _normalize_space(raw.get("original_text"))
-    every = raw.get("all_occurrences") is True
     direct = raw.get("direct") is True and bool(latest_message.strip())
+    # The candidate asked for this edit, now or in answer to Eve's question.
+    asked = direct or asks_for_edit(latest_message)
+    # "Everywhere" is the candidate's call: for their own edits only their
+    # words ("everywhere", "all of them", "both") change every place.
+    every = bool(EVERY_PLACE.search(latest_message)) or (
+        raw.get("all_occurrences") is True and not asked
+    )
+    said = f"{latest_message}\n{said_before}"
     if not original:
         raise ValueError(f"{action} needs original_text")
-    if action == "replace_text" and original == content:
-        raise ValueError("replacement does not change the text")
     haystack = _searchable_text(current_resume, document_text)
     count = _occurrences(current_resume, document_text, original)
+    if count:
+        # The resume's own spelling of the words ("viralbug" is VIRALBUG).
+        own = _find_once(haystack, original)
+        if own is not None:
+            original = _normalize_space(own.group(0))
+    if action == "replace_text" and original == content:
+        if asked:
+            raise NeedsAnswer(
+                f'It already says "{original}" on your resume, so nothing'
+                " needed changing. Anything else?"
+            )
+        raise ValueError("replacement does not change the text")
     if count == 0:
         # The candidate's words were slightly off: use the resume's own.
         guessed = fuzzy_locate(original, haystack)
         if guessed is None:
+            if asked:
+                raise NeedsAnswer(
+                    f'I couldn\'t find "{original}" on your resume, so nothing'
+                    " changed. Which line do you mean? You can copy a few words"
+                    " of it."
+                )
             raise ValueError("original_text was not found in the resume")
         if action == "replace_text":
             content = _respell(original, guessed, content)
         original = guessed
         count = _occurrences(current_resume, document_text, original)
     if action == "replace_text":
+        # "transactions. Cut API latency..." -> "transactions.": a removal.
+        rest = _cut_part(original, content)
+        if rest and _occurrences(current_resume, document_text, rest) >= 1:
+            action, original, content = "remove_text", rest, ""
+            count = _occurrences(current_resume, document_text, original)
+    # The words as the candidate knows them ("Acme Pay" -> "Acme Payments"),
+    # for Eve's reply; the edit itself touches only the changed words.
+    shown = (original, content)
+    if action == "replace_text":
         trimmed_old, trimmed_new = trim_to_changed_words(original, content)
         trimmed_count = _occurrences(current_resume, document_text, trimmed_old)
         if trimmed_count == count or (every and trimmed_count >= 1):
             original, content, count = trimmed_old, trimmed_new, trimmed_count
+    if action == "replace_text":
+        # "Python." -> "Python 3.": the full stop is not part of the change.
+        while (
+            len(original) > 1
+            and len(content) > 1
+            and original[-1] == content[-1]
+            and original[-1] in ".,;:"
+            and _occurrences(current_resume, document_text, original[:-1]) == count
+        ):
+            original, content = original[:-1], content[:-1]
+    styled = False
+    if action == "replace_text":
+        # A person keeps the resume's capitals: VIRALBUG -> VIRAL BUG.
+        restyled = match_style(original, content, latest_message)
+        styled, content = restyled != content, restyled
+        if content == original:
+            if asked:
+                raise NeedsAnswer(
+                    f'It already says "{original}" on your resume, so nothing'
+                    " needed changing. Anything else?"
+                )
+            raise ValueError("replacement does not change the text")
+        if (
+            content != original
+            and content.casefold() == original.casefold()
+            and content not in said
+            and not talks_about_case(latest_message)
+        ):
+            # Only the capitals would change, and nobody asked for that.
+            if asked:
+                raise NeedsAnswer(
+                    f'How should "{original}" be written? Type it exactly the way'
+                    " you want it on your resume, with the spaces and capitals."
+                )
+            raise ValueError("rewrite only changes capitals")
     location = _locate_replace_target(current_resume, section, identifier, original)
-    if not every and count != 1 and location is None:
-        raise ValueError("original_text is not unique in the resume")
     if count == 0:
         raise ValueError("original_text was not found in the resume")
-    if action == "replace_text":
-        if direct:
-            if not _new_words_supported(original, content, latest_message):
-                raise ValueError("direct edit adds words the candidate did not say")
-        else:
-            # A rewrite may rephrase, but must not introduce new numbers
-            # (dates, metrics, team sizes) the candidate's record lacks.
-            allowed_numbers = _numbers(original) | _numbers(trusted_text)
-            if _numbers(content) - allowed_numbers:
-                raise ValueError("rewrite introduces unsupported numbers")
+    unclear = count > 1 and not every and (
+        location is None
+        or (asked and not _names_place(latest_message, section, current_resume,
+                                       location, original, content))
+    )
+    if unclear:
+        if asked:
+            raise NeedsAnswer(
+                _which_place_question(action, original, count, current_resume)
+            )
+        raise ValueError("original_text is not unique in the resume")
+    unsure = False
+    if action == "replace_text" and direct and not _new_words_supported(
+        original, content, said
+    ):
+        # Eve's wording goes beyond what the candidate typed. Words from
+        # their own record may be offered for approval; anything else is
+        # never offered: Eve asks for the exact words instead.
+        new_tokens = _tokens(content) - _tokens(original)
+        if any(token not in trusted_text for token in new_tokens):
+            raise NeedsAnswer(
+                f'What should "{original}" say instead? Type the exact words and'
+                " I'll put them in."
+            )
+        direct, unsure = False, True
+    if action == "replace_text" and not direct:
+        # A rewrite may rephrase, but must not introduce new numbers
+        # (dates, metrics, team sizes) the candidate's record lacks.
+        allowed_numbers = _numbers(original) | _numbers(trusted_text)
+        if _numbers(content) - allowed_numbers:
+            raise ValueError("rewrite introduces unsupported numbers")
     evidence = _normalize_space(raw.get("candidate_evidence"))
     if direct or not evidence:
         evidence = _normalize_space(latest_message)[:300] or original
+    extra: dict[str, Any] = {}
+    if styled:
+        extra["_styled"] = True
+    if action == "replace_text" and shown[0] != original and len(shown[0]) <= 60:
+        extra["_shown"] = (shown[0], match_style(shown[0], shown[1], latest_message))
+    if unsure:
+        extra["_unsure"] = True
     return {
+        **extra,
         "change_id": str(uuid.uuid4()),
         "section": section,
         "action": action,
@@ -800,17 +1005,228 @@ def _respell(typed: str, found: str, content: str) -> str:
     return " ".join(mapping.get(word.casefold(), word) for word in content.split())
 
 
+_COMMON_WORDS = {
+    "the", "and", "for", "with", "your", "my", "of", "at", "in", "to", "a", "an",
+    "present", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep",
+    "oct", "nov", "dec",
+}
+_ADD_VERB = re.compile(r"\b(?:add|put|include|insert|write|mention)\b", re.I)
+
+
+def _spells_out_line(message: str, content: str) -> bool:
+    """The candidate asked to add this line and typed its words themselves."""
+    if not _ADD_VERB.search(message or ""):
+        return False
+    wanted = words_of(content.lstrip("•-* ")) - {"the", "and", "for", "with"}
+    return len(wanted) >= 3 and wanted <= words_of(message)
+
+
+_UP_WORDS = re.compile(r"\b(?:up|above|before|top|first|higher|earlier)\b", re.I)
+_DOWN_WORDS = re.compile(r"\b(?:down|below|after|bottom|last|lower|later)\b", re.I)
+_TO_END = re.compile(r"\b(?:top|first|bottom|last|end|start)\b", re.I)
+
+
+def _best_node(nodes: list[dict[str, Any]], identifier: str) -> dict[str, Any] | None:
+    """The one part whose label shares most words with ``identifier``."""
+    wanted = words_of(identifier)
+    if not wanted:
+        return None
+    scored = []
+    for node in nodes:
+        label = words_of(node.get("label"))
+        if label:
+            scored.append((len(label & wanted) / len(wanted), node))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    if not scored or scored[0][0] < 0.5:
+        return None
+    if len(scored) > 1 and scored[1][0] == scored[0][0]:
+        return None
+    return scored[0][1]
+
+
+_MOVE_RELATION = re.compile(
+    r"\bmove\s+(?P<subject>.+?)\s+(?P<side>above|below|before|after|under|over)"
+    r"\s+(?P<target>.+)$",
+    re.IGNORECASE,
+)
+
+
+def _part_words(node: dict[str, Any]) -> set[str]:
+    """Words that name a part: its first line, and for a section the usual
+    names of that section ("experience", "projects")."""
+    lines = str(node.get("label") or node.get("text") or "").splitlines()
+    named = words_of(lines[0] if lines else "")
+    if node.get("kind") == "section":
+        named |= SECTION_WORDS.get(str(node.get("section") or ""), set())
+    return named - _COMMON_WORDS
+
+
+def _match_part(nodes: list[dict[str, Any]], phrase: str) -> dict[str, Any] | None:
+    """The one part ``phrase`` names best, if one clearly does."""
+    wanted = words_of(phrase) - _COMMON_WORDS
+    scored = sorted(
+        ((len(_part_words(n) & wanted), n) for n in nodes),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    if not scored or not scored[0][0]:
+        return None
+    if len(scored) > 1 and scored[1][0] == scored[0][0]:
+        return None
+    return scored[0][1]
+
+
+def _first_line(node: dict[str, Any]) -> str:
+    lines = str(node.get("label") or node.get("text") or "").splitlines()
+    return _normalize_space(lines[0] if lines else "")[:80]
+
+
+def _validate_item(
+    raw: dict[str, Any],
+    section: str,
+    action: str,
+    outline: list[dict[str, Any]] | None,
+    latest_message: str,
+    last_assistant: str,
+) -> dict[str, Any]:
+    """Move or remove a whole role, project, entry or section, as the
+    section view does: the part is found in the resume's own outline."""
+    if not outline:
+        raise NeedsAnswer(
+            "I can't move or remove whole parts of this resume from the chat. Use"
+            " the part-by-part view, or tell me the exact words to change."
+        )
+    section_node = next((n for n in outline if n.get("section") == section), None)
+    if section_node is None:
+        raise NeedsAnswer(
+            "I couldn't find that section on your resume. Which one do you mean?"
+        )
+    identifier = _normalize_space(raw.get("target_entry_identifier"))
+    siblings = [
+        child
+        for child in section_node.get("children") or []
+        if child.get("kind") not in {"added", "skill"}
+    ]
+    if identifier and not words_of(identifier) <= words_of(section_node.get("label")):
+        node = _best_node(siblings, identifier)
+        if node is None:
+            names = [f'"{_first_line(child)}"' for child in siblings[:4]]
+            raise NeedsAnswer(
+                f"Which one do you mean: {listed(names) if names else 'which part'}?"
+            )
+        group = siblings
+    else:
+        node, group = section_node, outline
+    label = _first_line(node)
+    change: dict[str, Any] = {
+        "change_id": str(uuid.uuid4()),
+        "section": section,
+        "action": action,
+        "target_entry": None,
+        "target_entry_identifier": identifier or None,
+        "item_key": str(node.get("key") or ""),
+        "item_kind": str(node.get("kind") or ""),
+        "original_text": str(node.get("text") or label),
+        "content": "",
+        "candidate_evidence": _normalize_space(latest_message)[:300] or label,
+        "direct": True,
+        "all_occurrences": False,
+        "requires_approval": True,
+    }
+    if not change["item_key"]:
+        raise ValueError("that part has no key")
+    if action == "remove_item":
+        # A whole role or section goes only after a yes to Eve asking
+        # about it ("Remove your Freelance role…?" names the Freelance one).
+        asked_words = words_of(last_assistant)
+        asked = bool(_REMOVE_VERB.search(last_assistant or "")) and bool(
+            (words_of(label) - _COMMON_WORDS) & asked_words
+        )
+        change["direct"] = bool(asked and _YES.match(latest_message or ""))
+        return change
+    said = _normalize_space(latest_message)
+    hint = str(raw.get("content") or "").strip().casefold()
+    target = None
+    # "Move the projects section above work experience": the candidate's own
+    # words say which part moves and where, whatever Eve's change says.
+    relation = _MOVE_RELATION.search(said)
+    if relation:
+        subject = _match_part(group, relation["subject"])
+        if subject is not None and subject is not node:
+            node, label = subject, _first_line(subject)
+            change.update(
+                section=str(subject.get("section") or section),
+                item_key=str(subject.get("key") or ""),
+                item_kind=str(subject.get("kind") or ""),
+                original_text=str(subject.get("text") or label),
+            )
+        target = _match_part(
+            [n for n in group if n is not node], relation["target"]
+        )
+        upward = relation["side"].casefold() in {"above", "before", "over"}
+        hint = "up" if upward else "down"
+    if hint in {"up", "down"}:
+        direction = hint
+    elif _UP_WORDS.search(said) and not _DOWN_WORDS.search(said):
+        direction = "up"
+    elif _DOWN_WORDS.search(said) and not _UP_WORDS.search(said):
+        direction = "down"
+    else:
+        raise NeedsAnswer(f'Should I move "{label}" up or down?')
+    keys = [str(n.get("key")) for n in group]
+    at = keys.index(change["item_key"]) if change["item_key"] in keys else -1
+    if not node.get(f"can_move_{direction}"):
+        edge = (direction == "up" and at == 0) or (
+            direction == "down" and at == len(keys) - 1
+        )
+        where = "top" if direction == "up" else "bottom"
+        raise NeedsAnswer(
+            f'"{label}" is already at the {where}.'
+            if edge
+            else f'I can\'t move "{label}" {direction} without breaking your'
+            " resume's layout, so I left it where it is."
+        )
+    steps = 1
+    # "Move Freelance above Acme Pay", "to the top": as many places as that takes.
+    if target is None and at >= 0:
+        rest = " ".join(
+            words_of(said) - _part_words(node) - words_of(identifier)
+        )
+        target = _match_part(
+            [n for n in group if str(n.get("key")) != change["item_key"]], rest
+        )
+    if target is not None and at >= 0:
+        there = keys.index(str(target.get("key")))
+        steps = at - there if direction == "up" else there - at
+        if steps <= 0:
+            side = "above" if direction == "up" else "below"
+            raise NeedsAnswer(
+                f'"{label}" is already {side} "{_first_line(target)}".'
+            )
+    elif _TO_END.search(said) and at >= 0:
+        steps = at if direction == "up" else len(keys) - 1 - at
+    change["direction"] = direction
+    change["_steps"] = max(1, min(steps, 10))
+    return change
+
+
 def _validate_change(
     raw: Any,
     current_resume: dict[str, Any],
     trusted_text: str,
     document_text: str = "",
     latest_message: str = "",
+    said_before: str = "",
+    outline: list[dict[str, Any]] | None = None,
+    last_assistant: str = "",
 ) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("change is not an object")
     section = raw.get("section")
     action = raw.get("action")
+    if action in ITEM_ACTIONS and section in SECTION_ACTIONS and section != "header":
+        return _validate_item(raw, section, action, outline, latest_message,
+                              last_assistant)
     if action == "update_entry":
         action = "add_detail"
     if action == "replace_text" and not _normalize_space(raw.get("content")):
@@ -823,16 +1239,16 @@ def _validate_change(
     if action in TEXT_EDIT_ACTIONS:
         return _validate_text_edit(
             raw, section, action, content, current_resume, trusted_text,
-            document_text, latest_message,
+            document_text, latest_message, said_before,
         )
     evidence = _normalize_space(raw.get("candidate_evidence"))
     identifier = _normalize_space(raw.get("target_entry_identifier")) or None
     # "Add Kafka to my skills": a skill the candidate names in this message
     # is added at once, like any edit they spelled out.
-    direct = (
-        action == "add_skill"
-        and raw.get("direct") is True
-        and _mentions_skill(latest_message, content)
+    direct = raw.get("direct") is True and (
+        (action == "add_skill" and _mentions_skill(latest_message, content))
+        # "Add a line to Acme Pay: Mentored two interns": their own line.
+        or (action == "add_detail" and _spells_out_line(latest_message, content))
     )
     if direct:
         evidence = _normalize_space(latest_message)[:300]
@@ -884,6 +1300,11 @@ def change_key(change: Any) -> tuple[str, str] | None:
     """
     if not isinstance(change, dict):
         return None
+    if change.get("action") == "move_item":
+        return None  # a part may move again, one place at a time
+    if change.get("action") == "remove_item":
+        key = str(change.get("item_key") or "")
+        return ("item", key) if key else None
     if change.get("action") in TEXT_EDIT_ACTIONS:
         original = _normalize_space(change.get("original_text")).casefold()
         content = _normalize_space(change.get("content")).casefold()
@@ -908,8 +1329,15 @@ def finalize_changes(
     document_sections: Iterable[str] | None = None,
     existing_changes: Iterable[Any] | None = None,
     latest_message: str = "",
+    said_before: str = "",
+    outline: list[dict[str, Any]] | None = None,
+    last_assistant: str = "",
+    questions: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Keep only safe, well-targeted changes and give each a server id.
+
+    A change Eve cannot make without asking first adds its question to
+    ``questions``: what a person would ask instead of guessing.
 
     ``document_sections`` are the sections the uploaded resume has. When it
     is known, a change that would need a section the resume does not have is
@@ -926,14 +1354,20 @@ def finalize_changes(
     for raw in changes or []:
         try:
             change = _validate_change(
-                raw, current_resume, trusted_text, document_text, latest_message
+                raw, current_resume, trusted_text, document_text, latest_message,
+                said_before, outline, last_assistant,
             )
+        except NeedsAnswer as exc:
+            logger.info("resume_fix_change_held reason=needs an answer")
+            if questions is not None and exc.question not in questions:
+                questions.append(exc.question)
+            continue
         except ValueError as exc:
             logger.info("resume_fix_change_dropped reason=%s", exc)
             continue
         if (
             sections
-            and change["action"] not in TEXT_EDIT_ACTIONS
+            and change["action"] not in (*TEXT_EDIT_ACTIONS, *ITEM_ACTIONS)
             and change["section"] not in sections
         ):
             logger.info(
@@ -942,14 +1376,22 @@ def finalize_changes(
             )
             continue
         key = change_key(change)
-        if key in existing:
+        if key is not None and key in existing:
             logger.info("resume_fix_change_dropped reason=already added")
             continue
         content = change["content"]
-        if key in seen or (content and content.casefold() in rejected):
+        if (key is not None and key in seen) or (
+            content and content.casefold() in rejected
+        ):
             continue
-        seen.add(key)
+        if key is not None:
+            seen.add(key)
+        steps = int(change.pop("_steps", 1) or 1)
         accepted.append(change)
+        # "Move it to the top": one move per place, each its own change.
+        accepted.extend(
+            {**change, "change_id": str(uuid.uuid4())} for _ in range(steps - 1)
+        )
         if len(accepted) >= MAX_CHANGES_PER_REPLY:
             break
     return accepted
@@ -1614,11 +2056,18 @@ def describe_change(change: dict[str, Any]) -> str:
         lines = str(change.get("original_text") or "").splitlines()
         return f'removed "{lines[0].strip()}"' if lines else "removed that part"
     if action == "move_item":
-        return f"moved that part {change.get('direction') or ''}".strip()
+        lines = str(change.get("original_text") or "").splitlines()
+        first = _normalize_space(lines[0])[:80] if lines else ""
+        part = f'"{first}"' if first else "that part"
+        return f"moved {part} {change.get('direction') or ''}".strip()
     if action == "remove_text":
         return f'removed "{original}"'
     if action == "replace_text":
-        return f'changed "{original}" to "{content}"'
+        shown = change.get("_shown")
+        if isinstance(shown, (list, tuple)) and len(shown) == 2:
+            original, content = (_normalize_space(item) for item in shown)
+        where = " everywhere on your resume" if change.get("all_occurrences") else ""
+        return f'changed "{original}" to "{content}"{where}'
     if action == "add_skill":
         return f"added {content} to your skills"
     return f'added "{content}"'
@@ -1696,6 +2145,174 @@ _FOLLOW_UPS = (
 )
 
 
+_NOT_A_NEXT_QUESTION = re.compile(
+    r"\b(?:approve|apply|shall\s+i|should\s+i|want\s+me\s+to|sound\s+good|"
+    r"looks?\s+(?:good|right)|is\s+that\s+(?:ok|okay|right|correct)|happy\s+with)\b",
+    re.IGNORECASE,
+)
+
+
+def own_question(
+    message: str | None,
+    question: str | None,
+    asked_before: Iterable[str] = (),
+) -> str | None:
+    """The question Eve asked in her own reply, to keep after an edit the
+    server describes itself (a check, or the next useful step). A question
+    she already asked recently is not asked again."""
+    from difflib import SequenceMatcher
+
+    earlier = [
+        _normalize_space(sentence).casefold()
+        for text_value in asked_before
+        for sentence in re.split(r"(?<=[.!?])\s+", str(text_value or ""))
+        if sentence.strip().endswith("?")
+    ]
+    candidates = [question or ""]
+    sentences = re.split(r"(?<=[.!?])\s+", _normalize_space(message))
+    if sentences:
+        candidates.append(sentences[-1])
+    for candidate in candidates:
+        candidate = _normalize_space(candidate)
+        if (
+            candidate.endswith("?")
+            and len(candidate) <= 160
+            and not _NOT_A_NEXT_QUESTION.search(candidate)
+            and not any(
+                SequenceMatcher(None, candidate.casefold(), seen).ratio() > 0.6
+                for seen in earlier
+            )
+        ):
+            return candidate
+    return None
+
+
+_UNDO_WORDS = re.compile(
+    r"^\W*(?:please\s+)?(?:undo|revert|go\s+back|take\s+(?:it|that|them)\s+back|"
+    r"put\s+(?:it|that)\s+back)\b(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+
+
+def undo_from_words(message: str | None, undo: Any) -> dict[str, Any]:
+    """Eve's undo, or the one the candidate's own words ask for."""
+    current = undo if isinstance(undo, dict) else {}
+    if current.get("scope") in {"last", "all", "matching"}:
+        return {"scope": current["scope"], "text": current.get("text")}
+    found = _UNDO_WORDS.match(_normalize_space(message))
+    if not found:
+        return {"scope": "none", "text": None}
+    rest = found["rest"].strip(" .!?").casefold()
+    if re.search(r"\b(?:all|everything|every\s+change)\b", rest):
+        return {"scope": "all", "text": None}
+    named = re.sub(r"^(?:the\s+)?(?:change\s+(?:to|of|on)\s+)?", "", rest)
+    if not named or named in {"that", "it", "this", "the last one", "last change"}:
+        return {"scope": "last", "text": None}
+    return {"scope": "matching", "text": named.removesuffix(" change").strip()}
+
+
+def is_plain_question(message: str | None) -> bool:
+    """A question to Eve ("will this change my profile?"), not an edit."""
+    text_value = _normalize_space(message)
+    return text_value.endswith("?") and not re.match(
+        r"^\W*(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:change|add|remove|"
+        r"rename|fix|move|delete|update|replace)\b",
+        text_value,
+        re.IGNORECASE,
+    )
+
+
+def place_question(
+    message: str | None, resume: dict[str, Any], document_text: str = ""
+) -> str | None:
+    """Eve's question when "change Python to Python 3" could mean several
+    places and the candidate did not say which: a person asks first."""
+    parsed = parse_correction(message)
+    if parsed is None or EVERY_PLACE.search(message or ""):
+        return None
+    old, new = parsed
+    count = _occurrences(resume, document_text, old)
+    if count < 2:
+        return None
+    named = set().union(*SECTION_WORDS.values())
+    for section in (*ENTRY_SECTIONS, "certifications"):
+        for entry in resume.get(section) or []:
+            named |= words_of(entry_label(entry))
+    typed = words_of(old) | words_of(new) | _COMMON_WORDS
+    if (words_of(message) - typed) & (named - typed):
+        return None
+    return _which_place_question("replace_text", old, count, resume)
+
+
+def everywhere_change(
+    latest_message: str | None,
+    previous_message: str | None,
+    last_assistant: str | None,
+    resume: dict[str, Any],
+    document_text: str = "",
+) -> dict[str, Any] | None:
+    """ "Everywhere", in answer to Eve asking which place: the edit the
+    previous message spelled out, in every place."""
+    if not EVERY_PLACE.search(latest_message or "") or "everywhere, or just in" not in (
+        last_assistant or ""
+    ):
+        return None
+    change = correction_change(previous_message, resume, document_text)
+    if change is None:
+        return None
+    return {
+        **change,
+        "all_occurrences": True,
+        "candidate_evidence": _normalize_space(
+            f"{previous_message} {latest_message}"
+        )[:300],
+    }
+
+
+def correction_change(
+    message: str | None, resume: dict[str, Any], document_text: str = ""
+) -> dict[str, Any] | None:
+    """The edit a plain correction spells out ("it's not viralbug, it's viral
+    bug"), for when Eve's own reply missed it. Checked like any other edit."""
+    parsed = parse_correction(message)
+    if parsed is None:
+        return None
+    old, new = parsed
+    haystack = _searchable_text(resume, document_text)
+    found = (
+        old
+        if _occurrences(resume, document_text, old)
+        else fuzzy_locate(old, haystack)
+    )
+    if not found:
+        return None
+    section = next(
+        (
+            name
+            for name in ("header", "summary", "skills")
+            if any(_find_once(value, found) for value, _ in _field_texts(resume, name))
+        ),
+        None,
+    ) or next(
+        (
+            name
+            for name in (*ENTRY_SECTIONS, "certifications")
+            if any(_find_once(_entry_text(e), found) for e in resume.get(name) or [])
+        ),
+        "work_experience",
+    )
+    return {
+        "section": section,
+        "action": "replace_text",
+        "target_entry_identifier": None,
+        "original_text": found,
+        "content": new,
+        "candidate_evidence": _normalize_space(message)[:300],
+        "direct": True,
+        "all_occurrences": False,
+    }
+
+
 def direct_edit_message(done: str, follow_up: str | None, turn: int = 0) -> str:
     """What Eve says after making an edit the candidate asked for: what she
     did, in her own voice, then the next question if there is one. The
@@ -1713,6 +2330,11 @@ _CLAIMS_DONE = re.compile(
     r"|\bi(?:'ll| will)\s+(?:now\s+)?(?:add|remove|change|update|rename|put)\b",
     re.IGNORECASE,
 )
+
+
+def claims_done(message: str | None) -> bool:
+    """Eve's words say a change was made ("Done, I've removed SQL")."""
+    return bool(_CLAIMS_DONE.search(message or ""))
 
 
 _ASKS_WHAT_THEY_DID = re.compile(
@@ -1769,7 +2391,8 @@ def promote_spelled_out(
             action == "replace_text"
             and content
             and content in said
-            and _CHANGE_VERB.search(said)
+            # "change X to Y", and corrections: "it's not X, it's Y".
+            and (_CHANGE_VERB.search(said) or asks_for_edit(said))
         )
         promoted.append({**change, "direct": True} if spelled else change)
     return promoted
@@ -1778,7 +2401,15 @@ def promote_spelled_out(
 def suggestion_message(changes: list[dict[str, Any]], message: str) -> str:
     """Eve's words for changes that still need the candidate's approval:
     never "done" for something that is not applied yet."""
-    if not changes or not _CLAIMS_DONE.search(message or ""):
+    if not changes:
+        return message
+    # Eve was not sure enough to make it, or it removes a whole part: the
+    # candidate decides, and the words say so.
+    deciding = any(
+        change.get("_unsure") or change.get("action") == "remove_item"
+        for change in changes
+    )
+    if not deciding and not _CLAIMS_DONE.search(message or ""):
         return message
     if len(changes) > 1:
         return (
@@ -1789,11 +2420,21 @@ def suggestion_message(changes: list[dict[str, Any]], message: str) -> str:
     content = _normalize_space(change.get("content")).lstrip("•-* ")
     original = _normalize_space(change.get("original_text"))
     action = change.get("action")
+    if action == "remove_item":
+        lines = str(change.get("original_text") or "").splitlines()
+        first = _normalize_space(lines[0])[:80] if lines else "that part"
+        return (
+            f'Shall I remove "{first}" from this resume? Approve it below if you'
+            " want it gone."
+        )
     if action == "remove_text":
         return f'Shall I remove "{original}"? Approve it below if you want it gone.'
     if action == "replace_text":
         return (
-            f'I\'d change "{original}" to "{content}". Approve it below if it'
+            f'Just to be sure: change "{original}" to "{content}"? Approve it below'
+            " if that's right, or tell me the exact words."
+            if change.get("_unsure")
+            else f'I\'d change "{original}" to "{content}". Approve it below if it'
             " looks right."
         )
     where = _normalize_space(change.get("target_entry_identifier"))
@@ -1815,7 +2456,8 @@ def undo_message(undone: list[dict[str, Any]]) -> str:
     if action == "replace_text":
         return f'Undone: "{original}" is back as it was.'
     if action in {"remove_text", "remove_item"}:
-        first = original.splitlines()[0] if original else "that part"
+        lines = str(change.get("original_text") or "").splitlines()
+        first = _normalize_space(lines[0])[:80] if lines else "that part"
         return f'Undone: "{first}" is back on your resume.'
     if action == "add_skill":
         return f"Undone: {content} is off your skills again."

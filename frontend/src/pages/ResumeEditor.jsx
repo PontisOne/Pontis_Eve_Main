@@ -52,6 +52,17 @@ export const UNDO_WINDOW_MS = 10000;
 const CONFIRMED_EVIDENCE = "Confirmed by the candidate in Fix My Resume";
 const OPEN_GAP = new Set(["missing", "partially_matched", "underrepresented"]);
 const QUICK_REPLIES = ["Yes", "No", "Not sure"];
+// Yes / No / Not sure fit only a real yes-or-no question ("Did you use Kafka
+// at Acme Pay?"), not "Which role…?", "What's next?" or a choice with "or".
+const YES_NO_START = /^(?:shall|should|do|does|did|is|are|was|were|can|could|would|will|have|has|had|may|remove|delete)\b/i;
+export const isYesNoQuestion = (text) => {
+  const sentences = String(text || "").trim().split(/(?<=[.!?])\s+/);
+  const last = sentences.filter((sentence) => sentence.trim().endsWith("?")).pop();
+  if (!last) return false;
+  // "Just checking before I do that: remove your name…?" asks after the colon.
+  const question = last.trim().replace(/^[^:?]*:\s*/, "").replace(/^(?:so|and|also|ok(?:ay)?|great)[,]?\s+/i, "");
+  return YES_NO_START.test(question) && !/\bor\b/i.test(question);
+};
 const visibleGapItems = (gaps, selected) => list(gaps).filter((item) =>
   ["missing", "partially_matched"].includes(item?.classification)
   && !list(selected).some((skill) => skillKey(skill) === skillKey(item?.skill))
@@ -797,7 +808,7 @@ export default function ResumeEditor() {
     }).length,
   } : null;
   const lastMessage = chatMessages[chatMessages.length - 1];
-  const showQuickReplies = !chatBusy && !openChanges.length && lastMessage?.role === "assistant" && plain(lastMessage.content).trim().endsWith("?");
+  const showQuickReplies = !chatBusy && !openChanges.length && lastMessage?.role === "assistant" && isYesNoQuestion(plain(lastMessage.content));
   const saveStatus = {
     idle: "Changes save automatically",
     pending: "Saving…",
