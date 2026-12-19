@@ -168,3 +168,116 @@ def test_direct_edit_reply_reads_like_a_person():
     )
     asked = direct_edit_message("added Kafka to your skills", "Did you use it?")
     assert asked == "Done, I added Kafka to your skills. Did you use it?"
+
+
+# --- what the live model got wrong, kept fixed ------------------------------
+
+
+def test_a_reply_cut_off_mid_change_keeps_what_was_written():
+    from app.resume_fix.chat_service import _parse_json_object
+
+    raw = (
+        '{"message": "Done.", "question": null, "document_changes": [{"section": '
+        '"skills", "action": "remove_text", "target_entry_identifier": null, '
+        '"original_text": "AWS (EC2, S3, IAM)", "content": "", "candidate_evidence":'
+        ' "remove AWS", "direct": true' + "\n  " * 400
+    )
+
+    payload = _parse_json_object(raw)
+
+    [change] = payload["document_changes"]
+    assert change["original_text"] == "AWS (EC2, S3, IAM)" and change["direct"] is True
+
+
+def test_a_word_cut_in_half_is_never_kept():
+    from app.resume_fix.chat_service import _parse_json_object
+
+    payload = _parse_json_object(
+        '{"message": "Hi", "document_changes": [{"section": "skills", "content": "Ka'
+    )
+
+    assert payload["document_changes"] == [{"section": "skills"}]
+
+
+def test_a_combined_role_label_finds_its_role():
+    from app.resume_fix.chat_service import find_entry_index
+
+    roles = [
+        {"company": "Acme Pay", "title": "Backend Engineer"},
+        {"company": "Freelance", "title": "N8N Workflow Developer"},
+    ]
+
+    assert find_entry_index(roles, "Acme Pay, Backend Engineer") == 0
+    assert find_entry_index(roles, "N8N Workflow Developer at Freelance") == 1
+    assert find_entry_index(roles, "Globex") is None
+
+
+def test_a_suggestion_is_never_called_done():
+    from app.resume_fix.chat_service import suggestion_message
+
+    line = {
+        "action": "add_detail",
+        "content": "• Streamed payment events with Kafka.",
+        "target_entry_identifier": "Acme Pay",
+    }
+
+    message = suggestion_message([line], "Added a line to your Acme Pay role.")
+
+    assert message.startswith('How about this line for your Acme Pay role: "Streamed')
+    assert suggestion_message([line], "Want this line?") == "Want this line?"
+
+
+def test_undo_says_what_came_back():
+    from app.resume_fix.chat_service import undo_message
+
+    renamed = {
+        "action": "replace_text",
+        "original_text": "Freelance",
+        "content": "Freelance Consultant",
+    }
+    assert undo_message([renamed]) == 'Undone: "Freelance" is back as it was.'
+    assert undo_message([{"action": "add_skill", "content": "Kafka"}]) == (
+        "Undone: Kafka is off your skills again."
+    )
+
+
+def test_an_edit_the_candidate_spelled_out_is_done_at_once():
+    from app.resume_fix.chat_service import promote_spelled_out
+
+    removal = {"action": "remove_text", "original_text": "AWS (EC2, S3, IAM)"}
+    rewrite = {"action": "replace_text", "original_text": "Pay", "content": "Payments"}
+    own = {"action": "replace_text", "original_text": "Built", "content": "Led"}
+
+    promoted = promote_spelled_out(
+        [removal, rewrite, own], "remove AWS (EC2, S3, IAM) and rename Pay to Payments"
+    )
+
+    assert [c.get("direct") for c in promoted] == [True, True, None]
+
+
+def test_no_line_is_offered_while_eve_still_asks_what_they_did():
+    from app.resume_fix.chat_service import drop_lines_still_asked
+
+    line = {"action": "add_detail", "content": "Used Kafka for payments."}
+    skill = {"action": "add_skill", "content": "Kafka"}
+
+    asked = drop_lines_still_asked([line, skill], "What did you use Kafka for?")
+
+    assert asked == [skill]
+    assert drop_lines_still_asked([line], "How about this line?") == [line]
+
+
+def test_a_confirmed_name_removal_is_applied_at_once():
+    asked = 'Remove your name ("Priya Nair") from this resume?'
+    suggestion = {**_remove("Priya Nair"), "direct": False}
+
+    [kept], question = hold_risky_removals([suggestion], HEADER, asked, "yes")
+
+    assert kept["direct"] is True and question is None
+
+
+def test_closing_words_change_from_turn_to_turn():
+    first = direct_edit_message('removed "SQL"', None, 0)
+    second = direct_edit_message('removed "SQL"', None, 1)
+
+    assert first != second and second.startswith('Done, I removed "SQL".')

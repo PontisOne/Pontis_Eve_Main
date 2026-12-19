@@ -481,7 +481,10 @@ async def test_route_undo_returns_the_changes_to_take_back(chat_env):  # noqa: F
     result = await router.resume_chat("cand", "rec", request)
 
     assert result["undo_change_ids"] == [item["change_id"] for item in added]
-    assert result["message"] == "Undone."
+    # The reply says what came back, not just "Undone."
+    assert result["message"] == (
+        "Undone: I took back 2 changes. What would you like next?"
+    )
 
 
 @pytest.mark.asyncio
@@ -527,3 +530,16 @@ def test_draft_accepts_a_removal_without_content():
         ]
     )
     assert item["action"] == "remove_text"
+
+
+def test_replacing_with_nothing_is_a_removal():
+    [change] = chat.finalize_changes(
+        [_raw(section="header", original_text="Asha Rao", content="")],
+        RESUME,
+        "remove my name Asha Rao",
+        set(),
+        document_text="Asha Rao\nBackend Engineer",
+        latest_message="remove my name",
+    )
+
+    assert change["action"] == "remove_text" and change["original_text"] == "Asha Rao"

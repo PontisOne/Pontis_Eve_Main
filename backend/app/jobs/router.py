@@ -68,12 +68,17 @@ from app.resume_fix.chat_service import (
     append_messages as append_resume_fix_messages,
     change_key as resume_fix_change_key,
     experience_line_question as resume_fix_experience_line_question,
+    find_entry_index as resume_fix_find_entry,
     skills_without_experience_line as resume_fix_skills_without_experience_line,
     apply_changes_to_resume as apply_resume_fix_changes,
     clear_messages as clear_resume_fix_messages,
     describe_change as describe_resume_fix_change,
     direct_edit_message as resume_fix_direct_edit_message,
     hold_risky_removals as resume_fix_hold_risky_removals,
+    drop_lines_still_asked as resume_fix_drop_lines_still_asked,
+    promote_spelled_out as resume_fix_promote_spelled_out,
+    suggestion_message as resume_fix_suggestion_message,
+    undo_message as resume_fix_undo_message,
     document_text_with_changes as resume_fix_document_text_with_changes,
     resolve_undo as resolve_resume_fix_undo,
     fallback_opening_message,
@@ -1844,7 +1849,10 @@ def _saved_document_changes(scoped_state: dict[str, Any] | None) -> list[Any]:
 
 
 def _already_added_message(
-    proposed: list[Any], needing_line: list[str], resume: dict[str, Any]
+    proposed: list[Any],
+    needing_line: list[str],
+    resume: dict[str, Any],
+    latest_message: str | None = None,
 ) -> str:
     """Eve offered a skill that is already added: ask about its line instead.
 
@@ -1856,6 +1864,20 @@ def _already_added_message(
         if not isinstance(change, dict) or change.get("action") != "add_skill":
             continue
         skill = needing.get(canonical_skill_key(str(change.get("content") or "")))
+        roles = list(resume.get("work_experience") or [])
+        named = (
+            resume_fix_find_entry(roles, latest_message)
+            if skill and latest_message
+            else None
+        )
+        if named is not None and isinstance(roles[named], dict):
+            # The candidate already named the role: ask what they did there.
+            role = roles[named]
+            place = role.get("company") or role.get("title") or "that role"
+            return (
+                f"Great. What did you do with {skill} at {place}? "
+                "One line is enough."
+            )
         question = (
             resume_fix_experience_line_question(skill, resume) if skill else None
         )
@@ -1959,6 +1981,11 @@ async def resume_chat(
     changes, held_question = resume_fix_hold_risky_removals(
         changes, header, last_assistant, request.message
     )
+    asking = resume_fix_drop_lines_still_asked(changes, reply["message"])
+    # Eve held back a line because she is still asking what they did: her
+    # question is the reply, not a failure.
+    still_asking = len(asking) < len(changes)
+    changes = resume_fix_promote_spelled_out(asking, request.message)
     message = reply["message"]
     # "Undo that", "undo everything": Eve names what to take back; the
     # server picks the matching changes of this job, newest last.
@@ -1966,9 +1993,16 @@ async def resume_chat(
     undo_ids = resolve_resume_fix_undo(reply.get("undo"), already_added)
     if undo_scope != "none" and not undo_ids and not changes:
         message = _NOTHING_TO_UNDO_MESSAGE
+    elif undo_ids and not changes:
+        undone = [
+            item for item in already_added if str(item.get("change_id")) in undo_ids
+        ]
+        message = resume_fix_undo_message(undone or [{}] * len(undo_ids))
     if held_question and not changes:
         message = held_question
-    elif reply["document_changes"] and not changes and not undo_ids:
+    elif (
+        reply["document_changes"] and not changes and not undo_ids and not still_asking
+    ):
         # Eve's words describe a change that cannot be made safely (no
         # matching section, or not backed by what the candidate said): do not
         # let the reply promise a suggestion that is not there.
@@ -1986,15 +2020,20 @@ async def resume_chat(
                 reply["document_changes"],
                 context["skills_without_experience_line"],
                 current_resume,
+                request.message,
             )
         else:
             message = _TEXT_NOT_FOUND_MESSAGE if edits_text else _NO_SAFE_CHANGE_MESSAGE
     direct = [change for change in changes if change.get("direct")]
+    suggested = [change for change in changes if not change.get("direct")]
+    if suggested and not direct:
+        message = resume_fix_suggestion_message(suggested, message)
     if direct and not [change for change in changes if not change.get("direct")]:
         # What the candidate asked for is done right away: say exactly what
         # changed, so a misread target is noticed at once (Undo is shown).
         done = "; ".join(describe_resume_fix_change(change) for change in direct)
-        message = resume_fix_direct_edit_message(done, held_question)
+        turn = sum(1 for item in history if item.get("role") == "assistant")
+        message = resume_fix_direct_edit_message(done, held_question, turn)
         # A skill the candidate added also goes into a role: ask which one.
         added = {
             canonical_skill_key(str(change.get("content") or ""))
@@ -2014,7 +2053,7 @@ async def resume_chat(
             else None
         )
         if question:
-            message = resume_fix_direct_edit_message(done, question)
+            message = resume_fix_direct_edit_message(done, question, turn)
     await append_resume_fix_messages(
         SessionLocal,
         candidate_id,
