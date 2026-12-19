@@ -1263,7 +1263,7 @@ export function normalizeProfileForDisplay(profile = {}) {
   const certifications = normalizeCertifications(profile.certifications ?? []);
   const keySkills = normalizeSkills(profile.keySkills ?? profile.skills ?? [], certifications);
   const experience = dedupeExperienceForDisplay(
-    sortExperienceForDisplay(profile.experience ?? profile.work_experience ?? []),
+    sortExperienceForDisplay(profile.work_experience ?? profile.experience ?? []),
   );
   const education = normalizeEducation(profile.education ?? []);
   const calculatedExperienceYears = calculateExperienceYears(experience);
