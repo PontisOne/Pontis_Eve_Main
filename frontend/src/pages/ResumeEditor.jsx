@@ -212,6 +212,10 @@ export default function ResumeEditor() {
   const [chatLoading, setChatLoading] = React.useState(true);
   const [chatInput, setChatInput] = React.useState("");
   const chatInputRef = React.useRef(null);
+  // "Ask Eve" on a part of the resume: the part goes with the next message.
+  const [chatFocus, setChatFocus] = React.useState(null);
+  // Eve's undo list: the candidate ticks what to take back.
+  const [undoChoices, setUndoChoices] = React.useState([]);
   const [chatBusy, setChatBusy] = React.useState(false);
   const [chatError, setChatError] = React.useState("");
   const [pendingSuggestion, setPendingSuggestion] = React.useState(null);
@@ -472,8 +476,11 @@ export default function ResumeEditor() {
     { action: "remove_text", original_text: plain(part.text) },
   )]);
   const askEveAbout = (part) => {
-    const label = plain(part.label || part.text).slice(0, 80);
-    setChatInput(`About "${label}" on my resume: `);
+    // A whole role or section is named by its label, a line by its words.
+    const whole = part.kind === "entry" || part.kind === "section";
+    const text = plain(whole ? part.label || part.text : part.text || part.label);
+    setChatFocus({ kind: part.kind, section: part.section, text, label: text.slice(0, 80) });
+    setChatInput("");
     chatInputRef.current?.focus();
   };
   const moveSectionItem = (node, direction) => applyDirect([sectionChange(node, { action: "move_item", item_key: node.key, item_kind: node.kind, direction })]);
@@ -540,14 +547,15 @@ export default function ResumeEditor() {
   };
   // One turn with Eve. Changes approved in this same turn (a "yes") are sent
   // as already added, so she moves on instead of offering them again.
-  const askEve = async (message, { confirmationState = skillConfirmations, addedChanges = [], shown = false } = {}) => {
+  const askEve = async (message, { confirmationState = skillConfirmations, addedChanges = [], shown = false, extra = {} } = {}) => {
     if (!shown) setChatMessages((old) => [...old, { role: "user", content: message }]);
-    setChatBusy(true); setChatError("");
+    setChatBusy(true); setChatError(""); setUndoChoices([]);
     try {
       const draft = { ...resume, document_changes: [...list(resume?.document_changes), ...addedChanges] };
       const applied = [...appliedChangeIds, ...addedChanges.map((change) => change.change_id)];
-      const { data } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-chat`, { resume: draft, message, confirmation_state: confirmationState, interaction_state: { applied_change_ids: applied, rejected_change_ids: [...rejectedChangeIds] } });
+      const { data } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-chat`, { resume: draft, message, confirmation_state: confirmationState, interaction_state: { applied_change_ids: applied, rejected_change_ids: [...rejectedChangeIds] }, ...extra });
       setChatMessages((old) => [...old, { role: "assistant", content: data.message }]);
+      setUndoChoices(list(data?.undo_options));
       // "Undo that" / "undo all": Eve names the changes; they come out
       // exactly as with the Undo button.
       const undoIds = list(data?.undo_change_ids);
@@ -570,9 +578,24 @@ export default function ResumeEditor() {
   const sendChat = async (event) => {
     event?.preventDefault();
     const message = chatInput.trim();
-    if (!message || chatBusy) return;
+    if (chatBusy) return;
+    if (chatFocus) {
+      // About the part they picked; Enter alone asks Eve what it is.
+      const focus = chatFocus;
+      setChatFocus(null); setChatInput("");
+      await askEve(message || `About "${focus.label}"`, { extra: { focus: { kind: focus.kind, section: focus.section, text: focus.text, ask_only: !message } } });
+      return;
+    }
+    if (!message) return;
     setChatInput("");
     await sendMessage(message);
+  };
+  const visibleUndoChoices = undoChoices.filter((choice) => !removedIds.includes(choice.change_id));
+  const toggleUndoChoice = (id) => setUndoChoices((old) => old.map((choice) => (choice.change_id === id ? { ...choice, checked: !choice.checked } : choice)));
+  const undoPicked = async () => {
+    const ids = visibleUndoChoices.filter((choice) => choice.checked).map((choice) => choice.change_id);
+    if (!ids.length || chatBusy) return;
+    await askEve(ids.length === 1 ? "Undo the change I picked" : `Undo the ${ids.length} changes I picked`, { extra: { undo_change_ids: ids } });
   };
   // A gap above the chat, answered in one click; Eve proposes the change.
   const actOnGap = async (item, kind) => {
@@ -631,8 +654,26 @@ export default function ResumeEditor() {
       const sentSkills = skillsDraftRef.current;
       const sentRemoved = list(state.removedIds);
       const newChanges = sentChanges.filter((change) => !state.appliedChangeIds.has(change.change_id));
-      const { data } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/match-improvement`, { profile_updates: { ...state.resume, skills: sentSkills, document_changes: sentChanges }, fix_credit_claim_id: claimId, confirmed_skills: validConfirmedSkills, confirmation_state: state.skillConfirmations, rejected_change_ids: [...state.rejectedChangeIds], removed_change_ids: sentRemoved });
+      const postSave = (claim, config) => axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/match-improvement`, { profile_updates: { ...state.resume, skills: sentSkills, document_changes: sentChanges }, fix_credit_claim_id: claim, confirmed_skills: validConfirmedSkills, confirmation_state: state.skillConfirmations, rejected_change_ids: [...state.rejectedChangeIds], removed_change_ids: sentRemoved }, config);
+      let data;
+      try {
+        ({ data } = await postSave(claimId, { __eveSilentError: true }));
+      } catch (e) {
+        // A claim an earlier save already used (a reopened or refreshed
+        // editor): get a fresh one, free for this job, and save again.
+        if (e?.response?.status !== 403 || e.response.data?.detail?.code !== "resume_fix_claim_used") throw e;
+        const { data: fresh } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-fix-credit-claim`);
+        claimId = fresh?.claim_id;
+        setFixCreditClaimId(claimId);
+        ({ data } = await postSave(claimId));
+      }
       saved = true;
+      // The claim in the editor's link is used now; a reload must not send it again.
+      if (window.location.search.includes("fix_credit_claim_id")) {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("fix_credit_claim_id");
+        window.history.replaceState(window.history.state, "", url.toString());
+      }
       // Resume edits are recommendation-scoped. The returned scoped metadata
       // is the authoritative post-save editor state.
       setAppliedDocumentChanges(list(data?.recommendation_resume?.applied_document_changes));
@@ -849,8 +890,10 @@ export default function ResumeEditor() {
           <div className="flex items-start justify-between gap-3"><div><p className="text-base font-semibold">AI Chat - Eve</p><p className="mt-1 text-xs text-slate-600">Eve suggests changes for this job and previews them on your resume. Nothing is applied until you approve it.</p></div><button type="button" data-testid="eve-chat-reset" onClick={resetChat} disabled={chatBusy || chatLoading} className="shrink-0 rounded-lg bg-black/[.05] px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50">Start over</button></div>
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto py-4" data-testid="eve-chat-history">{chatLoading && chatMessages.length === 0 && <p className="text-xs text-slate-500" data-testid="eve-chat-loading">Eve is comparing your resume with this job…</p>}{!chatLoading && chatMessages.length === 0 && <p className="rounded-lg bg-[#EEEAF8] p-3 text-sm">Tell me which part of your resume you would like to improve for this job.</p>}{chatMessages.map((item, index) => <div key={item.id || index} className={`whitespace-pre-wrap rounded-lg p-3 text-sm ${item.role === "user" ? "ml-6 bg-slate-100" : "mr-6 bg-[#EEEAF8]"}`}>{item.content}</div>)}{chatBusy && <p className="text-xs text-slate-500">Eve is thinking...</p>}</div>
           {openChanges.length > 0 && <ResumeSuggestionCard suggestion={{ ...pendingSuggestion, document_changes: openChanges }} onApply={(ids) => applySuggestion(ids)} onReject={rejectSuggestion} disabled={chatBusy} unplacedIds={previewUnplacedIds} />}
+          {visibleUndoChoices.length > 0 && <div className="mb-2 rounded-lg border bg-white p-3 text-sm" data-testid="eve-undo-options"><p className="mb-1 text-xs font-medium text-slate-600">Pick what to undo</p>{visibleUndoChoices.map((choice) => <label key={choice.change_id} className="flex items-start gap-2 py-1"><input type="checkbox" className="mt-1" checked={!!choice.checked} onChange={() => toggleUndoChoice(choice.change_id)} data-testid="eve-undo-option" /><span>{choice.label}</span></label>)}<div className="mt-2 flex gap-2"><button type="button" onClick={undoPicked} disabled={chatBusy || !visibleUndoChoices.some((choice) => choice.checked)} className="rounded-lg bg-[#70659A] px-3 py-1 text-xs text-white disabled:opacity-50" data-testid="eve-undo-selected">Undo selected</button><button type="button" onClick={() => setUndoChoices([])} className="rounded-lg px-3 py-1 text-xs text-slate-600 hover:bg-slate-100">Cancel</button></div></div>}
+          {chatFocus && <div className="mb-2 flex items-center justify-between gap-2 rounded-lg bg-[#EEEAF8] px-3 py-1 text-xs text-[#2E2650]" data-testid="eve-chat-focus"><span className="truncate">About: “{chatFocus.label}”</span><button type="button" onClick={() => setChatFocus(null)} aria-label="Stop asking about this part" className="px-1">✕</button></div>}
           {showQuickReplies && <div className="mb-2 flex flex-wrap gap-2" data-testid="eve-quick-replies">{QUICK_REPLIES.map((reply) => <button type="button" key={reply} onClick={() => sendMessage(reply)} className="rounded-full bg-[#EEEAF8] px-3 py-1 text-xs font-medium text-[#2E2650] hover:bg-[#E0DAF3]">{reply}</button>)}</div>}
-          <form onSubmit={sendChat} className="flex gap-2"><input ref={chatInputRef} value={chatInput} onChange={(event) => setChatInput(event.target.value)} placeholder="Ask Eve about this job or your resume..." className="min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm" aria-label="Message Eve" /><button type="submit" disabled={chatBusy || !chatInput.trim()} className="rounded-lg bg-[#70659A] px-4 py-2 text-sm text-white disabled:opacity-50">Send</button></form>
+          <form onSubmit={sendChat} className="flex gap-2"><input ref={chatInputRef} value={chatInput} onChange={(event) => setChatInput(event.target.value)} placeholder={chatFocus ? "Ask about this part, or press Enter" : "Ask Eve about this job or your resume..."} className="min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm" aria-label="Message Eve" /><button type="submit" disabled={chatBusy || (!chatInput.trim() && !chatFocus)} className="rounded-lg bg-[#70659A] px-4 py-2 text-sm text-white disabled:opacity-50">Send</button></form>
           {chatError && <p className="mt-2 text-xs text-red-700">{chatError}</p>}
         </section>
         {result && (result.newly_matched_skills?.length > 0 || result.remaining_missing_skills?.length > 0) && <section className="rounded-xl bg-emerald-50 p-4 text-xs text-slate-700" data-testid="resume-save-result">{result.newly_matched_skills?.length > 0 && <p>Newly matched: {result.newly_matched_skills.join(", ")}</p>}{result.remaining_missing_skills?.length > 0 && <p className="mt-1">Remaining gaps: {result.remaining_missing_skills.join(", ")}</p>}</section>}

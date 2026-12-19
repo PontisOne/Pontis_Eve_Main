@@ -432,6 +432,50 @@ async def generate_reply(
     }
 
 
+async def write_skill_line(
+    client: Any,
+    model: str,
+    skill: str,
+    entry: dict[str, Any],
+    telemetry: dict[str, Any] | None = None,
+) -> str | None:
+    """One short resume line on how the skill was used in this role, in the
+    voice of the role's own lines. A small call: the role and skill only."""
+    role = entry_label(entry)
+    lines = _normalize_space(_entry_text(entry))[:600]
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Write ONE resume bullet, 8-16 words, past tense, starting with"
+                    " a verb, saying how the skill was used in this role. Fit the"
+                    " role's existing lines. No numbers, no names not given, no"
+                    " quotes. Reply with the bullet only."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Role: {role}\nLines: {lines}\nSkill: {skill}",
+            },
+        ],
+        temperature=0.3,
+        max_tokens=300,
+        _telemetry=telemetry or {},
+    )
+    text = str(response.choices[0].message.content or "")
+    text = re.sub(r"(?s)<think>.*?</think>", "", text).strip()
+    line = next((ln for ln in text.splitlines() if ln.strip()), "")
+    line = line.strip().lstrip("•-*· ").strip().strip('"\'')
+    words = line.split()
+    if not 4 <= len(words) <= MAX_ADDED_LINE_WORDS:
+        return None
+    if not _mentions_skill(line, skill):
+        return None
+    return line if line.endswith(".") else f"{line}."
+
+
 def fallback_opening_message(
     job_title: str | None, gap_report: list[dict[str, Any]]
 ) -> str:
@@ -932,7 +976,9 @@ def _validate_text_edit(
     location = _locate_replace_target(current_resume, section, identifier, original)
     if count == 0:
         raise ValueError("original_text was not found in the resume")
-    unclear = count > 1 and not every and (
+    # A part picked on the resume ("remove this") already says where.
+    pointed = raw.get("_pointed") is True and location is not None
+    unclear = count > 1 and not every and not pointed and (
         location is None
         or (asked and not _names_place(latest_message, section, current_resume,
                                        location, original, content))
@@ -1010,6 +1056,173 @@ _COMMON_WORDS = {
     "present", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep",
     "oct", "nov", "dec",
 }
+_LINE_FILLER = {
+    "used", "use", "using", "with", "for", "the", "and", "into", "from", "via",
+    "across", "built", "worked", "work", "helped", "make", "made",
+}
+
+
+def _stems(words: Iterable[str]) -> set[str]:
+    return {word[:5] for word in words if len(word) >= 3}
+
+
+def _line_supported(content: str, said: str, entry_text: str) -> bool:
+    """An experience line Eve wrote says only what the candidate told her
+    (or what that role's lines already say), in her own wording."""
+    wanted = words_of(content.lstrip("•-* ")) - _COMMON_WORDS - _LINE_FILLER
+    wanted = {word for word in wanted if len(word) >= 3}
+    if not wanted:
+        return True
+    known = _stems(words_of(said) | words_of(entry_text))
+    unknown = [word for word in wanted if word[:5] not in known]
+    return len(unknown) <= max(1, len(wanted) // 4)
+
+
+def _what_did_you_do(
+    content: str,
+    resume: dict[str, Any],
+    section: str,
+    entry: Any,
+    said: str = "",
+) -> str:
+    asked = words_of(said) - _COMMON_WORDS - _LINE_FILLER - words_of(
+        entry_label(entry)
+    )
+    skill = next(
+        (
+            str(name)
+            for name in resume.get("skills") or []
+            if str(name).strip() and _mentions_skill(content, str(name))
+        ),
+        # Not in the skills yet: the word of the line they named ("a line
+        # about Kubernetes"), as the line writes it.
+        next(
+            (
+                word.strip(".,;:()")
+                for word in content.split()
+                if len(word.strip(".,;:()")) >= 3
+                and word.strip(".,;:()").casefold() in asked
+            ),
+            "it",
+        ),
+    )
+    return (
+        f"What did you do with {skill} in {place_name(section, entry)}? Tell me in"
+        " a few words and I'll write the line from that."
+    )
+
+
+_ROLE_QUESTION = re.compile(
+    r"\bwhich\s+(?P<noun>role|project|job)s?\s+did\s+you\s+use\s+(?P<skill>.+?)"
+    r"\s+(?:in|at|for)\b",
+    re.IGNORECASE,
+)
+_ANSWER_FILLER = {
+    "at", "in", "the", "my", "i", "it", "was", "used", "use", "there", "with",
+    "role", "job", "company", "yes", "yeah", "one", "that", "this", "on", "as",
+    "a", "an", "and", "of", "for", "did", "do", "work", "worked", "when", "while",
+}
+
+
+def role_answer(
+    message: str | None,
+    last_assistant: str | None,
+    resume: dict[str, Any],
+    skill_hint: str | None = None,
+    *,
+    within: bool = False,
+) -> dict[str, Any] | None:
+    """The role the candidate named in answer to "Which role did you use X
+    in: …?", matched even when cut short or misspelt ("at free..." is the
+    Freelance role). None when no single role clearly fits."""
+    from difflib import SequenceMatcher
+
+    asked = _ROLE_QUESTION.search(last_assistant or "")
+    if not asked:
+        return None
+    section = "projects" if asked["noun"].casefold() == "project" else "work_experience"
+    skill = asked["skill"].strip(" \"'")
+    if skill.casefold() in {"it", "this", "that", "them"}:
+        skill = skill_hint or skill
+    entries = [e for e in resume.get(section) or [] if isinstance(e, dict)]
+    said = words_of(message) - _ANSWER_FILLER - words_of(skill)
+    said = {word for word in said if len(word) >= 3}
+    if not entries or not said or (len(said) > 6 and not within):
+        return None
+
+    def fits(token: str, word: str) -> bool:
+        return (
+            word.startswith(token)
+            or (len(word) >= 3 and token.startswith(word))
+            or SequenceMatcher(None, token, word).ratio() >= 0.8
+        )
+
+    scores = []
+    for index, entry in enumerate(entries):
+        label = words_of(entry_label(entry)) - _ANSWER_FILLER
+        scores.append((sum(1 for t in said if any(fits(t, w) for w in label)), index))
+    scores.sort(reverse=True)
+    if not scores[0][0] or (len(scores) > 1 and scores[1][0] == scores[0][0]):
+        return None
+    if not within and len(said) - scores[0][0] > 1:
+        # They named the role and said what they did there: Eve writes the line.
+        return None
+    entry = entries[scores[0][1]]
+    title = _normalize_space(
+        entry.get("title") or entry.get("role") or entry.get("name")
+    )
+    company = _normalize_space(entry.get("company") or entry.get("employer"))
+    label = f"{title} at {company}" if title and company else title or company
+    return {
+        "section": section,
+        "entry": scores[0][1],
+        "label": label,
+        "skill": skill,
+        "message": (
+            f"Got it: {label}. What did you do with {skill} there? Tell me in a few"
+            " words and I'll write the line."
+        ),
+    }
+
+
+_LINE_REQUEST = re.compile(
+    r"\b(?:add|write|put|create|make)\b.*\b(?:line|bullet|point)\b", re.IGNORECASE
+)
+
+
+_LINE_SKILL = re.compile(
+    r"\b(?:line|bullet|point)\s+(?:regarding|about|on|for|with|using|of|mentioning)"
+    r"\s+(?P<skill>[\w.+#/-]{1,30}(?:\s[\w.+#/-]{1,20})?)\s+(?:in|at|to|for|under)\s",
+    re.IGNORECASE,
+)
+
+
+def line_request(message: str | None, resume: dict[str, Any]) -> dict[str, Any] | None:
+    """ "Add a line about Kubernetes in freelance": a listed skill and the
+    role it goes in, both named; None unless both are clear."""
+    if not _LINE_REQUEST.search(message or ""):
+        return None
+    skill = next(
+        (
+            str(name)
+            for name in resume.get("skills") or []
+            if str(name).strip() and _mentions_skill(message or "", str(name))
+        ),
+        None,
+    )
+    if not skill:
+        # Not listed yet: "a line about Kubernetes in freelance".
+        named = _LINE_SKILL.search(message or "")
+        word = named["skill"].strip() if named else ""
+        if not word or words_of(word) & (_COMMON_WORDS | _ANSWER_FILLER):
+            return None
+        skill = word if word[:1].isupper() or not word.isalpha() else word.title()
+    noun = "role" if resume.get("work_experience") else "project"
+    return role_answer(
+        message, f"Which {noun} did you use {skill} in", resume, within=True
+    )
+
+
 _ADD_VERB = re.compile(r"\b(?:add|put|include|insert|write|mention)\b", re.I)
 
 
@@ -1219,6 +1432,7 @@ def _validate_change(
     said_before: str = "",
     outline: list[dict[str, Any]] | None = None,
     last_assistant: str = "",
+    candidate_said: str = "",
 ) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("change is not an object")
@@ -1245,7 +1459,9 @@ def _validate_change(
     identifier = _normalize_space(raw.get("target_entry_identifier")) or None
     # "Add Kafka to my skills": a skill the candidate names in this message
     # is added at once, like any edit they spelled out.
-    direct = raw.get("direct") is True and (
+    # A line Eve wrote for the role the candidate picked for a skill.
+    eve_wrote = raw.get("_eve_wrote") is True and action == "add_detail"
+    direct = eve_wrote or raw.get("direct") is True and (
         (action == "add_skill" and _mentions_skill(latest_message, content))
         # "Add a line to Acme Pay: Mentored two interns": their own line.
         or (action == "add_detail" and _spells_out_line(latest_message, content))
@@ -1257,9 +1473,12 @@ def _validate_change(
     if action == "add_detail" and len(content.split()) > MAX_ADDED_LINE_WORDS:
         raise ValueError("added line is too long")
     target_entry = None
-    if not _evidence_supported(evidence, trusted_text):
+    if not eve_wrote and not _evidence_supported(evidence, trusted_text):
         raise ValueError("evidence is not supported by the candidate's record")
-    if _numbers(content) - _numbers(trusted_text):
+    known_numbers = _numbers(trusted_text)
+    if eve_wrote:
+        known_numbers |= _numbers(json.dumps(current_resume, ensure_ascii=False))
+    if _numbers(content) - known_numbers:
         raise ValueError("change introduces unsupported numbers")
     if action == "add_detail" and section in ENTRY_SECTIONS:
         target_entry = find_entry_index(
@@ -1270,6 +1489,21 @@ def _validate_change(
         entry = list(current_resume.get(section) or [])[target_entry]
         if _find_once(_entry_text(entry), content):
             raise ValueError("line is already in that entry")
+        if not direct and not _line_supported(
+            content,
+            # The route passes what the candidate said; without it, the
+            # trusted record stands in.
+            f"{candidate_said}\n{latest_message}"
+            if candidate_said
+            else f"{latest_message}\n{trusted_text}",
+            _entry_text(entry),
+        ):
+            # Eve wrote what was done; the candidate never said it. Ask them.
+            raise NeedsAnswer(
+                _what_did_you_do(
+                    content, current_resume, section, entry, latest_message or ""
+                )
+            )
     if action == "add_skill":
         existing = {
             canonical_skill_key(skill)
@@ -1333,6 +1567,7 @@ def finalize_changes(
     outline: list[dict[str, Any]] | None = None,
     last_assistant: str = "",
     questions: list[str] | None = None,
+    candidate_said: str = "",
 ) -> list[dict[str, Any]]:
     """Keep only safe, well-targeted changes and give each a server id.
 
@@ -1355,7 +1590,7 @@ def finalize_changes(
         try:
             change = _validate_change(
                 raw, current_resume, trusted_text, document_text, latest_message,
-                said_before, outline, last_assistant,
+                said_before, outline, last_assistant, candidate_said,
             )
         except NeedsAnswer as exc:
             logger.info("resume_fix_change_held reason=needs an answer")
@@ -2028,7 +2263,7 @@ def _experience_options(resume: dict[str, Any]) -> tuple[str, list[tuple[str, st
 
 
 def experience_line_question(
-    skill: str, resume: dict[str, Any], *, lead: bool = True
+    skill: str, resume: dict[str, Any], *, lead: bool = True, said: str | None = None
 ) -> str | None:
     """Ask which role (or project, for freshers) the candidate used a skill in.
 
@@ -2038,6 +2273,14 @@ def experience_line_question(
     noun, options = _experience_options(resume)
     if not options:
         return None
+    if said:
+        # "Add a line about Kubernetes in freelance": the role is named, so
+        # ask only what they did there.
+        named = role_answer(
+            said, f"Which {noun} did you use {skill} in", resume, within=True
+        )
+        if named:
+            return named["message"]
     it = "it" if lead else skill
     opening = f"{skill} is in your skills. " if lead else ""
     if len(options) == 1:
@@ -2070,7 +2313,7 @@ def describe_change(change: dict[str, Any]) -> str:
         return f'changed "{original}" to "{content}"{where}'
     if action == "add_skill":
         return f"added {content} to your skills"
-    return f'added "{content}"'
+    return f'added "{content.lstrip("•·*- ")}"'
 
 
 # Removing these leaves a recruiter with no way to know or reach the
@@ -2147,7 +2390,10 @@ _FOLLOW_UPS = (
 
 _NOT_A_NEXT_QUESTION = re.compile(
     r"\b(?:approve|apply|shall\s+i|should\s+i|want\s+me\s+to|sound\s+good|"
-    r"looks?\s+(?:good|right)|is\s+that\s+(?:ok|okay|right|correct)|happy\s+with)\b",
+    r"looks?\s+(?:good|right)|is\s+that\s+(?:ok|okay|right|correct)|happy\s+with|"
+    # Asking what they meant, after the edit is already made, makes no sense.
+    r"did\s+you\s+mean|which\s+(?:part|one|line|word|section)|"
+    r"what\s+(?:do\s+you\s+want|would\s+you\s+like)\s+(?:me\s+)?to\s+(?:change|remove))\b",
     re.IGNORECASE,
 )
 
@@ -2317,7 +2563,7 @@ def direct_edit_message(done: str, follow_up: str | None, turn: int = 0) -> str:
     """What Eve says after making an edit the candidate asked for: what she
     did, in her own voice, then the next question if there is one. The
     closing words change from turn to turn, as a person's would."""
-    message = f"Done, I {done}."
+    message = re.sub(r'([.!?])"\.$', r'\1"', f"Done, I {done}.")
     if follow_up:
         return f"{message} {follow_up.strip()}"
     return f"{message} {_FOLLOW_UPS[turn % len(_FOLLOW_UPS)]}"
@@ -2332,9 +2578,19 @@ _CLAIMS_DONE = re.compile(
 )
 
 
+_SAYS_DONE = re.compile(
+    r"^\W*(?:done|added|removed|changed|updated|renamed|replaced|deleted)\b"
+    r"|\b(?:i've|i\s+have|i)\s+(?:just\s+)?(?:added|removed|changed|updated|"
+    r"renamed|replaced|rewrote|deleted)\b",
+    re.IGNORECASE,
+)
+
+
 def claims_done(message: str | None) -> bool:
-    """Eve's words say a change was made ("Done, I've removed SQL")."""
-    return bool(_CLAIMS_DONE.search(message or ""))
+    """Eve's words say a change was already made ("Done, I've removed SQL").
+    A plan ("I'll add it") or a reply that asks something is not a claim."""
+    text_value = message or ""
+    return "?" not in text_value and bool(_SAYS_DONE.search(text_value))
 
 
 _ASKS_WHAT_THEY_DID = re.compile(
@@ -2398,6 +2654,54 @@ def promote_spelled_out(
     return promoted
 
 
+_WROTE_LINE_QUESTION = re.compile(
+    r"\bwhat\s+did\s+you\s+do\s+with\b.*\bwrite\s+the\s+line\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def promote_confirmed(
+    changes: list[dict[str, Any]],
+    latest_message: str | None,
+    last_assistant: str | None,
+    last_suggested: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """A yes to Eve's suggestion applies it, and a line Eve wrote from what
+    the candidate just told her, when she asked what they did there, goes
+    in at once: they gave the facts, so no second approval."""
+    yes = bool(_YES.match(latest_message or ""))
+    offered = {
+        (change_key(item), _normalize_space(item.get("content")).casefold())
+        for item in last_suggested
+        if isinstance(item, dict) and not item.get("direct")
+    }
+    offered_keys = {key for key, _ in offered if key}
+    offered_text = {text for _, text in offered if text}
+    told = bool(_WROTE_LINE_QUESTION.search(last_assistant or ""))
+    promoted = []
+    for change in changes:
+        if change.get("direct"):
+            promoted.append(change)
+            continue
+        text = _normalize_space(change.get("content")).casefold()
+        confirmed = yes and (
+            change_key(change) in offered_keys or text.lstrip("•-* ") in {
+                item.lstrip("•-* ") for item in offered_text
+            }
+        )
+        from_their_words = (
+            told
+            and change.get("action") == "add_detail"
+            and _line_supported(
+                str(change.get("content") or ""), latest_message or "", ""
+            )
+        )
+        promoted.append(
+            {**change, "direct": True} if confirmed or from_their_words else change
+        )
+    return promoted
+
+
 def suggestion_message(changes: list[dict[str, Any]], message: str) -> str:
     """Eve's words for changes that still need the candidate's approval:
     never "done" for something that is not applied yet."""
@@ -2437,6 +2741,8 @@ def suggestion_message(changes: list[dict[str, Any]], message: str) -> str:
             else f'I\'d change "{original}" to "{content}". Approve it below if it'
             " looks right."
         )
+    if action == "add_skill":
+        return f"Add {content} to your skills? Approve it below if that's right."
     where = _normalize_space(change.get("target_entry_identifier"))
     place = f" for your {where} role" if where else ""
     return (
@@ -2464,6 +2770,153 @@ def undo_message(undone: list[dict[str, Any]]) -> str:
     if action == "move_item":
         return "Undone: that part is back in its place."
     return "Undone: that line is gone again."
+
+
+MAX_UNDO_OPTIONS = 15
+UNDO_QUESTION = (
+    "Which changes should I undo? Tick them below and press Undo selected."
+)
+
+
+def undo_options(
+    changes: Iterable[Any], checked: Iterable[str] = ()
+) -> list[dict[str, Any]]:
+    """This job's changes, newest first, for the candidate to tick: what to
+    undo is their choice. ``checked`` are the ones their words named."""
+    ticked = {str(item) for item in checked}
+    seen: set[str] = set()
+    options: list[dict[str, Any]] = []
+    for change in reversed(list(changes or [])):
+        if not isinstance(change, dict) or not change.get("change_id"):
+            continue
+        change_id = str(change["change_id"])
+        if change_id in seen:
+            continue
+        seen.add(change_id)
+        # 'added "• Mentored…"' reads 'Added "Mentored…"'.
+        label = _normalize_space(describe_change(change))
+        label = re.sub(r'(?<!\S)"[\s•·*-]+', '"', label)
+        options.append(
+            {
+                "change_id": change_id,
+                "label": label[:1].upper() + label[1:],
+                "checked": change_id in ticked,
+            }
+        )
+        if len(options) >= MAX_UNDO_OPTIONS:
+            break
+    return options
+
+
+def picked_for_undo(
+    picked: Iterable[str], changes: Iterable[Any]
+) -> list[dict[str, Any]]:
+    """The changes the candidate ticked, if they are this job's changes."""
+    known = {
+        str(change["change_id"]): change
+        for change in changes or []
+        if isinstance(change, dict) and change.get("change_id")
+    }
+    wanted = list(dict.fromkeys(str(item) for item in picked or []))
+    return [known[item] for item in wanted if item in known]
+
+
+_FOCUS_KINDS = {
+    "name": ("your name", "change it or remove it"),
+    "headline": ("your headline", "reword it or remove it"),
+    "email": ("your email", "change it or remove it"),
+    "phone": ("your phone number", "change it or remove it"),
+    "location": ("your location", "change it or remove it"),
+    "link": ("a link", "change it or remove it"),
+    "skill": (
+        "a skill in your skills",
+        "rename it, remove it, or add a line about it to one of your roles",
+    ),
+    "section": ("a section heading", "rename it, or move the whole section up or down"),
+    "entry": ("a role or entry", "change its title, company or dates, add a line"
+              " under it, move it, or remove it"),
+}
+_SECTION_PLACES = {
+    "summary": "your summary",
+    "skills": "your skills",
+    "work_experience": "your work experience",
+    "projects": "your projects",
+    "education": "your education",
+    "certifications": "your certifications",
+}
+
+
+_THIS = (
+    r"(?:this|it|that)"
+    r"(?:\s+(?:line|part|skill|one|word|bit|entry|role|section|heading))?"
+)
+_REMOVE_THIS = re.compile(
+    rf"^\W*(?:please\s+)?(?:remove|delete|drop|erase|take\s+out|get\s+rid\s+of)\s+"
+    rf"{_THIS}(?:\s+(?:from|off)\b.*)?\W*$",
+    re.IGNORECASE,
+)
+_CHANGE_THIS = re.compile(
+    rf"^\W*(?:please\s+)?(?:change|replace|rename|make|turn|update)\s+{_THIS}\s+"
+    r"(?:to|with|into|as)\s+[\"'“]?(?P<new>.+?)[\"'”]?\W*$",
+    re.IGNORECASE,
+)
+_HEADER_KINDS = {"name", "headline", "email", "phone", "location", "link"}
+
+
+def focus_change(
+    message: str | None, focus: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """ "Remove this", "change it to …" about the part picked with Ask Eve:
+    the edit it names, checked like any other."""
+    if not focus or not focus.get("text"):
+        return None
+    said = _normalize_space(message)
+    kind = str(focus.get("kind") or "")
+    section = str(focus.get("section") or "")
+    if kind in _HEADER_KINDS or section not in DOCUMENT_SECTIONS:
+        section = "header" if kind in _HEADER_KINDS else section
+    if section not in DOCUMENT_SECTIONS:
+        return None
+    text_value = _normalize_space(focus["text"])
+    base = {
+        "section": section,
+        "target_entry_identifier": None,
+        "original_text": text_value,
+        "content": "",
+        "candidate_evidence": said[:300],
+        "direct": True,
+        "all_occurrences": False,
+        "_pointed": True,
+    }
+    if _REMOVE_THIS.match(said):
+        if kind in {"entry", "section"}:
+            return {
+                **base,
+                "action": "remove_item",
+                "target_entry_identifier": text_value if kind == "entry" else None,
+            }
+        return {**base, "action": "remove_text"}
+    found = _CHANGE_THIS.match(said)
+    if found and kind not in {"entry", "section"}:
+        return {**base, "action": "replace_text", "content": found["new"].strip()}
+    return None
+
+
+def focus_message(focus: dict[str, Any]) -> str:
+    """Eve on a part the candidate pointed at on the resume ("Ask Eve"):
+    what it is, as it reads there, and what she can do with it."""
+    kind = str(focus.get("kind") or "")
+    text_value = _normalize_space(focus.get("text"))[:160] or "this part"
+    if kind in _FOCUS_KINDS:
+        what, can = _FOCUS_KINDS[kind]
+    else:
+        place = _SECTION_PLACES.get(str(focus.get("section") or ""))
+        what = f"a line in {place}" if place else "a part of your resume"
+        can = "reword it, fix a word in it, or remove it"
+    return (
+        f'That\'s {what}: "{text_value}". What would you like to do with it? I can'
+        f" {can}."
+    )
 
 
 def resolve_undo(undo: Any, changes: Iterable[Any]) -> list[str]:

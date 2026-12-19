@@ -570,6 +570,17 @@ async def _validate_resume_fix_credit_claim(
         )
         if result.scalar() is None:
             log_diagnostic("failure")
+            if candidate_match and already_consumed:
+                # This candidate's claim was already used by an earlier save
+                # (a reopened or refreshed editor). Not a lack of credits:
+                # the editor asks for a fresh claim and saves again.
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "resume_fix_claim_used",
+                        "message": "This save link was already used. Saving again.",
+                    },
+                )
             raise HTTPException(
                 status_code=403,
                 detail={

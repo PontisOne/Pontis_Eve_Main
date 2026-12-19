@@ -264,6 +264,22 @@ def test_skill_joins_the_category_line_it_names():
     assert_no_duplicates(pdf)
 
 
+def test_skill_without_a_named_category_joins_its_family_line():
+    source = categorised_skills()
+    result = edit_pdf_in_place(
+        source,
+        [
+            change(section="skills", action="add_skill", content="MongoDB"),
+            change(section="skills", action="add_skill", content="TypeScript"),
+        ],
+    )
+    assert result.fallback_ids == []
+    pdf = result.pdf
+    assert abs(line_at(pdf, "MongoDB").y0 - line_at(source, "PostgreSQL").y0) < 0.5
+    assert abs(line_at(pdf, "TypeScript").y0 - line_at(source, "Python").y0) < 0.5
+    assert_no_duplicates(pdf)
+
+
 def test_rewrite_replaces_wording_without_leaving_the_old_text():
     source = single_column()
     result = edit_pdf_in_place(
