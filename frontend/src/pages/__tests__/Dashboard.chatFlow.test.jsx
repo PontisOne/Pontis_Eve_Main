@@ -209,6 +209,7 @@ describe("Dashboard chat flow regressions", () => {
     await waitForSelector(renderResult.container, '[data-testid="voice-intake"]');
 
     expect(mockVoiceIntakeProps.autoStart).toBe(true);
+    expect(mockVoiceIntakeProps.unrestrictedEndCall).toBe(true);
     expect(mockVoiceIntakeProps.candidateProfile.voice_intake_resume).toEqual(resume);
   });
 

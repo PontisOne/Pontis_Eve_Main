@@ -1869,6 +1869,7 @@ function Dashboard() {
                 candidateId={candidateId}
                 candidateProfile={voiceIntakeProfile || userProfile}
                 autoStart={voiceAutoStart ?? !voiceIntakeCompleted}
+                unrestrictedEndCall
                 onComplete={async (result) => {
                   if (result?.profile || result?.profile_updates) {
                     const updatePayload = result.profile || result.profile_updates || {};

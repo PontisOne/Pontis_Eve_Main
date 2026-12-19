@@ -15,6 +15,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 let mockTranscript = [{ role: "assistant", text: "Hello, tell me about yourself.", final: true }];
 let mockCallState = "listening";
 const mockStartCall = vi.fn();
+const mockStopCall = vi.fn();
 
 vi.mock("../../../hooks/useVapi", () => {
   const VAPI_STATES = {
@@ -35,7 +36,7 @@ vi.mock("../../../hooks/useVapi", () => {
       error: null,
       terminationReason: null,
       startCall: mockStartCall,
-      stopCall: () => {},
+      stopCall: mockStopCall,
       isMuted: false,
       toggleMute: () => {},
       callId: { current: null },
@@ -60,6 +61,7 @@ describe("VoiceIntake transcript visibility", () => {
   beforeEach(() => {
     mockCallState = "listening";
     mockStartCall.mockClear();
+    mockStopCall.mockClear();
     localStorage.setItem("eve_onboarding_v1", JSON.stringify({ candidateToken: "test-token" }));
     axios.get.mockResolvedValue({ data: { candidate_id: "cid-1", name: "Alex Smith" } });
     mockTranscript = [{ role: "assistant", text: "Hello, tell me about yourself.", final: true }];
@@ -92,6 +94,28 @@ describe("VoiceIntake transcript visibility", () => {
     expect(instruction).not.toBeNull();
     expect(instruction.textContent).toContain("End Call");
     expect(instruction.textContent).toContain("save your responses");
+  });
+
+  it("keeps End Call disabled by default before the minimum duration", () => {
+    expect(container.querySelector('[data-testid="voice-end-call"]').disabled).toBe(true);
+  });
+
+  it("enables and handles End Call immediately when unrestricted", () => {
+    act(() => {
+      root.render(
+        <VoiceIntake
+          firstName="Alex"
+          candidateId="cid-1"
+          onComplete={jest.fn()}
+          candidateProfile={{ name: "Alex Smith" }}
+          unrestrictedEndCall
+        />
+      );
+    });
+    const endCall = container.querySelector('[data-testid="voice-end-call"]');
+    expect(endCall.disabled).toBe(false);
+    act(() => endCall.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(mockStopCall).toHaveBeenCalledTimes(1);
   });
 
   it("hides the transcript when the Live Transcript button is clicked", () => {
