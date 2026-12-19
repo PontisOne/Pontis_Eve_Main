@@ -35,20 +35,22 @@ def _context(turn: str = "", facts: dict[str, str] | None = None, history=None):
     )
 
 
-def test_move_on_turn_never_ends_on_a_bare_acknowledgement() -> None:
+def test_move_on_turn_drops_the_stock_opener_and_keeps_eves_words() -> None:
     context = _context(eve_v3.CONTINUE_TURN, {"target roles": "Python Developer"})
-    reply = eve_v3.ensure_next_step("Got it, anything works for you.", context, "yes")
-    assert reply.endswith("?")
-    assert "Got it" not in reply
-    assert "role do you want" not in reply  # target roles are already known
+    reply = eve_v3.ensure_next_step(
+        "Got it, open to anything then. Want me to check the Acme role with you?",
+        context,
+        "anything",
+    )
+    assert reply == "Open to anything then. Want me to check the Acme role with you?"
 
 
-def test_bare_acknowledgement_on_ordinary_turn_gets_a_question() -> None:
+def test_a_reply_without_a_question_is_sent_as_written() -> None:
+    """No canned question is bolted on: responding alone is how people talk."""
     reply = eve_v3.ensure_next_step(
         "Noted on your flexibility.", _context(), "anything works"
     )
-    assert reply.startswith("Noted on your flexibility.")
-    assert reply.endswith("?")
+    assert reply == "Noted on your flexibility."
 
 
 def test_a_reply_with_a_question_stands() -> None:
@@ -72,33 +74,65 @@ def test_stock_openers_are_dropped_and_the_rest_kept() -> None:
     assert reply == "Which city are you based in?"
 
 
-def test_an_edit_confirmation_ends_with_a_next_step() -> None:
+def test_an_edit_confirmation_gets_no_canned_question() -> None:
     context = _context(facts={"target roles": "Backend Developer"})
     reply = eve_v3.ensure_next_step(
         "Got it, that will be added to your profile shortly.", context, "add it"
     )
-    assert reply == (
-        "That will be added to your profile shortly. "
-        "Which city are you based in right now?"
-    )
+    assert reply == "That will be added to your profile shortly."
 
 
-def test_a_real_answer_keeps_its_text_and_gains_a_next_step() -> None:
+def test_a_real_answer_is_kept_whole() -> None:
     answer = (
         "This role fits because it leans on your FastAPI and n8n automation work, "
         "and the team builds the same kind of AI agents you shipped at Viral Bug."
     )
     reply = eve_v3.ensure_next_step(answer, _context(eve_v3.CONTINUE_TURN), "yes")
-    assert reply.startswith(answer)
-    assert reply.endswith("?")
+    assert reply == answer
 
 
-def test_advice_ends_with_an_offer_not_a_profile_question() -> None:
+def test_advice_gets_no_canned_offer() -> None:
     advice = "Lead with the payments platform you scaled, then the team you led."
     reply = eve_v3.ensure_next_step(
         advice, _context(), "how do I pitch myself?", style=eve_v3.HELP_STYLE
     )
-    assert reply == f"{advice} {eve_v3._HELP_OFFERS[0]}"
+    assert reply == advice
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "but my profile is not strong.",
+        "but my profile is not excellent",
+        "my resume is weak",
+        "I'm not good enough for these roles",
+        "no one will hire me",
+        "I'm really stuck",
+        "not getting any interviews",
+    ],
+)
+def test_doubts_and_worries_are_a_feeling_turn(message: str) -> None:
+    assert eve_v3.turn_type(message) == eve_v3.FEELING_TURN
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["my profile is in Pune", "I'm a backend developer", "both", "any time"],
+)
+def test_ordinary_answers_are_not_a_feeling_turn(message: str) -> None:
+    assert eve_v3.turn_type(message) != eve_v3.FEELING_TURN
+
+
+def test_missing_details_note_names_topics_not_canned_questions() -> None:
+    note = eve_v3.missing_details_note(_context(), "hi")
+    assert "target roles, where they are based, work mode, availability" in note
+    assert "in your own words" in note
+    assert "What kind of role do you want next?" not in note
+
+
+def test_missing_details_note_when_nothing_is_missing() -> None:
+    note = eve_v3.missing_details_note(_context(facts=ALL_FACTS), "hi")
+    assert "None" in note and "just help" in note
 
 
 ALL_FACTS = {topic: "x" for topic, _ in eve_v3._NEXT_STEP_QUESTIONS}
@@ -199,7 +233,7 @@ async def test_confused_turn_skips_the_repeat_check(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_chat_turn_adds_turn_note_and_moves_on(monkeypatch) -> None:
+async def test_chat_turn_adds_turn_note_and_keeps_eves_reply(monkeypatch) -> None:
     from app.profile import command_service, eve_runner
 
     seen: dict[str, Any] = {}
@@ -226,7 +260,7 @@ async def test_chat_turn_adds_turn_note_and_moves_on(monkeypatch) -> None:
     async def fake_generate(context, _conversation, **kwargs):
         seen["prompt"] = context.system_prompt
         seen["style"] = kwargs["style"]
-        return "Good to know you're targeting Python developer roles."
+        return "Good to know, you're targeting Python developer roles."
 
     async def fake_queue(*_args, **_kwargs):
         return 1
@@ -245,13 +279,13 @@ async def test_chat_turn_adds_turn_note_and_moves_on(monkeypatch) -> None:
     response = await eve_v3.chat_turn(Request())
     assert seen["style"] == eve_v3.CHAT_STYLE
     assert eve_v3.TURN_NOTES[eve_v3.CONTINUE_TURN] in seen["prompt"]
+    assert "# Search details still unknown" in seen["prompt"]
     assert seen["prompt"].endswith(eve_v3.STYLE_NOTES[eve_v3.CHAT_STYLE])
-    assert response.reply.endswith("?")
-    assert "Good to know" not in response.reply
+    assert response.reply == "You're targeting Python developer roles."
 
 
 @pytest.mark.asyncio
-async def test_chat_turn_edit_confirmation_ends_with_a_next_step(monkeypatch) -> None:
+async def test_chat_turn_edit_confirmation_is_sent_as_written(monkeypatch) -> None:
     from app.profile import command_service, eve_runner
 
     class Service:
@@ -298,11 +332,7 @@ async def test_chat_turn_edit_confirmation_ends_with_a_next_step(monkeypatch) ->
     monkeypatch.setattr(eve_v3, "_generate", fake_generate)
     monkeypatch.setattr(eve_runner, "request_profile_ai", fake_queue)
     response = await eve_v3.chat_turn(Request())
-    # The candidate just gave their notice period, so it is not asked back.
-    assert response.reply == (
-        "Done, I've updated your notice period to 30 days. "
-        "Which city are you based in right now?"
-    )
+    assert response.reply == "Done, I've updated your notice period to 30 days."
 
 
 VOICE = (
