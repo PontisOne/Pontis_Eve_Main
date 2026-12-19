@@ -9,6 +9,7 @@ import { saveOnboardingState } from "../../lib/onboardingStorage";
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 let mockVoiceIntakeOnComplete = null;
+let mockVoiceIntakeProps = null;
 let lastLivingProfileProps = null;
 
 vi.mock("react-router-dom", () => ({
@@ -19,6 +20,7 @@ vi.mock("react-router-dom", () => ({
 vi.mock("../../components/Sidebar", () => ({ default: () => <div data-testid="sidebar" /> }));
 vi.mock("../../components/SwipeJobCard", () => ({ default: () => <div data-testid="jobs-deck" /> }));
 vi.mock("../../components/onboarding/VoiceIntake", () => ({ default: (props) => {
+  mockVoiceIntakeProps = props;
   mockVoiceIntakeOnComplete = props.onComplete;
   return <div data-testid="voice-intake" />;
 }}));
@@ -158,6 +160,7 @@ describe("Dashboard chat flow regressions", () => {
     localStorage.clear();
     jest.clearAllMocks();
     mockVoiceIntakeOnComplete = null;
+    mockVoiceIntakeProps = null;
     lastLivingProfileProps = null;
     jest.useFakeTimers();
     saveOnboardingState({ candidateId: "cand-123", isOpenToMatches: true });
@@ -185,6 +188,93 @@ describe("Dashboard chat flow regressions", () => {
     expect(chatRequests.at(-1)?.[1]?.params?.session_id).toBe(
       firstChatRequest[1].params.session_id,
     );
+  });
+
+  it("passes the refreshed incomplete resume to VoiceIntake and auto-starts once", async () => {
+    const resume = {
+      status: "in_progress",
+      has_open_question: true,
+      current_question: "What kind of role are you targeting next?",
+      next_question: "What kind of role are you targeting next?",
+      completed_turns: [{ question: "What skills do you use?", answer: "React" }],
+    };
+    mockRequests([makeProfile(), makeProfile({ voice_intake_resume: resume })]);
+    renderResult = renderDashboard();
+    await waitForSelector(renderResult.container, '[data-testid="chat-hub"]');
+
+    await act(async () => {
+      renderResult.container.querySelector('[data-testid="chat-mic-btn"]').click();
+      await Promise.resolve();
+    });
+    await waitForSelector(renderResult.container, '[data-testid="voice-intake"]');
+
+    expect(mockVoiceIntakeProps.autoStart).toBe(true);
+    expect(mockVoiceIntakeProps.unrestrictedEndCall).toBe(true);
+    expect(mockVoiceIntakeProps.candidateProfile.voice_intake_resume).toEqual(resume);
+  });
+
+  it("does not auto-start completed VoiceIntake and ignores repeated clicks while refreshing", async () => {
+    let resolveProfile;
+    axios.get.mockImplementation((url) => {
+      if (url.includes("/profile")) {
+        return new Promise((resolve) => { resolveProfile = resolve; });
+      }
+      if (url.includes("/chat")) return Promise.resolve({ data: { messages: [] } });
+      if (url.includes("/documents")) return Promise.resolve({ data: { resume: null, certificates: [] } });
+      return Promise.resolve({ data: {} });
+    });
+    renderResult = renderDashboard();
+    await act(async () => { await Promise.resolve(); });
+    const mic = renderResult.container.querySelector('[data-testid="chat-mic-btn"]');
+    expect(mic).toBeTruthy();
+    mic.click();
+    mic.click();
+    await act(async () => {
+      resolveProfile({ data: makeProfile({ voice_intake_resume: { status: "completed", has_open_question: false } }) });
+      await Promise.resolve();
+    });
+    await waitForSelector(renderResult.container, '[data-testid="voice-intake"]');
+    expect(mockVoiceIntakeProps.autoStart).toBe(false);
+    expect(axios.get.mock.calls.filter(([url]) => url.includes("/profile")).length).toBe(2);
+    axios.get.mockReset();
+  });
+
+  it("does not launch VoiceIntake from stale profile data when refresh fails", async () => {
+    const previousGetImplementation = axios.get.getMockImplementation();
+    let profileCallCount = 0;
+    const staleResume = {
+      status: "in_progress",
+      has_open_question: true,
+      current_question: "Stale question",
+      completed_turns: [{ question: "Old question", answer: "Old answer" }],
+    };
+    axios.get.mockImplementation((url) => {
+      if (url.includes("/profile")) {
+        profileCallCount += 1;
+        return profileCallCount === 1
+          ? Promise.resolve({ data: makeProfile({ voice_intake_resume: staleResume }) })
+          : Promise.reject(new Error("profile unavailable"));
+      }
+      if (url.includes("/chat")) return Promise.resolve({ data: { messages: [] } });
+      if (url.includes("/documents")) return Promise.resolve({ data: { resume: null, certificates: [] } });
+      return Promise.resolve({ data: {} });
+    });
+
+    renderResult = renderDashboard();
+    await waitForSelector(renderResult.container, '[data-testid="chat-mic-btn"]');
+
+    await act(async () => {
+      renderResult.container.querySelector('[data-testid="chat-mic-btn"]').click();
+      await Promise.resolve();
+    });
+
+    expect(renderResult.container.querySelector('[data-testid="voice-intake"]')).toBeNull();
+    expect(mockVoiceIntakeProps).toBeNull();
+    if (previousGetImplementation) {
+      axios.get.mockImplementation(previousGetImplementation);
+    } else {
+      axios.get.mockReset();
+    }
   });
 
   it("Maybe Later -> Jobs for You -> Chat with Eve shows ChatHub and mic, not VoiceIntake", async () => {

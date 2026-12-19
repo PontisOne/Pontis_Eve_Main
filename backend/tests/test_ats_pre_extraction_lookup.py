@@ -143,7 +143,10 @@ def test_global_existing_job_requires_complete_status_and_both_skill_arrays():
     complete = _existing(
         ats_type="fantastic",
         ats_job_id="f-1",
-        structured_data={"metadata_extraction_status": "complete"},
+        structured_data={
+            "metadata_extraction_status": "complete",
+            "skill_extraction": {"must_have_skills": ["Python"]},
+        },
     )
     assert not scheduler._existing_ats_job_needs_extraction(
         incoming,
@@ -151,12 +154,31 @@ def test_global_existing_job_requires_complete_status_and_both_skill_arrays():
         has_sufficient_deterministic_metadata,
         has_sufficient_global_provider_metadata,
     )
-    assert scheduler._existing_ats_job_needs_extraction(
+    assert not scheduler._existing_ats_job_needs_extraction(
         incoming,
         _existing(**{**complete, "skills_required": []}),
         has_sufficient_deterministic_metadata,
         has_sufficient_global_provider_metadata,
     )
+
+
+def test_global_existing_job_with_general_skills_but_no_skill_split_is_incomplete():
+    for ats_type in ("fantastic", "theirstack"):
+        incoming = _job(ats_type=ats_type, ats_job_id=f"{ats_type}-1")
+        existing = _existing(
+            ats_type=ats_type,
+            ats_job_id=f"{ats_type}-1",
+            skills=["Python"],
+            skills_required=[],
+            structured_data={"metadata_extraction_status": "complete"},
+        )
+
+        assert scheduler._existing_ats_job_needs_extraction(
+            incoming,
+            existing,
+            has_sufficient_deterministic_metadata,
+            has_sufficient_global_provider_metadata,
+        )
 
 
 def test_global_id_or_url_lookup_returns_metadata_and_collision_identity():
@@ -272,6 +294,9 @@ def test_malformed_persisted_undisclosed_markers_do_not_make_record_complete():
 
 def test_upsert_reuses_pre_extraction_lookup_without_second_select(monkeypatch):
     class Result:
+        def first(self):
+            return {}
+
         def scalar_one(self):
             raise AssertionError("existing rows must not insert")
 
@@ -299,6 +324,9 @@ def test_upsert_reuses_pre_extraction_lookup_without_second_select(monkeypatch):
 
 def test_normal_stable_id_lookup_is_reused_without_a_second_query():
     class Result:
+        def first(self):
+            return {}
+
         def scalar_one(self):
             raise AssertionError("existing rows must not insert")
 
@@ -319,13 +347,14 @@ def test_normal_stable_id_lookup_is_reused_without_a_second_query():
         asyncio.run(upsert_ats_job(session, _job(job_url=None), existing_job=existing))
         == "existing-id"
     )
-    assert (
-        session.calls == 1
-    )  # UPDATE only; no verifying SELECT is needed for a known match.
+    assert session.calls == 3  # UPDATE, persisted-job lookup, and embedding refresh.
 
 
 def test_upsert_reuses_a_not_found_lookup_without_second_select(monkeypatch):
     class Result:
+        def first(self):
+            return {}
+
         def scalar_one(self):
             return "new-id"
 
@@ -355,6 +384,9 @@ def test_upsert_does_not_reuse_a_url_collision_row(monkeypatch):
     requested = []
 
     class Result:
+        def first(self):
+            return {}
+
         def scalar_one(self):
             return "new-id"
 
@@ -390,6 +422,9 @@ def test_legacy_existing_projection_is_verified_before_it_is_reused(monkeypatch)
     requested = []
 
     class Result:
+        def first(self):
+            return {}
+
         def scalar_one(self):
             raise AssertionError("verified existing row must not insert")
 

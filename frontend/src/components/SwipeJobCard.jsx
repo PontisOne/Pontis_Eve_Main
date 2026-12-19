@@ -17,7 +17,6 @@ export const NOT_INTERESTED_REASONS = [
   "Role/title not suitable",
   "Company not preferred",
   "Industry/domain not preferred",
-  "Not looking for a job now",
   "Other",
 ];
 

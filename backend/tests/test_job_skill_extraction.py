@@ -306,9 +306,16 @@ def test_theirstack_usable_technology_skills_skip_llm(monkeypatch):
             "technology_slugs": ["python", "spring-boot"],
         }
     )
+    job["structured_data"].update(
+        {
+            "metadata_extraction_status": "complete",
+            "skill_extraction": {"must_have_skills": []},
+        }
+    )
 
     assert asyncio.run(extract_missing_job_skills(job)) is job
-    assert job["skills"] == job["skills_required"] == ["Python", "Spring Boot"]
+    assert job["skills"] == ["Python", "Spring Boot"]
+    assert job["skills_required"] == []
 
 
 def test_theirstack_missing_technology_skills_uses_mocked_llm(monkeypatch):
@@ -368,7 +375,8 @@ def test_theirstack_pending_retry_with_usable_skills_uses_mocked_llm(monkeypatch
     result = asyncio.run(extract_missing_job_skills(job))
 
     assert len(calls) == 1
-    assert result["skills"] == result["skills_required"] == ["Python", "Docker"]
+    assert result["skills"] == ["Python", "Docker"]
+    assert result["skills_required"] == ["Docker"]
 
 
 @pytest.mark.parametrize("provider", ["fantastic", "theirstack"])
@@ -414,7 +422,10 @@ def test_complete_global_provider_with_both_usable_canonical_arrays_skips_llm(
         "description": "Build APIs",
         "skills": ["Python"],
         "skills_required": ["Docker"],
-        "structured_data": {"metadata_extraction_status": "complete"},
+        "structured_data": {
+            "metadata_extraction_status": "complete",
+            "skill_extraction": {"must_have_skills": ["Docker"]},
+        },
     }
 
     assert asyncio.run(extract_missing_job_skills(job)) is job

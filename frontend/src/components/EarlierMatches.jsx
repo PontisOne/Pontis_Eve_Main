@@ -54,7 +54,9 @@ export default function EarlierMatches({ candidateId, refreshKey }) {
               <div className="min-w-0">
                 <p className="truncate text-[13.5px] text-[#1F1F1F]">{job.title}</p>
                 <p className="truncate text-[12px] text-[#9A9A98]">
-                  {[job.company, job.location].filter(Boolean).join(" · ")}
+                  {job.company}
+                  {job.company && job.location ? " " : ""}
+                  {job.location}
                 </p>
               </div>
               {job.job_url && (

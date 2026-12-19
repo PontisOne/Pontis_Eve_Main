@@ -223,7 +223,7 @@ function recordVoiceTiming(update) {
   }
 }
 
-export default function VoiceIntake({ firstName, candidateId, onComplete, onPause, candidateProfile, autoStart = false }) {
+export default function VoiceIntake({ firstName, candidateId, onComplete, onPause, candidateProfile, autoStart = false, unrestrictedEndCall = false }) {
   const [showTranscript, setShowTranscript] = React.useState(true);
   const [submitting, setSubmitting] = React.useState(false);
   const [retryCount, setRetryCount] = React.useState(0);
@@ -658,7 +658,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
     return () => window.clearInterval(timer);
   }, [isActive, isProcessing]);
 
-  const canEndCall = voiceElapsedMs >= VOICE_MINIMUM_DURATION_MS;
+  const canEndCall = unrestrictedEndCall || voiceElapsedMs >= VOICE_MINIMUM_DURATION_MS;
   const handleEndCall = () => {
     if (!canEndCall) return;
     manualEndRequestedRef.current = true;

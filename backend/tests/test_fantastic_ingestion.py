@@ -70,6 +70,12 @@ def test_fantastic_valid_native_skills_skip_llm_and_preserve_both_arrays(monkeyp
     job = normalize_fantastic(
         _record(ai_key_skills=["Python", "FastAPI"], ai_keywords=["SQL"])
     )
+    job["structured_data"].update(
+        {
+            "metadata_extraction_status": "complete",
+            "skill_extraction": {"must_have_skills": ["Python"]},
+        }
+    )
 
     result = asyncio.run(extract_missing_job_skills(job))
 
@@ -79,7 +85,7 @@ def test_fantastic_valid_native_skills_skip_llm_and_preserve_both_arrays(monkeyp
 
 
 @pytest.mark.parametrize("required_skills", [None, []])
-def test_fantastic_missing_or_empty_required_skills_does_not_trigger_cleanup_extraction(
+def test_fantastic_missing_or_empty_required_skills_triggers_skill_split_extraction(
     monkeypatch, required_skills
 ):
     calls = []
@@ -99,16 +105,15 @@ def test_fantastic_missing_or_empty_required_skills_does_not_trigger_cleanup_ext
             self.chat = types.SimpleNamespace(completions=Completions())
 
     monkeypatch.setitem(
-        sys.modules, "groq_client", types.SimpleNamespace(GroqClientPool=Client)
+        sys.modules, "sarvam_client", types.SimpleNamespace(SarvamClient=Client)
     )
     job = normalize_fantastic(_record())
     job["skills_required"] = required_skills
 
     result = asyncio.run(extract_missing_job_skills(job))
 
-    assert calls == []
-    assert result["skills"] == ["Python", "FastAPI"]
-    assert result["skills_required"] == required_skills
+    assert len(calls) == 1
+    assert result["skills"] == ["Python", "FastAPI", "PostgreSQL"]
 
 
 def test_normalization_falls_back_locations_and_rejects_bad_url():

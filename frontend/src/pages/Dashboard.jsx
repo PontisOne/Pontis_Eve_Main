@@ -435,6 +435,8 @@ function Dashboard() {
   const userChoseCenterViewRef = React.useRef(false);
   // Snapshot of the profile used to start VoiceIntake — always fetched fresh before mounting.
   const [voiceIntakeProfile, setVoiceIntakeProfile] = React.useState(null);
+  const [voiceAutoStart, setVoiceAutoStart] = React.useState(null);
+  const voiceLaunchInFlightRef = React.useRef(false);
   const [opportunitiesCount, setOpportunitiesCount] = React.useState(0);
   const hasJobsAccess = profileRolesOpen(userProfile);
 
@@ -1808,11 +1810,23 @@ function Dashboard() {
                 progressLabel={chatProgress?.label}
                 pauseLocked={chatEditLocked}
                 onMicClick={async () => {
+                  if (voiceLaunchInFlightRef.current) return;
+                  voiceLaunchInFlightRef.current = true;
                   userChoseCenterViewRef.current = true;
-                  const fresh = await refreshProfile();
-                  setRightPanelTab("voice");
-                  setVoiceIntakeProfile(fresh);
-                  setActiveTabPersisted("profile");
+                  try {
+                    const fresh = await refreshProfile();
+                    if (!fresh) {
+                      setVoiceIntakeProfile(null);
+                      setVoiceAutoStart(false);
+                      return;
+                    }
+                    setVoiceIntakeProfile(fresh);
+                    setVoiceAutoStart(!isVoiceIntakeCompleteStatus(fresh?.voice_intake_resume?.status));
+                    setRightPanelTab("voice");
+                    setActiveTabPersisted("profile");
+                  } finally {
+                    voiceLaunchInFlightRef.current = false;
+                  }
                 }}
               />
             </div>
@@ -1854,7 +1868,8 @@ function Dashboard() {
                 firstName={(voiceIntakeProfile || userProfile).name?.split(" ")[0] || "there"}
                 candidateId={candidateId}
                 candidateProfile={voiceIntakeProfile || userProfile}
-                autoStart
+                autoStart={voiceAutoStart ?? !voiceIntakeCompleted}
+                unrestrictedEndCall
                 onComplete={async (result) => {
                   if (result?.profile || result?.profile_updates) {
                     const updatePayload = result.profile || result.profile_updates || {};

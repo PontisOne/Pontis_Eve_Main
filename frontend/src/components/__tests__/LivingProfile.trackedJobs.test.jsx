@@ -92,6 +92,25 @@ describe("Tracked Jobs — clickable card opens JD", () => {
     unmount();
   });
 
+  it("renders company and location without a separator", () => {
+    const { container, unmount } = renderTracked();
+    const card = container.querySelector('[data-testid="tracked-job-card-job-tracked-1"]');
+    expect(card.textContent).toContain("Acme Remote");
+    expect(card.textContent).not.toContain("·");
+    unmount();
+  });
+
+  it("renders missing company or location without a stray separator", () => {
+    const { container, unmount } = renderTracked([
+      { ...TRACKED_JOB, id: "company-only", location: "" },
+      { ...TRACKED_JOB, id: "location-only", company: "" },
+    ]);
+    expect(container.querySelector('[data-testid="tracked-job-card-company-only"]').textContent).toContain("Senior Engineer");
+    expect(container.querySelector('[data-testid="tracked-job-card-location-only"]').textContent).toContain("Remote");
+    expect(container.textContent).not.toContain("·");
+    unmount();
+  });
+
   it("JD shows full job details (title, description)", () => {
     const { container, unmount } = renderTracked();
     click(container.querySelector('[data-testid="tracked-job-card-job-tracked-1"]'));

@@ -1239,13 +1239,23 @@ export function JobsTab({
 }) {
   const [detailJob, setDetailJob] = React.useState(null);
   const [pendingDismissJob, setPendingDismissJob] = React.useState(null);
+  const [followUpReasonOnly, setFollowUpReasonOnly] = React.useState(false);
   const [applying, _setApplying] = React.useState(false);
   const [dismissing, setDismissing] = React.useState(false);
   const [improvementJob, setImprovementJob] = React.useState(null);
   const [improvementData, setImprovementData] = React.useState(null);
+  const handleFollowUpNotApplied = React.useCallback((job) => {
+    // The follow-up is opened from the job details flow. Close that layer in
+    // the same transition so it cannot cover the reason modal after the
+    // application follow-up unmounts.
+    setDetailJob(null);
+    setFollowUpReasonOnly(true);
+    setPendingDismissJob(job);
+  }, []);
   const { openApplication, applicationFollowUpModal } = useApplicationFollowUp(
     candidateId,
     onApplied,
+    handleFollowUpNotApplied,
   );
   // Keep backend ranking intact within each access group, while presenting the
   // jobs a candidate can open before the subscription-locked placeholders.
@@ -1342,6 +1352,7 @@ export function JobsTab({
 
   const handleNotInterested = React.useCallback(async () => {
     if (!detailJob) return;
+    setFollowUpReasonOnly(false);
     setDetailJob(null);
     setPendingDismissJob(detailJob);
   }, [detailJob]);
@@ -1352,7 +1363,7 @@ export function JobsTab({
       const id = pendingDismissJob.id;
       setDismissing(true);
       try {
-        await onDismiss(id, reason);
+        if (!followUpReasonOnly) await onDismiss(id, reason);
         setPendingDismissJob(null);
       } catch {
         // parent handles refresh / fallback
@@ -1360,7 +1371,7 @@ export function JobsTab({
         setDismissing(false);
       }
     },
-    [pendingDismissJob, dismissing, onDismiss],
+    [pendingDismissJob, dismissing, followUpReasonOnly, onDismiss],
   );
 
   return (
@@ -1369,7 +1380,7 @@ export function JobsTab({
         open={Boolean(pendingDismissJob)}
         job={pendingDismissJob}
         busy={dismissing}
-        onClose={() => setPendingDismissJob(null)}
+        onClose={() => { setFollowUpReasonOnly(false); setPendingDismissJob(null); }}
         onConfirm={handleConfirmDismiss}
       />
       {applicationFollowUpModal}
@@ -1620,7 +1631,9 @@ export function JobsTab({
                           {job.title || job.job_title}
                         </h4>
                         <p className="text-[11.5px] text-[#9A9A98] mt-0.5 truncate font-normal">
-                          {job.company} ┬╖ {job.location}
+                          {job.company}
+                          {job.company && job.location ? " " : ""}
+                          {job.location}
                         </p>
                         {job.opportunity_type === "intern" && (
                           <span
@@ -1764,12 +1777,20 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
   const tracked = jobs.filter((j) => j.tracked);
   const [detailJob, setDetailJob] = React.useState(null);
   const [pendingDismissJob, setPendingDismissJob] = React.useState(null);
+  const [followUpReasonOnly, setFollowUpReasonOnly] = React.useState(false);
   const [dismissing, setDismissing] = React.useState(false);
   const [improvementJob, setImprovementJob] = React.useState(null);
   const [improvementData, setImprovementData] = React.useState(null);
+  const handleFollowUpNotApplied = React.useCallback((job) => {
+    // Keep the reason modal as the only active modal when the follow-up closes.
+    setDetailJob(null);
+    setFollowUpReasonOnly(true);
+    setPendingDismissJob(job);
+  }, []);
   const { openApplication, applicationFollowUpModal } = useApplicationFollowUp(
     candidateId,
     onApplied,
+    handleFollowUpNotApplied,
   );
 
   const handleApply = React.useCallback(async () => {
@@ -1841,6 +1862,7 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
 
   const handleNotInterested = React.useCallback(() => {
     if (!detailJob) return;
+    setFollowUpReasonOnly(false);
     setDetailJob(null);
     setPendingDismissJob(detailJob);
   }, [detailJob]);
@@ -1850,7 +1872,7 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
       if (!pendingDismissJob || dismissing) return;
       setDismissing(true);
       try {
-        await onDismissJob?.(pendingDismissJob.id, reason);
+        if (!followUpReasonOnly) await onDismissJob?.(pendingDismissJob.id, reason);
         setPendingDismissJob(null);
       } catch {
         // parent handles refresh
@@ -1858,7 +1880,7 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
         setDismissing(false);
       }
     },
-    [pendingDismissJob, dismissing, onDismissJob],
+    [pendingDismissJob, dismissing, followUpReasonOnly, onDismissJob],
   );
 
   return (
@@ -1867,7 +1889,7 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
         open={Boolean(pendingDismissJob)}
         job={pendingDismissJob}
         busy={dismissing}
-        onClose={() => setPendingDismissJob(null)}
+        onClose={() => { setFollowUpReasonOnly(false); setPendingDismissJob(null); }}
         onConfirm={handleConfirmDismiss}
       />
       {applicationFollowUpModal}
@@ -1935,7 +1957,9 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
               <div className="min-w-0">
                 <p className="text-[13px] font-medium text-[#1F1F1F] truncate">{job.title}</p>
                 <p className="text-[11.5px] text-[#9A9A98] truncate font-normal">
-                  {job.company} ┬╖ {job.location}
+                  {job.company}
+                  {job.company && job.location ? " " : ""}
+                  {job.location}
                 </p>
               </div>
             </div>
@@ -2590,7 +2614,8 @@ function OpportunitiesTab({ candidateId, onInterested }) {
           <h2 className="text-[16px] font-semibold text-[#1F1F1F]">{job.title || "Role"}</h2>
           <p className="text-[13px] text-[#4A4A48]">
             {job.company && <span className="font-medium">{job.company}</span>}
-            {job.location && <span> ┬╖ {job.location}</span>}
+            {job.company && job.location && " "}
+            {job.location && <span>{job.location}</span>}
           </p>
         </div>
         {selected.recruiter_message && (
@@ -2685,7 +2710,8 @@ function OpportunitiesTab({ candidateId, onInterested }) {
             </p>
             <p className="text-[12px] text-[#9A9A98] mt-0.5 truncate">
               {job.company}
-              {job.location ? ` ┬╖ ${job.location}` : ""}
+              {job.company && job.location ? " " : ""}
+              {job.location || ""}
             </p>
           </div>
           {!resp && (

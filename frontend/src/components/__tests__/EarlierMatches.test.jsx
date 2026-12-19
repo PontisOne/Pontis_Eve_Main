@@ -61,8 +61,10 @@ describe("EarlierMatches", () => {
     fireEvent.click(toggle);
     const items = screen.getAllByTestId(EARLIER_MATCHES.item);
     expect(items).toHaveLength(2);
-    expect(items[0].textContent).toContain("Acme · Pune");
+    expect(items[0].textContent).toContain("Acme Pune");
+    expect(items[0].textContent).not.toContain("·");
     expect(items[1].textContent).toContain("Globex");
+    expect(items[1].textContent).not.toContain("null");
     expect(screen.getByRole("link", { name: /view/i }).getAttribute("href")).toBe(
       "https://jobs.example.com/1",
     );
