@@ -493,3 +493,158 @@ async def test_eve_never_says_done_when_nothing_changed(chat_env):  # noqa: F811
 
     assert result["document_changes"] == []
     assert result["message"] == router._NOTHING_CHANGED_MESSAGE
+
+
+def test_ask_eve_on_a_part_says_what_it_is_as_it_reads():
+    assert chat.focus_message(
+        {
+            "kind": "bullet",
+            "section": "work_experience",
+            "text": "Cut API latency with Redis.",
+        }
+    ) == (
+        'That\'s a line in your work experience: "Cut API latency with Redis.".'
+        " What would you like to do with it? I can reword it, fix a word in it,"
+        " or remove it."
+    )
+    assert chat.focus_message({"kind": "skill", "text": "Redis"}).startswith(
+        'That\'s a skill in your skills: "Redis".'
+    )
+    assert "move it, or remove it" in chat.focus_message(
+        {"kind": "entry", "text": "Backend Engineer, Acme Pay"}
+    )
+
+
+def test_undo_options_list_newest_first_with_the_named_ones_ticked():
+    changes = [
+        {"change_id": "a", "action": "add_skill", "content": "Docker"},
+        {
+            "change_id": "b",
+            "action": "replace_text",
+            "original_text": "VIRALBUG",
+            "content": "VIRAL BUG",
+        },
+        {
+            "change_id": "c",
+            "action": "add_detail",
+            "content": "• Mentored two junior engineers.",
+        },
+    ]
+
+    assert chat.undo_options(changes, ["c"]) == [
+        {
+            "change_id": "c",
+            "label": 'Added "Mentored two junior engineers."',
+            "checked": True,
+        },
+        {
+            "change_id": "b",
+            "label": 'Changed "VIRALBUG" to "VIRAL BUG"',
+            "checked": False,
+        },
+        {"change_id": "a", "label": "Added Docker to your skills", "checked": False},
+    ]
+    # Only this job's changes can be undone.
+    assert [c["change_id"] for c in chat.picked_for_undo(["b", "x"], changes)] == ["b"]
+
+
+@pytest.mark.asyncio
+async def test_route_answers_ask_eve_without_guessing_an_edit(chat_env):  # noqa: F811
+    _store, calls, _replies = chat_env
+    focus = {
+        "kind": "bullet",
+        "section": "work_experience",
+        "text": "Built REST APIs in FastAPI.",
+        "ask_only": True,
+    }
+
+    result = await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(
+            message='About "Built REST APIs in FastAPI."', focus=focus
+        ),
+    )
+
+    assert calls == []
+    assert result["document_changes"] == []
+    assert result["message"].startswith(
+        'That\'s a line in your work experience: "Built REST APIs in FastAPI.".'
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_question_about_a_picked_part_reaches_eve_with_it(chat_env):  # noqa: F811
+    _store, calls, replies = chat_env
+    replies.append(
+        {
+            "message": "It reads well.",
+            "question": None,
+            "document_changes": [],
+            "undo": {"scope": "none", "text": None},
+        }
+    )
+
+    await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(
+            message="is this line good for the job?",
+            focus={
+                "kind": "bullet",
+                "section": "work_experience",
+                "text": "Built REST APIs in FastAPI.",
+            },
+        ),
+    )
+
+    assert calls[0]["context"]["focused_part"] == {
+        "kind": "bullet",
+        "section": "work_experience",
+        "text": "Built REST APIs in FastAPI.",
+    }
+
+
+def test_remove_this_and_change_this_name_the_picked_part():
+    skill = {"kind": "skill", "section": "skills", "text": "Redis"}
+
+    assert chat.focus_change("remove this", skill)["action"] == "remove_text"
+    assert (
+        chat.focus_change("please delete this skill", skill)["original_text"] == "Redis"
+    )
+    rename = chat.focus_change('change it to "Redis Streams"', skill)
+    assert (rename["action"], rename["content"]) == ("replace_text", "Redis Streams")
+    role = {"kind": "entry", "section": "work_experience", "text": "Engineer, Acme Pay"}
+    assert chat.focus_change("remove this", role)["action"] == "remove_item"
+    assert chat.focus_change("make this sound stronger", skill) is None
+
+
+@pytest.mark.asyncio
+async def test_route_removes_the_picked_skill(chat_env):  # noqa: F811
+    _store, _calls, replies = chat_env
+    replies.append(
+        {
+            "message": "Which part do you mean?",
+            "question": None,
+            "document_changes": [],
+            "undo": {"scope": "none", "text": None},
+        }
+    )
+
+    result = await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(
+            message="remove this",
+            focus={"kind": "skill", "section": "skills", "text": "FastAPI"},
+        ),
+    )
+
+    [edit] = result["document_changes"]
+    assert (edit["action"], edit["original_text"]) == ("remove_text", "FastAPI")
+    assert result["direct_change_ids"] == [edit["change_id"]]
+
+
+def test_a_clarifying_question_is_not_kept_after_the_edit_is_made():
+    assert chat.own_question("Done. Did you mean the project name?", None) is None
+    assert chat.own_question("Done. Which part do you want removed?", None) is None

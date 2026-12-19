@@ -286,6 +286,65 @@ describe("ResumeEditor Fix My Resume chat", () => {
     await unmount();
   });
 
+  it("asks Eve about the part picked on the resume, as it reads there", async () => {
+    axios.get.mockImplementation(async (url) => {
+      if (url.endsWith("/resume-chat")) return { data: chatPayload };
+      return { data: { resume, match_score: 50, missing_skills: [], original_resume_mime_type: "application/pdf" } };
+    });
+    const bullet = { id: "bullet:9", kind: "bullet", name: "Line", section: "work_experience", text: "Cut API latency with Redis caching.", label: "Cut API latency with Redis caching.", depth: 2, bbox: [50, 100, 300, 112] };
+    const page = { width: 600, height: 800, image: "data:image/png;base64,AAAA", lines: [], highlights: [], parts: [bullet] };
+    const chats = [];
+    axios.post.mockImplementation(async (url, body) => {
+      if (url.endsWith("/resume/draft")) return { data: { pages: [page], unplaced_change_ids: [] } };
+      if (url.endsWith("/resume-chat")) {
+        chats.push(body);
+        return { data: { message: 'That\'s a line in your work experience: "Cut API latency with Redis caching.". What would you like to do with it?', document_changes: [], direct_change_ids: [], undo_change_ids: [], undo_options: [] } };
+      }
+      return { data: {} };
+    });
+    const { container, unmount } = await renderEditor();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
+
+    await act(async () => { byTestId(container, "resume-edit-toggle").click(); });
+    await act(async () => { byTestId(container, "resume-canvas-part").click(); });
+    await act(async () => { byTestId(container, "resume-part-ask").click(); });
+    expect(byTestId(container, "eve-chat-focus").textContent).toContain("Cut API latency with Redis caching.");
+    // Enter with nothing typed still asks Eve about it.
+    await act(async () => { container.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+
+    expect(chats[0].focus).toEqual({ kind: "bullet", section: "work_experience", text: "Cut API latency with Redis caching.", ask_only: true });
+    expect(byTestId(container, "eve-chat-history").textContent).toContain("a line in your work experience");
+    expect(byTestId(container, "eve-chat-focus")).toBeNull();
+    await unmount();
+  });
+
+  it("lets the candidate tick what to undo before anything comes off", async () => {
+    axios.get.mockImplementation(async (url) => {
+      if (url.endsWith("/resume-chat")) return { data: chatPayload };
+      return { data: { resume, match_score: 58, missing_skills: [], recommendation_resume: { exists: true, applied_document_change_ids: [rewrite.change_id], applied_document_changes: [rewrite] } } };
+    });
+    axios.post
+      .mockResolvedValueOnce({ data: { message: "Which changes should I undo? Tick them below and press Undo selected.", document_changes: [], direct_change_ids: [], undo_change_ids: [], undo_options: [{ change_id: rewrite.change_id, label: "Changed the summary", checked: true }], approval_required: false } })
+      .mockResolvedValueOnce({ data: { message: "Undone: that line is gone again.", document_changes: [], direct_change_ids: [], undo_change_ids: [rewrite.change_id], undo_options: [], approval_required: false } })
+      .mockResolvedValueOnce({ data: { match_score: 50, profile: { candidate_id: "candidate-1" } } })
+      .mockResolvedValueOnce({ data: { claim_id: "claim-next" } });
+    const { container, unmount } = await renderEditor();
+
+    await type(container, "undo that");
+
+    const options = byTestId(container, "eve-undo-options");
+    expect(options.textContent).toContain("Changed the summary");
+    expect(byTestId(container, "eve-undo-option").checked).toBe(true);
+    expect(matchSaves()).toHaveLength(0);
+    await act(async () => { byTestId(container, "eve-undo-selected").click(); });
+    const chatCalls = axios.post.mock.calls.filter(([url]) => url.endsWith("/resume-chat"));
+    expect(chatCalls[1][1].undo_change_ids).toEqual([rewrite.change_id]);
+    await waitForAutoSave();
+    expect(matchSaves()[0][1].removed_change_ids).toEqual([rewrite.change_id]);
+    expect(byTestId(container, "eve-undo-options")).toBeNull();
+    await unmount();
+  });
+
   it("reopens a saved job without resending stored change lists or undone suggestions", async () => {
     const stored = {
       docker: { status: "confirmed", evidence: ["Used it at Acme"] },

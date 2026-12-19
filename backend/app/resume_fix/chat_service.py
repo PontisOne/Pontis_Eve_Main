@@ -932,7 +932,9 @@ def _validate_text_edit(
     location = _locate_replace_target(current_resume, section, identifier, original)
     if count == 0:
         raise ValueError("original_text was not found in the resume")
-    unclear = count > 1 and not every and (
+    # A part picked on the resume ("remove this") already says where.
+    pointed = raw.get("_pointed") is True and location is not None
+    unclear = count > 1 and not every and not pointed and (
         location is None
         or (asked and not _names_place(latest_message, section, current_resume,
                                        location, original, content))
@@ -2147,7 +2149,10 @@ _FOLLOW_UPS = (
 
 _NOT_A_NEXT_QUESTION = re.compile(
     r"\b(?:approve|apply|shall\s+i|should\s+i|want\s+me\s+to|sound\s+good|"
-    r"looks?\s+(?:good|right)|is\s+that\s+(?:ok|okay|right|correct)|happy\s+with)\b",
+    r"looks?\s+(?:good|right)|is\s+that\s+(?:ok|okay|right|correct)|happy\s+with|"
+    # Asking what they meant, after the edit is already made, makes no sense.
+    r"did\s+you\s+mean|which\s+(?:part|one|line|word|section)|"
+    r"what\s+(?:do\s+you\s+want|would\s+you\s+like)\s+(?:me\s+)?to\s+(?:change|remove))\b",
     re.IGNORECASE,
 )
 
@@ -2464,6 +2469,153 @@ def undo_message(undone: list[dict[str, Any]]) -> str:
     if action == "move_item":
         return "Undone: that part is back in its place."
     return "Undone: that line is gone again."
+
+
+MAX_UNDO_OPTIONS = 15
+UNDO_QUESTION = (
+    "Which changes should I undo? Tick them below and press Undo selected."
+)
+
+
+def undo_options(
+    changes: Iterable[Any], checked: Iterable[str] = ()
+) -> list[dict[str, Any]]:
+    """This job's changes, newest first, for the candidate to tick: what to
+    undo is their choice. ``checked`` are the ones their words named."""
+    ticked = {str(item) for item in checked}
+    seen: set[str] = set()
+    options: list[dict[str, Any]] = []
+    for change in reversed(list(changes or [])):
+        if not isinstance(change, dict) or not change.get("change_id"):
+            continue
+        change_id = str(change["change_id"])
+        if change_id in seen:
+            continue
+        seen.add(change_id)
+        # 'added "• Mentored…"' reads 'Added "Mentored…"'.
+        label = _normalize_space(describe_change(change))
+        label = re.sub(r'(?<!\S)"[\s•·*-]+', '"', label)
+        options.append(
+            {
+                "change_id": change_id,
+                "label": label[:1].upper() + label[1:],
+                "checked": change_id in ticked,
+            }
+        )
+        if len(options) >= MAX_UNDO_OPTIONS:
+            break
+    return options
+
+
+def picked_for_undo(
+    picked: Iterable[str], changes: Iterable[Any]
+) -> list[dict[str, Any]]:
+    """The changes the candidate ticked, if they are this job's changes."""
+    known = {
+        str(change["change_id"]): change
+        for change in changes or []
+        if isinstance(change, dict) and change.get("change_id")
+    }
+    wanted = list(dict.fromkeys(str(item) for item in picked or []))
+    return [known[item] for item in wanted if item in known]
+
+
+_FOCUS_KINDS = {
+    "name": ("your name", "change it or remove it"),
+    "headline": ("your headline", "reword it or remove it"),
+    "email": ("your email", "change it or remove it"),
+    "phone": ("your phone number", "change it or remove it"),
+    "location": ("your location", "change it or remove it"),
+    "link": ("a link", "change it or remove it"),
+    "skill": (
+        "a skill in your skills",
+        "rename it, remove it, or add a line about it to one of your roles",
+    ),
+    "section": ("a section heading", "rename it, or move the whole section up or down"),
+    "entry": ("a role or entry", "change its title, company or dates, add a line"
+              " under it, move it, or remove it"),
+}
+_SECTION_PLACES = {
+    "summary": "your summary",
+    "skills": "your skills",
+    "work_experience": "your work experience",
+    "projects": "your projects",
+    "education": "your education",
+    "certifications": "your certifications",
+}
+
+
+_THIS = (
+    r"(?:this|it|that)"
+    r"(?:\s+(?:line|part|skill|one|word|bit|entry|role|section|heading))?"
+)
+_REMOVE_THIS = re.compile(
+    rf"^\W*(?:please\s+)?(?:remove|delete|drop|erase|take\s+out|get\s+rid\s+of)\s+"
+    rf"{_THIS}(?:\s+(?:from|off)\b.*)?\W*$",
+    re.IGNORECASE,
+)
+_CHANGE_THIS = re.compile(
+    rf"^\W*(?:please\s+)?(?:change|replace|rename|make|turn|update)\s+{_THIS}\s+"
+    r"(?:to|with|into|as)\s+[\"'“]?(?P<new>.+?)[\"'”]?\W*$",
+    re.IGNORECASE,
+)
+_HEADER_KINDS = {"name", "headline", "email", "phone", "location", "link"}
+
+
+def focus_change(
+    message: str | None, focus: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """ "Remove this", "change it to …" about the part picked with Ask Eve:
+    the edit it names, checked like any other."""
+    if not focus or not focus.get("text"):
+        return None
+    said = _normalize_space(message)
+    kind = str(focus.get("kind") or "")
+    section = str(focus.get("section") or "")
+    if kind in _HEADER_KINDS or section not in DOCUMENT_SECTIONS:
+        section = "header" if kind in _HEADER_KINDS else section
+    if section not in DOCUMENT_SECTIONS:
+        return None
+    text_value = _normalize_space(focus["text"])
+    base = {
+        "section": section,
+        "target_entry_identifier": None,
+        "original_text": text_value,
+        "content": "",
+        "candidate_evidence": said[:300],
+        "direct": True,
+        "all_occurrences": False,
+        "_pointed": True,
+    }
+    if _REMOVE_THIS.match(said):
+        if kind in {"entry", "section"}:
+            return {
+                **base,
+                "action": "remove_item",
+                "target_entry_identifier": text_value if kind == "entry" else None,
+            }
+        return {**base, "action": "remove_text"}
+    found = _CHANGE_THIS.match(said)
+    if found and kind not in {"entry", "section"}:
+        return {**base, "action": "replace_text", "content": found["new"].strip()}
+    return None
+
+
+def focus_message(focus: dict[str, Any]) -> str:
+    """Eve on a part the candidate pointed at on the resume ("Ask Eve"):
+    what it is, as it reads there, and what she can do with it."""
+    kind = str(focus.get("kind") or "")
+    text_value = _normalize_space(focus.get("text"))[:160] or "this part"
+    if kind in _FOCUS_KINDS:
+        what, can = _FOCUS_KINDS[kind]
+    else:
+        place = _SECTION_PLACES.get(str(focus.get("section") or ""))
+        what = f"a line in {place}" if place else "a part of your resume"
+        can = "reword it, fix a word in it, or remove it"
+    return (
+        f'That\'s {what}: "{text_value}". What would you like to do with it? I can'
+        f" {can}."
+    )
 
 
 def resolve_undo(undo: Any, changes: Iterable[Any]) -> list[str]:

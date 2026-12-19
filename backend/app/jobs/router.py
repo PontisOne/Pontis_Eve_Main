@@ -86,6 +86,11 @@ from app.resume_fix.chat_service import (
     own_question as resume_fix_own_question,
     suggestion_message as resume_fix_suggestion_message,
     undo_message as resume_fix_undo_message,
+    undo_options as resume_fix_undo_options,
+    UNDO_QUESTION as resume_fix_undo_question,
+    picked_for_undo as resume_fix_picked_for_undo,
+    focus_message as resume_fix_focus_message,
+    focus_change as resume_fix_focus_change,
     document_text_with_changes as resume_fix_document_text_with_changes,
     resolve_undo as resolve_resume_fix_undo,
     fallback_opening_message,
@@ -275,6 +280,11 @@ class ResumeChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     confirmation_state: dict[str, Any] = Field(default_factory=dict)
     interaction_state: dict[str, Any] = Field(default_factory=dict)
+    # The changes the candidate ticked to undo (Eve's undo checkboxes).
+    undo_change_ids: list[str] = Field(default_factory=list, max_length=40)
+    # The part they pointed at with "Ask Eve" on the resume: its words,
+    # kind and section. ``ask_only`` when they asked nothing more yet.
+    focus: dict[str, Any] | None = None
 
 
 class ResumeDraftRequest(BaseModel):
@@ -1552,6 +1562,21 @@ async def _resume_chat_context(
     return context, current_resume, scoped_state
 
 
+def _chat_focus(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The part picked with "Ask Eve", kept to plain short strings."""
+    if not isinstance(raw, dict):
+        return None
+    text_value = " ".join(str(raw.get("text") or "").split())[:300]
+    if not text_value:
+        return None
+    return {
+        "kind": str(raw.get("kind") or "")[:20],
+        "section": str(raw.get("section") or "")[:40],
+        "text": text_value,
+        "ask_only": raw.get("ask_only") is True,
+    }
+
+
 def _resume_chat_outline(
     path: Any, changes: list[dict[str, Any]]
 ) -> list[dict[str, Any]] | None:
@@ -1965,6 +1990,42 @@ async def resume_chat(
     context["skills_without_experience_line"] = (
         resume_fix_skills_without_experience_line(already_added, current_resume)
     )
+    focus = _chat_focus(request.focus)
+    if request.undo_change_ids or (focus and focus.get("ask_only")):
+        # Ticked changes to undo, or "Ask Eve" on a part with nothing more
+        # asked: answered from the resume itself, no model needed.
+        undone = resume_fix_picked_for_undo(request.undo_change_ids, already_added)
+        if request.undo_change_ids:
+            message = (
+                resume_fix_undo_message(undone)
+                if undone
+                else "Those changes are already gone, so nothing else changed."
+            )
+        else:
+            message = resume_fix_focus_message(focus or {})
+        await append_resume_fix_messages(
+            SessionLocal,
+            candidate_id,
+            rec_id,
+            [
+                {"role": "user", "content": request.message},
+                {"role": "assistant", "content": message, "document_changes": []},
+            ],
+        )
+        return {
+            "message": message,
+            "question": None,
+            "affected_sections": [],
+            "resume_changes": None,
+            "document_changes": [],
+            "direct_change_ids": [],
+            "undo_change_ids": [str(item["change_id"]) for item in undone],
+            "undo_options": [],
+            "approval_required": False,
+        }
+    if focus:
+        # "Fix this", "reword it": the part they pointed at is what they mean.
+        context["focused_part"] = {k: focus[k] for k in ("kind", "section", "text")}
     try:
         reply = await _ask_eve(candidate_id, rec_id, context, history, request.message)
     except Exception as exc:
@@ -1991,7 +2052,7 @@ async def resume_chat(
     wants_part = any(
         isinstance(item, dict) and item.get("action") in {"move_item", "remove_item"}
         for item in reply["document_changes"]
-    )
+    ) or bool(focus and focus.get("kind") in {"entry", "section"})
     outline = (
         await asyncio.to_thread(_resume_chat_outline, source_path, already_added)
         if wants_part
@@ -2026,7 +2087,14 @@ async def resume_chat(
     which_place = resume_fix_place_question(
         request.message, current_resume, checks["document_text"]
     )
-    if everywhere is not None:
+    pointed = resume_fix_focus_change(request.message, focus)
+    # The edit came from the candidate's own words, not Eve's reply: her
+    # words were about something else and are not kept.
+    made_from_words = pointed is not None or everywhere is not None
+    if pointed is not None:
+        proposed = [pointed]  # "remove this" about the part they picked
+        which_place = None
+    elif everywhere is not None:
         proposed = [everywhere]  # "everywhere", after Eve asked which place
     elif which_place:
         # "Change Python to Python 3" and Python is in four places: ask first.
@@ -2049,6 +2117,7 @@ async def resume_chat(
             )
             if fixed or fallback_questions:
                 changes, questions = fixed, fallback_questions
+                made_from_words = True
     # Removing the name, email or phone waits for a yes to Eve asking first.
     header = [
         {
@@ -2068,26 +2137,33 @@ async def resume_chat(
     still_asking = len(asking) < len(changes)
     changes = resume_fix_promote_spelled_out(asking, request.message)
     message = reply["message"]
-    # "Undo that", "undo everything": Eve names what to take back; the
-    # server picks the matching changes of this job, newest last.
+    # "Undo that", "undo everything": the candidate picks what to take back.
+    # Eve lists this job's changes with the ones their words named ticked;
+    # nothing comes off until they press Undo selected.
     undo_scope = (reply.get("undo") or {}).get("scope") or "none"
-    undo_ids = resolve_resume_fix_undo(reply.get("undo"), already_added)
-    if undo_scope != "none" and not undo_ids and not changes:
-        message = _NOTHING_TO_UNDO_MESSAGE
-    elif undo_ids and not changes:
-        undone = [
-            item for item in already_added if str(item.get("change_id")) in undo_ids
-        ]
-        message = resume_fix_undo_message(undone or [{}] * len(undo_ids))
+    undo_ids: list[str] = []
+    undo_choices: list[dict[str, Any]] = []
+    asked_undo = undo_scope != "none" and not changes
+    if asked_undo:
+        named = resolve_resume_fix_undo(
+            reply.get("undo"), already_added
+        ) or resolve_resume_fix_undo(
+            resume_fix_undo_from_words(request.message, None), already_added
+        )
+        if not named and already_added:
+            # Nothing named: the latest change is the likely one.
+            named = [str(already_added[-1].get("change_id") or "")]
+        undo_choices = resume_fix_undo_options(already_added, named)
+        message = resume_fix_undo_question if undo_choices else _NOTHING_TO_UNDO_MESSAGE
     if held_question and not changes:
         message = held_question
-    elif questions and not changes and not undo_ids:
+    elif questions and not changes and not asked_undo:
         # Unsure what they mean: ask, the way a person would.
         message = questions[0]
     elif (
         reply["document_changes"]
         and not changes
-        and not undo_ids
+        and not asked_undo
         and not still_asking
         # A question gets Eve's answer, not a note about a change.
         and not resume_fix_is_question(request.message)
@@ -2128,10 +2204,9 @@ async def resume_chat(
             )
         )
         turn = sum(1 for item in history if item.get("role") == "assistant")
-        follow_up = (
-            held_question
-            or (questions[0] if questions else None)
-            or resume_fix_own_question(
+        own = None
+        if not made_from_words:
+            own = resume_fix_own_question(
                 reply["message"],
                 reply.get("question"),
                 [
@@ -2140,7 +2215,7 @@ async def resume_chat(
                     if item.get("role") == "assistant"
                 ],
             )
-        )
+        follow_up = held_question or (questions[0] if questions else None) or own
         message = resume_fix_direct_edit_message(done, follow_up, turn)
         # A skill the candidate added also goes into a role: ask which one.
         added = {
@@ -2165,7 +2240,7 @@ async def resume_chat(
     if (
         message == reply["message"]
         and not changes
-        and not undo_ids
+        and not asked_undo
         and resume_fix_claims_done(message)
     ):
         # Eve said she did something, but nothing changed: never let that
@@ -2197,6 +2272,7 @@ async def resume_chat(
         "document_changes": changes,
         "direct_change_ids": [change["change_id"] for change in direct],
         "undo_change_ids": undo_ids,
+        "undo_options": undo_choices,
         "approval_required": any(not change.get("direct") for change in changes),
     }
 

@@ -460,8 +460,10 @@ async def test_a_skill_eve_suggests_still_needs_a_yes(chat_env):  # noqa: F811
 
 
 @pytest.mark.asyncio
-async def test_route_undo_returns_the_changes_to_take_back(chat_env):  # noqa: F811
-    _store, _calls, replies = chat_env
+async def test_route_undo_lets_the_candidate_pick_then_takes_them_back(  # noqa: F811
+    chat_env,  # noqa: F811
+):
+    _store, calls, replies = chat_env
     added = [
         {
             "change_id": str(uuid.uuid4()),
@@ -476,18 +478,38 @@ async def test_route_undo_returns_the_changes_to_take_back(chat_env):  # noqa: F
             "content": "Kubernetes",
         },
     ]
-    replies.append(_reply("Undone.", undo={"scope": "all", "text": None}))
-    request = router.ResumeChatRequest(
-        message="undo all", resume={**RESUME, "document_changes": added}
+    replies.append(_reply("Undone.", undo={"scope": "last", "text": None}))
+    draft = {**RESUME, "document_changes": added}
+
+    asked = await router.resume_chat(
+        "cand", "rec", router.ResumeChatRequest(message="undo that", resume=draft)
     )
 
-    result = await router.resume_chat("cand", "rec", request)
+    # Nothing comes off yet: Eve lists the changes, newest first, and ticks
+    # the one "undo that" means.
+    assert asked["undo_change_ids"] == []
+    assert asked["message"] == chat.UNDO_QUESTION
+    assert asked["undo_options"] == [
+        {"change_id": added[1]["change_id"], "label": "Added Kubernetes to your"
+         " skills", "checked": True},
+        {"change_id": added[0]["change_id"], "label": "Added Docker to your skills",
+         "checked": False},
+    ]
 
-    assert result["undo_change_ids"] == [item["change_id"] for item in added]
-    # The reply says what came back, not just "Undone."
-    assert result["message"] == (
-        "Undone: I took back 2 changes. What would you like next?"
+    picked = [item["change_id"] for item in added]
+    done = await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(
+            message="Undo the 2 changes I picked",
+            resume=draft,
+            undo_change_ids=[*picked, "not-this-jobs-change"],
+        ),
     )
+
+    assert done["undo_change_ids"] == picked
+    assert done["message"] == "Undone: I took back 2 changes. What would you like next?"
+    assert len(calls) == 1  # the ticked undo needs no model call
 
 
 @pytest.mark.asyncio
