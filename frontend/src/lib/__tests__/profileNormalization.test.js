@@ -7,6 +7,56 @@ import {
 } from "../profileNormalization";
 
 describe("normalizeProfileForDisplay experience ordering", () => {
+  it("prefers canonical work_experience when both fields exist", () => {
+    const normalized = normalizeProfileForDisplay({
+      experience: [{ title: "Old role", company: "Old company" }],
+      work_experience: [
+        { title: "Old role", company: "Old company" },
+        { title: "Digital marketer", company: "Viral Bug", start_date: "2024-08", end_date: "2025-10" },
+      ],
+    });
+
+    expect(normalized.experience).toHaveLength(2);
+    expect(normalized.experience).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ title: "Digital marketer", company: "Viral Bug" }),
+      ]),
+    );
+  });
+
+  it("uses canonical work_experience when it is the only field", () => {
+    const normalized = normalizeProfileForDisplay({
+      work_experience: [{ title: "Digital marketer", company: "Viral Bug" }],
+    });
+
+    expect(normalized.experience).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ title: "Digital marketer", company: "Viral Bug" }),
+      ]),
+    );
+  });
+
+  it("falls back to legacy experience when work_experience is absent", () => {
+    const normalized = normalizeProfileForDisplay({
+      experience: [{ title: "Legacy role", company: "Legacy company" }],
+    });
+
+    expect(normalized.experience).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ title: "Legacy role", company: "Legacy company" }),
+      ]),
+    );
+  });
+
+  it("does not fall back to legacy experience when canonical work_experience is empty", () => {
+    const normalized = normalizeProfileForDisplay({
+      experience: [{ title: "Stale role", company: "Stale company" }],
+      work_experience: [],
+    });
+
+    expect(normalized.experience).toEqual([]);
+  });
+
   it("puts the present job before the previous job", () => {
     const profile = {
       experience: [
