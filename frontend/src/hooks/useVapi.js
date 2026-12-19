@@ -102,6 +102,7 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
   const [transcript, setTranscript] = React.useState([]); // { role, text, final }[]
   const [error, setError] = React.useState(null);
   const [terminationReason, setTerminationReason] = React.useState(null);
+  const terminationReasonRef = React.useRef(null);
   const callIdRef = React.useRef(null);
   const callEndedRef = React.useRef(false);
   // Always hold the latest overrides so startCall never uses a stale closure value
@@ -135,6 +136,7 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
       setTranscript([]);
       callIdRef.current = null;
       callEndedRef.current = false;
+      terminationReasonRef.current = null;
       setIsMuted(false);
       isMutedRef.current = false;
 
@@ -178,14 +180,17 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
       vapi.on("error", (err) => {
         console.error("[voice-intake] Vapi error", err);
         setError(getVapiErrorMessage(err));
-        setTerminationReason("vapi_error");
+        const reason = terminationReasonRef.current || "vapi_error";
+        terminationReasonRef.current = reason;
+        setTerminationReason(reason);
         setCallState(VAPI_STATES.ERROR);
       });
 
       vapi.on("call-end", () => {
         if (callEndedRef.current) return;
         callEndedRef.current = true;
-        setTerminationReason("disconnect");
+        const reason = terminationReasonRef.current || "disconnect";
+        setTerminationReason(reason);
         setCallState(VAPI_STATES.PROCESSING);
       });
 
@@ -200,7 +205,9 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [publicKey, assistantId, upsertTurn]);
 
-  const stopCall = React.useCallback(() => {
+  const stopCall = React.useCallback((reason = "candidate") => {
+    terminationReasonRef.current = reason;
+    setTerminationReason(reason);
     if (vapiRef.current) {
       try { vapiRef.current.stop(); } catch (_) {}
     }
@@ -211,6 +218,7 @@ export default function useVapi({ publicKey, assistantId, assistantOverrides }) 
     setCallState(VAPI_STATES.IDLE);
     setError(null);
     setTerminationReason(null);
+    terminationReasonRef.current = null;
   }, []);
 
   const [isMuted, setIsMuted] = React.useState(false);

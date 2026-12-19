@@ -640,7 +640,7 @@ function StepBuildProfile({ onTalkToEve, processingStatus, processingError, onRe
   );
 }
 
-function StepVoicePause({ percent, onContinueChat, onResumeCall }) {
+function StepVoicePause({ percent, onContinueChat, onResumeCall, canResumeCall }) {
   const safePercent = Math.max(0, Math.min(100, Number(percent) || 0));
   return (
     <div className="flex min-h-[640px] flex-col justify-between" data-testid="onboarding-voice-pause">
@@ -659,14 +659,14 @@ function StepVoicePause({ percent, onContinueChat, onResumeCall }) {
         <PrimaryButton onClick={onContinueChat} testId="onboarding-continue-in-chat">
           Continue in chat
         </PrimaryButton>
-        <button
+        {canResumeCall && <button
           type="button"
           onClick={onResumeCall}
           data-testid="onboarding-resume-call"
           className="w-full rounded-full border border-[#D9D5CB] bg-transparent py-3.5 text-[14px] font-medium text-[#1F1F1F] transition-colors hover:bg-black/[0.03]"
         >
           Resume call
-        </button>
+        </button>}
       </div>
     </div>
   );
@@ -1063,6 +1063,11 @@ export default function Onboarding() {
   const [showVoicePause, setShowVoicePause] = React.useState(
     !!persisted.voicePausePending && !persisted.voiceIntakeCompleted
   );
+  const [voiceResumeAllowed, setVoiceResumeAllowed] = React.useState(
+    !!persisted.voicePausePending &&
+      !!persisted.voiceResumeAllowed &&
+      !persisted.voiceIntakeCompleted
+  );
   const [profileStrengthPercent, setProfileStrengthPercent] = React.useState(
     persisted.parsedProfile?.profile_strength_percent ?? persisted.parsedProfile?.strengthPercent ?? 0
   );
@@ -1089,6 +1094,7 @@ export default function Onboarding() {
     }
     const completed = isVoiceIntakeCompleteStatus(intakeResult?.status);
     setVoiceIntakeCompleted(completed);
+    setVoiceResumeAllowed(false);
     const mergedProfile = mergeProfilesForDisplay(
       parsedProfile || {},
       intakeResult?.profile || intakeResult?.profile_updates || {}
@@ -1114,10 +1120,12 @@ export default function Onboarding() {
     setStep(5);
   }, [parsedProfile]);
 
-  const pauseVoiceIntake = React.useCallback(async () => {
+  const pauseVoiceIntake = React.useCallback(async (pauseResult) => {
     const state = loadOnboardingState();
+    const canResumeCall = pauseResult?.candidateInitiated === true;
+    setVoiceResumeAllowed(canResumeCall);
     setShowVoicePause(true);
-    saveOnboardingState({ ...state, voicePausePending: true, voiceIntakeCompleted: false });
+    saveOnboardingState({ ...state, voicePausePending: true, voiceResumeAllowed: canResumeCall, voiceIntakeCompleted: false });
     try {
       const response = await axios.get(`${API}/candidate/${candidateId}/profile/strength`, {
         headers: state.candidateToken ? { Authorization: `Bearer ${state.candidateToken}` } : {},
@@ -1143,6 +1151,7 @@ export default function Onboarding() {
       jobSearchStatus,
       jobSearchStatusPending: showJobSearchStatus,
       voicePausePending: showVoicePause,
+      voiceResumeAllowed,
       voiceIntakeProgress: current.voiceIntakeProgress,
       isOpenToMatches: current.isOpenToMatches,
       step,
@@ -1178,6 +1187,7 @@ export default function Onboarding() {
     jobSearchStatus,
     showJobSearchStatus,
     showVoicePause,
+    voiceResumeAllowed,
     persisted.resumeMeta,
     persisted.certsMeta,
   ]);
@@ -1510,6 +1520,7 @@ export default function Onboarding() {
               percent={profileStrengthPercent}
               onContinueChat={continueInChat}
               onResumeCall={resumeVoiceCall}
+              canResumeCall={voiceResumeAllowed}
             />
           </motion.div>
         </AnimatePresence>

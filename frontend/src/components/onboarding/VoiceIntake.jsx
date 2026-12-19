@@ -536,7 +536,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
             if (isVoiceIntakeCompleteStatus(res.data?.status)) onComplete(res.data);
             else {
               toast.info("Your intake is saved and can be resumed from here.");
-              onPause?.(res.data);
+              onPause?.({ ...res.data, candidateInitiated: true });
               resetCall?.();
             }
           })
@@ -599,7 +599,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
           onComplete(res.data);
         } else {
           toast.info("Your intake is saved and can be resumed from here.");
-          onPause?.(res.data);
+          onPause?.({ ...res.data, candidateInitiated: true });
           resetCall?.();
         }
       })
@@ -662,7 +662,7 @@ export default function VoiceIntake({ firstName, candidateId, onComplete, onPaus
   const handleEndCall = () => {
     if (!canEndCall) return;
     manualEndRequestedRef.current = true;
-    stopCall();
+    stopCall("candidate");
   };
 
   return (
