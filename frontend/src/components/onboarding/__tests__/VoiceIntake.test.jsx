@@ -54,6 +54,22 @@ vi.mock("../../../hooks/useVapi", () => {
   };
 });
 
+async function startAndEndCall(root, container, props, terminalState) {
+  await act(async () => {
+    container.querySelector('[data-testid="voice-start-call"]').click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  jest.setSystemTime(Date.now() + 61_000);
+  mockCallState = "listening";
+  act(() => root.render(<VoiceIntake {...props} unrestrictedEndCall />));
+  act(() => container.querySelector('[data-testid="voice-end-call"]').click());
+
+  mockCallState = terminalState;
+  act(() => root.render(<VoiceIntake {...props} unrestrictedEndCall />));
+}
+
 describe("VoiceIntake transcript visibility", () => {
   let container;
   let root;
@@ -185,7 +201,7 @@ describe("VoiceIntake completion boundary", () => {
     const container = document.createElement("div");
     const root = ReactDOM.createRoot(container);
     document.body.appendChild(container);
-    mockCallState = "error";
+    mockCallState = "idle";
 
     act(() => {
       root.render(<VoiceIntake firstName="Alex" candidateId="cid-1" onComplete={onComplete} />);
@@ -203,7 +219,7 @@ describe("VoiceIntake completion boundary", () => {
     const container = document.createElement("div");
     const root = ReactDOM.createRoot(container);
     document.body.appendChild(container);
-    mockCallState = "error";
+    mockCallState = "idle";
     mockTranscript = [
       { role: "assistant", text: "Tell me about yourself.", final: true },
       { role: "user", text: "I build backend systems.", final: true },
@@ -213,9 +229,13 @@ describe("VoiceIntake completion boundary", () => {
     act(() => {
       root.render(<VoiceIntake firstName="Alex" candidateId="cid-1" onComplete={onComplete} />);
     });
-    act(() => {
-      jest.advanceTimersByTime(1000);
-    });
+    await startAndEndCall(
+      root,
+      container,
+      { firstName: "Alex", candidateId: "cid-1", onComplete },
+      "error",
+    );
+    act(() => jest.advanceTimersByTime(1000));
     await act(async () => {});
 
     expect(axios.post).toHaveBeenCalledWith(
@@ -237,7 +257,7 @@ describe("VoiceIntake completion boundary", () => {
     const container = document.createElement("div");
     const root = ReactDOM.createRoot(container);
     document.body.appendChild(container);
-    mockCallState = "error";
+    mockCallState = "idle";
     mockTranscript = [
       { role: "assistant", text: "Tell me about yourself.", final: true },
       { role: "user", text: "I build backend systems.", final: true },
@@ -247,6 +267,12 @@ describe("VoiceIntake completion boundary", () => {
     act(() => {
       root.render(<VoiceIntake firstName="Alex" candidateId="cid-1" onComplete={onComplete} onPause={onPause} />);
     });
+    await startAndEndCall(
+      root,
+      container,
+      { firstName: "Alex", candidateId: "cid-1", onComplete, onPause },
+      "error",
+    );
     act(() => {
       jest.advanceTimersByTime(1000);
     });
@@ -264,7 +290,7 @@ describe("VoiceIntake completion boundary", () => {
 describe("VoiceIntake progress terminal guard", () => {
   it("keeps one progress request in flight and sends the latest pending snapshot", async () => {
     jest.useFakeTimers();
-    mockCallState = "listening";
+    mockCallState = "idle";
     mockTranscript = [{ role: "assistant", text: "Hello, tell me about yourself.", final: true }];
     axios.post.mockClear();
     let resolveProgress;
@@ -326,7 +352,7 @@ describe("VoiceIntake progress terminal guard", () => {
 
   it("discards pending progress when terminal final submission begins", async () => {
     jest.useFakeTimers();
-    mockCallState = "listening";
+    mockCallState = "idle";
     mockTranscript = [{ role: "assistant", text: "Tell me about yourself.", final: true }];
     axios.post.mockClear();
     axios.post.mockResolvedValue({ data: { status: "completed" } });
@@ -340,8 +366,12 @@ describe("VoiceIntake progress terminal guard", () => {
       ...mockTranscript,
       { role: "user", text: "I build backend systems.", final: true },
     ];
-    mockCallState = "processing";
-    act(() => root.render(<VoiceIntake firstName="Alex" candidateId="cid-1" onComplete={onComplete} candidateProfile={{}} />));
+    await startAndEndCall(
+      root,
+      container,
+      { firstName: "Alex", candidateId: "cid-1", onComplete, candidateProfile: {} },
+      "processing",
+    );
     act(() => jest.advanceTimersByTime(1000));
     await act(async () => { await Promise.resolve(); });
 

@@ -51,9 +51,11 @@ describe("Want to pick this up later screen", () => {
       candidateId: "candidate-1",
       candidateToken: "candidate-token",
       voicePausePending: true,
+      voiceResumeAllowed: true,
       voiceIntakeCompleted: false,
       parsedProfile: { name: "Ada Lovelace", profile_strength_percent: 58 },
     });
+    localStorage.setItem("eve_onboarding_v1", JSON.stringify({ ...loadOnboardingState(), voiceResumeAllowed: true }));
     const view = renderOnboarding();
 
     expect(view.container.querySelector('[data-testid="onboarding-voice-pause"]')).toBeTruthy();
@@ -101,7 +103,8 @@ describe("Want to pick this up later screen", () => {
   });
 
   it("returns to the existing Voice Intake step without resetting saved progress", async () => {
-    saveOnboardingState({ step: 4, authenticated: true, candidateId: "candidate-1", candidateToken: "candidate-token", voicePausePending: true, voiceIntakeProgress: 3 });
+    saveOnboardingState({ step: 4, authenticated: true, candidateId: "candidate-1", candidateToken: "candidate-token", voicePausePending: true, voiceResumeAllowed: true, voiceIntakeProgress: 3 });
+    localStorage.setItem("eve_onboarding_v1", JSON.stringify({ ...loadOnboardingState(), voiceResumeAllowed: true }));
     const view = renderOnboarding();
     await act(async () => {
       view.container.querySelector('[data-testid="onboarding-resume-call"]').click();
