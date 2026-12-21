@@ -297,11 +297,41 @@ PROMISE = (
 
 
 @pytest.mark.asyncio
-async def test_promise_becomes_the_clarifying_question(monkeypatch) -> None:
-    async def no_rewrite(*_args, **_kwargs):
-        raise AssertionError("the known question needs no model call")
+async def test_promise_is_rewritten_to_ask_for_the_missing_detail(
+    monkeypatch,
+) -> None:
+    calls: list[list[dict[str, str]]] = []
 
-    monkeypatch.setattr(eve_v3, "_complete", no_rewrite)
+    async def fake_complete(messages, **_kwargs):
+        calls.append(messages)
+        return "Love that. Which hobbies should go on there?"
+
+    monkeypatch.setattr(eve_v3, "_complete", fake_complete)
+    reply = await eve_v3.without_false_promises(
+        PROMISE,
+        _context(),
+        [],
+        CommandOutcome(
+            status="clarify",
+            clarification="Sure, which hobbies should I add to your profile?",
+        ),
+        candidate_id="c",
+        session_id="s",
+    )
+    assert reply == "Love that. Which hobbies should go on there?"
+    correction = calls[0][-1]["content"]
+    assert "which hobbies should I add" in correction
+    assert "in your own words" in correction
+
+
+@pytest.mark.asyncio
+async def test_promise_with_nothing_left_falls_back_to_the_question(
+    monkeypatch,
+) -> None:
+    async def failing(*_args, **_kwargs):
+        raise eve_v3.HTTPException(status_code=503, detail="down")
+
+    monkeypatch.setattr(eve_v3, "_complete", failing)
     reply = await eve_v3.without_false_promises(
         PROMISE,
         _context(),

@@ -426,7 +426,7 @@ def test_runner_merge_respects_editor_removal_until_mentioned_again() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Two-line chat replies
+# Runaway chat replies
 # ---------------------------------------------------------------------------
 
 
@@ -438,7 +438,7 @@ LONG = (
     "not have. Could you tell me about the kinds of roles you are "
     "considering, the level you are aiming for and which industries you would "
     "prefer?"
-)
+) * 2
 
 
 def test_short_reply_passes() -> None:
@@ -455,13 +455,13 @@ def test_two_questions_are_too_long() -> None:
     assert eve_v3.is_too_long("Where are you based? Do you want remote work?")
 
 
-def test_shorten_reply_keeps_one_question_within_two_lines() -> None:
+def test_shorten_reply_keeps_sentences_in_order_and_the_last_question() -> None:
     reply = (
         "Great. Thanks for sharing that. Where are you based? "
         "What pay are you looking for?"
     )
     short = eve_v3.shorten_reply(reply)
-    assert short == "Great. Where are you based?"
+    assert short == "Great. Thanks for sharing that. What pay are you looking for?"
     assert len(short) <= eve_v3.MAX_REPLY_CHARS
 
 
@@ -498,9 +498,12 @@ async def test_generate_rewrites_a_long_reply(monkeypatch) -> None:
 def test_chat_prompt_is_human_with_one_line_questions() -> None:
     from app.profile import eve_prompts
 
-    assert "usually one to three short sentences" in eve_prompts.CHAT_PROMPT
+    assert "Talk like a real person, not a system" in eve_prompts.CHAT_PROMPT
+    assert "Match their energy and length" in eve_prompts.CHAT_PROMPT
     assert "Each question is one simple, clear line" in eve_prompts.CHAT_PROMPT
     assert "At most one question per message" in eve_prompts.CHAT_PROMPT
+    # Stock openers are no longer banned outright; real reactions are fine.
+    assert "never use stock openers" not in eve_prompts.CHAT_PROMPT
     assert "two short lines at most" not in eve_prompts.CHAT_PROMPT
     assert "about twelve questions" not in eve_prompts.CHAT_PROMPT
 

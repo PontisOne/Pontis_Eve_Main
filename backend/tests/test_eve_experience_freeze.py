@@ -331,9 +331,27 @@ def test_reply_keeps_its_reaction_and_asks_only_the_offer_question() -> None:
     assert reply == "That's a big step up. " + experience_offer.question(OFFER)
 
 
+def test_eves_own_offer_is_kept_when_it_quotes_the_line() -> None:
+    reply = (
+        "Nice, leading five people at TCS is real. Want me to add "
+        '"Led a team of 5 engineers." to that role?'
+    )
+    assert eve_v3.with_offer_question(reply, OFFER) == reply
+
+
+def test_an_offer_with_a_second_question_gets_the_fixed_wording() -> None:
+    reply = (
+        'Nice! Should I add "Led a team of 5 engineers." there? '
+        "And what else did you do?"
+    )
+    assert eve_v3.with_offer_question(reply, OFFER).endswith(
+        experience_offer.question(OFFER)
+    )
+
+
 def test_eve_is_told_what_was_offered_and_what_was_declined() -> None:
     offered = eve_v3.profile_command_note(CommandOutcome(status="offer", offer=OFFER))
-    assert "NOT SAVED" in offered and experience_offer.question(OFFER) in offered
+    assert "NOT SAVED" in offered and f'"{OFFER["text"]}"' in offered
     declined = eve_v3.profile_command_note(CommandOutcome(status="declined"))
     assert "NOT ADDED" in declined
 
