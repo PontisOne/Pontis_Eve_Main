@@ -1482,6 +1482,8 @@ export function JobsTab({
               const lockedDescription = typeof (job.description || job.requirements) === "string"
                 ? (job.description || job.requirements).replace(/<[^>]*>/g, "").trim()
                 : "";
+              const lockedCompany = "Company";
+              const lockedLocation = "Location not specified";
               return (
                 <button
                   key={job.id}
@@ -1495,7 +1497,12 @@ export function JobsTab({
                     <span className="flex items-start justify-between gap-3">
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-[15px] font-semibold text-[#1F1F1F]">{job.title || "Role"}</span>
-                        <span className="mt-1 block text-[12px] text-[#4A4A48]">{job.location || "Location not specified"}</span>
+                        <span className="sr-only">Company and location are hidden until this match is unlocked.</span>
+                        <span className="mt-1 block text-[12px] text-[#4A4A48]" aria-hidden="true">
+                          <span className="blur-[7px] select-none">{lockedCompany}</span>
+                          {" · "}
+                          <span className="blur-[7px] select-none">{lockedLocation}</span>
+                        </span>
                       </span>
                       <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-[#F2F0F8] px-2.5 py-1 text-[11px] font-semibold text-[#62578F]"><LockKeyhole className="h-3 w-3" />Unlock</span>
                     </span>

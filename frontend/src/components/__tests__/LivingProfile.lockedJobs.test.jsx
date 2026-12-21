@@ -83,9 +83,10 @@ describe("JobsTab locked recommendations", () => {
     expect(locked.textContent).toContain("Locked Engineer");
     expect(locked.textContent).toContain("86%");
     expect(locked.textContent).toContain("Unlock this match");
+    expect(locked.querySelector(".blur-\\[7px\\]").textContent).toBe("Company");
     expect(locked.textContent).not.toContain("Acme");
     expect(locked.textContent).toContain("Build products");
-    expect(locked.querySelector(".blur-\\[7px\\]")).toBeNull();
+    expect(locked.querySelectorAll(".blur-\\[7px\\]")).toHaveLength(2);
     expect(locked.querySelector("img")).toBeNull();
     expect(locked.getAttribute("aria-label")).not.toContain("Acme");
     expect(locked.className).toContain("w-full");
