@@ -91,7 +91,13 @@ describe("JobsTab locked recommendations", () => {
     expect(locked.textContent).not.toContain("Remote");
     expect(locked.textContent).not.toContain("$120,000");
     expect(locked.textContent).not.toContain("React");
-    expect(locked.querySelector(".blur-\\[7px\\]")).toBeNull();
+    expect([...locked.querySelectorAll(".blur-\\[7px\\]")].map((detail) => detail.textContent)).toEqual([
+      "Company · Location",
+      "Location",
+      "Work mode",
+      "Experience",
+    ]);
+    expect(locked.querySelector('[aria-hidden="true"]')).toBeTruthy();
     expect(locked.querySelector("img")).toBeNull();
     expect(locked.getAttribute("aria-label")).not.toContain("Acme");
     expect(locked.className).toContain("w-full");
