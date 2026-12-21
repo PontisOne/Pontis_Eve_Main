@@ -169,6 +169,16 @@ class SarvamClient:
                 if response.status_code >= 400:
                     raise SarvamProviderError("Sarvam provider rejected the request.")
                 response.raise_for_status()
+                response_body = getattr(response, "content", None)
+                if response_body is None:
+                    response_body = getattr(response, "text", "")
+                response_size = len(response_body or b"")
+                logger.info(
+                    "[sarvam] response status=%d duration_ms=%d response_bytes=%d",
+                    response.status_code,
+                    int((time.monotonic() - started) * 1000),
+                    response_size,
+                )
                 try:
                     payload = response.json()
                 except ValueError as exc:
@@ -191,6 +201,11 @@ class SarvamClient:
                 return _namespace(payload)
             except httpx.TimeoutException as exc:
                 last_error = SarvamTimeoutError("Sarvam request timed out.")
+                logger.warning(
+                    "[sarvam] timeout attempt=%d duration_ms=%d",
+                    attempt + 1,
+                    int((time.monotonic() - started) * 1000),
+                )
                 record_failure(status=None, error_type="timeout")
                 if attempt >= self.max_retries:
                     break

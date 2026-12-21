@@ -34,10 +34,17 @@ def store_certificate_file(
 def extract_pdf_text(file_bytes: bytes) -> tuple[str, bool]:
     """Extract text from PDF; fall back to OCR if text layer is thin."""
     reader = pypdf.PdfReader(io.BytesIO(file_bytes))
-    if len(reader.pages) > MAX_RESUME_PAGES:
+    page_count = len(reader.pages)
+    logger.info(
+        "[resume] pdf_inspected bytes=%d pages=%d",
+        len(file_bytes),
+        page_count,
+    )
+    if page_count > MAX_RESUME_PAGES:
         raise HTTPException(status_code=413, detail="Resume has too many pages.")
     text = "\n".join((page.extract_text() or "") for page in reader.pages).strip()
     if len(text) >= 100:
+        logger.info("[resume] pdf_extracted chars=%d ocr_used=false", len(text))
         return text, False
     try:
         import pytesseract
@@ -45,9 +52,11 @@ def extract_pdf_text(file_bytes: bytes) -> tuple[str, bool]:
 
         images = convert_from_bytes(file_bytes, dpi=200)
         text = "\n".join(pytesseract.image_to_string(img) for img in images).strip()
+        logger.info("[resume] pdf_extracted chars=%d ocr_used=true", len(text))
         return text, True
     except Exception as exc:
         logger.warning("OCR fallback failed: %s", exc)
+        logger.info("[resume] pdf_extracted chars=%d ocr_used=false", len(text))
         return text, False
 
 
