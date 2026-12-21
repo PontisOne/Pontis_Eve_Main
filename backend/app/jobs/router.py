@@ -82,6 +82,9 @@ from app.resume_fix.chat_service import (
     own_edit_reply as resume_fix_own_edit_reply,
     say_like_eve as resume_fix_say_like_eve,
     hold_risky_removals as resume_fix_hold_risky_removals,
+    hold_unused_skills as resume_fix_hold_unused_skills,
+    confirmed_unused_skills as resume_fix_confirmed_unused_skills,
+    unused_skills_from_history as resume_fix_unused_skills_from_history,
     drop_lines_still_asked as resume_fix_drop_lines_still_asked,
     promote_confirmed as resume_fix_promote_confirmed,
     promote_spelled_out as resume_fix_promote_spelled_out,
@@ -1891,16 +1894,12 @@ async def _write_skill_line(
     identifier = str(
         entry.get("company") or entry.get("title") or entry.get("name") or ""
     )
-    # Naming a role confirms use of the skill there. Keep the line factual
-    # even when the small writing call fails or returns unsupported detail.
-    from app.resume_fix.chat_service import _line_supported
+    # Naming a role confirms use of the skill there. The line is technical
+    # and never names the role or company: it sits under that role already.
+    from app.resume_fix.chat_service import skill_line_fallback
 
-    if not line or not _line_supported(line, skill, str(entry)):
-        line = (
-            f"Used {skill} at {identifier}."
-            if identifier
-            else f"Used {skill} in this role."
-        )
+    if not line:
+        line = skill_line_fallback(skill)
     return {
         "message": "",
         "question": None,
@@ -2301,9 +2300,16 @@ async def resume_chat(
     source_path = context.pop("_source_path", None)
     # A skill added from any place still gets its line in experience: Eve
     # asks where the candidate used it.
-    context["skills_without_experience_line"] = (
-        resume_fix_skills_without_experience_line(already_added, current_resume)
-    )
+    # A skill the candidate said yes to without having used it stays in the
+    # skills list only: Eve never asks for a role line for it.
+    unused_skills = resume_fix_unused_skills_from_history(history)
+    context["skills_without_experience_line"] = [
+        skill
+        for skill in resume_fix_skills_without_experience_line(
+            already_added, current_resume
+        )
+        if canonical_skill_key(skill) not in unused_skills
+    ]
     focus = _chat_focus(request.focus)
     # "At free...", in answer to "Which role did you use Kubernetes in?": the
     # role it most nearly names, confirmed back, then what they did there.
@@ -2501,6 +2507,26 @@ async def resume_chat(
     elif which_place:
         # "Change Python to Python 3" and Python is in four places: ask first.
         proposed, questions = [], [which_place]
+    # "You haven't used Kafka yet. Should I still add it?": a yes adds it to
+    # the skills only, a no leaves it off.
+    answered_unused = (
+        None
+        if made_from_words
+        else resume_fix_confirmed_unused_skills(request.message, last_assistant)
+    )
+    unused_note: str | None = None
+    if answered_unused is not None:
+        proposed, asked_skills = answered_unused
+        which_place = None
+        # The candidate's yes or no decides; a role question from Eve's
+        # model is not kept for a skill they have not used.
+        made_from_words = True
+        unused_skills |= {canonical_skill_key(skill) for skill in asked_skills}
+        if not proposed:
+            unused_note = (
+                f"Okay, I've left {' and '.join(asked_skills)} off your resume."
+                " What should we work on next?"
+            )
     changes = finalize_resume_fix_changes(proposed, questions=questions, **checks)
     # "Undo that", "revert it", "go back": the candidate's words decide,
     # even when Eve's reply missed it.
@@ -2533,6 +2559,12 @@ async def resume_chat(
     changes, held_question = resume_fix_hold_risky_removals(
         changes, header, last_assistant, request.message
     )
+    if answered_unused is None and not made_from_words:
+        # "Add Kafka, I've no experience with it": Eve checks once first.
+        changes, unused_question = resume_fix_hold_unused_skills(
+            changes, request.message, current_resume
+        )
+        held_question = held_question or unused_question
     asking = resume_fix_drop_lines_still_asked(changes, reply["message"])
     # Eve held back a line because she is still asking what they did: her
     # question is the reply, not a failure.
@@ -2566,7 +2598,9 @@ async def resume_chat(
             named = [str(already_added[-1].get("change_id") or "")]
         undo_choices = resume_fix_undo_options(already_added, named)
         message = resume_fix_undo_question if undo_choices else _NOTHING_TO_UNDO_MESSAGE
-    if held_question and not changes:
+    if unused_note and not changes:
+        message = unused_note
+    elif held_question and not changes:
         message = held_question
     elif questions and not changes and not asked_undo:
         # Unsure what they mean: ask, the way a person would.
@@ -2652,6 +2686,7 @@ async def resume_chat(
                 [*already_added, *changes], current_resume
             )
             if canonical_skill_key(skill) in added
+            and canonical_skill_key(skill) not in unused_skills
         ]
         question = (
             resume_fix_experience_line_question(

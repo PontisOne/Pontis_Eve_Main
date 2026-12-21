@@ -780,8 +780,10 @@ async def test_route_adds_the_line_eve_writes_for_the_picked_role(
         1,
         True,
     )
-    assert line["content"] == "Used Kubernetes at Freelance."
-    assert result["message"].startswith('Done, I added "Used Kubernetes at Freelance."')
+    # Eve's own technical line goes in as written: no role or company in it.
+    line_text = "Deployed n8n workflows on Kubernetes for client automations."
+    assert line["content"] == line_text
+    assert result["message"].startswith(f'Done, I added "{line_text}"')
 
 
 @pytest.mark.asyncio
@@ -810,7 +812,8 @@ async def test_route_adds_a_factual_line_when_no_line_comes_back(
 
     assert calls == []
     [line] = result["document_changes"]
-    assert line["content"] == "Used Kubernetes at Freelance."
+    assert line["content"] == chat.skill_line_fallback("Kubernetes")
+    assert "Freelance" not in line["content"]
     assert line["direct"] is True
 
 
