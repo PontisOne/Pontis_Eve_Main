@@ -427,7 +427,26 @@ async def test_a_skill_the_candidate_names_is_added_and_eve_asks_the_role(
     [edit] = result["document_changes"]
     assert result["direct_change_ids"] == [edit["change_id"]]
     assert result["approval_required"] is False
-    # The reply says what was done and asks where the skill was used.
+    # Eve's own words name the edit, so they stand; the question where the
+    # skill was used is still asked.
+    assert result["message"] == "Added Kafka. Did you use Kafka at Acme Pay?"
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_does_not_name_the_edit_gets_the_app_words(
+    chat_env,  # noqa: F811
+):
+    _store, _calls, replies = chat_env
+    replies.append(
+        _reply(
+            "Sure thing!",
+            [_raw(section="skills", action="add_skill", content="Kafka")],
+        )
+    )
+    request = router.ResumeChatRequest(message="add kafka to my skills", resume=RESUME)
+
+    result = await router.resume_chat("cand", "rec", request)
+
     assert result["message"] == (
         "Done, I added Kafka to your skills. Did you use Kafka at Acme Pay?"
     )

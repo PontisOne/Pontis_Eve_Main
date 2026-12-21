@@ -77,7 +77,10 @@ from app.resume_fix.chat_service import (
     apply_changes_to_resume as apply_resume_fix_changes,
     clear_messages as clear_resume_fix_messages,
     describe_change as describe_resume_fix_change,
+    asked_text as resume_fix_asked_text,
     direct_edit_message as resume_fix_direct_edit_message,
+    own_edit_reply as resume_fix_own_edit_reply,
+    say_like_eve as resume_fix_say_like_eve,
     hold_risky_removals as resume_fix_hold_risky_removals,
     drop_lines_still_asked as resume_fix_drop_lines_still_asked,
     promote_confirmed as resume_fix_promote_confirmed,
@@ -1943,6 +1946,43 @@ async def _ask_eve(
     )
 
 
+SAY_LIKE_EVE_TIMEOUT_SECONDS = 8
+
+
+async def _say_like_eve(
+    candidate_id: str,
+    rec_id: str,
+    history: list[dict[str, Any]],
+    latest_message: str | None,
+    facts: str,
+) -> str | None:
+    """The app's fixed message said in Eve's own voice; None keeps the fixed one.
+
+    Best effort: a slow, failed or unsafe rewording never blocks the turn.
+    """
+    from app.providers.registry import SARVAM_MODEL, openai_client
+
+    try:
+        return await asyncio.wait_for(
+            resume_fix_say_like_eve(
+                openai_client,
+                SARVAM_MODEL,
+                facts,
+                history,
+                latest_message,
+                telemetry={
+                    "workflow": "resume_chat_voice",
+                    "candidate_id": candidate_id,
+                    "job_id": rec_id,
+                },
+            ),
+            timeout=SAY_LIKE_EVE_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001 - the fixed message is still right
+        logger.info("Resume chat rewording skipped: %s", type(exc).__name__)
+        return None
+
+
 @router.get("/candidate/{candidate_id}/jobs/{rec_id}/resume-chat")
 async def get_resume_chat(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
@@ -2275,7 +2315,7 @@ async def resume_chat(
             request.message,
             next(
                 (
-                    str(item.get("content") or "")
+                    resume_fix_asked_text(item)
                     for item in reversed(history)
                     if item.get("role") == "assistant"
                 ),
@@ -2347,13 +2387,23 @@ async def resume_chat(
             )
         else:
             message = resume_fix_focus_message(focus or {})
+        facts = message
+        message = (
+            await _say_like_eve(candidate_id, rec_id, history, request.message, facts)
+            or facts
+        )
         await append_resume_fix_messages(
             SessionLocal,
             candidate_id,
             rec_id,
             [
                 {"role": "user", "content": request.message},
-                {"role": "assistant", "content": message, "document_changes": []},
+                {
+                    "role": "assistant",
+                    "content": message,
+                    "document_changes": [],
+                    **({"facts": facts} if message != facts else {}),
+                },
             ],
         )
         return {
@@ -2393,7 +2443,7 @@ async def resume_chat(
     user_messages = [item["content"] for item in history if item.get("role") == "user"]
     last_assistant = next(
         (
-            str(item.get("content") or "")
+            resume_fix_asked_text(item)
             for item in reversed(history)
             if item.get("role") == "assistant"
         ),
@@ -2553,6 +2603,8 @@ async def resume_chat(
             message = _TEXT_NOT_FOUND_MESSAGE if edits_text else _NO_SAFE_CHANGE_MESSAGE
     direct = [change for change in changes if change.get("direct")]
     suggested = [change for change in changes if not change.get("direct")]
+    plain_facts: str | None = None
+    own_reply: str | None = None
     if suggested:
         message = resume_fix_suggestion_message(suggested, message)
     if direct and suggested:
@@ -2585,6 +2637,10 @@ async def resume_chat(
             )
         follow_up = held_question or (questions[0] if questions else None) or own
         message = resume_fix_direct_edit_message(done, follow_up, turn)
+        # Without the stock closing line: Eve adds her own next step.
+        plain_facts = resume_fix_direct_edit_message(
+            done, follow_up, turn, closing=False
+        )
         # A skill the candidate added also goes into a role: ask which one.
         added = {
             canonical_skill_key(str(change.get("content") or ""))
@@ -2607,6 +2663,18 @@ async def resume_chat(
         )
         if question:
             message = resume_fix_direct_edit_message(done, question, turn)
+            plain_facts = message
+        # Eve's own reply stands when it names exactly what she changed.
+        own_reply = (
+            None
+            if made_from_words
+            else resume_fix_own_edit_reply(
+                reply["message"],
+                direct,
+                reply["document_changes"],
+                question or held_question or (questions[0] if questions else None),
+            )
+        )
     if (
         message == reply["message"]
         and not changes
@@ -2616,6 +2684,16 @@ async def resume_chat(
         # Eve said she did something, but nothing changed: never let that
         # stand. Ask what to change instead.
         message = _NOTHING_CHANGED_MESSAGE
+    # The app decided what to say; Eve says it in her own words. The fixed
+    # wording is kept with the message for the checks that read her question.
+    facts = plain_facts or message
+    if own_reply:
+        message = facts = own_reply
+    elif message != reply["message"] and not asked_undo:
+        message = (
+            await _say_like_eve(candidate_id, rec_id, history, request.message, facts)
+            or message
+        )
     # Notes for this reply only; the stored and returned change stays clean.
     for change in changes:
         change.pop("_styled", None)
@@ -2631,6 +2709,7 @@ async def resume_chat(
                 "role": "assistant",
                 "content": message,
                 "document_changes": changes,
+                **({"facts": facts} if message != facts else {}),
             },
         ],
     )
@@ -2665,7 +2744,7 @@ async def improve_job_match(
     authorization: str | None = Header(default=None),
 ):
     _authorize_candidate(candidate_id, authorization)
-    """Persist candidate-confirmed profile edits, then reuse the normal matcher."""
+    """Persist this job's confirmed resume edits, then rescore this job only."""
     guidance = await _get_job_match_improvement(
         candidate_id, rec_id, authorization=authorization
     )  # ownership check; no daily-limit mutation
@@ -2753,8 +2832,8 @@ async def improve_job_match(
                 status_code=422,
                 detail="Rejected change identifiers must be valid UUIDs.",
             ) from None
-    # Save the complete, candidate-edited uploaded-resume representation into
-    # both its parsed snapshot and the canonical candidate profile.
+    # Save this job's edited copy of the resume only. The canonical profile,
+    # other jobs' copies and the main chat are never changed from here.
     profile_updates = {
         **request.profile_updates,
         "confirmation_state": validated_confirmation_state,

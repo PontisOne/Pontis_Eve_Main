@@ -60,6 +60,9 @@ describe("JobsTab locked recommendations", () => {
       title: index < 3 ? `Engineer ${index + 1}` : "Locked Engineer",
       company: "Acme",
       description: "Build products",
+      location: "Remote",
+      salary: "$120,000",
+      skills: ["React"],
       match_score: index < 3 ? 0.9 : 0.86,
       locked: index >= 3,
     })));
@@ -82,9 +85,12 @@ describe("JobsTab locked recommendations", () => {
     expect(locked).toBeTruthy();
     expect(locked.textContent).toContain("Locked Engineer");
     expect(locked.textContent).toContain("86%");
-    expect(locked.textContent).toContain("Unlock this match");
+    expect(locked.textContent).toContain("Unlock");
     expect(locked.textContent).not.toContain("Acme");
-    expect(locked.textContent).toContain("Build products");
+    expect(locked.textContent).not.toContain("Build products");
+    expect(locked.textContent).not.toContain("Remote");
+    expect(locked.textContent).not.toContain("$120,000");
+    expect(locked.textContent).not.toContain("React");
     expect(locked.querySelector(".blur-\\[7px\\]")).toBeNull();
     expect(locked.querySelector("img")).toBeNull();
     expect(locked.getAttribute("aria-label")).not.toContain("Acme");

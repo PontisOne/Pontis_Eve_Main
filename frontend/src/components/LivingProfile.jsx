@@ -1473,15 +1473,6 @@ export function JobsTab({
                   ? Math.round(job.match_score * (job.match_score <= 1 ? 100 : 1))
                   : null;
               const lockedRingValue = Math.min(Math.max(lockedMatchValue ?? 0, 0), 100);
-              const lockedSkills = (Array.isArray(job.skills || job.skills_required)
-                ? (job.skills || job.skills_required)
-                : String(job.skills || job.skills_required || "").split(/[,\n]/))
-                .map((skill) => typeof skill === "string" ? skill.trim() : skill?.name || skill?.skill || "")
-                .filter(Boolean)
-                .slice(0, 6);
-              const lockedDescription = typeof (job.description || job.requirements) === "string"
-                ? (job.description || job.requirements).replace(/<[^>]*>/g, "").trim()
-                : "";
               return (
                 <button
                   key={job.id}
@@ -1491,21 +1482,10 @@ export function JobsTab({
                   onClick={onLockedJobClick}
                   className="relative w-full overflow-hidden rounded-xl border border-black/[0.06] bg-white text-left shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#62578F]"
                 >
-                  <span className="block p-3">
-                    <span className="flex items-start justify-between gap-3">
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[15px] font-semibold text-[#1F1F1F]">{job.title || "Role"}</span>
-                        <span className="mt-1 block text-[12px] text-[#4A4A48]">{job.location || "Location not specified"}</span>
-                      </span>
-                      <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-[#F2F0F8] px-2.5 py-1 text-[11px] font-semibold text-[#62578F]"><LockKeyhole className="h-3 w-3" />Unlock</span>
-                    </span>
-                    {job.salary && <span className="mt-2 block text-[12px] font-medium text-[#1F1F1F]">{job.salary}</span>}
-                    {lockedDescription && <span className="mt-2 block line-clamp-3 text-[12px] leading-relaxed text-[#4A4A48]">{lockedDescription}</span>}
-                    {lockedSkills.length > 0 && <span className="mt-2 flex flex-wrap gap-1.5">{lockedSkills.map((skill) => <span key={skill} className="rounded-full bg-black/[0.04] px-2 py-1 text-[10.5px] text-[#4A4A48]">{skill}</span>)}</span>}
-                    <span className="mt-3 flex items-center gap-2 text-[11px] text-[#62578F]">Unlock this match · View plans</span>
-                  </span>
-                  <span className="absolute right-3 top-3">
-                    {lockedMatchValue != null && (
+                  <span className="flex items-center gap-3 p-3">
+                    <span className="min-w-0 flex-1 truncate text-[15px] font-semibold text-[#1F1F1F]">{job.title || "Role"}</span>
+                    <span className="shrink-0">
+                      {lockedMatchValue != null && (
                       <span className="relative flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-[#1F2621] shadow-sm">
                         <svg
                           className="absolute inset-1.5 h-[calc(100%-0.75rem)] w-[calc(100%-0.75rem)] -rotate-90"
@@ -1538,7 +1518,9 @@ export function JobsTab({
                           {lockedMatchValue}%
                         </span>
                       </span>
-                    )}
+                      )}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-[#F2F0F8] px-2.5 py-1 text-[11px] font-semibold text-[#62578F]"><LockKeyhole className="h-3 w-3" />Unlock</span>
                   </span>
                 </button>
               );
