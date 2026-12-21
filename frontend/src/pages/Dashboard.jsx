@@ -122,6 +122,8 @@ const CHAT_PROGRESS_POLL_MS = 500;
 // When Eve's search for fresh matches outlasts the chat reply, reload New
 // jobs after it should have finished.
 const JOBS_RELOAD_AFTER_SEARCH_MS = [45000, 90000];
+// After this long with no new chat message, Eve checks in on their progress.
+const CHECK_IN_AFTER_MS = 30 * 60 * 1000;
 // Stages during which a profile edit is being written: the turn can't be
 // paused then, because the change would land without the candidate knowing.
 const CHAT_EDIT_LOCKED_STAGES = new Set(["found", "saving", "verifying", "confirming", "showing"]);
@@ -822,6 +824,42 @@ function Dashboard() {
       })
       .catch(() => undefined);
   }, [candidateId, chatRestored, availableJobs.length, getChatSessionId]);
+
+  // After half an hour with no new message, Eve drops a note on their
+  // progress and asks her next question. Every new message restarts the
+  // wait; the backend decides whether a check-in is due and stops after a
+  // few unanswered ones.
+  const [checkInRound, setCheckInRound] = React.useState(0);
+  React.useEffect(() => {
+    if (!candidateId || !chatRestored || sending || !chats.length) return undefined;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      axios
+        .post(`${API}/candidate/${candidateId}/chat/check-in`, null, {
+          params: { session_id: getChatSessionId() },
+          __eveSilentError: true,
+        })
+        .then((res) => {
+          if (cancelled) return;
+          const reply = res.data?.reply;
+          if (!res.data?.created || !reply) {
+            setCheckInRound((round) => round + 1);
+            return;
+          }
+          setChats((prev) => [
+            ...prev,
+            { id: `check-in-${Date.now()}`, sender: "eve", content: repairMojibake(reply), reveal: true },
+          ]);
+        })
+        .catch(() => {
+          if (!cancelled) setCheckInRound((round) => round + 1);
+        });
+    }, CHECK_IN_AFTER_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [candidateId, chatRestored, sending, chats.length, checkInRound, getChatSessionId]);
 
   // Opportunities count
   React.useEffect(() => {
