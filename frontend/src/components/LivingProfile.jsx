@@ -325,6 +325,29 @@ export function isProfileTextUpdated(text, highlights = []) {
   });
 }
 
+function profileRoleKey(value) {
+  return String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/**
+ * True when a chat edit targeted one of `fields` ("start", "end", "title",
+ * "company" or "line") on this role. Dates are shown formatted, so a start
+ * date edit is matched by its target rather than by its text.
+ */
+export function isRoleFieldUpdated(exp, fields, highlights = []) {
+  const company = profileRoleKey(exp?.company);
+  const titles = [exp?.title, ...(exp?.projects || []).map((project) => project?.title)]
+    .map(profileRoleKey)
+    .filter(Boolean);
+  return highlights.some((highlight) => {
+    const target = highlight?.target;
+    if (!target || !fields.includes(target.field)) return false;
+    if (profileRoleKey(target.company) !== company) return false;
+    const title = profileRoleKey(target.title);
+    return !title || titles.includes(title);
+  });
+}
+
 function descriptionLines(description) {
   return String(description || "")
     .split(PROFILE_LINE_SPLIT)
@@ -368,15 +391,20 @@ function ResumeExperienceEntry({ exp, highlights = [] }) {
     >
       <span className="absolute -left-[4.5px] top-1.5 h-2 w-2 rounded-full border-2 border-[#7B6FB8] bg-[#FDFDFC]" />
       <div className="flex flex-col gap-1 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
-        <h4 className={`text-[14px] font-semibold leading-snug text-[#1F1F1F]${isProfileTextUpdated(exp.title, highlights) ? " profile-line--updated" : ""}`}>
+        <h4 className={`text-[14px] font-semibold leading-snug text-[#1F1F1F]${isProfileTextUpdated(exp.title, highlights) || isRoleFieldUpdated(exp, ["title"], highlights) ? " profile-line--updated" : ""}`}>
           {exp.title || "Role not provided"}
         </h4>
         {exp.dates && (
-          <p className="shrink-0 text-[11.5px] font-medium text-[#777774]">{exp.dates}</p>
+          <p
+            data-testid={`experience-dates-${exp.id}`}
+            className={`shrink-0 text-[11.5px] font-medium text-[#777774]${isRoleFieldUpdated(exp, ["start", "end"], highlights) ? " profile-line--updated" : ""}`}
+          >
+            {exp.dates}
+          </p>
         )}
       </div>
       {exp.company && (
-        <p className={`mt-0.5 text-[12.5px] font-medium text-[#6A5E9D]${isProfileTextUpdated(exp.company, highlights) ? " profile-line--updated" : ""}`}>{exp.company}</p>
+        <p className={`mt-0.5 text-[12.5px] font-medium text-[#6A5E9D]${isProfileTextUpdated(exp.company, highlights) || isRoleFieldUpdated(exp, ["company"], highlights) ? " profile-line--updated" : ""}`}>{exp.company}</p>
       )}
       {exp.projects?.length > 0 && (
         <div className="mt-3 space-y-3">
@@ -946,6 +974,9 @@ export function ProfileTab({
   onProfileUpdated,
   highlightedSections = [],
   highlights = [],
+  // Sections whose change is marked on the exact line or field: they show the
+  // "Updated" badge but not the whole-section glow.
+  quietSections = [],
 }) {
   const profile = normalizeProfileForDisplay(user);
   // The active dashboard candidate is authoritative. Profile data can be a
@@ -963,6 +994,7 @@ export function ProfileTab({
     if (!highlights.length) return;
     const hidden = groupedExperience.slice(DEFAULT_VISIBLE_EXPERIENCES);
     const touched = hidden.some((exp) =>
+      isRoleFieldUpdated(exp, ["start", "end", "title", "company", "line"], highlights) ||
       [exp.title, exp.company, ...(exp.projects || []).flatMap((project) => descriptionLines(project.description))]
         .some((text) => isProfileTextUpdated(text, highlights)),
     );
@@ -1066,7 +1098,7 @@ export function ProfileTab({
         })()}
       </section>
 
-      <section id={profileSectionId("work-experience")} className={highlightedSections.includes("profile-work-experience") ? "profile-section--highlighted" : ""}>
+      <section id={profileSectionId("work-experience")} className={highlightedSections.includes("profile-work-experience") && !quietSections.includes("profile-work-experience") ? "profile-section--highlighted" : ""}>
         <div className="flex items-start justify-between gap-4">
           <SectionLabel updated={highlightedSections.includes("profile-work-experience")}>Work Experience</SectionLabel>
           {experienceCount > DEFAULT_VISIBLE_EXPERIENCES && (
@@ -2835,6 +2867,7 @@ export default function LivingProfile({
   const profileContentRef = React.useRef(null);
   const [highlightedSections, setHighlightedSections] = React.useState([]);
   const [highlights, setHighlights] = React.useState([]);
+  const [quietSections, setQuietSections] = React.useState([]);
   const highlightTimeoutRef = React.useRef(null);
   const [pdfGenerating, setPdfGenerating] = React.useState(false);
 
@@ -2851,6 +2884,7 @@ export default function LivingProfile({
       if (!targets.length) return;
       setHighlightedSections(sections);
       setHighlights(profileNavigationRequest?.highlights || []);
+      setQuietSections(profileNavigationRequest?.quietSections || []);
       const containerRect = container.getBoundingClientRect();
       const targetRect = targets[0].getBoundingClientRect();
       const visible = targetRect.top >= containerRect.top && targetRect.bottom <= containerRect.bottom;
@@ -2873,6 +2907,7 @@ export default function LivingProfile({
       highlightTimeoutRef.current = window.setTimeout(() => {
         setHighlightedSections([]);
         setHighlights([]);
+        setQuietSections([]);
       }, duration);
     });
     return () => window.cancelAnimationFrame(frame);
@@ -2955,6 +2990,7 @@ export default function LivingProfile({
               onProfileUpdated={onProfileUpdated}
               highlightedSections={highlightedSections}
               highlights={highlights}
+              quietSections={quietSections}
             />
           )}
           {activeTab === "jobs" && (

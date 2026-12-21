@@ -48,6 +48,9 @@ RESUME_PROCESSING_FAILED_ERROR = (
 # app/profile/eve_ai.py). Only generated tokens are billed. The second value
 # is used once, when the first reply is not a readable JSON object.
 RESUME_PARSE_MAX_TOKENS = (12000, 16000)
+# Resume text sent to Sarvam for parsing. High enough that long resumes
+# (10+ pages) are parsed whole instead of losing their later sections.
+RESUME_PARSE_INPUT_CHARS = 100_000
 
 
 def _normalized_email(value: Any) -> str:
@@ -185,8 +188,7 @@ async def parse_resume_with_llm(
         "endpoint": endpoint,
         "request_id": request_id or str(uuid.uuid4()),
     }
-    input_limit = 12000
-    sent_text = resume_text[:input_limit]
+    sent_text = resume_text[:RESUME_PARSE_INPUT_CHARS]
     logger.info(
         "[resume] sarvam_input chars=%d sent_chars=%d truncated=%s",
         len(resume_text),

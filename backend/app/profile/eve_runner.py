@@ -21,6 +21,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from sqlalchemy import text
@@ -31,6 +32,7 @@ from app.profile import (
     eve_context,
     resume_update,
     role_evidence,
+    story_review,
 )
 from app.profile.role_evaluation import (
     evidence_fingerprint,
@@ -311,11 +313,93 @@ def experience_is_frozen(
     A profile saved before resume fingerprints were recorded counts as having
     the same resume.
     """
-    if not _experience_of(previous_writer) or new_voice_call:
-        return False
+    return (
+        experience_rebuild_reason(
+            previous_writer,
+            new_voice_call=new_voice_call,
+            resume_fingerprint=resume_fingerprint,
+            saved_resume_fingerprint=saved_resume_fingerprint,
+            edits=edits,
+        )
+        is None
+    )
+
+
+def experience_rebuild_reason(
+    previous_writer: dict[str, Any],
+    *,
+    new_voice_call: bool,
+    resume_fingerprint: str,
+    saved_resume_fingerprint: str,
+    edits: list[dict[str, Any]],
+) -> str | None:
+    """Why this run may rewrite the experience lines; None when it may not."""
+    if not _experience_of(previous_writer):
+        return "first profile"
+    if new_voice_call:
+        return "new voice call"
     if saved_resume_fingerprint and saved_resume_fingerprint != resume_fingerprint:
-        return False
-    return not any("work_experience" in _as_dict(edit.get("changes")) for edit in edits)
+        return "new resume"
+    if any("work_experience" in _as_dict(edit.get("changes")) for edit in edits):
+        return "manual experience edit"
+    return None
+
+
+def _role_key(role: dict[str, Any]) -> tuple[str, str]:
+    def norm(value: Any) -> str:
+        return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+    return norm(role.get("company")), norm(role.get("title"))
+
+
+def _has_lines(role: dict[str, Any]) -> bool:
+    if str(role.get("scope") or "").strip():
+        return True
+    return any(
+        str((bullet.get("text") if isinstance(bullet, dict) else bullet) or "").strip()
+        for bullet in role.get("bullets") or []
+    )
+
+
+def keep_role_lines(
+    writer: dict[str, Any], previous_writer: dict[str, Any]
+) -> list[str]:
+    """Give back the lines of a role a rebuild left empty; returns the roles.
+
+    A rebuild (new call, new resume, manual edit) may reword a role's lines,
+    but it never wipes them: the lines come from the resume and the call, and
+    only the candidate can remove one, through an explicit chat edit. That
+    edit is an override re-applied on every save, so it still wins.
+    """
+    experience = _as_dict(writer.get("display")).get("experience")
+    if not isinstance(experience, list):
+        return []
+    previous_roles = [
+        role for role in _experience_of(previous_writer) if isinstance(role, dict)
+    ]
+    restored: list[str] = []
+    for role in experience:
+        if not isinstance(role, dict) or _has_lines(role):
+            continue
+        company, title = _role_key(role)
+        same = [
+            item
+            for item in previous_roles
+            if _has_lines(item) and _role_key(item) == (company, title)
+        ]
+        if not same and company:
+            by_company = [
+                item
+                for item in previous_roles
+                if _has_lines(item) and _role_key(item)[0] == company
+            ]
+            same = by_company if len(by_company) == 1 else []
+        if not same:
+            continue
+        role["scope"] = copy.deepcopy(same[0].get("scope"))
+        role["bullets"] = copy.deepcopy(same[0].get("bullets") or [])
+        restored.append(f"{role.get('title') or ''} at {role.get('company') or ''}")
+    return restored
 
 
 def keep_previous_experience(
@@ -433,8 +517,9 @@ async def run_latest(candidate_id: str) -> None:
         raw.get("eve_ai")
     ).get("writer_voice_fingerprint")
     evidence = role_evidence.build_role_evidence(candidate)
+    # Fingerprint the uploaded resume itself, never data a chat edit changes.
     resume_fingerprint = role_evidence.voice_fingerprint(
-        eve_context.resume_text(candidate)
+        eve_context.resume_identity_text(candidate)
     )
     chat_messages, _ = await eve_context.load_chat_history(
         deps.session_factory, candidate_id
@@ -484,10 +569,25 @@ async def run_latest(candidate_id: str) -> None:
         else None
     )
 
+    # The story reviewer runs alongside the writer, so it reads the profile
+    # as last saved; after a new resume, the new resume's own dates instead.
+    resume_is_new = resume_fingerprint != str(
+        _as_dict(raw.get("eve_ai")).get("writer_resume_fingerprint") or ""
+    )
+    timeline_writer = None if resume_is_new else previous_writer
+    review_inputs = {
+        "TODAY": date.today().isoformat(),
+        "RESUME": inputs["RESUME"],
+        "PROFILE": _as_dict(_as_dict(timeline_writer).get("display")),
+        "TIMELINE_FACTS": story_review.candidate_timeline(candidate, timeline_writer),
+        "VOICE_TRANSCRIPT": inputs["VOICE_TRANSCRIPT"],
+        "CHAT_TRANSCRIPT": inputs["CHAT_TRANSCRIPT"],
+    }
+
     analyst: dict[str, Any] | None = None
     writer: dict[str, Any] | None = None
     errors: list[str] = []
-    results: list[dict[str, Any] | BaseException] = await asyncio.gather(
+    results: list[dict[str, Any] | BaseException | None] = await asyncio.gather(
         eve_ai.run_analyst(deps.client, deps.model, inputs),
         eve_ai.run_writer(deps.client, deps.model, inputs),
         asyncio.sleep(0, result=cached_role_evaluation)
@@ -495,9 +595,21 @@ async def run_latest(candidate_id: str) -> None:
         else eve_ai.run_role_evaluation(deps.client, deps.model, inputs)
         if primary_role
         else asyncio.sleep(0, result=None),
+        story_review.run_story_review(deps.client, deps.model, review_inputs),
         return_exceptions=True,
     )
-    analyst_result, writer_result, role_evaluation = results
+    analyst_result, writer_result, role_evaluation, review_result = results
+    review: dict[str, Any] | None = None
+    if isinstance(review_result, BaseException):
+        # Not an error for the run: the chat keeps the last good review and
+        # the timeline facts are computed again at chat time.
+        logger.warning(
+            "[eve-runner] story review failed candidate=%s seq=%d; keeping last review",
+            candidate_id,
+            seq,
+        )
+    else:
+        review = review_result
     if isinstance(analyst_result, BaseException):
         errors.append(f"analyst: {type(analyst_result).__name__}")
         logger.warning(
@@ -518,7 +630,7 @@ async def run_latest(candidate_id: str) -> None:
         writer = await _complete_writer(
             deps, candidate_id, inputs, writer_result, evidence, new_voice_call
         )
-        if experience_is_frozen(
+        rebuild_reason = experience_rebuild_reason(
             previous_writer,
             new_voice_call=new_voice_call,
             resume_fingerprint=resume_fingerprint,
@@ -526,10 +638,24 @@ async def run_latest(candidate_id: str) -> None:
                 _as_dict(raw.get("eve_ai")).get("writer_resume_fingerprint") or ""
             ),
             edits=edits,
-        ):
+        )
+        if rebuild_reason is None:
             # A chat message never rewords experience; explicit chat edits
             # are re-applied on top of these lines when the run is saved.
             keep_previous_experience(writer, previous_writer)
+            logger.info(
+                "[eve-runner] experience kept candidate=%s seq=%d", candidate_id, seq
+            )
+        else:
+            restored = keep_role_lines(writer, previous_writer)
+            logger.info(
+                "[eve-runner] experience rebuilt candidate=%s seq=%d reason=%s "
+                "roles_kept_lines=%d",
+                candidate_id,
+                seq,
+                rebuild_reason,
+                len(restored),
+            )
         # A replaced resume never drops a role or skill on its own: it stays
         # until the candidate tells Eve to remove it.
         resume_update.keep_unconfirmed(writer, previous_writer, raw)
@@ -546,6 +672,7 @@ async def run_latest(candidate_id: str) -> None:
         analyst=analyst,
         writer=writer,
         role_evaluation=role_evaluation,
+        story_review=review,
         seen_candidate_messages=len(candidate_messages) if writer is not None else seen,
         consumed_edit_seqs=[int(edit.get("seq") or 0) for edit in edits]
         if writer is not None
@@ -932,6 +1059,7 @@ async def _save(
     previous_certifications: list[str] | None = None,
     new_messages_text: str = "",
     role_evaluation: dict[str, Any] | None = None,
+    story_review: dict[str, Any] | None = None,
     voice_fingerprint: str = "",
     resume_fingerprint: str = "",
 ) -> bool:
@@ -956,6 +1084,8 @@ async def _save(
             eve_ai_patch: dict[str, Any] = {"input_seq": seq}
             if role_evaluation is not None:
                 eve_ai_patch["role_evaluation"] = role_evaluation
+            if story_review is not None:
+                eve_ai_patch["story_review"] = story_review
             if analyst is not None:
                 # The analyst guides Eve's questions only. Profile strength is
                 # computed from the saved profile (app.profile.profile_meter).

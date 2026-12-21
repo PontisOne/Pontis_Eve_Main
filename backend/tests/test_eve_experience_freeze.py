@@ -71,7 +71,7 @@ def _absorbed(**eve_ai: Any) -> dict[str, Any]:
 
 
 def _resume_fingerprint(candidate: dict[str, Any]) -> str:
-    return role_evidence.voice_fingerprint(eve_context.resume_text(candidate))
+    return role_evidence.voice_fingerprint(eve_context.resume_identity_text(candidate))
 
 
 @pytest.mark.asyncio

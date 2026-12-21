@@ -58,6 +58,67 @@ _RESULT_WORDS = re.compile(
 )
 _HAS_NUMBER = re.compile(r"\d")
 
+# Digits that say *when* or *which version*, never *how much*: years, dates,
+# and tool or standard versions ("Python 3", "ISO 27001", "HTML5", "Q3").
+# They are removed before the result-number check so "Worked with Python 3
+# since 2021" no longer passes as a measured result.
+_DATE_DIGITS = re.compile(
+    r"\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b"  # 01/02/2023
+    r"|\b(?:19|20)\d{2}[/.-]\d{1,2}\b"  # 2023-01
+    r"|\b\d{1,2}[/.-](?:19|20)\d{2}\b"  # 01/2023
+    r"|'\d{2}\b"  # '21
+    # 1998, 2023 - but not money or a count: "$2000", "2000 users", "2000+".
+    r"|(?<![$₹€£,.\d])\b(?:19[5-9]\d|20\d{2})\b(?![,.]?\d)"
+    r"(?!\s*(?:\+|%|k\b|x\b|users?|customers?|clients?|people|members|"
+    r"students|patients|employees|orders|transactions|downloads|installs|"
+    r"leads|tickets|requests|records|hours|units|stores|sites|accounts|"
+    r"subscribers|followers|visitors|calls|deals|candidates|hires|projects|"
+    r"schools|cities|branches|outlets|rupees|dollars|inr|usd))",
+    re.IGNORECASE,
+)
+_VERSIONED_NAME = re.compile(
+    r"(?:\b(?:python|java|javascript|angular|angularjs|vue|vuejs|react|reactjs|"
+    r"node|nodejs|php|ruby|rails|django|flask|spring|spring boot|swift|kotlin|"
+    r"scala|perl|golang|rust|ios|android|windows|ubuntu|centos|rhel|debian|"
+    r"macos|office|microsoft|dynamics|excel|html|css|ecmascript|oauth|http|"
+    r"ipv|web|bootstrap|laravel|tensorflow|pytorch|gpt|llama|gemini|claude|"
+    r"mysql|postgres|postgresql|mongodb|redis|elasticsearch|kafka|spark|"
+    r"hadoop|jdk|jre|iso|itil|sap|oracle|sql server|unity|unreal|cobol|"
+    r"selenium|junit|jest|webpack|docker|kubernetes|terraform|ansible|jenkins|"
+    r"tableau|power bi|sharepoint|salesforce)|\.net|\bc\+\+)[\s-]*v?\d+(?:\.\d+)*\+?",
+    re.IGNORECASE,
+)
+_ALNUM_TOKEN = re.compile(r"[A-Za-z0-9]*\d[A-Za-z0-9]*(?:\.\d+)*")
+# A digit with one of these suffixes is a quantity, a rank or a measure:
+# 10x, 5k, 2M, 3cr, 12LPA, 1st, 200ms, 4GB.
+_QUANTITY_TOKEN = re.compile(
+    r"\d+(?:\.\d+)?(?:x|k|m|mn|mm|b|bn|cr|crore|l|lac|lakh|lakhs|lpa|"
+    r"st|nd|rd|th|ms|s|sec|secs|min|mins|h|hr|hrs|kb|mb|gb|tb|pb)",
+    re.IGNORECASE,
+)
+
+
+def _has_result_number(text: str) -> bool:
+    """Whether ``text`` holds a number that measures something.
+
+    Years, dates and version numbers are ignored; any other digit still
+    counts (team sizes, percentages, money, users, ranks, grades).
+    """
+    if not text or not _HAS_NUMBER.search(text):
+        return False
+    stripped = _VERSIONED_NAME.sub(" ", _DATE_DIGITS.sub(" ", text))
+
+    def _drop_codes(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.isdigit() or _QUANTITY_TOKEN.fullmatch(token):
+            return token
+        if re.fullmatch(r"\d+(?:\.\d+)+", token):  # 4.5, 2.5 (ratings, money)
+            return token
+        return " "  # HTML5, S3, EC2, Q3, B2B, v2.1
+
+    return bool(_HAS_NUMBER.search(_ALNUM_TOKEN.sub(_drop_codes, stripped)))
+
+
 _GENERIC_TEXT = {
     "n a",
     "na",
@@ -232,7 +293,7 @@ def _writer_roles(display: dict[str, Any]) -> list[_Role]:
                 continue
             bullets.append(text)
             status = bullet.get("number_status") if isinstance(bullet, dict) else None
-            if status in {"stated", "approximate"} or _HAS_NUMBER.search(text):
+            if status in {"stated", "approximate"} or _has_result_number(text):
                 numbered += 1
         role = _Role(
             title=_text(item.get("title")),
@@ -266,7 +327,7 @@ def _legacy_roles(candidate: dict[str, Any], parsed: dict[str, Any]) -> list[_Ro
                 item.get("start_date"), item.get("startDate"), item.get("dates")
             ),
             description=description,
-            numbered_bullets=1 if _HAS_NUMBER.search(description) else 0,
+            numbered_bullets=1 if _has_result_number(description) else 0,
         )
         if role.title or role.company:
             roles.append(role)
@@ -569,7 +630,7 @@ def _recent_impact(v: MeterView) -> list[_Check]:
             ),
             _Check(
                 5,
-                bool(_HAS_NUMBER.search(body) or _RESULT_WORDS.search(body)),
+                bool(_has_result_number(body) or _RESULT_WORDS.search(body)),
                 "what came of that project, such as a result, users, a grade or prize",
             ),
         ]
@@ -590,7 +651,7 @@ def _recent_impact(v: MeterView) -> list[_Check]:
         ),
         _Check(
             4,
-            bool(recent and (recent.numbered_bullets or _HAS_NUMBER.search(body))),
+            bool(recent and (recent.numbered_bullets or _has_result_number(body))),
             "one result from their most recent role, with a rough number",
         ),
     ]
@@ -771,6 +832,50 @@ def _apply_switch_caps(
         )
 
 
+_MATCH_FILLER = frozenset(
+    "a an and the of in with for to on using skills skill experience knowledge".split()
+)
+
+
+def _competency_words(value: Any) -> frozenset[str]:
+    """Meaningful words, singular ("stakeholders" and "stakeholder" match)."""
+    return frozenset(
+        w[:-1] if len(w) > 3 and w.endswith("s") else w
+        for w in _key(value).split()
+        if w not in _MATCH_FILLER
+    )
+
+
+def _competency_shown(required: str, demonstrated: list[str]) -> bool:
+    """Whether a required competency appears in the demonstrated list.
+
+    The role evaluator writes both lists in free text, so the same skill can
+    be spelled differently ("ReactJS" vs "React", or "React" vs "Frontend
+    development with React"). Exact matches still count; alias spellings and
+    a phrase that contains the other one's words now count too.
+    """
+    from skill_normalization import canonical_skill_key
+
+    required_key = _key(required)
+    required_canonical = canonical_skill_key(required)
+    required_words = _competency_words(required)
+    for item in demonstrated:
+        if _key(item) == required_key or (
+            required_canonical and canonical_skill_key(item) == required_canonical
+        ):
+            return True
+        words = _competency_words(item)
+        if not words or not required_words:
+            continue
+        # The shown item names everything the requirement names, or it names
+        # more than half of the requirement and nothing outside it.
+        if required_words <= words:
+            return True
+        if words <= required_words and len(words) * 2 > len(required_words):
+            return True
+    return False
+
+
 def label_for(percent: int) -> str:
     if percent >= STRONG_THRESHOLD:
         return "Strong"
@@ -814,17 +919,19 @@ def calculate_profile_meter(
         # Role evaluation is advisory input, never an independent score. It
         # only tightens existing role-dependent checks when validated evidence
         # is available; unsupported roles retain the generic meter behavior.
-        demonstrated = {
-            re.sub(r"[^a-z0-9]+", " ", str(item).casefold()).strip()
-            for item in role_evaluation["demonstrated"]
-        }
+        demonstrated = [str(item) for item in role_evaluation["demonstrated"]]
         relevant = {
-            re.sub(r"[^a-z0-9]+", " ", str(item["name"]).casefold()).strip()
+            re.sub(r"[^a-z0-9]+", " ", str(item["name"]).casefold()).strip(): str(
+                item["name"]
+            )
             for item in role_evaluation["competencies"]
             if item["importance"] == "required"
         }
         if relevant:
-            relevant_coverage = len(demonstrated & relevant) / len(relevant)
+            shown = sum(
+                1 for name in relevant.values() if _competency_shown(name, demonstrated)
+            )
+            relevant_coverage = shown / len(relevant)
             dimensions["skills_depth"]["role_relevance"] = round(
                 relevant_coverage * 100
             )
@@ -857,7 +964,7 @@ def calculate_profile_meter(
     if not view.employment_types:
         percent = min(percent, 95)
     if not recent_role or not (
-        recent_role.numbered_bullets or _HAS_NUMBER.search(recent_body)
+        recent_role.numbered_bullets or _has_result_number(recent_body)
     ):
         percent = min(percent, 95)
     writer = _as_dict(raw.get("profile_writer"))

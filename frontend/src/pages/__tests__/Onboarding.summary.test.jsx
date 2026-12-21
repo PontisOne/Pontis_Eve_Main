@@ -617,14 +617,14 @@ describe("Upload page Back button", () => {
 
   afterEach(() => { document.body.innerHTML = ""; });
 
-  it("navigates to the previous onboarding step (step 1) when Back is clicked", async () => {
+  it("navigates to the previous onboarding step when Back is clicked", async () => {
     saveOnboardingState({ step: 2, authenticated: true });
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = ReactDOM.createRoot(container);
     act(() => { root.render(<Onboarding />); });
 
-    const backBtn = await waitForElement(container, '[data-testid="onboarding-upload-back"]');
+    const backBtn = await waitForElement(container, '[data-testid="onboarding-step-back"]');
     expect(container.querySelector('[data-testid="onboarding-step-2"]')).toBeTruthy();
 
     // Back button must be in the header (top-left), not inside the upload content

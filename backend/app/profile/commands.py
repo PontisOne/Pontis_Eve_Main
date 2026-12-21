@@ -1285,6 +1285,40 @@ def build_view(payload: dict[str, Any]) -> dict[str, Any]:
     return view
 
 
+def role_target(role: dict, field: str, value: str = "") -> dict[str, str]:
+    """Which role and which part of it a chat edit changed, for the highlight.
+
+    A title or company edit names the role by its new value, since that is
+    what the profile shows once the edit is saved.
+    """
+    return {
+        "company": value if field == "company" else str(role.get("company") or ""),
+        "title": value if field == "title" else str(role.get("title") or ""),
+        "field": field,
+    }
+
+
+_VIEW_SECTIONS = {
+    "experience": EXPERIENCE_SECTION,
+    "education": EDUCATION_SECTION,
+}
+
+
+def replaced_sections(
+    view: dict[str, Any], pattern: re.Pattern[str], replacement: str
+) -> list[str]:
+    """The sections a rename really changes, in profile order."""
+    sections: list[str] = []
+    for name, value in view.items():
+        section = _VIEW_SECTIONS.get(name) or FIELD_SECTIONS.get(name)
+        if not section or section in sections:
+            continue
+        _, count = replace_in(copy.deepcopy(value), pattern, replacement)
+        if count:
+            sections.append(section)
+    return sections
+
+
 @dataclass
 class ResolvedCommand:
     op: dict[str, Any]
@@ -1440,6 +1474,7 @@ def resolve(planned: dict[str, Any], view: dict[str, Any]) -> ResolvedCommand:
             {**base, "type": "replace_text", "find": find, "replace": replacement},
             {
                 "section": None,
+                "sections": replaced_sections(view, pattern, replacement),
                 "label": "Everywhere on your profile",
                 "before": find,
                 "after": replacement,
@@ -1473,8 +1508,11 @@ def resolve(planned: dict[str, Any], view: dict[str, Any]) -> ResolvedCommand:
                 "label": f"{_role_label(role)} · {name.replace('_', ' ')}",
                 "before": role.get(name),
                 "after": value,
-                "highlight": value,
+                # Dates are shown formatted ("Jun 2021"), so the raw value
+                # would match nothing; the target points at the field itself.
+                "highlight": None if name in {"start", "end"} else value,
                 "match": "substring",
+                "target": role_target(role, name, value),
             },
         )
 
@@ -1498,6 +1536,7 @@ def resolve(planned: dict[str, Any], view: dict[str, Any]) -> ResolvedCommand:
                 "before": old,
                 "after": new_text,
                 "highlight": new_text,
+                "target": role_target(role, "line"),
             },
         )
 
@@ -1524,6 +1563,7 @@ def resolve(planned: dict[str, Any], view: dict[str, Any]) -> ResolvedCommand:
                 "before": None,
                 "after": new_text,
                 "highlight": new_text,
+                "target": role_target(role, "line"),
             },
         )
 

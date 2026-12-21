@@ -42,6 +42,7 @@ from app.profile import (
     eve_prompts,
     eve_runner,
     resume_update,
+    story_review,
 )
 from app.profile.role_evaluation import (
     evidence_fingerprint,
@@ -80,7 +81,11 @@ SEARCH_PLAN = (
     "the way a person would. If what they said does not quite make sense, "
     "does not fit your question, or seems to clash with their resume or "
     "profile, do not guess and do not silently go along with it: say back "
-    "what you think they mean in a few words and ask if that is right. Their "
+    "what you think they mean in a few words and ask if that is right. Keep "
+    "their whole story in mind, not only the last message: if something in "
+    "their resume, call or profile stands out when you read it against "
+    "today's date and against each other, and it matters for their search, "
+    "it is yours to notice and ask about, even if no note mentions it. Their "
     "search still needs a few details (roles, where they want to work, work "
     "mode, availability, pay, employment type, work authorization when it "
     "matters), but pick them up one at a time when the conversation opens a "
@@ -1406,6 +1411,31 @@ def _strength(
     return percent, label
 
 
+def story_notes(
+    candidate: dict[str, Any],
+    writer: dict[str, Any],
+    review: Any,
+    *,
+    known: KnownFacts,
+    asked_before: list[str],
+) -> str:
+    """The prepared questions Eve has not raised yet, as system-note text.
+
+    Timeline facts come from the profile as it is now; the last story review
+    adds its own observations and says which ones are already answered. A
+    question Eve already asked in this chat or on the call is left out even
+    before the next review catches up.
+    """
+    prepared = story_review.prepared_questions(
+        story_review.candidate_timeline(candidate, writer),
+        eve_context._as_dict(review),
+        skip=lambda ask: detail_already_covered(
+            ask, known=known, asked_before=asked_before
+        ),
+    )
+    return story_review.format_prepared_notes(prepared)
+
+
 def chat_system_prompt(rendered_prompt: str) -> str:
     """The filled chat prompt, then the app guide, then the conversation plan."""
     return (
@@ -1456,6 +1486,13 @@ async def build_context(candidate_id: str) -> ChatContext:
     job_rows, passed_rows = await load_job_rows(candidate_id, candidate)
     job_matches = format_job_context(job_rows, passed_rows)
     notes = eve_context.build_system_notes(
+        prepared=story_notes(
+            candidate,
+            writer,
+            eve_ai_state.get("story_review"),
+            known=known,
+            asked_before=asked_before,
+        ),
         writer=writer,
         analyst=analyst,
         meter=meter,

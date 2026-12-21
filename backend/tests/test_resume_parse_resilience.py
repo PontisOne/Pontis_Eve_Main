@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from app.resumes.service import (
+    RESUME_PARSE_INPUT_CHARS,
     RESUME_PARSE_MAX_TOKENS,
     RESUME_UNREADABLE_ERROR,
     extract_resume_text,
@@ -41,8 +42,11 @@ def _client(create):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("resume_length", [11999, 12001])
-async def test_sarvam_receives_current_12000_character_resume_limit(resume_length, caplog):
+@pytest.mark.parametrize(
+    "resume_length",
+    [12001, RESUME_PARSE_INPUT_CHARS - 1, RESUME_PARSE_INPUT_CHARS + 1],
+)
+async def test_sarvam_receives_long_resume_up_to_input_limit(resume_length, caplog):
     caplog.set_level(logging.INFO)
     captured = {}
     create = AsyncMock(return_value=_completion('{"name": "Jane Doe"}'))
@@ -65,9 +69,11 @@ async def test_sarvam_receives_current_12000_character_resume_limit(resume_lengt
     await parse_resume_with_llm(resume_text, dependencies=dependencies)
 
     sent_text = captured["messages"][1]["content"]
-    assert sent_text == resume_text[:12000]
-    assert (len(sent_text) < len(resume_text)) is (resume_length > 12000)
-    expected_flag = "truncated=True" if resume_length > 12000 else "truncated=False"
+    limit = RESUME_PARSE_INPUT_CHARS
+    assert limit == 100_000
+    assert sent_text == resume_text[:limit]
+    assert (len(sent_text) < len(resume_text)) is (resume_length > limit)
+    expected_flag = "truncated=True" if resume_length > limit else "truncated=False"
     assert expected_flag in caplog.text
 
 

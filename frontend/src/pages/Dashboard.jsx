@@ -1127,12 +1127,27 @@ function Dashboard() {
   const showProfileEdit = React.useCallback((edit, key = "view") => {
     const sections = Array.isArray(edit?.sections) ? edit.sections : [];
     if (!sections.length) return;
-    const highlights = (edit.changes || [])
-      .filter((change) => change?.highlight)
-      .map((change) => ({ text: change.highlight, match: change.match || "line" }));
+    const changes = Array.isArray(edit.changes) ? edit.changes : [];
+    // A change carries the text to mark and, for a role, which role and field
+    // (a start date is shown formatted, so it is found by its target).
+    const highlights = changes
+      .filter((change) => change?.highlight || change?.target)
+      .map((change) => ({
+        text: change.highlight || "",
+        match: change.match || "line",
+        target: change.target || null,
+      }));
+    // Experience edits are marked on the exact line or date, so that section
+    // keeps only its "Updated" badge instead of glowing as a whole.
+    const experienceChanges = changes.filter((change) => change?.section === "profile-work-experience");
+    const quietSections = experienceChanges.length > 0 &&
+      experienceChanges.every((change) => change?.highlight || change?.target)
+      ? ["profile-work-experience"]
+      : [];
     setProfileNavigationRequest({
       sections,
       highlights,
+      quietSections,
       durationMs: PROFILE_EDIT_HIGHLIGHT_MS,
       requestId: `${Date.now()}-${key}`,
     });
