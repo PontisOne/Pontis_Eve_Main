@@ -170,7 +170,10 @@ class _JobsEndpointSession:
                 if entry[0] == params["cid"] and entry[2] == params["access_date"]
             ]
             return _EndpointResult(scalar_value=len(used))
-        if "SELECT cjr.id" in query and "candidate_job_recommendations cjr" in query:
+        if (
+            ("SELECT cjr.id" in query or "SELECT canonical.id" in query)
+            and "candidate_job_recommendations cjr" in query
+        ):
             if "jd.title, jd.description" in query:
                 return _EndpointResult(
                     rows=[
@@ -571,7 +574,14 @@ def test_jobs_exposes_all_matches_and_redacts_locked_free_jobs(monkeypatch):
     assert len(jobs) == 13
     assert [job["locked"] for job in jobs[:3]] == [False, False, False]
     assert all(job["locked"] for job in jobs[3:])
-    assert "title" not in jobs[3]
+    assert jobs[3]["title"] == "Job rec-3"
+    assert "company" not in jobs[3]
+    assert "company_name" not in jobs[3]
+    assert "company_alias" not in jobs[3]
+    assert "location" not in jobs[3]
+    assert "city" not in jobs[3]
+    assert "state" not in jobs[3]
+    assert "country" not in jobs[3]
     assert response.headers["x-total-matching-jobs"] == "13"
 
 

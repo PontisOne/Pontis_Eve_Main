@@ -7,6 +7,7 @@ candidate saw "Eve is currently unavailable" with no way forward.
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,6 +16,7 @@ from app.resumes.service import (
     RESUME_PARSE_MAX_TOKENS,
     RESUME_UNREADABLE_ERROR,
     extract_resume_text,
+    parse_resume_with_llm,
     run_resume_parse_in_background,
 )
 from fastapi import HTTPException
@@ -36,6 +38,37 @@ def _client(create):
     return SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume_length", [11999, 12001])
+async def test_sarvam_receives_current_12000_character_resume_limit(resume_length, caplog):
+    caplog.set_level(logging.INFO)
+    captured = {}
+    create = AsyncMock(return_value=_completion('{"name": "Jane Doe"}'))
+    create.side_effect = lambda **kwargs: (captured.update(kwargs) or _completion('{"name": "Jane Doe"}'))
+    dependencies = SimpleNamespace(
+        sarvam_model="sarvam-test-model",
+        openai_client=_client(create),
+        sanitize_profile_mapping=lambda value: value,
+        bad_request_error=type("BadRequestError", (Exception,), {}),
+        openai_rate_limit_error=type("RateLimitError", (Exception,), {}),
+        all_keys_rate_limited_error=type("AllKeysRateLimitedError", (Exception,), {}),
+        sarvam_authentication_error=type("SarvamAuthenticationError", (Exception,), {}),
+        sarvam_error=type("SarvamError", (Exception,), {}),
+        sarvam_rate_limit_error=type("SarvamRateLimitError", (Exception,), {}),
+        sarvam_timeout_error=type("SarvamTimeoutError", (Exception,), {}),
+        log_provider_exception=lambda *_args: None,
+    )
+    resume_text = "x" * resume_length
+
+    await parse_resume_with_llm(resume_text, dependencies=dependencies)
+
+    sent_text = captured["messages"][1]["content"]
+    assert sent_text == resume_text[:12000]
+    assert (len(sent_text) < len(resume_text)) is (resume_length > 12000)
+    expected_flag = "truncated=True" if resume_length > 12000 else "truncated=False"
+    assert expected_flag in caplog.text
 
 
 @pytest.mark.asyncio

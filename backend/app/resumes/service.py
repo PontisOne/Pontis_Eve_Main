@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -184,11 +185,19 @@ async def parse_resume_with_llm(
         "endpoint": endpoint,
         "request_id": request_id or str(uuid.uuid4()),
     }
+    input_limit = 12000
+    sent_text = resume_text[:input_limit]
+    logger.info(
+        "[resume] sarvam_input chars=%d sent_chars=%d truncated=%s",
+        len(resume_text),
+        len(sent_text),
+        len(sent_text) < len(resume_text),
+    )
     request_kwargs = {
         "model": dependencies.sarvam_model,
         "messages": [
             {"role": "system", "content": PARSE_SYSTEM},
-            {"role": "user", "content": resume_text[:12000]},
+            {"role": "user", "content": sent_text},
         ],
         "temperature": 0,
         "max_tokens": RESUME_PARSE_MAX_TOKENS[0],
@@ -199,6 +208,7 @@ async def parse_resume_with_llm(
     for attempt, max_tokens in enumerate(RESUME_PARSE_MAX_TOKENS, start=1):
         request_kwargs["max_tokens"] = max_tokens
         finish_reason = None
+        started = time.monotonic()
         try:
             resp = await dependencies.openai_client.chat.completions.create(
                 **request_kwargs
@@ -206,6 +216,14 @@ async def parse_resume_with_llm(
             choice = resp.choices[0]
             finish_reason = getattr(choice, "finish_reason", None)
             raw = choice.message.content or "{}"
+            logger.info(
+                "[resume] sarvam_response attempt=%d duration_ms=%d status=%s chars=%d finish_reason=%s",
+                attempt,
+                int((time.monotonic() - started) * 1000),
+                getattr(resp, "status_code", None),
+                len(raw),
+                finish_reason,
+            )
         except dependencies.bad_request_error:
             request_kwargs.pop("response_format", None)
             telemetry["is_fallback"] = True
@@ -225,6 +243,7 @@ async def parse_resume_with_llm(
                     detail="Resume parsing provider rejected the request.",
                 ) from retry_exc
         except (IndexError, AttributeError) as exc:
+            logger.warning("[resume] sarvam_response_invalid attempt=%d error=%s", attempt, type(exc).__name__)
             malformed_error = exc
             raw = None
         except (
@@ -246,7 +265,7 @@ async def parse_resume_with_llm(
                 status_code=502, detail="Resume parsing provider authentication failed."
             ) from exc
         except dependencies.sarvam_timeout_error as exc:
-            logger.warning("[parse-resume] Sarvam request timed out")
+            logger.warning("[parse-resume] Sarvam request timed out attempt=%d duration_ms=%d", attempt, int((time.monotonic() - started) * 1000))
             raise HTTPException(
                 status_code=502,
                 detail="Resume parsing provider timed out. Please retry.",
@@ -292,6 +311,8 @@ async def run_resume_parse_in_background(
     if candidate_id in active_candidates:
         return
     active_candidates.add(candidate_id)
+    started = time.monotonic()
+    logger.info("[resume-background] started candidate_id=%s bytes=%d", candidate_id, len(file_bytes))
     try:
         extension = Path(filename).suffix.lower()
         resume_text, _ = dependencies.extract_resume_text(file_bytes, extension)
@@ -371,14 +392,14 @@ async def run_resume_parse_in_background(
                 candidate_id,
             )
             asyncio.create_task(dependencies.run_profile_ai(candidate_id))
-        logger.info("[resume-background] completed candidate_id=%s", candidate_id)
+        logger.info("[resume-background] completed candidate_id=%s duration_ms=%d", candidate_id, int((time.monotonic() - started) * 1000))
         asyncio.ensure_future(dependencies.trigger_matching(candidate_id))
         if dependencies.seed_employment_gaps:
             asyncio.ensure_future(
                 dependencies.seed_employment_gaps(candidate_id, parsed)
             )
     except Exception:
-        logger.exception("[resume-background] failed candidate_id=%s", candidate_id)
+        logger.exception("[resume-background] failed candidate_id=%s duration_ms=%d", candidate_id, int((time.monotonic() - started) * 1000))
         async with dependencies.session_local() as db:
             await db.execute(
                 text(

@@ -1514,7 +1514,6 @@ async def get_candidate_jobs(
             return {
                 "id": str(r["rec_id"]),
                 "title": r["title"] or "",
-                "location": r["location"] or "",
                 "salary": r["salary_range"] or "",
                 "employment_type": r["employment_type"] or None,
                 "remote_policy": r["remote_policy"] or None,

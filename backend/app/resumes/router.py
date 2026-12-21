@@ -167,7 +167,9 @@ async def replace_resume(candidate_id: str, file: UploadFile = File(...), author
     old_row = await deps.get_candidate_row(candidate_id)
     if not (file.filename or "").lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
-    file_bytes = await file.read()
+    file_bytes = await deps.read_upload_limited(file, deps.max_resume_bytes)
+    if not file_bytes.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
     resume_text, _ = _deps().extract_pdf_text(file_bytes)
     if len(resume_text.strip()) < 50:
         raise HTTPException(status_code=400, detail="Resume appears empty or unreadable.")
