@@ -6,6 +6,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from fastapi import APIRouter, Header
+from fastapi.responses import Response
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import text
+
 from app.profile.persistence import (
     ProfilePersistenceDependencies,
     get_candidate_profile_payload,
@@ -17,10 +22,6 @@ from app.profile.service import (
     get_profile_strength,
     update_profile,
 )
-from fastapi import APIRouter, Header
-from fastapi.responses import Response
-from pydantic import BaseModel, Field
-from sqlalchemy import text
 
 
 class ManualProfileUpdateRequest(BaseModel):
@@ -44,6 +45,32 @@ class ManualProfileUpdateRequest(BaseModel):
 class CandidatePhoneRequest(BaseModel):
     # E.164 as produced by libphonenumber on the client, e.g. "+919876543210".
     phone: str = Field(pattern=r"^\+[1-9]\d{6,14}$")
+
+
+class AddExperienceRequest(BaseModel):
+    title: str = Field(min_length=2, max_length=300)
+    company: str = Field(min_length=2, max_length=300)
+    start_date: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    end_date: str | None = Field(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    location: str = Field(default="", max_length=300)
+    description: str = Field(min_length=10, max_length=5000)
+    overlap_explanation: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def check_dates(self) -> AddExperienceRequest:
+        from datetime import date
+
+        start = date.fromisoformat(f"{self.start_date}-01")
+        end = (
+            date.fromisoformat(f"{self.end_date}-01") if self.end_date else date.today()
+        )
+        if start > date.today():
+            raise ValueError("Start month cannot be in the future.")
+        if start > end:
+            raise ValueError("Start month must be on or before the end month.")
+        if self.overlap_explanation and not self.overlap_explanation.strip():
+            raise ValueError("Explain the overlapping dates or correct them.")
+        return self
 
 
 @dataclass(frozen=True)
@@ -87,6 +114,18 @@ async def update_candidate_profile(
     deps = _deps()
     deps.authorize_candidate(candidate_id, authorization)
     return await update_profile(candidate_id, body, deps.update)
+
+
+async def add_candidate_experience(
+    candidate_id: str,
+    body: AddExperienceRequest,
+    authorization: str | None = Header(default=None),
+):
+    deps = _deps()
+    deps.authorize_candidate(candidate_id, authorization)
+    from app.profile.experience_entry import add_experience
+
+    return await add_experience(candidate_id, body, deps.update)
 
 
 async def update_candidate_phone(
@@ -154,6 +193,11 @@ def create_router() -> APIRouter:
     )
     router.add_api_route(
         "/candidate/{candidate_id}/profile", update_candidate_profile, methods=["PUT"]
+    )
+    router.add_api_route(
+        "/candidate/{candidate_id}/profile/experience",
+        add_candidate_experience,
+        methods=["POST"],
     )
     router.add_api_route(
         "/candidate/{candidate_id}/phone", update_candidate_phone, methods=["PUT"]

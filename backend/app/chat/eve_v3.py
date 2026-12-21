@@ -982,6 +982,87 @@ async def _load_certificates(candidate_id: str) -> list[dict[str, Any]]:
     return [{"id": str(row[0]), "file_name": row[1]} for row in rows]
 
 
+async def _load_billing_snapshot(candidate_id: str) -> dict[str, Any]:
+    """Read candidate-owned billing facts without exposing payment identifiers."""
+    service = _service()
+    try:
+        async with service.SessionLocal() as db:
+            result = await db.execute(
+                text(
+                    "SELECT plan_name, status, starts_at, expires_at "
+                    "FROM candidate_subscriptions WHERE candidate_id = :cid "
+                    "ORDER BY created_at DESC LIMIT 1"
+                ),
+                {"cid": candidate_id},
+            )
+            subscription = result.mappings().first()
+            payments = await db.execute(
+                text(
+                    "SELECT status, amount_paise, created_at "
+                    "FROM candidate_payment_attempts WHERE candidate_id = :cid "
+                    "ORDER BY created_at DESC LIMIT 5"
+                ),
+                {"cid": candidate_id},
+            )
+            payment_rows = payments.mappings().all()
+    except Exception:
+        logger.warning("[eve-chat] billing context unavailable", exc_info=True)
+        return {"available": False}
+    active = bool(
+        subscription
+        and subscription["status"] == "active"
+        and subscription["expires_at"]
+        and subscription["expires_at"] > datetime.now(UTC)
+    )
+    return {
+        "available": True,
+        "plan": subscription["plan_name"] if active else "Free",
+        "status": "Active" if active else "Free",
+        "subscription_start": subscription["starts_at"].isoformat()
+        if active and subscription["starts_at"]
+        else None,
+        "subscription_expiry": subscription["expires_at"].isoformat()
+        if active and subscription["expires_at"]
+        else None,
+        "latest_payment_status": payment_rows[0]["status"]
+        if payment_rows
+        else "not_started",
+        "recent_payments": [
+            {
+                "status": row["status"],
+                "amount_inr": row["amount_paise"] / 100,
+                "date": row["created_at"].date().isoformat()
+                if row["created_at"]
+                else None,
+            }
+            for row in payment_rows
+        ],
+    }
+
+
+async def _load_application_feedback(candidate_id: str) -> list[dict[str, Any]]:
+    service = _service()
+    try:
+        async with service.SessionLocal() as db:
+            rows = await db.execute(
+                text(
+                    "SELECT jd.title, jd.company_name, f.reason_code, f.note, "
+                    "f.updated_at FROM candidate_application_feedback f "
+                    "JOIN candidate_job_recommendations r "
+                    "ON r.id = f.recommendation_id "
+                    "AND r.candidate_id = f.candidate_id "
+                    "JOIN job_descriptions jd ON jd.id = r.job_id "
+                    "WHERE f.candidate_id = :cid "
+                    "ORDER BY f.updated_at DESC LIMIT 12"
+                ),
+                {"cid": candidate_id},
+            )
+            return [dict(row) for row in rows.mappings().all()]
+    except Exception:
+        logger.warning("[eve-chat] application feedback unavailable", exc_info=True)
+        return []
+
+
 MAX_CONTEXT_JOBS = 8
 MAX_CONTEXT_PASSED_JOBS = 5
 MAX_CONTEXT_TRACKED_JOBS = 8
@@ -1293,10 +1374,7 @@ def _strength(
 def chat_system_prompt(rendered_prompt: str) -> str:
     """The filled chat prompt, then the app guide, then the conversation plan."""
     return (
-        rendered_prompt
-        + APP_GUIDE
-        + "\n\n# Current conversation plan\n"
-        + SEARCH_PLAN
+        rendered_prompt + APP_GUIDE + "\n\n# Current conversation plan\n" + SEARCH_PLAN
     )
 
 
@@ -1405,6 +1483,40 @@ async def build_context(candidate_id: str) -> ChatContext:
         "A refusal, uncertainty, or change of subject is a reason to move on, "
         "not to repeat the question.\n# Questions already discussed\n"
         + (answered_evidence(history, voice) or "None yet.")
+    )
+    billing = await _load_billing_snapshot(candidate_id)
+    application_feedback = await _load_application_feedback(candidate_id)
+    system_prompt += (
+        "\n# Live account and document state\n"
+        "These facts belong to the authenticated candidate. Answer account questions "
+        "from these facts directly. If a section is unavailable, say you cannot "
+        "verify it right now; never guess. Do not expose internal identifiers.\n"
+        "Billing: " + json.dumps(billing, ensure_ascii=False) + "\n"
+        "Uploaded certificates: "
+        + json.dumps(
+            [item["file_name"] for item in scoring_candidate["candidate_certificates"]],
+            ensure_ascii=False,
+        )
+        + "\nResume present: "
+        + str(
+            bool(
+                candidate.get("resume_path")
+                or candidate.get("parsed_resume_text")
+                or candidate.get("resume_text")
+            )
+        )
+        + "\nDiscuss a new or removed document when its change appears in the "
+        "conversation notes. Ask one useful question about what it means for "
+        "their search, without assuming its contents.\n"
+    )
+    system_prompt += (
+        "\n# Candidate application feedback\n"
+        + json.dumps(application_feedback, ensure_ascii=False, default=str)
+        + "\nUse explicit objections to improve the search. A candidate who plans "
+        "to apply later has not rejected the job. Ask one relevant follow-up "
+        "when needed, acknowledge their answer, and do not repeat a question "
+        "already answered in the conversation. Ask how suggestions are working "
+        "once profile details are sufficient.\n"
     )
     # A replaced resume: what is new, and what to ask about it.
     system_prompt += resume_update.note(resume_update.pending(raw))
@@ -1636,6 +1748,7 @@ _NEXT_STEP_JOBS = "Want to look through the roles on your New jobs tab together?
 # already offered so the candidate never sees the same line twice in a row.
 _CLOSING_OFFERS = (
     _NEXT_STEP_JOBS,
+    "How have the job suggestions felt so far? What should I improve?",
     "Is there anything else you'd like help with in your job search?",
     "Is there anything on your profile you'd like to change?",
 )

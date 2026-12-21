@@ -294,6 +294,7 @@ export default function ChatHub({
   onRetryChat,
   onViewProfileEdit,
   onUndoProfileEdits,
+  onAddExperience,
   progressLabel,
   pauseLocked = false,
 }) {
@@ -468,6 +469,7 @@ export default function ChatHub({
 
       {/* Composer */}
       <div className="px-6 pb-6 pt-2">
+        {onAddExperience && <button type="button" onClick={onAddExperience} className="mb-2 text-xs font-medium text-[#62578F] underline">Add work experience</button>}
         <form
           onSubmit={handleSubmit}
           data-testid="chat-input-area"
