@@ -1,4 +1,4 @@
-"""Eve as a helping hand: reply styles, matches, resume facts, welcome back."""
+"""Eve as a helping hand: reply length, matches, resume facts, welcome back."""
 
 from __future__ import annotations
 
@@ -10,29 +10,8 @@ from app.chat import eve_v3
 from app.profile import eve_prompts
 
 # ---------------------------------------------------------------------------
-# Reply styles
+# Reply length: Eve decides, limits only catch runaway drafts
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "How should I explain my move from QA into development?",
-        "Can you help me prepare for the Acme interview",
-        "Any tips for negotiating pay",
-        "which of these jobs should I apply to first",
-    ],
-)
-def test_questions_and_advice_requests_use_help_style(message: str) -> None:
-    assert eve_v3.reply_style(message) == eve_v3.HELP_STYLE
-
-
-@pytest.mark.parametrize(
-    "message",
-    ["ok", "I want remote backend roles in Pune", "Around 15 LPA", ""],
-)
-def test_plain_answers_use_conversation_style(message: str) -> None:
-    assert eve_v3.reply_style(message) == eve_v3.CHAT_STYLE
 
 
 HELP_ANSWER = (
@@ -44,36 +23,31 @@ HELP_ANSWER = (
 )
 
 
-def test_help_answer_fits_help_style_but_not_conversation_style() -> None:
-    assert not eve_v3.is_too_long(HELP_ANSWER, eve_v3.HELP_STYLE)
-    assert eve_v3.is_too_long(HELP_ANSWER, eve_v3.CHAT_STYLE)
-    assert eve_v3.is_too_long(HELP_ANSWER)
+def test_a_real_answer_fits_without_being_cut() -> None:
+    assert not eve_v3.is_too_long(HELP_ANSWER)
 
 
-def test_help_style_still_allows_only_one_question() -> None:
+def test_only_one_question_per_reply() -> None:
     assert eve_v3.is_too_long(
-        "Good question. Where are you based? Do you want remote work?",
-        eve_v3.HELP_STYLE,
+        "Good question. Where are you based? Do you want remote work?"
     )
 
 
-def test_shortening_a_help_answer_keeps_the_answer_and_one_question() -> None:
+def test_shortening_keeps_the_answer_in_order_and_one_question() -> None:
     long_answer = " ".join(
         [f"Point number {index} is worth making clearly." for index in range(12)]
         + ["Is that useful?", "Shall we practise?"]
     )
-    short = eve_v3.shorten_reply(long_answer, eve_v3.HELP_STYLE)
-    assert not eve_v3.is_too_long(short, eve_v3.HELP_STYLE)
+    short = eve_v3.shorten_reply(long_answer)
+    assert not eve_v3.is_too_long(short)
     assert short.startswith("Point number 0")
     assert eve_v3._questions(short) == ["Shall we practise?"]
 
 
 @pytest.mark.asyncio
-async def test_long_help_answer_is_rewritten_with_the_help_correction(
-    monkeypatch,
-) -> None:
+async def test_runaway_answer_is_rewritten_by_eve(monkeypatch) -> None:
     calls: list[list[dict[str, str]]] = []
-    too_long = HELP_ANSWER + " " + HELP_ANSWER.replace("?", ".")
+    too_long = HELP_ANSWER + " " + HELP_ANSWER.replace("?", ".") * 2
 
     async def fake_checked(*_args, **_kwargs):
         return too_long
@@ -90,19 +64,18 @@ async def test_long_help_answer_is_rewritten_with_the_help_correction(
         latest_message="How do I pitch my switch?",
         candidate_id="c",
         session_id="s",
-        style=eve_v3.HELP_STYLE,
     )
     assert reply == HELP_ANSWER
-    assert calls[0][-1]["content"] == eve_v3.HELP_BREVITY_CORRECTION
+    assert calls[0][-1]["content"] == eve_v3.BREVITY_CORRECTION
 
 
 @pytest.mark.asyncio
-async def test_help_answer_within_limits_is_not_cut(monkeypatch) -> None:
+async def test_answer_within_limits_is_not_cut(monkeypatch) -> None:
     async def fake_checked(*_args, **_kwargs):
         return HELP_ANSWER
 
     async def no_rewrite(*_args, **_kwargs):
-        raise AssertionError("a valid help answer must not be rewritten")
+        raise AssertionError("a valid answer must not be rewritten")
 
     monkeypatch.setattr(eve_v3, "_generate_checked", fake_checked)
     monkeypatch.setattr(eve_v3, "_complete", no_rewrite)
@@ -112,60 +85,13 @@ async def test_help_answer_within_limits_is_not_cut(monkeypatch) -> None:
         latest_message="How do I pitch my switch?",
         candidate_id="c",
         session_id="s",
-        style=eve_v3.HELP_STYLE,
     )
     assert reply == HELP_ANSWER
 
 
-@pytest.mark.asyncio
-async def test_chat_turn_tells_eve_the_reply_style(monkeypatch) -> None:
-    from app.profile import command_service, eve_runner
-
-    seen: dict[str, Any] = {}
-
-    class Service:
-        @staticmethod
-        async def _load_chat_window(*_args):
-            return []
-
-        @staticmethod
-        async def _save_chat_window(*_args):
-            return None
-
-        class ChatResponse:
-            def __init__(self, **kwargs):
-                self.__dict__.update(kwargs)
-
-    async def fake_commands(*_args, **_kwargs):
-        return command_service.CommandOutcome(status="none")
-
-    async def fake_context(_candidate_id):
-        return eve_v3.ChatContext("base", [], "", eve_v3.KnownFacts({}))
-
-    async def fake_generate(context, _conversation, **kwargs):
-        seen["prompt"] = context.system_prompt
-        seen["style"] = kwargs["style"]
-        return "Lead with the automation work."
-
-    async def fake_queue(*_args, **_kwargs):
-        return 1
-
-    class Request:
-        candidate_id = "c"
-        session_id = "s"
-        request_id = None
-        messages = [
-            type("M", (), {"role": "user", "content": "How do I pitch my switch?"})
-        ]
-
-    monkeypatch.setattr(eve_v3, "_service", lambda: Service)
-    monkeypatch.setattr(eve_v3, "_run_profile_commands", fake_commands)
-    monkeypatch.setattr(eve_v3, "build_context", fake_context)
-    monkeypatch.setattr(eve_v3, "_generate", fake_generate)
-    monkeypatch.setattr(eve_runner, "request_profile_ai", fake_queue)
-    await eve_v3.chat_turn(Request())
-    assert seen["style"] == eve_v3.HELP_STYLE
-    assert seen["prompt"].endswith(eve_v3.STYLE_NOTES[eve_v3.HELP_STYLE])
+def test_reply_note_lets_eve_match_the_candidate() -> None:
+    assert "Write like a real person typing in a chat" in eve_v3.REPLY_NOTE
+    assert "say back what you understood" in eve_v3.REPLY_NOTE
 
 
 # ---------------------------------------------------------------------------
@@ -496,7 +422,7 @@ async def test_returning_candidate_gets_one_welcome_back(monkeypatch) -> None:
     assert result["created"] is True
     assert result["kind"] == eve_v3.WELCOME_BACK_KIND
     assert seen["conversation"][-1]["content"] == eve_v3.WELCOME_BACK_INSTRUCTION
-    assert seen["prompt"].endswith(eve_v3.STYLE_NOTES[eve_v3.CHAT_STYLE])
+    assert seen["prompt"].endswith(eve_v3.REPLY_NOTE)
     saved = [
         params for sql, params in statements if "UPDATE candidate_chat_sessions" in sql
     ]

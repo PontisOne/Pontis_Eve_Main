@@ -29,8 +29,10 @@ Facts about a job become an offer, never a silent edit. If MESSAGE is not an ins
 
 Never save a placeholder as a value. If MESSAGE asks to add, change or remove something but the value is missing or only a stand-in ("add something to hobbies", "update my experience", "change it", "put some skills"), return intent "edit", no operations, and a clarification that asks for the exact value, for example "Sure, which hobbies should I add to your profile?".
 
+Check before saving when it might be a mistake. Most edits are clear: save them, with check null. But when you return operations and there is a real chance the candidate made a slip or you misread them, put in check one short, friendly question in plain words that says back exactly what you would change, so they can say yes or no, for example "Just to check, you want your end date at TCS as 2032?" or "Did you mean React, the JavaScript library, for your skills?". Use check when: a date is in the future (other than an end of "present"), ends before it starts, or clashes with another role's dates in a way that looks like a typo; a number looks off by a lot (a pay figure ten times too high or low for their background, a team of 5000); a name looks misspelt against what PROFILE shows ("Infosis" when PROFILE says Infosys); the message is garbled and you had to guess; or the message flatly contradicts PROFILE without saying it is a correction and could just be a mistake. Do not use check for a clear instruction or correction ("change my location to Pune", "it's 2023 not 2022"), for an answer to Eve's own question with a usable value, or for something the candidate already confirmed in RECENT_CONVERSATION. When the operations are fine but one detail is unclear, keep using clarification instead.
+
 Output schema:
-{"intent": "edit" | "undo" | "offer" | "none" | "unsupported", "operations": [ ... ], "undo_ids": [ ... ], "clarification": string or null, "refusal": string or null}
+{"intent": "edit" | "undo" | "offer" | "none" | "unsupported", "operations": [ ... ], "undo_ids": [ ... ], "clarification": string or null, "refusal": string or null, "check": string or null}
 
 Operations (use ids and line numbers exactly as in PROFILE; lines are 1-based):
 {"op":"set_field","field":F,"value":V}  F is one of name, headline, summary, location, availability, salary_expectation, additional_information, remote_preference (Remote, Hybrid, On-site or Flexible), willing_to_relocate (true/false)
@@ -114,6 +116,7 @@ def _parse(content: str) -> dict[str, Any]:
         ),
         "clarification": str(parsed.get("clarification") or "").strip() or None,
         "refusal": str(parsed.get("refusal") or "").strip() or None,
+        "check": str(parsed.get("check") or "").strip() or None,
         "undo_ids": [
             str(item) for item in parsed.get("undo_ids") or [] if isinstance(item, str)
         ]
@@ -129,7 +132,7 @@ async def plan(
     complete_json: CompleteJson,
     recent_edits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Return {"intent", "operations", "undo_ids", "clarification", "refusal"}."""
+    """Return {"intent", "operations", "undo_ids", "clarification", "refusal", "check"}."""
     user = json.dumps(
         {
             "PROFILE": view,

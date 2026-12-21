@@ -44,8 +44,8 @@ def test_scope_guardrail_answers_off_topic_and_returns_to_the_search() -> None:
     assert "no medical, legal, immigration, licensing or financial advice" in APP_GUIDE
 
 
-def test_help_style_points_app_questions_at_the_guide() -> None:
-    note = eve_v3.STYLE_NOTES[eve_v3.HELP_STYLE]
+def test_reply_note_points_app_questions_at_the_guide() -> None:
+    note = eve_v3.REPLY_NOTE
     assert "answer from the app guide" in note
     assert "questions outside the job search" in note
 
@@ -174,16 +174,3 @@ def test_frontend_has_no_dark_mode_switch() -> None:
 )
 def test_where_questions_are_not_better_job_requests(message: str) -> None:
     assert not better_jobs.asks_for_better_jobs(message)
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "Where can I check billing?",
-        "what colour is the app",
-        "how do I delete my account",
-        "What's the capital of France?",
-    ],
-)
-def test_app_and_off_topic_questions_use_help_style(message: str) -> None:
-    assert eve_v3.reply_style(message) == eve_v3.HELP_STYLE

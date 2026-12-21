@@ -986,8 +986,17 @@ def test_eve_notes_match_what_happened() -> None:
         and '"A" -> "B"' in applied
         and "NOT applied" in applied
     )
-    assert "Ask exactly this" in eve_v3.profile_command_note(
+    clarify = eve_v3.profile_command_note(
         CommandOutcome(status="clarify", clarification="Which role?")
+    )
+    assert "Which role?" in clarify and "in your own words" in clarify
+    check = eve_v3.profile_command_note(
+        CommandOutcome(status="check", clarification="You mean 2032?")
+    )
+    assert "HELD UNTIL THEY CONFIRM" in check and "You mean 2032?" in check
+    assert "never suggest they made a mistake" in check
+    assert "NOT SAVED" in eve_v3.profile_command_note(
+        CommandOutcome(status="check_declined")
     )
     assert "REFUSED" in eve_v3.profile_command_note(
         CommandOutcome(status="refused", refusal="No.")
@@ -1607,3 +1616,75 @@ async def test_unclear_pay_is_held_back_while_other_edits_save() -> None:
     outcome, _ = await _execute(db, plan, message="around 5lakhs, can join now")
     assert [change["label"] for change in outcome.changes] == ["Availability"]
     assert any("a year or a month" in problem for problem in outcome.problems)
+
+
+# ---------------------------------------------------------------------------
+# Edits Eve double-checks before saving
+# ---------------------------------------------------------------------------
+
+
+_CHECKED_PLAN = {
+    "intent": "edit",
+    "operations": [
+        {"op": "set_field", "field": "availability", "value": "In 300 days"}
+    ],
+    "check": "Just to check, you can start in 300 days, not 30?",
+}
+
+
+def test_planner_parse_keeps_the_check_question() -> None:
+    parsed = command_planner._parse(json.dumps(_CHECKED_PLAN))
+    assert parsed["check"] == "Just to check, you can start in 300 days, not 30?"
+    assert command_planner._parse('{"intent": "none"}')["check"] is None
+    assert '"check": string or null' in command_planner.PLANNER_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_a_possible_slip_is_held_and_nothing_is_saved() -> None:
+    db = _db()
+    outcome, (revisions, _invalidated) = await _execute(db, _CHECKED_PLAN)
+    assert outcome.status == "check"
+    assert outcome.clarification == _CHECKED_PLAN["check"]
+    assert not outcome.applied and outcome.pending
+    assert db.prefs is not None
+    assert db.prefs["notice_period"] == "60 days"
+    assert "candidate_overrides" not in db.row["raw_data"]
+    assert revisions == []
+
+
+@pytest.mark.asyncio
+async def test_yes_saves_exactly_the_held_edit() -> None:
+    db = _db()
+    held, _ = await _execute(db, _CHECKED_PLAN)
+    # It is stored on Eve's chat message, so it must survive JSON.
+    pending = json.loads(json.dumps(held.pending))
+    revisions: list[str] = []
+
+    async def increment(_db, candidate_id):
+        revisions.append(candidate_id)
+
+    outcome = await command_service.apply_checked_edit(
+        "c1",
+        pending,
+        get_profile_payload=_payload_from(db),
+        session_factory=db,
+        increment_matching_profile_revision=increment,
+    )
+    assert outcome.status == "applied", outcome.problems
+    assert db.prefs is not None
+    assert db.prefs["notice_period"] == "In 300 days"
+    assert revisions == ["c1"]
+    assert outcome.public()["sections"]
+
+
+@pytest.mark.asyncio
+async def test_a_broken_held_edit_is_reported_not_saved() -> None:
+    db = _db()
+    outcome = await command_service.apply_checked_edit(
+        "c1",
+        [{"op": {}, "change": {}}],
+        get_profile_payload=_payload_from(db),
+        session_factory=db,
+        increment_matching_profile_revision=lambda *_a: None,
+    )
+    assert outcome.status == "failed"

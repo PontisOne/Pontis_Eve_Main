@@ -100,6 +100,8 @@ class CommandOutcome:
     # | unsupported (only the app can do it; clarification says where)
     # | undo_empty | offer (an experience line Eve asks before adding)
     # | declined (the candidate said no to that line)
+    # | check (Eve checks she understood before saving; ``pending`` holds it)
+    # | check_declined (the candidate said that is not what they meant)
     status: str = "none"
     changes: list[dict[str, Any]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
@@ -109,6 +111,8 @@ class CommandOutcome:
     rebuild: bool = False
     # For "offer": {"role": {company, title, start}, "label", "text"}.
     offer: dict[str, Any] | None = None
+    # For "check": the resolved edits, saved only after the candidate says yes.
+    pending: list[dict[str, Any]] | None = None
 
     @property
     def applied(self) -> bool:
@@ -669,6 +673,18 @@ async def execute_chat_commands(
             problems=problems,
         )
 
+    if planned.get("check"):
+        # It may be a slip or a misreading: Eve says it back and saves it only
+        # when the candidate says yes.
+        return CommandOutcome(
+            status="check",
+            clarification=planned["check"],
+            problems=problems,
+            pending=[
+                {"op": command.op, "change": command.change} for command in resolved
+            ],
+        )
+
     return await _save_resolved(
         candidate_id,
         resolved,
@@ -881,6 +897,57 @@ async def apply_experience_offer(
     return await _save_resolved(
         candidate_id,
         [command],
+        [],
+        None,
+        get_profile_payload=get_profile_payload,
+        session_factory=session_factory,
+        increment_matching_profile_revision=increment_matching_profile_revision,
+        invalidate_profile_cache=invalidate_profile_cache,
+        progress=progress,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Edits Eve checked with the candidate first
+# ---------------------------------------------------------------------------
+
+
+async def apply_checked_edit(
+    candidate_id: str,
+    pending: list[dict[str, Any]],
+    *,
+    get_profile_payload: Callable[[str], Awaitable[dict[str, Any]]],
+    session_factory: Callable[[], Any],
+    increment_matching_profile_revision: Callable[[Any, str], Awaitable[None]],
+    invalidate_profile_cache: Callable[[str], Awaitable[Any]] | None = None,
+    report: ProgressReporter | None = None,
+) -> CommandOutcome:
+    """Save exactly the edit Eve said back, now that the candidate said yes."""
+
+    async def progress(stage: str, label: str) -> None:
+        if report is None:
+            return
+        try:
+            await report(stage, label)
+        except Exception:  # progress is cosmetic; never fail the edit for it
+            logger.debug("[profile-commands] progress report failed", exc_info=True)
+
+    resolved: list[commands.ResolvedCommand] = []
+    for item in pending or []:
+        op, change = _as_dict(item.get("op")), _as_dict(item.get("change"))
+        if not op.get("type") or not op.get("id"):
+            continue
+        try:
+            commands.check_allowed(op)
+        except commands.CommandError:
+            continue
+        resolved.append(commands.ResolvedCommand(op=op, change=change))
+    if not resolved:
+        return CommandOutcome(status="failed")
+    resolved.sort(key=lambda command: _APPLY_ORDER.get(command.op["type"], 0))
+    return await _save_resolved(
+        candidate_id,
+        resolved,
         [],
         None,
         get_profile_payload=get_profile_payload,
