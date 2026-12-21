@@ -173,10 +173,24 @@ async def replace_resume(candidate_id: str, file: UploadFile = File(...), author
         raise HTTPException(status_code=400, detail="Resume appears empty or unreadable.")
     parsed = await _deps().parse_resume_with_llm(resume_text, candidate_id=candidate_id, endpoint=f"/api/candidate/{candidate_id}/resume/replace")
     await deps.upsert_candidate(parsed, hashlib.sha256(file_bytes).hexdigest(), file_bytes, file.filename or "resume.pdf", resume_text=resume_text, existing_id=candidate_id)
-    asyncio.ensure_future(deps.trigger_matching(candidate_id))
-    await _after_resume_replaced(
+    profile_rebuilt = await _after_resume_replaced(
         deps, candidate_id, old_row, parsed, file.filename or "resume.pdf"
     )
+    if not profile_rebuilt:
+        raise HTTPException(
+            status_code=503,
+            detail="Resume was stored, but the candidate profile could not be rebuilt. Please try again.",
+        )
+    # trigger_matching is an awaitable durable refresh: it returns only after
+    # the recommendation batch has committed (or a terminal refresh outcome
+    # has been recorded). This prevents the response from racing Dashboard's
+    # follow-up recommendations request.
+    matching_result = await deps.trigger_matching(candidate_id)
+    if getattr(matching_result, "status", None) not in {"completed", "completed_empty"}:
+        raise HTTPException(
+            status_code=503,
+            detail="Resume was processed, but fresh job recommendations are not available yet. Please try again.",
+        )
     profile_row = {**parsed, "id": candidate_id}
     profile_row["candidate_certificates"] = await deps.load_candidate_certificates(candidate_id)
     return {"status": "replaced", "filename": file.filename, "profile": deps.normalize_for_frontend(profile_row)}
@@ -184,7 +198,7 @@ async def replace_resume(candidate_id: str, file: UploadFile = File(...), author
 
 async def _after_resume_replaced(
     deps: Any, candidate_id: str, old_row: dict, parsed: dict, filename: str
-) -> None:
+) -> bool:
     """Compare the new resume with the old one, then rebuild the profile from it.
 
     Eve asks about what is new in the chat; nothing missing from the new
@@ -198,7 +212,10 @@ async def _after_resume_replaced(
         if resume_update.has_changes(diff):
             await resume_update.save(deps.session_local, candidate_id, diff, filename)
         await deps.profile_cache.invalidate(candidate_id)
-        await eve_runner.request_profile_ai(candidate_id, source="resume")
+        # Production must use the completion barrier. Falling back to the
+        # legacy fire-and-forget shape could let matching snapshot stale data.
+        await eve_runner.request_profile_ai(candidate_id, source="resume", wait=True)
+        return True
     except Exception:
         import logging
 
@@ -207,3 +224,4 @@ async def _after_resume_replaced(
             candidate_id,
             exc_info=True,
         )
+        return False

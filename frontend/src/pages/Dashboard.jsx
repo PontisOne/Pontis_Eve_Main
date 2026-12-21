@@ -1523,11 +1523,15 @@ function Dashboard() {
 
   const handleResumeReplaced = React.useCallback((filename, newProfile) => {
     setDocuments((prev) => ({ ...prev, resume: { filename } }));
-    refreshProfile();
     refreshDocuments();
+    if (newProfile) {
+      refreshProfile().then((freshProfile) => {
+        if (freshProfile) fetchJobs(false, freshProfile);
+      });
+    }
     // Eve says what is new in the resume and asks about it, once.
     askEveAboutCall();
-  }, [refreshProfile, refreshDocuments, askEveAboutCall]);
+  }, [refreshProfile, refreshDocuments, fetchJobs, askEveAboutCall]);
 
   const handleCertUploaded = React.useCallback((cert) => {
     setDocuments((prev) => ({ ...prev, certificates: [...prev.certificates, cert] }));

@@ -434,7 +434,7 @@ async def test_replacing_the_resume_compares_saves_and_rebuilds(monkeypatch) -> 
             ("save", candidate_id, [r["company"] for r in diff["new_roles"]], filename)
         )
 
-    async def fake_writer(candidate_id, *, source):
+    async def fake_writer(candidate_id, *, source, wait=False):
         calls.append(("writer", candidate_id, source))
         return 1
 
