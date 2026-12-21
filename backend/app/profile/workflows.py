@@ -110,6 +110,52 @@ def _merge_resume_into_existing_profile(existing: dict, parsed: dict) -> dict:
     return merged
 
 
+def _replace_resume_in_existing_profile(existing: dict, parsed: dict) -> dict:
+    """Replace resume-owned fields while retaining non-resume profile data.
+
+    Resume replacement is deliberately different from enrichment: the latest
+    parse is the complete authority for resume arrays and resume prose.  Voice
+    Intake/manual values are retained only when their field ownership is
+    recorded in raw_data; preferences remain in their canonical preference
+    row and are never copied from an empty resume parse.
+    """
+    parsed = _sanitize_profile_field_mapping(parsed)
+    merged = dict(existing)
+    raw_data = existing.get("raw_data") or {}
+    if isinstance(raw_data, str):
+        try:
+            raw_data = json.loads(raw_data)
+        except Exception:
+            raw_data = {}
+    raw_data = dict(raw_data)
+    manual_fields = set(raw_data.get("manual_profile_fields") or [])
+    voice_fields = set(raw_data.get("voice_profile_fields") or [])
+
+    def owned_value(field: str, resume_value: object) -> object:
+        if field in manual_fields or field in voice_fields:
+            return existing.get(field)
+        return resume_value
+
+    merged["skills"] = owned_value("skills", _normalize_skills(parsed.get("skills") or []))
+    merged["work_experience"] = owned_value(
+        "work_experience", parsed.get("work_experience") or []
+    )
+    merged["education"] = owned_value("education", parsed.get("education") or [])
+    merged["summary"] = owned_value(
+        "summary", parsed.get("summary") or parsed.get("bio") or ""
+    )
+    merged["current_role"] = owned_value(
+        "current_role",
+        parsed.get("current_role")
+        or (parsed.get("headline") if _is_actual_job_role(parsed.get("headline")) else ""),
+    )
+    merged["current_company"] = owned_value("current_company", parsed.get("current_company") or "")
+    merged["location"] = owned_value("location", parsed.get("location") or "")
+    merged["experience_years"] = owned_value("experience_years", parsed.get("experience_years"))
+    merged["raw_data"] = raw_data
+    return merged
+
+
 async def _upsert_candidate(
     parsed: dict,
     fingerprint: str,
@@ -338,7 +384,7 @@ async def _upsert_candidate(
                     "phone": "",
                     "raw_data": existing_raw_data,
                 }
-            merged = _merge_resume_into_existing_profile(existing_dict, parsed)
+            merged = _replace_resume_in_existing_profile(existing_dict, parsed)
             merged_skills = _normalize_skills(
                 merged.get("skills") or [],
                 certifications=existing_raw_data.get("certifications") or [],
@@ -348,6 +394,11 @@ async def _upsert_candidate(
             existing_raw_data["certifications"] = _candidate_certification_sources(
                 {"raw_data": existing_raw_data, "parsed_resume_json": parsed}
             )
+            # Writer output may contain semantic documents and display fields
+            # generated from the previous resume. It must not survive a
+            # replacement and contaminate either the profile projection or
+            # matching input.
+            existing_raw_data.pop("profile_writer", None)
             await db.execute(
                 text(
                     "\n                    UPDATE candidates SET\n                   "
@@ -1927,6 +1978,20 @@ def _merge_voice_into_profile(existing: dict, voice: dict) -> dict:
         except Exception:
             existing_raw = {}
     raw_data = dict(existing_raw)
+    voice_profile_fields = set(raw_data.get("voice_profile_fields") or [])
+    for field in (
+        "current_role",
+        "current_company",
+        "location",
+        "experience_years",
+        "skills",
+        "work_experience",
+        "education",
+        "summary",
+    ):
+        if voice.get(field) not in (None, "", []):
+            voice_profile_fields.add(field)
+    raw_data["voice_profile_fields"] = sorted(voice_profile_fields)
 
     if voice.get("availability"):
         raw_data["availability"] = (

@@ -292,6 +292,19 @@ async def update_profile(
     from app.profile.command_service import drop_overrides_for_manual_edit
 
     drop_overrides_for_manual_edit(raw, set(changes))
+    # Keep narrow field ownership metadata so a later resume replacement does
+    # not erase information explicitly supplied through the profile editor.
+    manual_profile_fields = set(raw.get("manual_profile_fields") or [])
+    manual_profile_fields.update(
+        {
+            {
+                "headline": "current_role",
+                "bio": "summary",
+            }.get(field, field)
+            for field in changes
+        }
+    )
+    raw["manual_profile_fields"] = sorted(manual_profile_fields)
     async with dependencies.persistence.session_local() as db:
         await db.execute(
             text(
