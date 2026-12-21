@@ -14,11 +14,13 @@ from zoneinfo import ZoneInfo
 import profile_cache
 from fastapi import APIRouter, Header, HTTPException, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
 
 from app.job_ingestion.lifecycle import candidate_visible_where
-from app.job_ingestion.normalize import normalize_opportunity_type as _normalize_opportunity_type
+from app.job_ingestion.normalize import (
+    normalize_opportunity_type as _normalize_opportunity_type,
+)
 from location_matching import country_eligible
 from recommendation_telemetry import (
     GET_DIAGNOSTIC_EVENT,
@@ -64,6 +66,8 @@ def _recommendation_batch_product_date(value: Any):
     if value.tzinfo is None:
         return value.replace(tzinfo=product_timezone).date()
     return value.astimezone(product_timezone).date()
+
+
 from app.resume_fix.chat_service import (
     append_messages as append_resume_fix_messages,
     change_key as resume_fix_change_key,
@@ -132,6 +136,8 @@ def _roles_are_open(candidate: dict) -> bool:
     except (TypeError, ValueError, KeyError):
         logger.exception("[jobs] failed to evaluate V3 role gate")
     return False
+
+
 _parse_raw_data = None
 _candidate_storage_dir = None
 _resolve_candidate_document_path = None
@@ -176,11 +182,18 @@ def configure_dependencies(dependencies: dict[str, Any]) -> None:
     globals().update(dependencies)
 
 
-def _scoped_resume_path(candidate_id: str, recommendation_id: str, state: dict[str, Any] | None) -> Path | None:
+def _scoped_resume_path(
+    candidate_id: str, recommendation_id: str, state: dict[str, Any] | None
+) -> Path | None:
     if not state or not state.get("edited_resume_storage_key"):
         return None
     name = Path(str(state["edited_resume_storage_key"])).name
-    root = (_candidate_storage_dir(candidate_id) / "recommendations" / recommendation_id / "resume").resolve()
+    root = (
+        _candidate_storage_dir(candidate_id)
+        / "recommendations"
+        / recommendation_id
+        / "resume"
+    ).resolve()
     path = (root / name).resolve()
     try:
         path.relative_to(root)
@@ -259,6 +272,7 @@ def _resume_document_sections(path: Path) -> list[str]:
 class JobSearchStatusRequest(BaseModel):
     status: Literal["happy_where_i_am", "actively_looking"]
 
+
 class JobMatchImprovementRequest(BaseModel):
     """Edits to the uploaded resume's canonical representation."""
 
@@ -300,8 +314,14 @@ class ResumeDraftRequest(BaseModel):
 
 
 _DRAFT_ACTIONS = {
-    "add_skill", "add_detail", "add_entry", "update_entry", "replace_text",
-    "remove_text", "remove_item", "move_item",
+    "add_skill",
+    "add_detail",
+    "add_entry",
+    "update_entry",
+    "replace_text",
+    "remove_text",
+    "remove_item",
+    "move_item",
 }
 _DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
@@ -389,30 +409,54 @@ def _experience_years(value: Any) -> float | None:
     return float(match.group()) if match else None
 
 
-def _resume_gap_report(context: dict[str, Any], resume: dict[str, Any]) -> list[dict[str, Any]]:
+def _resume_gap_report(
+    context: dict[str, Any], resume: dict[str, Any]
+) -> list[dict[str, Any]]:
     """Build job-specific gaps from authoritative server context."""
     matching = context.get("matching") or {}
     candidate = context.get("candidate") or {}
     job = context.get("job") or {}
     gaps: list[dict[str, Any]] = []
     for item in matching.get("skill_gaps") or []:
-        if item.get("classification") in {"missing", "partially_matched", "underrepresented"}:
-            gaps.append({"section": "skills", "label": item.get("skill"), "detail": item.get("explanation")})
-    required = _experience_years(job.get("experience_required") or matching.get("experience_requirement"))
+        if item.get("classification") in {
+            "missing",
+            "partially_matched",
+            "underrepresented",
+        }:
+            gaps.append(
+                {
+                    "section": "skills",
+                    "label": item.get("skill"),
+                    "detail": item.get("explanation"),
+                }
+            )
+    required = _experience_years(
+        job.get("experience_required") or matching.get("experience_requirement")
+    )
     candidate_years = _experience_years(
         resume.get("experience_years")
         or candidate.get("experience_years")
         or candidate.get("total_experience_years")
     )
     if required is not None and (candidate_years is None or candidate_years < required):
-        actual = "not specified" if candidate_years is None else f"{candidate_years:g} years"
-        gaps.append({
-            "section": "experience",
-            "label": "Required experience",
-            "detail": f"This role requires {required:g} years; your profile shows {actual}.",
-        })
+        actual = (
+            "not specified" if candidate_years is None else f"{candidate_years:g} years"
+        )
+        gaps.append(
+            {
+                "section": "experience",
+                "label": "Required experience",
+                "detail": f"This role requires {required:g} years; your profile shows {actual}.",
+            }
+        )
     for requirement in matching.get("missing_requirements") or []:
-        gaps.append({"section": "requirements", "label": "Job requirement", "detail": str(requirement)})
+        gaps.append(
+            {
+                "section": "requirements",
+                "label": "Job requirement",
+                "detail": str(requirement),
+            }
+        )
     return [item for item in gaps if item.get("label") or item.get("detail")]
 
 
@@ -448,6 +492,7 @@ async def update_job_search_status(
         "job_search_status": body.status,
     }
 
+
 @router.get("/candidate/{candidate_id}/jobs/{rec_id}/resume/download")
 async def download_application_resume(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
@@ -481,19 +526,37 @@ async def _persist_application_resume(
     scoped_state = await get_recommendation_resume_state(candidate_id, rec_id)
     source_path = _scoped_resume_path(candidate_id, rec_id, scoped_state)
     if not source_path:
-        original_key = raw_data.get("original_resume_storage_key") or candidate.get("resume_file_path")
-        source_path = _resolve_candidate_document_path(candidate_id, "resume", original_key) if original_key else None
-    if (
-        not source_path
-    ):
-        raise HTTPException(status_code=404, detail="No original or saved resume exists for this recommendation.")
+        original_key = raw_data.get("original_resume_storage_key") or candidate.get(
+            "resume_file_path"
+        )
+        source_path = (
+            _resolve_candidate_document_path(candidate_id, "resume", original_key)
+            if original_key
+            else None
+        )
+    if not source_path:
+        raise HTTPException(
+            status_code=404,
+            detail="No original or saved resume exists for this recommendation.",
+        )
     # The ownership-checked JOIN returns job_descriptions.company_name.  Do
     # not read a presentation alias: it was the route by which valid jobs were
     # previously persisted as generic ``company_<candidate>.pdf`` artifacts.
     company_name = str(job.get("company_name") or "").strip() or "Company"
-    edited_mime = scoped_state.get("edited_resume_mime_type") if scoped_state else raw_data.get("original_resume_mime_type") or "application/pdf"
-    edited_suffix = ".docx" if edited_mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" else ".pdf"
-    filename = _application_resume_filename(company_name, str(candidate.get("name") or "Candidate"))
+    edited_mime = (
+        scoped_state.get("edited_resume_mime_type")
+        if scoped_state
+        else raw_data.get("original_resume_mime_type") or "application/pdf"
+    )
+    edited_suffix = (
+        ".docx"
+        if edited_mime
+        == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        else ".pdf"
+    )
+    filename = _application_resume_filename(
+        company_name, str(candidate.get("name") or "Candidate")
+    )
     filename = f"{Path(filename).stem}{edited_suffix}"
     storage_filename = f"current_resume{edited_suffix}"
     internal_key = (scoped_state or {}).get("edited_resume_storage_key")
@@ -501,7 +564,9 @@ async def _persist_application_resume(
         storage_filename = Path(str(internal_key)).name
     company_identity = _application_resume_company_identity(job)
     storage_key = _application_resume_storage_key(company_identity, storage_filename)
-    destination = _application_resume_path(candidate_id, company_identity, storage_filename)
+    destination = _application_resume_path(
+        candidate_id, company_identity, storage_filename
+    )
     destination.parent.mkdir(parents=True, exist_ok=True)
     # Persist the exact generated artifact before returning its download.  A
     # same-volume replace prevents View from ever observing a partial PDF.
@@ -569,9 +634,17 @@ async def preview_application_resume(
     # edited artifact was removed or the storage volume changed, recover from
     # the original resume below and let the next save recreate the scoped copy.
     raw_data = _parse_raw_data(candidate.get("raw_data"))
-    mime = str((scoped_state or {}).get("edited_resume_mime_type") or raw_data.get("original_resume_mime_type") or "").lower()
-    original_key = raw_data.get("original_resume_storage_key") or candidate.get("resume_file_path")
-    source = scoped_path or _resolve_candidate_document_path(candidate_id, "resume", original_key)
+    mime = str(
+        (scoped_state or {}).get("edited_resume_mime_type")
+        or raw_data.get("original_resume_mime_type")
+        or ""
+    ).lower()
+    original_key = raw_data.get("original_resume_storage_key") or candidate.get(
+        "resume_file_path"
+    )
+    source = scoped_path or _resolve_candidate_document_path(
+        candidate_id, "resume", original_key
+    )
     if not source or not source.is_file():
         async with SessionLocal() as db:
             stored = await db.execute(
@@ -586,25 +659,46 @@ async def preview_application_resume(
             )
             row = stored.mappings().first()
         if row:
-            source = _resolve_candidate_document_path(candidate_id, "resume", row.get("source_path"))
+            source = _resolve_candidate_document_path(
+                candidate_id, "resume", row.get("source_path")
+            )
     if not source or not source.is_file():
-        raise HTTPException(status_code=404, detail="The uploaded resume artifact was not found.")
+        raise HTTPException(
+            status_code=404, detail="The uploaded resume artifact was not found."
+        )
     actual_suffix = source.suffix.casefold()
     if actual_suffix == ".pdf":
-        return FileResponse(str(source), media_type="application/pdf", headers={"Cache-Control": "private, max-age=300"})
+        return FileResponse(
+            str(source),
+            media_type="application/pdf",
+            headers={"Cache-Control": "private, max-age=300"},
+        )
     if actual_suffix != ".docx":
-        raise HTTPException(status_code=415, detail="Preview is not available for this uploaded resume format.")
-    fingerprint = str((scoped_state or {}).get("edited_resume_fingerprint") or raw_data.get("original_resume_fingerprint") or "")
+        raise HTTPException(
+            status_code=415,
+            detail="Preview is not available for this uploaded resume format.",
+        )
+    fingerprint = str(
+        (scoped_state or {}).get("edited_resume_fingerprint")
+        or raw_data.get("original_resume_fingerprint")
+        or ""
+    )
     if not fingerprint:
         fingerprint = __import__("hashlib").sha256(source.read_bytes()).hexdigest()
-    preview_dir = (_candidate_storage_dir(candidate_id) / "resume" / "previews").resolve()
+    preview_dir = (
+        _candidate_storage_dir(candidate_id) / "resume" / "previews"
+    ).resolve()
     preview_path = preview_dir / f"{fingerprint}.pdf"
     if not preview_path.is_file():
         try:
             await asyncio.to_thread(render_docx_to_pdf, source, preview_path)
         except DocxRenderError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return FileResponse(str(preview_path), media_type="application/pdf", headers={"Cache-Control": "private, max-age=300"})
+    return FileResponse(
+        str(preview_path),
+        media_type="application/pdf",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
 
 
 @router.get("/candidate/{candidate_id}/jobs/{rec_id}/resume/layout")
@@ -619,14 +713,27 @@ async def get_application_resume_layout(
     raw = _parse_raw_data(candidate.get("raw_data"))
     source = _scoped_resume_path(candidate_id, rec_id, scoped)
     if not source:
-        key = raw.get("original_resume_storage_key") or candidate.get("resume_file_path")
-        source = _resolve_candidate_document_path(candidate_id, "resume", key) if key else None
+        key = raw.get("original_resume_storage_key") or candidate.get(
+            "resume_file_path"
+        )
+        source = (
+            _resolve_candidate_document_path(candidate_id, "resume", key)
+            if key
+            else None
+        )
     if not source or source.suffix.casefold() != ".pdf" or not source.is_file():
-        raise HTTPException(status_code=415, detail="Editable layout extraction is currently available for PDF resumes.")
+        raise HTTPException(
+            status_code=415,
+            detail="Editable layout extraction is currently available for PDF resumes.",
+        )
     try:
         return extract_pdf(source.read_bytes())
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail="The uploaded PDF could not be extracted into editable text.") from exc
+        raise HTTPException(
+            status_code=422,
+            detail="The uploaded PDF could not be extracted into editable text.",
+        ) from exc
+
 
 @router.get("/candidate/{candidate_id}/opportunities")
 async def get_opportunities(
@@ -703,11 +810,89 @@ async def get_opportunities(
         for r in results
     ]
 
+
 class OpportunityResponseIn(BaseModel):
     response: Literal["interested", "not_interested"]
 
+
 class JobDismissRequest(BaseModel):
     reason: str | None = None
+
+
+class ApplicationFeedbackRequest(BaseModel):
+    reason_code: Literal[
+        "apply_later",
+        "application_process",
+        "salary",
+        "location",
+        "work_mode",
+        "role_mismatch",
+        "skills_mismatch",
+        "company",
+        "industry",
+        "other",
+    ]
+    note: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def require_other_detail(self) -> "ApplicationFeedbackRequest":
+        if self.reason_code == "other" and not self.note.strip():
+            raise ValueError("Tell Eve what stopped you from applying.")
+        return self
+
+
+@router.post("/candidate/{candidate_id}/jobs/{rec_id}/application-feedback")
+async def save_application_feedback(
+    candidate_id: str,
+    rec_id: str,
+    body: ApplicationFeedbackRequest,
+    authorization: str | None = Header(default=None),
+):
+    _authorize_candidate(candidate_id, authorization)
+    await _get_candidate_row(candidate_id)
+    async with SessionLocal() as db:
+        async with db.begin():
+            recommendation = await db.execute(
+                text(
+                    "SELECT id FROM candidate_job_recommendations "
+                    "WHERE id = :rid AND candidate_id = :cid LIMIT 1"
+                ),
+                {"rid": rec_id, "cid": candidate_id},
+            )
+            if not recommendation.first():
+                raise HTTPException(status_code=404, detail="Recommendation not found.")
+            await db.execute(
+                text(
+                    "INSERT INTO candidate_application_feedback "
+                    "(candidate_id, recommendation_id, reason_code, note) "
+                    "VALUES (:cid, :rid, :reason, :note) "
+                    "ON CONFLICT (candidate_id, recommendation_id) DO UPDATE "
+                    "SET reason_code = EXCLUDED.reason_code, note = EXCLUDED.note, "
+                    "updated_at = now()"
+                ),
+                {
+                    "cid": candidate_id,
+                    "rid": rec_id,
+                    "reason": body.reason_code,
+                    "note": " ".join(body.note.split()),
+                },
+            )
+            await db.execute(
+                text(
+                    "UPDATE candidates SET matching_profile_revision = "
+                    "COALESCE(matching_profile_revision, 0) + 1 "
+                    "WHERE id = :cid"
+                ),
+                {"cid": candidate_id},
+            )
+    if _trigger_matching is not None and body.reason_code not in {
+        "apply_later",
+        "application_process",
+        "other",
+    }:
+        asyncio.create_task(_trigger_matching(candidate_id))
+    return {"status": "saved", "reason_code": body.reason_code}
+
 
 @router.post("/candidate/{candidate_id}/opportunities/{rec_id}/respond")
 async def respond_to_opportunity(
@@ -798,6 +983,7 @@ async def respond_to_opportunity(
 
     return {"status": "ok", "candidate_response": body.response}
 
+
 @router.get("/candidate/{candidate_id}/jobs")
 async def get_candidate_jobs(
     candidate_id: str,
@@ -848,7 +1034,9 @@ async def get_candidate_jobs(
         )
         or "jobs"
     )
-    profile_strength = await _effective_profile_strength_percent(candidate_id, candidate)
+    profile_strength = await _effective_profile_strength_percent(
+        candidate_id, candidate
+    )
     roles_open = _roles_are_open(candidate)
     if roles_open:
         from app.jobs.unlock import candidate_unlocked, remember_unlock
@@ -1066,7 +1254,9 @@ async def get_candidate_jobs(
             sum(revalidation_counts.values()),
         )
         get_diagnostics["revalidation_passed_count"] = len(eligible)
-        get_diagnostics["revalidation_rejected_count"] = sum(revalidation_counts.values())
+        get_diagnostics["revalidation_rejected_count"] = sum(
+            revalidation_counts.values()
+        )
         get_diagnostics["revalidation_rejection_reasons"] = dict(revalidation_counts)
         for reason, count in sorted(revalidation_counts.items()):
             category = (
@@ -1156,12 +1346,9 @@ async def get_candidate_jobs(
     # Refreshes are always background work. The committed batch above remains
     # the response while the retry worker acquires its lease and rematches.
     refresh_enqueued = False
-    if (
-        not _has_active_subscription(candidate)
-        and (
-            stored_recommendation_count == 0
-            or (unaccessed_visible_count == 0 and bool(eligible_ids))
-        )
+    if not _has_active_subscription(candidate) and (
+        stored_recommendation_count == 0
+        or (unaccessed_visible_count == 0 and bool(eligible_ids))
     ):
         try:
             refresh_enqueued = bool(
@@ -1390,6 +1577,7 @@ async def get_candidate_jobs(
     _emit_get_diagnostics(candidate_id, request_correlation_id, get_diagnostics)
     return serialized_results
 
+
 @router.get("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")
 async def get_job_match_improvement(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
@@ -1429,23 +1617,39 @@ async def get_job_match_improvement(
         if row["match_score"] is not None
         else None,
         "resume": editable_resume,
-        "canonical_profile": _get_candidate_profile_payload and await _get_candidate_profile_payload(candidate_id),
+        "canonical_profile": _get_candidate_profile_payload
+        and await _get_candidate_profile_payload(candidate_id),
         "original_resume": _resume_editor_payload(candidate),
         "recommendation_resume": {
             "exists": bool(scoped_state),
             "version": scoped_state.get("document_edit_version") if scoped_state else 0,
-            "artifact_filename": scoped_state.get("edited_resume_filename") if scoped_state else None,
-            "artifact_mime_type": scoped_state.get("edited_resume_mime_type") if scoped_state else None,
-            "confirmation_state": scoped_state.get("confirmation_state") if scoped_state else {},
-            "applied_document_change_ids": scoped_state.get("applied_document_change_ids") if scoped_state else [],
+            "artifact_filename": scoped_state.get("edited_resume_filename")
+            if scoped_state
+            else None,
+            "artifact_mime_type": scoped_state.get("edited_resume_mime_type")
+            if scoped_state
+            else None,
+            "confirmation_state": scoped_state.get("confirmation_state")
+            if scoped_state
+            else {},
+            "applied_document_change_ids": scoped_state.get(
+                "applied_document_change_ids"
+            )
+            if scoped_state
+            else [],
             "applied_document_changes": (
-                (_parse_raw_data(scoped_state.get("parsed_resume_json")) or {}).get("_applied_document_changes", [])
-                if scoped_state else []
+                (_parse_raw_data(scoped_state.get("parsed_resume_json")) or {}).get(
+                    "_applied_document_changes", []
+                )
+                if scoped_state
+                else []
             ),
         },
         "job_url": row.get("job_url") or None,
         "job_title": row.get("title") or "the selected role",
-        "original_resume_mime_type": _parse_raw_data(candidate.get("raw_data")).get("original_resume_mime_type"),
+        "original_resume_mime_type": _parse_raw_data(candidate.get("raw_data")).get(
+            "original_resume_mime_type"
+        ),
         "original_resume_available": original_file is not None,
         "required_skills": required_skills,
         "skill_gaps": classify_resume_job_skills(candidate, row, editable_resume),
@@ -1531,7 +1735,11 @@ async def _resume_chat_context(
     candidate = await _get_candidate_row(candidate_id)
     row = await _get_job_match_improvement_row(candidate_id, rec_id)
     scoped_state = await get_recommendation_resume_state(candidate_id, rec_id)
-    scoped_resume = _parse_raw_data(scoped_state.get("parsed_resume_json")) if scoped_state else None
+    scoped_resume = (
+        _parse_raw_data(scoped_state.get("parsed_resume_json"))
+        if scoped_state
+        else None
+    )
     base_resume = scoped_resume if scoped_resume else _resume_editor_payload(candidate)
     draft = draft if isinstance(draft, dict) else {}
     current_resume = {
@@ -1686,7 +1894,11 @@ async def _write_skill_line(
     from app.resume_fix.chat_service import _line_supported
 
     if not line or not _line_supported(line, skill, str(entry)):
-        line = f"Used {skill} at {identifier}." if identifier else f"Used {skill} in this role."
+        line = (
+            f"Used {skill} at {identifier}."
+            if identifier
+            else f"Used {skill} in this role."
+        )
     return {
         "message": "",
         "question": None,
@@ -1807,12 +2019,14 @@ async def render_resume_draft(
     saved = parsed.get("_applied_document_changes") if isinstance(parsed, dict) else []
     removed = {str(item) for item in request.removed_change_ids}
     saved = [
-        item for item in (saved or [])
+        item
+        for item in (saved or [])
         if isinstance(item, dict) and str(item.get("change_id")) not in removed
     ]
     saved_ids = {str(item.get("change_id")) for item in saved}
     unsaved = [
-        item for item in _draft_changes(request.document_changes)
+        item
+        for item in _draft_changes(request.document_changes)
         if item["change_id"] not in saved_ids
     ]
     # Always show the candidate's resume: if the changes cannot be rendered,
@@ -1844,7 +2058,10 @@ async def render_resume_draft(
             last_error = exc
             logger.warning(
                 "resume_draft_render_failed candidate=%s rec=%s changes=%d: %s",
-                candidate_id, rec_id, len(changes), type(exc).__name__,
+                candidate_id,
+                rec_id,
+                len(changes),
+                type(exc).__name__,
             )
     if result is None:
         if isinstance(last_error, (UnsupportedDocxEdit, PdfEditError)):
@@ -1855,8 +2072,7 @@ async def render_resume_draft(
         raise HTTPException(
             status_code=422,
             detail=(
-                "Your resume could not be opened for editing. "
-                "Try uploading it again."
+                "Your resume could not be opened for editing. Try uploading it again."
             ),
         ) from last_error
     result["saved_change_ids"] = sorted(saved_ids)
@@ -1892,12 +2108,14 @@ async def resume_outline(
     saved = parsed.get("_applied_document_changes") if isinstance(parsed, dict) else []
     removed = {str(item) for item in request.removed_change_ids}
     saved = [
-        item for item in (saved or [])
+        item
+        for item in (saved or [])
         if isinstance(item, dict) and str(item.get("change_id")) not in removed
     ]
     saved_ids = {str(item.get("change_id")) for item in saved}
     unsaved = [
-        item for item in _draft_changes(request.document_changes)
+        item
+        for item in _draft_changes(request.document_changes)
         if item["change_id"] not in saved_ids
     ]
     try:
@@ -1905,7 +2123,9 @@ async def resume_outline(
     except Exception as exc:  # noqa: BLE001 - the view is optional; editing still works
         logger.warning(
             "resume_outline_failed candidate=%s rec=%s: %s",
-            candidate_id, rec_id, type(exc).__name__,
+            candidate_id,
+            rec_id,
+            type(exc).__name__,
         )
         return {"supported": False, "sections": [], "header": []}
     header: list[dict[str, Any]] = []
@@ -1914,7 +2134,9 @@ async def resume_outline(
     except Exception as exc:  # noqa: BLE001 - the outline alone still works
         logger.warning(
             "resume_parts_failed candidate=%s rec=%s: %s",
-            candidate_id, rec_id, type(exc).__name__,
+            candidate_id,
+            rec_id,
+            type(exc).__name__,
         )
     else:
         header = parts["header"]
@@ -1924,7 +2146,8 @@ async def resume_outline(
             for section in sections:
                 if section.get("section") == "skills":
                     added = [
-                        node for node in section.get("children") or []
+                        node
+                        for node in section.get("children") or []
                         if node.get("kind") == "added"
                     ]
                     section["children"] = [*parts["skills"], *added]
@@ -1984,12 +2207,9 @@ def _already_added_message(
             role = roles[named]
             place = role.get("company") or role.get("title") or "that role"
             return (
-                f"Great. What did you do with {skill} at {place}? "
-                "One line is enough."
+                f"Great. What did you do with {skill} at {place}? One line is enough."
             )
-        question = (
-            resume_fix_experience_line_question(skill, resume) if skill else None
-        )
+        question = resume_fix_experience_line_question(skill, resume) if skill else None
         if question:
             return question
     return _ALREADY_ADDED_MESSAGE
@@ -2151,12 +2371,15 @@ async def resume_chat(
         # "Fix this", "reword it": the part they pointed at is what they mean.
         context["focused_part"] = {k: focus[k] for k in ("kind", "section", "text")}
     try:
-        reply = (
-            written
-            or await _ask_eve(candidate_id, rec_id, context, history, request.message)
+        reply = written or await _ask_eve(
+            candidate_id, rec_id, context, history, request.message
         )
     except Exception as exc:
-        logger.warning("Resume chat unavailable for candidate %s: %s", candidate_id, type(exc).__name__)
+        logger.warning(
+            "Resume chat unavailable for candidate %s: %s",
+            candidate_id,
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=503,
             detail="Eve is temporarily unavailable. Your resume draft is unchanged.",
@@ -2423,6 +2646,17 @@ async def resume_chat(
         "approval_required": any(not change.get("direct") for change in changes),
     }
 
+
+def _skills_were_removed(scoped_state: dict | None, proposed: object) -> bool:
+    """The text resume's skills list lost a skill this job's resume had."""
+    if not scoped_state or not isinstance(proposed, list):
+        return False
+    saved = _parse_raw_data(scoped_state.get("parsed_resume_json")) or {}
+    before = {canonical_skill_key(skill) for skill in saved.get("skills") or []}
+    after = {canonical_skill_key(skill) for skill in proposed}
+    return bool(before - after)
+
+
 @router.post("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")
 async def improve_job_match(
     candidate_id: str,
@@ -2515,7 +2749,10 @@ async def improve_job_match(
         try:
             uuid.UUID(str(rejected_id))
         except (ValueError, AttributeError):
-            raise HTTPException(status_code=422, detail="Rejected change identifiers must be valid UUIDs.") from None
+            raise HTTPException(
+                status_code=422,
+                detail="Rejected change identifiers must be valid UUIDs.",
+            ) from None
     # Save the complete, candidate-edited uploaded-resume representation into
     # both its parsed snapshot and the canonical candidate profile.
     profile_updates = {
@@ -2535,7 +2772,9 @@ async def improve_job_match(
     try:
         from candidate_job_matching_service import refresh_candidate_job_match
 
-        scoped_for_matching = await get_recommendation_resume_state(candidate_id, rec_id)
+        scoped_for_matching = await get_recommendation_resume_state(
+            candidate_id, rec_id
+        )
         scoped_resume_for_matching = (
             _parse_raw_data(scoped_for_matching.get("parsed_resume_json"))
             if scoped_for_matching
@@ -2558,6 +2797,7 @@ async def improve_job_match(
                 else {}
             ),
             allow_decrease=bool(request.removed_change_ids)
+            or _skills_were_removed(scoped_state, proposed_skills)
             or any(
                 isinstance(change, dict)
                 and change.get("action") in {"remove_text", "remove_item"}
@@ -2643,7 +2883,8 @@ async def improve_job_match(
         candidate, job_context, scoped_after_resume
     )
     scoped_missing_skills = [
-        item["skill"] for item in after_skill_gaps
+        item["skill"]
+        for item in after_skill_gaps
         if item.get("classification") in {"missing", "partially_matched"}
     ]
     before_matched = {
@@ -2700,20 +2941,27 @@ async def improve_job_match(
         "recommendation_resume": {
             "applied_document_change_ids": (
                 scoped_after_state.get("applied_document_change_ids") or []
-            ) if scoped_after_state else [],
+            )
+            if scoped_after_state
+            else [],
             "applied_document_changes": (
-                (_parse_raw_data(scoped_after_state.get("parsed_resume_json")) or {}).get("_applied_document_changes", [])
-                if scoped_after_state else []
+                (
+                    _parse_raw_data(scoped_after_state.get("parsed_resume_json")) or {}
+                ).get("_applied_document_changes", [])
+                if scoped_after_state
+                else []
             ),
             "parsed_resume": (
                 _parse_raw_data(scoped_after_state.get("parsed_resume_json"))
-                if scoped_after_state else None
+                if scoped_after_state
+                else None
             ),
         },
         # API is already included by the frontend client base URL.  Returning
         # an API-prefixed path here produced /api/api/... and a 404.
         "resume_download_url": f"/candidate/{candidate_id}/jobs/{rec_id}/resume/download",
     }
+
 
 @router.get("/candidate/{candidate_id}/tracked-jobs")
 async def get_tracked_jobs(
@@ -2770,14 +3018,20 @@ async def get_tracked_jobs(
             "salary_range": r.get("salary_range") or "",
             "employment_type": r.get("employment_type") or None,
             "remote_policy": r.get("remote_policy") or None,
-            "experience_level": r.get("experience_level") or r.get("experience_required") or None,
-            "created_at": r.get("created_at").isoformat() if r.get("created_at") is not None and hasattr(r.get("created_at"), "isoformat") else r.get("created_at"),
+            "experience_level": r.get("experience_level")
+            or r.get("experience_required")
+            or None,
+            "created_at": r.get("created_at").isoformat()
+            if r.get("created_at") is not None
+            and hasattr(r.get("created_at"), "isoformat")
+            else r.get("created_at"),
             "description": r["description"] or "",
             "logo": r["company_logo_url"] or None,
             "skills": r.get("skills") or [],
             "skills_required": r.get("skills_required") or r.get("skills") or [],
             "job_url": r.get("job_url") or None,
-            "opportunity_type": _normalize_opportunity_type(r.get("opportunity_type")) or "jobs",
+            "opportunity_type": _normalize_opportunity_type(r.get("opportunity_type"))
+            or "jobs",
             "match_score": float(r["match_score"])
             if r["match_score"] is not None
             else None,
@@ -2786,6 +3040,7 @@ async def get_tracked_jobs(
         }
         for r in results
     ]
+
 
 @router.get("/candidate/{candidate_id}/earlier-jobs")
 async def get_earlier_jobs(
@@ -2880,6 +3135,7 @@ async def track_job(
         await db.commit()
     return {"status": "tracked"}
 
+
 @router.delete("/candidate/{candidate_id}/jobs/{rec_id}/track")
 async def untrack_job(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
@@ -2907,6 +3163,7 @@ async def untrack_job(
         await db.commit()
     return {"status": "untracked"}
 
+
 @router.post("/candidate/{candidate_id}/jobs/{rec_id}/view")
 async def view_job(
     candidate_id: str, rec_id: str, authorization: str | None = Header(default=None)
@@ -2933,6 +3190,7 @@ async def view_job(
         )
         await db.commit()
     return {"status": "viewed"}
+
 
 @router.post("/candidate/{candidate_id}/jobs/{rec_id}/dismiss")
 async def dismiss_job(
@@ -2966,6 +3224,7 @@ async def dismiss_job(
         )
         await db.commit()
     return {"status": "dismissed"}
+
 
 @router.post("/candidate/{candidate_id}/jobs/{rec_id}/apply")
 async def apply_job(

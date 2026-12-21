@@ -442,6 +442,16 @@ async def upload_certificate(
             },
         )
         await db.commit()
+    await change_log.record(
+        deps.session_local,
+        candidate_id,
+        change_log.DOCUMENTS,
+        [change_log.Change(
+            field="certificate", before=None, after=file.filename,
+            label="Certificate uploaded",
+            big_change=f"uploaded the certificate {file.filename}",
+        )],
+    )
     return {"id": cert_id, "filename": file.filename}
 
 
@@ -493,7 +503,7 @@ async def delete_certificate(
     async with deps.session_local() as db:
         row = await db.execute(
             text(
-                "SELECT file_path FROM candidate_certificates WHERE id = :cid AND "
+                "SELECT file_path, file_name FROM candidate_certificates WHERE id = :cid AND "
                 "candidate_id = :owner LIMIT 1"
             ),
             {"cid": cert_id, "owner": candidate_id},
@@ -519,7 +529,7 @@ async def delete_certificate(
             stored_file_path.unlink(missing_ok=True)
         except Exception as exc:
             logger.warning("Could not delete certificate file %s: %s", file_path, exc)
-    certificate = Path(str(file_path or "certificate")).name
+    certificate = result[1] or Path(str(file_path or "certificate")).name
     await change_log.record(
         deps.session_local,
         candidate_id,
@@ -556,7 +566,7 @@ async def replace_certificate(
     async with deps.session_local() as db:
         row = await db.execute(
             text(
-                "SELECT file_path FROM candidate_certificates WHERE id = :cid AND "
+                "SELECT file_path, file_name FROM candidate_certificates WHERE id = :cid AND "
                 "candidate_id = :owner LIMIT 1"
             ),
             {"cid": cert_id, "owner": candidate_id},
@@ -565,11 +575,6 @@ async def replace_certificate(
     if not result:
         raise HTTPException(status_code=404, detail="Certificate not found.")
 
-    old_path = resolve_candidate_document_path(
-        deps.docs_dir, candidate_id, "certificates", result[0]
-    )
-    if old_path and old_path.exists():
-        old_path.unlink(missing_ok=True)
     file_bytes = await read_upload_limited(file, MAX_CERTIFICATE_BYTES)
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Certificate file is empty.")
@@ -590,4 +595,19 @@ async def replace_certificate(
             },
         )
         await db.commit()
+    old_path = resolve_candidate_document_path(
+        deps.docs_dir, candidate_id, "certificates", result[0]
+    )
+    if old_path and old_path != dest_path:
+        old_path.unlink(missing_ok=True)
+    await change_log.record(
+        deps.session_local,
+        candidate_id,
+        change_log.DOCUMENTS,
+        [change_log.Change(
+            field="certificate", before=result[1], after=file.filename,
+            label="Certificate replaced",
+            big_change=f"replaced the certificate {result[1]} with {file.filename}",
+        )],
+    )
     return {"id": cert_id, "filename": file.filename}

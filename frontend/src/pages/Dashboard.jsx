@@ -7,6 +7,7 @@ import { Bell } from "lucide-react";
 
 import Sidebar from "../components/Sidebar";
 import ChatHub from "../components/ChatHub";
+import AddExperienceForm from "../components/AddExperienceForm";
 import LivingProfile, { JobsTab } from "../components/LivingProfile";
 import EarlierMatches from "../components/EarlierMatches";
 import BillingPage from "../components/BillingPage";
@@ -396,6 +397,7 @@ function Dashboard() {
 
   // All state declarations up front so effects can reference them
   const [chats, setChats] = React.useState([]);
+  const [showExperienceForm, setShowExperienceForm] = React.useState(false);
   const [chatRestored, setChatRestored] = React.useState(false);
   const [openingFailed, setOpeningFailed] = React.useState(false);
   const [inputValue, setInputValue] = React.useState("");
@@ -1299,6 +1301,31 @@ function Dashboard() {
     }
   }, [candidateId, fetchJobs, getChatSessionId, refreshProfile, showProfileEdit, startChatProgressPolling]);
 
+  React.useEffect(() => {
+    const discussApplicationFeedback = (event) => {
+      const { job, reason, note } = event.detail || {};
+      if (!job?.id || !reason) return;
+      const message = `I did not apply to ${job.title || "this job"}${job.company ? ` at ${job.company}` : ""}. ${reason}.${note ? ` ${note}` : ""} Please use this feedback when suggesting jobs.`;
+      userChoseCenterViewRef.current = true;
+      setCenterView("chat");
+      window.setTimeout(() => { if (mountedRef.current) fetchJobs(); }, 5000);
+      if (!chatRestored || sending) {
+        setInputValue(message);
+        return;
+      }
+      setChats((previous) => [...previous, {
+        id: `u-${Date.now()}-${++chatMessageSequenceRef.current}`,
+        sender: "user", content: message,
+      }]);
+      const turnId = latestChatTurnRef.current + 1;
+      latestChatTurnRef.current = turnId;
+      void _sendToEve([{ role: "user", content: message }], turnId,
+        globalThis.crypto?.randomUUID?.() || `feedback-${Date.now()}`);
+    };
+    window.addEventListener("eve:application-feedback", discussApplicationFeedback);
+    return () => window.removeEventListener("eve:application-feedback", discussApplicationFeedback);
+  }, [_sendToEve, chatRestored, fetchJobs, sending]);
+
   // Undo the chat edits the candidate ticked. The composer stays locked until
   // the restored profile is on screen, exactly like a new edit.
   const undoProfileEdits = React.useCallback(async (editIds) => {
@@ -1422,6 +1449,11 @@ function Dashboard() {
     e.preventDefault();
     const text = inputValue.trim();
     if ((!text && !attachment) || sending || !chatRestored) return false;
+    if (!attachment && /\b(add|include|put)\b.{0,45}\b(experience|job|role)\b/i.test(text)) {
+      setShowExperienceForm(true);
+      setInputValue("");
+      return true;
+    }
 
     const attachmentText = attachment
       ? `\n\n[Attached file: ${attachment.name}]\n${attachment.content}`
@@ -1795,6 +1827,7 @@ function Dashboard() {
                 inputValue={inputValue}
                 setInputValue={setInputValue}
                 onSend={handleSendMessage}
+                onAddExperience={() => setShowExperienceForm(true)}
                 sending={sending}
                 chatReady={chatRestored}
                 onPause={pauseChat}
@@ -1943,6 +1976,16 @@ function Dashboard() {
         </Panel>
         </>}
       </PanelGroup>
+      {showExperienceForm && (
+        <AddExperienceForm
+          onClose={() => setShowExperienceForm(false)}
+          onSave={async (entry) => {
+            await axios.post(`${API}/candidate/${candidateId}/profile/experience`, entry);
+            await refreshProfile();
+            toast.success("Experience added to your profile");
+          }}
+        />
+      )}
       <CandidateSettingsModal
         open={settingsOpen}
         onOpenChange={setSettingsOpen}

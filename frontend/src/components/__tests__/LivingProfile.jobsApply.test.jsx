@@ -109,11 +109,17 @@ describe("JobsTab Apply Now", () => {
     act(() => Array.from(container.querySelectorAll("button")).find((button) => button.textContent.includes("Not Applied Yet")).dispatchEvent(new MouseEvent("click", { bubbles: true })));
     expect(container.querySelector('[data-testid="application-follow-up-modal"]')).toBeNull();
     expect(container.querySelector('[data-testid="jobs-detail-backdrop"]')).toBeNull();
-    expect(container.textContent).toContain("Why are you passing on this role?");
+    expect(container.textContent).toContain("What stopped you from applying?");
     expect(container.textContent).toContain(job.title);
     expect(dismissSpy).not.toHaveBeenCalled();
-    act(() => Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "OK").dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    act(() => container.querySelector('input[value="role_mismatch"]').dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    axios.post.mockResolvedValueOnce({ data: { status: "saved" } });
+    await act(async () => {
+      Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Tell Eve").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await Promise.resolve();
+    });
     expect(dismissSpy).not.toHaveBeenCalled();
+    expect(axios.post).toHaveBeenCalledWith(expect.stringContaining(`/candidate/cand-1/jobs/${job.id}/application-feedback`), expect.objectContaining({ reason_code: "role_mismatch" }));
     expect(sessionStorage.getItem("eve:application-follow-up:cand-1")).toBeNull();
   });
 

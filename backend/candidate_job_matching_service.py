@@ -169,9 +169,57 @@ def _matching_snapshot_hash(candidate: dict[str, Any]) -> str:
         "total_experience_years": candidate.get("total_experience_years"),
         "work_experience": work_history,
         "opportunity_type": str(candidate.get("opportunity_type") or "jobs").strip().casefold(),
+        "application_feedback": sorted(
+            (
+                str(item.get("reason_code") or ""),
+                str(item.get("value") or "").casefold(),
+            )
+            for item in candidate.get("_application_feedback") or []
+        ),
     }
     serialized = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+async def _load_application_feedback(
+    db: Any, candidate_id: str
+) -> list[dict[str, str]]:
+    """Only candidate-confirmed objections become soft matching signals."""
+    try:
+        rows = await db.execute(
+            text(
+                "SELECT f.reason_code, jd.title, jd.company_name, jd.location, "
+                "jd.remote_policy, jd.industry, jd.salary_range, "
+                "jd.skills_required FROM candidate_application_feedback f "
+                "JOIN candidate_job_recommendations r ON r.id = f.recommendation_id "
+                "AND r.candidate_id = f.candidate_id "
+                "JOIN job_descriptions jd ON jd.id = r.job_id "
+                "WHERE f.candidate_id = :cid "
+                "ORDER BY f.updated_at DESC LIMIT 30"
+            ),
+            {"cid": candidate_id},
+        )
+    except Exception:
+        return []
+    field_for_reason = {
+        "company": "company_name", "role_mismatch": "title",
+        "location": "location", "work_mode": "remote_policy",
+        "industry": "industry",
+        "salary": "salary_range",
+        "skills_mismatch": "skills_required",
+    }
+    feedback = []
+    for row in rows.mappings():
+        field = field_for_reason.get(row["reason_code"])
+        source = row[field] if field else None
+        value = (
+            json.dumps(source, sort_keys=True, ensure_ascii=False)
+            if isinstance(source, (list, dict))
+            else str(source or "").strip()
+        )
+        if value:
+            feedback.append({"reason_code": row["reason_code"], "value": value})
+    return feedback
 
 
 async def matching_inputs_differ_from_latest_batch(db, candidate_id: str) -> bool:
@@ -217,6 +265,9 @@ async def _matching_inputs_differ(db, candidate_id: str) -> bool:
         )
     ).mappings().fetchone()
     candidate["_prefs_row"] = dict(prefs) if prefs else None
+    candidate["_application_feedback"] = await _load_application_feedback(
+        db, candidate_id
+    )
     latest = (
         await db.execute(
             text(
@@ -2364,6 +2415,31 @@ def _preference_score(
     return (sum(scored.values()) / len(scored) if scored else 0.5), scored
 
 
+def _application_feedback_factor(signals: dict[str, Any], job: dict[str, Any]) -> float:
+    """Gently demote jobs matching an explicitly rejected attribute."""
+    job_field = {
+        "company": "company_name", "role_mismatch": "title",
+        "location": "location", "work_mode": "remote_policy",
+        "industry": "industry",
+        "salary": "salary_range", "skills_mismatch": "skills_required",
+    }
+    factor = 1.0
+    for item in signals.get("application_feedback") or []:
+        if not isinstance(item, dict):
+            continue
+        field = job_field.get(item.get("reason_code"))
+        if not field:
+            continue
+        job_value = job.get(field)
+        if isinstance(job_value, (list, dict)):
+            job_value = json.dumps(job_value, sort_keys=True, ensure_ascii=False)
+        disliked = _normalize_text(str(item.get("value") or "")).casefold()
+        offered = _normalize_text(str(job_value or "")).casefold()
+        if disliked and offered and disliked == offered:
+            factor = min(factor, 0.7 if field in {"company_name", "title"} else 0.85)
+    return factor
+
+
 def _build_candidate_signals(candidate: dict[str, Any]) -> dict[str, Any]:
     """Extract matching signals from the candidate profile."""
     candidate = normalize_candidate_for_matching(candidate)
@@ -2512,6 +2588,7 @@ def _build_candidate_signals(candidate: dict[str, Any]) -> dict[str, Any]:
         "expected_salary": preferences.get("expected_salary") or "",
         "willing_to_relocate": preferences.get("willing_to_relocate"),
         "opportunity_type": preferences.get("opportunity_type", "jobs"),
+        "application_feedback": candidate.get("_application_feedback") or [],
         "_target_role_query": _build_target_role_retrieval_text(
             target_roles,
             current_role=current_role,
@@ -3084,6 +3161,10 @@ def _hybrid_score(
         constraint_profile, job_text
     )
     final *= constraint_penalty
+    feedback_factor = _application_feedback_factor(
+        signals, {**(job_metadata or {}), "title": job_title}
+    )
+    final *= feedback_factor
 
     components: dict[str, Any] = {
         "score_semantics": "normalized_hybrid_ranking_score",
@@ -3125,6 +3206,7 @@ def _hybrid_score(
         },
         "semantic_score": round(sem_score, 4),
         "constraint_penalty": round(constraint_penalty, 4),
+        "application_feedback_factor": feedback_factor,
         "final_score": round(final, 4),
     }
     required_skills = _extract_job_required_skills(job_text)
@@ -3767,6 +3849,9 @@ async def refresh_candidate_job_matches(
         )
         prefs = prefs_result.mappings().fetchone()
         candidate["_prefs_row"] = dict(prefs) if prefs else None
+        candidate["_application_feedback"] = await _load_application_feedback(
+            db, candidate_id
+        )
         snapshot_revision = int(candidate.get("matching_profile_revision") or 0)
         snapshot_hash = _matching_snapshot_hash(candidate)
         lease = await acquire_refresh_lease(
@@ -4860,6 +4945,21 @@ def _candidate_with_recommendation_resume(
     ):
         scoped = recommendation_resume.get(resume_field)
         if not isinstance(scoped, list) or not scoped:
+            continue
+        if resume_field == "skills":
+            # This job's resume starts from every profile skill, so its list
+            # is complete: a skill missing from it was removed for this job
+            # and must not come back from the profile (or voice intake).
+            merged["skills"] = list(scoped)
+            parsed["skills"] = list(scoped)
+            raw = merged.get("raw_data")
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except json.JSONDecodeError:
+                    raw = {}
+            if isinstance(raw, dict) and "skills" in raw:
+                merged["raw_data"] = {**raw, "skills": list(scoped)}
             continue
         baseline_value = candidate.get(resume_field)
         baseline = baseline_value if isinstance(baseline_value, list) else []

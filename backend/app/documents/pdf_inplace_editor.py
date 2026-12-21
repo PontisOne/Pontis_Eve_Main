@@ -1493,6 +1493,22 @@ class _Composer:
             return
         raise InplaceEditError(f"unsupported operation {op.kind}")
 
+    def join_line_edits(self) -> None:
+        """One line both rewritten (a skill removed) and appended to (a skill
+        added): the added text continues the rewritten line instead of
+        starting where the original line ended, which left a gap.
+        """
+        for rows in self.rows.values():
+            for row in rows:
+                for line_id in [i for i in row.appended if i in row.replaced]:
+                    rewritten = row.replaced[line_id]
+                    added = row.appended.pop(line_id)
+                    rewritten.runs.extend(added.runs)
+                    self.all_blocks = [b for b in self.all_blocks if b is not added]
+                    for change_id, block in list(self.blocks.items()):
+                        if block is added:
+                            self.blocks[change_id] = rewritten
+
     def _drawings(self, pno: int) -> list[dict[str, Any]]:
         if pno not in self._drawing_cache:
             self._drawing_cache[pno] = self.doc[pno].get_drawings()
@@ -1680,10 +1696,15 @@ def _words(text: str) -> Counter[str]:
 
 
 def _thin(line: Line, x0: float | None = None) -> fitz.Rect:
-    """Baseline band of a line: redacting it never touches neighbouring lines."""
-    start = line.x0 if x0 is None else x0
+    """Baseline band of a line: redacting it never touches neighbouring lines.
+
+    From ``x0`` (a rewrite that starts mid-line) the band starts just inside
+    that character: glyph boxes overlap, so starting before it would also
+    take the end of the word kept in front ("Git" of "Git, Docker").
+    """
+    start = line.x0 - 0.4 if x0 is None else x0 + 0.4
     return fitz.Rect(
-        start - 0.4,
+        start,
         line.baseline - 0.35 * line.size,
         line.x1 + 0.4,
         line.baseline - 0.05 * line.size,
@@ -2117,6 +2138,7 @@ def _attempt(
                 composer.apply(op)
             except InplaceEditError:
                 failed.append(str(op.change.get("change_id")))
+        composer.join_line_edits()
         slots, placements = composer.layout()
         # Moving a column under full-width lines would overlap them: lay that
         # page out by rows instead (both columns move together).

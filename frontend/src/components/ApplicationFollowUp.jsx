@@ -5,6 +5,18 @@ import { toast } from "sonner";
 import { API } from "../lib/apiConfig";
 
 const storageKey = (candidateId) => `eve:application-follow-up:${candidateId}`;
+const feedbackReasons = [
+  ["apply_later", "I plan to apply later"],
+  ["application_process", "The application process was difficult"],
+  ["salary", "The salary did not fit"],
+  ["location", "The location did not fit"],
+  ["work_mode", "The work mode did not fit"],
+  ["role_mismatch", "The role was not what I wanted"],
+  ["skills_mismatch", "The required skills did not fit"],
+  ["company", "The company was not for me"],
+  ["industry", "The industry was not for me"],
+  ["other", "Something else"],
+];
 
 function readPending(candidateId) {
   if (!candidateId) return null;
@@ -35,8 +47,11 @@ function markEveLeft(candidateId) {
  * Keeps the external application navigation unchanged, then asks for a
  * candidate-confirmed outcome when the Eve tab is visible again.
  */
-export function useApplicationFollowUp(candidateId, onApplied, onNotApplied) {
+export function useApplicationFollowUp(candidateId, onApplied) {
   const [pendingJob, setPendingJob] = React.useState(null);
+  const [feedbackJob, setFeedbackJob] = React.useState(null);
+  const [feedbackReason, setFeedbackReason] = React.useState("");
+  const [feedbackNote, setFeedbackNote] = React.useState("");
   const [saving, setSaving] = React.useState(false);
 
   const revealPending = React.useCallback(() => {
@@ -88,8 +103,7 @@ export function useApplicationFollowUp(candidateId, onApplied, onNotApplied) {
   const answer = React.useCallback(async (applied) => {
     if (!pendingJob || saving) return;
     if (!applied) {
-      onNotApplied?.(pendingJob);
-      clearPending(candidateId);
+      setFeedbackJob(pendingJob);
       setPendingJob(null);
       return;
     }
@@ -107,7 +121,31 @@ export function useApplicationFollowUp(candidateId, onApplied, onNotApplied) {
     } finally {
       setSaving(false);
     }
-  }, [candidateId, onApplied, onNotApplied, pendingJob, saving]);
+  }, [candidateId, onApplied, pendingJob, saving]);
+
+  const saveFeedback = React.useCallback(async (event) => {
+    event.preventDefault();
+    if (!feedbackJob || !feedbackReason || saving) return;
+    setSaving(true);
+    try {
+      await axios.post(`${API}/candidate/${candidateId}/jobs/${feedbackJob.id}/application-feedback`, {
+        reason_code: feedbackReason, note: feedbackNote.trim(),
+      });
+      clearPending(candidateId);
+      const reasonLabel = feedbackReasons.find(([code]) => code === feedbackReason)?.[1] || "Other";
+      window.dispatchEvent(new CustomEvent("eve:application-feedback", { detail: {
+        job: feedbackJob, reason: reasonLabel, note: feedbackNote.trim(),
+      } }));
+      setFeedbackJob(null);
+      setFeedbackReason("");
+      setFeedbackNote("");
+      toast.success("Thanks. Eve will use this feedback for future matches.");
+    } catch {
+      // The shared Axios error handler displays a retryable message.
+    } finally {
+      setSaving(false);
+    }
+  }, [candidateId, feedbackJob, feedbackReason, feedbackNote, saving]);
 
   const modal = pendingJob ? (
     <div className="fixed inset-0 z-[70] flex items-center justify-center bg-[#172033]/55 p-4 backdrop-blur-[2px] sm:p-6" role="dialog" aria-modal="true" aria-labelledby="application-follow-up-title" data-testid="application-follow-up-modal">
@@ -150,5 +188,26 @@ export function useApplicationFollowUp(candidateId, onApplied, onNotApplied) {
     </div>
   ) : null;
 
-  return { openApplication, applicationFollowUpModal: modal };
+  const feedbackModal = feedbackJob ? (
+    <div role="dialog" aria-modal="true" aria-labelledby="application-feedback-title" className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4">
+      <form onSubmit={saveFeedback} className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-[#FBFBF9] p-6 shadow-xl">
+        <h2 id="application-feedback-title" className="text-xl font-semibold">What stopped you from applying?</h2>
+        <p className="mt-1 text-sm text-[#666]">{feedbackJob.title}{feedbackJob.company ? ` at ${feedbackJob.company}` : ""}. Eve will use your answer to improve future suggestions.</p>
+        <div className="mt-4 grid gap-2">{feedbackReasons.map(([code, label]) => (
+          <label key={code} className="flex cursor-pointer items-center gap-2 rounded-lg border border-black/10 bg-white px-3 py-2 text-sm">
+            <input type="radio" name="application-feedback-reason" value={code} checked={feedbackReason === code} onChange={() => setFeedbackReason(code)} required />{label}
+          </label>
+        ))}</div>
+        <label className="mt-4 block text-sm">Anything else Eve should know?
+          <textarea value={feedbackNote} onChange={(event) => setFeedbackNote(event.target.value)} maxLength={1000} rows={3} required={feedbackReason === "other"} className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2" />
+        </label>
+        <div className="mt-5 flex justify-end gap-2">
+          <button type="button" onClick={() => { setFeedbackJob(null); setFeedbackReason(""); setFeedbackNote(""); }} className="rounded-lg px-4 py-2 text-sm">Later</button>
+          <button type="submit" disabled={!feedbackReason || (feedbackReason === "other" && !feedbackNote.trim()) || saving} className="rounded-lg bg-[#62578F] px-4 py-2 text-sm text-white disabled:opacity-50">{saving ? "Saving…" : "Tell Eve"}</button>
+        </div>
+      </form>
+    </div>
+  ) : null;
+
+  return { openApplication, applicationFollowUpModal: modal || feedbackModal };
 }

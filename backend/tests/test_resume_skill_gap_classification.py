@@ -137,3 +137,25 @@ def test_recommendation_specific_resume_evidence_isolated_between_recommendation
     assert gaps_b["Python"] == "missing"
     assert candidate == before
 
+
+def test_skill_removed_from_this_jobs_resume_is_a_gap_again():
+    # The uploaded resume still lists Docker, but it was removed for this job.
+    _setup()
+    candidate = {
+        "skills": ["Python", "Docker"],
+        "parsed_resume_json": {"skills": ["Python", "Docker"]},
+        "raw_data": {},
+    }
+    job = {"skills_required": ["Python", "Docker"], "skills": []}
+
+    def gaps(resume):
+        result = jobs.classify_resume_job_skills(candidate, job, resume)
+        return {item["skill"]: item["classification"] for item in result}
+
+    assert gaps({"skills": ["Python"]}) == {
+        "Python": "matched",
+        "Docker": "underrepresented",
+    }
+
+    # Without a resume for this job, the uploaded resume still counts.
+    assert gaps(None)["Docker"] == "matched"
