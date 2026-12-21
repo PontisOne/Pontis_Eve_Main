@@ -1,5 +1,5 @@
 import React from "react";
-import { Plus, Send, Pause, ChevronDown, Phone, CircleCheck, LoaderCircle, Undo2 } from "lucide-react";
+import { Plus, Send, Pause, Play, ChevronDown, Phone, CircleCheck, LoaderCircle, Undo2 } from "lucide-react";
 import { repairMojibake } from "@/lib/textEncoding";
 
 function CallSummaryPill({ label, time }) {
@@ -284,6 +284,8 @@ export default function ChatHub({
   sending,
   chatReady = true,
   onPause,
+  onResume,
+  paused = false,
   onMicClick,
   composerFocusToken,
   pendingConfirmation,
@@ -555,6 +557,17 @@ export default function ChatHub({
               title="Pause Eve"
             >
               <Pause className="w-3.5 h-3.5" strokeWidth={2.25} fill="currentColor" />
+            </button>
+          ) : paused ? (
+            <button
+              type="button"
+              data-testid="chat-resume-btn"
+              onClick={onResume}
+              className="w-8 h-8 rounded-full bg-[#1F1F1F] text-white flex items-center justify-center hover:bg-black transition-colors"
+              aria-label="Continue Eve"
+              title="Continue Eve"
+            >
+              <Play className="w-3.5 h-3.5" strokeWidth={2.25} fill="currentColor" />
             </button>
           ) : (
             <button

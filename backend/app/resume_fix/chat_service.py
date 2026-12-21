@@ -188,16 +188,30 @@ def _parse_payload(value: Any) -> dict[str, Any]:
 
 def _serialize_message(row: Any) -> dict[str, Any]:
     created_at = row.get("created_at")
-    return {
+    payload = _parse_payload(row.get("payload"))
+    message = {
         "id": str(row.get("id")),
         "role": row.get("role"),
         "content": row.get("content"),
-        "document_changes": _parse_payload(row.get("payload")).get("document_changes")
-        or [],
+        "document_changes": payload.get("document_changes") or [],
         "created_at": created_at.isoformat()
         if hasattr(created_at, "isoformat")
         else created_at,
     }
+    if isinstance(payload.get("facts"), str) and payload["facts"].strip():
+        message["facts"] = payload["facts"]
+    return message
+
+
+def asked_text(message: dict[str, Any] | None) -> str:
+    """What Eve's message asked, in the app's fixed words when she reworded it.
+
+    The checks that read the candidate's answer ("which role did you use X
+    in?") look for those fixed words, so they read this, not her wording.
+    """
+    if not isinstance(message, dict):
+        return ""
+    return str(message.get("facts") or message.get("content") or "")
 
 
 async def load_messages(
@@ -246,7 +260,14 @@ async def append_messages(
                     "role": message["role"],
                     "content": message["content"],
                     "payload": json.dumps(
-                        {"document_changes": message.get("document_changes") or []},
+                        {
+                            "document_changes": message.get("document_changes") or [],
+                            **(
+                                {"facts": message["facts"]}
+                                if message.get("facts")
+                                else {}
+                            ),
+                        },
                         default=str,
                     ),
                 },
@@ -740,11 +761,12 @@ def trim_to_changed_words(original: str, content: str) -> tuple[str, str]:
 
 
 def trusted_evidence_text(context: dict[str, Any], user_messages: Iterable[str]) -> str:
-    """Text that may justify a new fact: server records plus the candidate's words."""
+    """Text that may justify a new fact: this resume plus the candidate's words.
+
+    Only this Fix My Resume session counts; the main profile does not.
+    """
     resume_sources = context.get("resume") or {}
     trusted = {
-        "candidate": context.get("candidate"),
-        "canonical": resume_sources.get("canonical_candidate_profile"),
         "original": resume_sources.get("original_parsed_resume"),
         "latest": resume_sources.get("latest_edited_resume"),
         "candidate_messages": list(user_messages),
@@ -2559,14 +2581,157 @@ def correction_change(
     }
 
 
-def direct_edit_message(done: str, follow_up: str | None, turn: int = 0) -> str:
-    """What Eve says after making an edit the candidate asked for: what she
-    did, in her own voice, then the next question if there is one. The
-    closing words change from turn to turn, as a person's would."""
+def direct_edit_message(
+    done: str, follow_up: str | None, turn: int = 0, *, closing: bool = True
+) -> str:
+    """What was done after an edit the candidate asked for, then the next
+    question if there is one. Without ``closing`` no stock closing line is
+    added: that version is the facts Eve then says in her own words."""
     message = re.sub(r'([.!?])"\.$', r'\1"', f"Done, I {done}.")
     if follow_up:
         return f"{message} {follow_up.strip()}"
+    if not closing:
+        return message
     return f"{message} {_FOLLOW_UPS[turn % len(_FOLLOW_UPS)]}"
+
+
+# ---------------------------------------------------------------------------
+# Eve's own words: kept when they are accurate, otherwise the server's facts
+# said again in her voice
+# ---------------------------------------------------------------------------
+
+
+def _change_mark(change: dict[str, Any]) -> str | None:
+    """The words a reply must name for this change to be described right."""
+    action = change.get("action")
+    if action == "move_item":
+        return None
+    if action in {"remove_text", "remove_item"}:
+        lines = str(change.get("original_text") or "").splitlines()
+        return _normalize_space(lines[0] if lines else "") or None
+    return _normalize_space(str(change.get("content") or "").lstrip("•·*- ")) or None
+
+
+def _sentences_of(text_value: str) -> list[str]:
+    parts = re.split(r"(?<=[.!?])\s+", _normalize_space(text_value))
+    return [part for part in parts if part]
+
+
+def own_edit_reply(
+    message: str | None,
+    direct: list[dict[str, Any]],
+    proposed: Iterable[Any],
+    required_question: str | None = None,
+) -> str | None:
+    """Eve's own reply to an edit she made, when it describes it accurately.
+
+    Every edit must be one she proposed herself and her words must name each
+    one (its new wording, or what was removed). A question the flow needs
+    next (where a new skill was used) replaces any question of hers. None
+    means the server's own description is used instead.
+    """
+    text_value = _normalize_space(message)
+    if not text_value or not direct or re.search(r"\bapprov", text_value, re.I):
+        return None
+    proposed_keys = {change_key(item) for item in proposed} - {None}
+    lower = text_value.casefold()
+    for change in direct:
+        if change_key(change) not in proposed_keys:
+            return None
+        mark = _change_mark(change)
+        if mark is None:
+            if not re.search(r"\bmov(?:e|ed)\b", lower):
+                return None
+        elif mark.casefold() not in lower:
+            return None
+    if required_question and required_question.casefold() not in lower:
+        kept = [s for s in _sentences_of(text_value) if not s.endswith("?")]
+        text_value = " ".join([*kept, required_question.strip()])
+    if len(re.findall(r"\?", text_value)) > 1:
+        return None
+    return text_value
+
+
+SAY_IT_PROMPT = (
+    "You are Eve, working on the candidate's resume with them in Fix My "
+    "Resume. The app has already decided exactly what to tell them this turn; "
+    "it is given as FACTS. Say the same thing to the candidate the way a warm, "
+    "sharp person sitting next to them would: plain everyday words, "
+    "contractions, no lists, under 60 words. Respond to their latest message "
+    "naturally. Keep every piece of text in quotes exactly as written, with "
+    "its quotes. Keep the meaning exactly: never say something is done, added "
+    "or changed unless FACTS say so, never add a change, a promise or a fact. "
+    "If FACTS ask a question, ask that same question in your own words, once, "
+    "at the end; if they do not, you may end with one natural next step or no "
+    "question at all. If FACTS mention approving below, keep that. Reply with "
+    "the message only."
+)
+MAX_SAID_WORDS = 70
+_QUOTED = re.compile(r'"([^"]{1,200})"')
+
+
+def _straight_quotes(value: str) -> str:
+    return value.replace("\u201c", '"').replace("\u201d", '"').replace("\u2019", "'")
+
+
+def keeps_the_facts(facts: str, said: str) -> bool:
+    """True when ``said`` is a safe retelling of ``facts``."""
+    said = _straight_quotes(_normalize_space(said))
+    facts = _normalize_space(facts)
+    if not said or len(said.split()) > MAX_SAID_WORDS or said.startswith("{"):
+        return False
+    lower = said.casefold()
+    if any(f'"{quoted}"'.casefold() not in lower for quoted in _QUOTED.findall(facts)):
+        return False
+    asked, asks = "?" in facts, said.count("?")
+    if (asked and asks != 1) or asks > 1:
+        return False
+    if _SAYS_DONE.search(said) and not _SAYS_DONE.search(facts):
+        return False
+    approves = re.compile(r"\bapprov", re.I)
+    if approves.search(facts) and not approves.search(said):
+        return False
+    return True
+
+
+async def say_like_eve(
+    client: Any,
+    model: str,
+    facts: str,
+    history: list[dict[str, Any]],
+    latest_message: str | None,
+    telemetry: dict[str, Any] | None = None,
+) -> str | None:
+    """``facts`` said in Eve's own voice, or None when the result is unsafe."""
+    turns = [
+        {"role": item["role"], "content": str(item.get("content") or "")}
+        for item in history[-6:]
+        if item.get("role") in {"user", "assistant"}
+    ]
+    if latest_message:
+        turns.append({"role": "user", "content": latest_message})
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": SAY_IT_PROMPT},
+            *turns,
+            {"role": "system", "content": "FACTS: " + facts},
+        ],
+        temperature=0.6,
+        max_tokens=400,
+        _telemetry=telemetry or {},
+    )
+    text_value = str(response.choices[0].message.content or "")
+    text_value = re.sub(r"(?s)<think>.*?</think>", "", text_value).strip()
+    text_value = _normalize_space(_straight_quotes(text_value))
+    candidates = [text_value]
+    if len(text_value) > 1 and text_value[0] == text_value[-1] == '"':
+        candidates.append(text_value[1:-1].strip())  # maybe the reply was quoted
+    # The unwrapped reading wins when both are safe: wrapping quotes are noise.
+    for candidate in reversed(candidates):
+        if keeps_the_facts(facts, candidate):
+            return candidate
+    return None
 
 
 _CLAIMS_DONE = re.compile(
