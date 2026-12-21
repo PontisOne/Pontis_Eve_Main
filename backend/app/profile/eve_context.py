@@ -422,6 +422,7 @@ def build_system_notes(
     returning_after_break: bool = False,
     meter: dict[str, Any] | None = None,
     already_covered: Callable[[str], bool] | None = None,
+    prepared: str = "",
 ) -> str:
     """Build the chat agent's optional system notes (chat setup, section 1).
 
@@ -430,10 +431,12 @@ def build_system_notes(
     fallback when the meter has nothing left to ask. ``already_covered``
     skips a detail the resume, the voice call or the chat already answered
     but the saved profile has not caught up with yet, so Eve never asks it.
+    ``prepared`` is the story review's open questions
+    (``story_review.format_prepared_notes``), placed first.
     """
     from app.profile.profile_meter import ranked_missing_details
 
-    lines: list[str] = []
+    lines: list[str] = [prepared] if prepared else []
     detail = next(
         (
             item

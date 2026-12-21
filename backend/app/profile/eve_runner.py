@@ -21,6 +21,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from sqlalchemy import text
@@ -31,6 +32,7 @@ from app.profile import (
     eve_context,
     resume_update,
     role_evidence,
+    story_review,
 )
 from app.profile.role_evaluation import (
     evidence_fingerprint,
@@ -567,10 +569,25 @@ async def run_latest(candidate_id: str) -> None:
         else None
     )
 
+    # The story reviewer runs alongside the writer, so it reads the profile
+    # as last saved; after a new resume, the new resume's own dates instead.
+    resume_is_new = resume_fingerprint != str(
+        _as_dict(raw.get("eve_ai")).get("writer_resume_fingerprint") or ""
+    )
+    timeline_writer = None if resume_is_new else previous_writer
+    review_inputs = {
+        "TODAY": date.today().isoformat(),
+        "RESUME": inputs["RESUME"],
+        "PROFILE": _as_dict(_as_dict(timeline_writer).get("display")),
+        "TIMELINE_FACTS": story_review.candidate_timeline(candidate, timeline_writer),
+        "VOICE_TRANSCRIPT": inputs["VOICE_TRANSCRIPT"],
+        "CHAT_TRANSCRIPT": inputs["CHAT_TRANSCRIPT"],
+    }
+
     analyst: dict[str, Any] | None = None
     writer: dict[str, Any] | None = None
     errors: list[str] = []
-    results: list[dict[str, Any] | BaseException] = await asyncio.gather(
+    results: list[dict[str, Any] | BaseException | None] = await asyncio.gather(
         eve_ai.run_analyst(deps.client, deps.model, inputs),
         eve_ai.run_writer(deps.client, deps.model, inputs),
         asyncio.sleep(0, result=cached_role_evaluation)
@@ -578,9 +595,21 @@ async def run_latest(candidate_id: str) -> None:
         else eve_ai.run_role_evaluation(deps.client, deps.model, inputs)
         if primary_role
         else asyncio.sleep(0, result=None),
+        story_review.run_story_review(deps.client, deps.model, review_inputs),
         return_exceptions=True,
     )
-    analyst_result, writer_result, role_evaluation = results
+    analyst_result, writer_result, role_evaluation, review_result = results
+    review: dict[str, Any] | None = None
+    if isinstance(review_result, BaseException):
+        # Not an error for the run: the chat keeps the last good review and
+        # the timeline facts are computed again at chat time.
+        logger.warning(
+            "[eve-runner] story review failed candidate=%s seq=%d; keeping last review",
+            candidate_id,
+            seq,
+        )
+    else:
+        review = review_result
     if isinstance(analyst_result, BaseException):
         errors.append(f"analyst: {type(analyst_result).__name__}")
         logger.warning(
@@ -643,6 +672,7 @@ async def run_latest(candidate_id: str) -> None:
         analyst=analyst,
         writer=writer,
         role_evaluation=role_evaluation,
+        story_review=review,
         seen_candidate_messages=len(candidate_messages) if writer is not None else seen,
         consumed_edit_seqs=[int(edit.get("seq") or 0) for edit in edits]
         if writer is not None
@@ -1029,6 +1059,7 @@ async def _save(
     previous_certifications: list[str] | None = None,
     new_messages_text: str = "",
     role_evaluation: dict[str, Any] | None = None,
+    story_review: dict[str, Any] | None = None,
     voice_fingerprint: str = "",
     resume_fingerprint: str = "",
 ) -> bool:
@@ -1053,6 +1084,8 @@ async def _save(
             eve_ai_patch: dict[str, Any] = {"input_seq": seq}
             if role_evaluation is not None:
                 eve_ai_patch["role_evaluation"] = role_evaluation
+            if story_review is not None:
+                eve_ai_patch["story_review"] = story_review
             if analyst is not None:
                 # The analyst guides Eve's questions only. Profile strength is
                 # computed from the saved profile (app.profile.profile_meter).
