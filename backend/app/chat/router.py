@@ -39,6 +39,15 @@ async def post_chat_jobs_ready(
     return await service.get_chat_jobs_ready(candidate_id, session_id, authorization)
 
 
+@router.post("/candidate/{candidate_id}/chat/check-in")
+async def post_chat_check_in(
+    candidate_id: str,
+    session_id: str = Query(..., min_length=8, max_length=160),
+    authorization: str | None = Header(default=None),
+):
+    return await service.get_chat_check_in(candidate_id, session_id, authorization)
+
+
 @router.get("/candidate/{candidate_id}/chat/requests/{request_id}/progress")
 async def get_chat_request_progress(
     candidate_id: str,

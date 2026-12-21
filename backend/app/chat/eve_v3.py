@@ -26,7 +26,7 @@ import os
 import random
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException
@@ -88,9 +88,11 @@ SEARCH_PLAN = (
     "it is yours to notice and ask about, even if no note mentions it. Their "
     "search still needs a few details (roles, where they want to work, work "
     "mode, availability, pay, employment type, work authorization when it "
-    "matters), but pick them up one at a time when the conversation opens a "
-    "door, never as a form. A reply with no question is often the most "
-    "natural one. Write only what you would send them."
+    "matters) and their story may need a few things explained. You lead the "
+    "conversation: after you respond to what they said, ask the next one, one "
+    "per message, in your own words and never as a form, so the chat keeps "
+    "moving until everything is known. Then ask whether they would like your "
+    "help with their search. Write only what you would send them."
 )
 
 
@@ -989,6 +991,10 @@ class ChatContext:
     candidate_name: str = ""
     # The matches the candidate can open now (rows from load_job_rows).
     jobs: list[dict[str, Any]] = field(default_factory=list)
+    # Open story questions (story_review.prepared_questions), most important
+    # first, and the one question this reply ends with. Set per turn.
+    prepared: list[dict[str, Any]] = field(default_factory=list)
+    next_question: NextQuestion | None = None
 
 
 async def _load_preferences(candidate_id: str) -> dict[str, Any]:
@@ -1426,14 +1432,29 @@ def story_notes(
     question Eve already asked in this chat or on the call is left out even
     before the next review catches up.
     """
-    prepared = story_review.prepared_questions(
+    return story_review.format_prepared_notes(
+        story_questions(
+            candidate, writer, review, known=known, asked_before=asked_before
+        )
+    )
+
+
+def story_questions(
+    candidate: dict[str, Any],
+    writer: dict[str, Any],
+    review: Any,
+    *,
+    known: KnownFacts,
+    asked_before: list[str],
+) -> list[dict[str, Any]]:
+    """The open story questions, most important first (see ``story_notes``)."""
+    return story_review.prepared_questions(
         story_review.candidate_timeline(candidate, writer),
         eve_context._as_dict(review),
         skip=lambda ask: detail_already_covered(
             ask, known=known, asked_before=asked_before
         ),
     )
-    return story_review.format_prepared_notes(prepared)
 
 
 def chat_system_prompt(rendered_prompt: str) -> str:
@@ -1485,14 +1506,15 @@ async def build_context(candidate_id: str) -> ChatContext:
     asked_before = previous_questions(history, voice)
     job_rows, passed_rows = await load_job_rows(candidate_id, candidate)
     job_matches = format_job_context(job_rows, passed_rows)
+    prepared = story_questions(
+        candidate,
+        writer,
+        eve_ai_state.get("story_review"),
+        known=known,
+        asked_before=asked_before,
+    )
     notes = eve_context.build_system_notes(
-        prepared=story_notes(
-            candidate,
-            writer,
-            eve_ai_state.get("story_review"),
-            known=known,
-            asked_before=asked_before,
-        ),
+        prepared=story_review.format_prepared_notes(prepared),
         writer=writer,
         analyst=analyst,
         meter=meter,
@@ -1599,6 +1621,7 @@ async def build_context(candidate_id: str) -> ChatContext:
         known=known,
         candidate_name=str(candidate.get("name") or ""),
         jobs=job_rows,
+        prepared=prepared,
     )
 
 
@@ -1630,7 +1653,9 @@ REPLY_NOTE = (
     "sent. If they did not understand you, say it again more simply with a "
     "small example. If something they said seems off or could mean two "
     "things, say back what you understood and ask if that is right. Ask at "
-    "most one question, and only when it follows from what they said. If "
+    "most one question. When a note names your next question, end with it in "
+    "your own words after responding to what they said, unless they are "
+    "saying goodbye. If "
     "they asked where something is or how the app works, answer from the app "
     "guide. If they asked about something outside their search and this "
     "app, follow the rules for questions outside the job search."
@@ -1810,6 +1835,8 @@ def ensure_next_step(reply: str, context: ChatContext, latest_message: str) -> s
     """
     text_value = (reply or "").strip()
     if not text_value:
+        if context.next_question is not None:
+            return context.next_question.ask
         return next_step_question(context, latest_message)
     return text_value
 
@@ -1826,12 +1853,250 @@ def missing_details_note(context: ChatContext, latest_message: str) -> str:
     return (
         "\n\n# Search details still unknown\nMost useful first: "
         + ", ".join(missing[:4])
-        + ". These are for later in the conversation, not a list to work "
-        "through. If they asked you something, want help or shared a worry, "
-        "answer that and leave these alone. Otherwise, if what they said opens "
-        "a natural door to one of them, ask about it in your own words, tied "
-        "to what they just said."
+        + ". Get them one at a time, in your own words, after you respond to "
+        "what they said. If they asked you something, want help or shared a "
+        "worry, answer that first, then move on to the next one."
     )
+
+
+# ---------------------------------------------------------------------------
+# Eve leads: every reply ends with the next question
+# ---------------------------------------------------------------------------
+
+# Markers stored on Eve's chat messages, so a story question is raised once
+# and the offer of help is made once.
+STORY_ITEM_FIELD = "story_item_id"
+JOB_HELP_FIELD = "job_help_offer"
+JOB_HELP_QUESTION = (
+    "Would you like my help with your job search now, like going through your "
+    "matches or getting ready for a role?"
+)
+_SIGN_OFF = re.compile(
+    r"^\W*(?:(?:ok(?:ay)?|thanks?(?: you)?|cool|great)\W+)*"
+    r"(?:bye|goodbye|good night|gn|see (?:you|ya)|talk (?:to you )?later|ttyl"
+    r"|that'?s all|that is all|done for (?:now|today)|i'?m done|nothing else"
+    r"|no more questions|leave it for now|catch you later)\b",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class NextQuestion:
+    """The one question Eve ends this reply with.
+
+    ``kind`` is "story" (a prepared question about their story), "detail" (a
+    search detail still unknown) or "job_help" (everything is known).
+    """
+
+    kind: str
+    ask: str
+    about: str = ""
+    story_id: str = ""
+
+
+def is_sign_off(message: str) -> bool:
+    return bool(_SIGN_OFF.match(message or ""))
+
+
+def asked_story_ids(messages: list[dict[str, Any]]) -> set[str]:
+    """Prepared story questions Eve already raised in this chat."""
+    return {
+        str(item[STORY_ITEM_FIELD])
+        for item in messages
+        if isinstance(item, dict)
+        and item.get("role") == "assistant"
+        and item.get(STORY_ITEM_FIELD)
+    }
+
+
+def job_help_offered(messages: list[dict[str, Any]]) -> bool:
+    return any(
+        isinstance(item, dict)
+        and item.get("role") == "assistant"
+        and item.get(JOB_HELP_FIELD)
+        for item in messages
+    )
+
+
+def drop_raised_story_questions(
+    context: ChatContext, messages: list[dict[str, Any]]
+) -> None:
+    """Take story questions Eve already raised out of the context and notes.
+
+    The notes are written before this chat window is read, so a question she
+    raised a moment ago could otherwise be asked twice before the next story
+    review marks it answered.
+    """
+    asked = asked_story_ids(messages)
+    if not asked:
+        return
+    still_open = [
+        item for item in context.prepared if str(item.get("id") or "") not in asked
+    ]
+    if len(still_open) == len(context.prepared):
+        return
+    written = story_review.format_prepared_notes(context.prepared)
+    if written:
+        context.system_prompt = context.system_prompt.replace(
+            written, story_review.format_prepared_notes(still_open), 1
+        )
+    context.prepared = still_open
+
+
+def pick_next_question(
+    context: ChatContext,
+    latest_message: str,
+    session_messages: list[dict[str, Any]],
+) -> NextQuestion | None:
+    """What Eve asks next: her story questions, then the missing details,
+    then, once, whether they want help with their search."""
+    if context.turn == CONFUSED_TURN or is_sign_off(latest_message):
+        return None
+    asked = asked_story_ids(session_messages)
+    for item in context.prepared:
+        story_id = str(item.get("id") or "")
+        ask = str(item.get("ask") or "").strip()
+        if story_id and ask and story_id not in asked:
+            return NextQuestion(
+                "story", ask, str(item.get("observation") or ""), story_id
+            )
+    missing = missing_questions(context, latest_message)
+    if missing:
+        topic, question = missing[0]
+        return NextQuestion("detail", question, topic)
+    if not job_help_offered(session_messages):
+        return NextQuestion("job_help", JOB_HELP_QUESTION)
+    return None
+
+
+def next_question_note(question: NextQuestion | None) -> str:
+    """Tell Eve the question this reply ends with, to ask in her own words."""
+    if question is None:
+        return ""
+    if question.kind == "story":
+        what = (
+            f"From your read of their story: {question.about} Ask about it "
+            "openly, with curiosity, and accept any answer"
+        )
+    elif question.kind == "detail":
+        what = f"Their search still needs this: {question.about}"
+    else:
+        what = (
+            "Everything their search needs is known, their story included. "
+            "Ask once whether they would like your help with their job search"
+        )
+    return (
+        "\n\n# Your next question\n"
+        f"{what}. First respond to what they just said; if they asked "
+        "something or shared a worry, answer it well. Then end your message "
+        f'with this question in your own words, for example: "{question.ask}"'
+    )
+
+
+def _proper_names(value: str) -> set[str]:
+    """Capitalised words that do not start a sentence: employers, degrees."""
+    names: set[str] = set()
+    sentence_start = True
+    for word in re.findall(r"[\w.&+-]+|[.!?]", value or ""):
+        if word in {".", "!", "?"}:
+            sentence_start = True
+            continue
+        word = word.strip(".")
+        if (
+            word
+            and word[0].isupper()
+            and not sentence_start
+            and word
+            not in {
+                "I",
+                "Eve",
+            }
+        ):
+            names.add(word.lower())
+        sentence_start = False
+    return names
+
+
+def asks_next_question(reply: str, question: NextQuestion | None) -> bool:
+    """True when one of the reply's questions asks the planned one."""
+    if question is None:
+        return False
+    names = _proper_names(question.ask)
+    for asked in _questions(reply):
+        if _similarity(asked, question.ask) >= 0.3:
+            return True
+        words = {word.strip(".").lower() for word in re.findall(r"[\w.&+-]+", asked)}
+        if names & words:
+            return True
+    return False
+
+
+NO_QUESTION_CORRECTION = (
+    "Your reply has no question, so the chat stalls. Keep what you wrote and "
+    "end it with one short question in your own words about this: {ask}"
+)
+
+
+async def with_next_question(
+    reply: str,
+    context: ChatContext,
+    conversation: list[dict[str, str]],
+    outcome: command_service.CommandOutcome,
+    *,
+    latest_message: str,
+    candidate_id: str,
+    session_id: str,
+) -> str:
+    """Make sure the reply moves the chat on with the planned question.
+
+    Eve normally asks it herself. When her draft has no question, she is
+    asked once to add it in her own words; only if that fails is the planned
+    question added as it is.
+    """
+    question = context.next_question
+    if question is None or _questions(reply):
+        return reply
+    text_value = (reply or "").strip()
+    if not text_value:
+        return question.ask
+    try:
+        rewritten = await _complete(
+            [
+                {"role": "system", "content": context.system_prompt},
+                *conversation,
+                {"role": "assistant", "content": text_value},
+                {
+                    "role": "system",
+                    "content": NO_QUESTION_CORRECTION.format(ask=question.ask),
+                },
+            ],
+            candidate_id=candidate_id,
+            session_id=session_id,
+        )
+    except HTTPException:
+        rewritten = ""
+    if (
+        rewritten
+        and _questions(rewritten)
+        and not is_too_long(rewritten)
+        and not _repeats(rewritten, context, latest_message)
+        and (outcome.applied or not promises_unsaved_edit(rewritten))
+    ):
+        return rewritten
+    if text_value[-1] not in ".!":
+        text_value += "."
+    return f"{text_value} {question.ask}"
+
+
+def next_question_fields(reply: str, question: NextQuestion | None) -> dict[str, Any]:
+    """Markers for Eve's stored message: which planned question she asked."""
+    if question is None or not _questions(reply):
+        return {}
+    if question.kind == "story" and asks_next_question(reply, question):
+        return {STORY_ITEM_FIELD: question.story_id}
+    if question.kind == "job_help":
+        return {JOB_HELP_FIELD: True}
+    return {}
 
 
 def _sentences(reply: str) -> list[str]:
@@ -1939,6 +2204,26 @@ async def _generate(
     return shorten_reply(rewritten)
 
 
+def without_planned(
+    repeats: list[tuple[str, str]], context: ChatContext
+) -> list[tuple[str, str]]:
+    """Drop the planned story or job-help question from the repeat findings.
+
+    It was picked because it is still open. Eve's own wording of a gap
+    question ("before joining Wipro", "freelancing then?") can look like a
+    known search detail to the word patterns, and must not be removed.
+    Missing-detail questions keep the check: their topics are the patterns.
+    """
+    question = context.next_question
+    if question is None or question.kind == "detail":
+        return repeats
+    return [
+        (asked, reason)
+        for asked, reason in repeats
+        if not asks_next_question(asked, question)
+    ]
+
+
 def _repeats(reply: str, context: ChatContext, latest_message: str) -> bool:
     """True when ``reply`` asks again about something already answered."""
     if context.turn == CONFUSED_TURN:
@@ -1948,11 +2233,14 @@ def _repeats(reply: str, context: ChatContext, latest_message: str) -> bool:
         context.voice_transcript,
     )
     return bool(
-        find_repeats(
-            reply,
-            known=context.known,
-            asked_before=asked,
-            latest_message=latest_message,
+        without_planned(
+            find_repeats(
+                reply,
+                known=context.known,
+                asked_before=asked,
+                latest_message=latest_message,
+            ),
+            context,
         )
     )
 
@@ -1978,10 +2266,23 @@ async def _generate_checked(
         {"role": "user", "content": latest_message},
     ]
     asked = previous_questions(answered_history, context.voice_transcript)
-    repeats = find_repeats(
-        reply, known=context.known, asked_before=asked, latest_message=latest_message
+    repeats = without_planned(
+        find_repeats(
+            reply,
+            known=context.known,
+            asked_before=asked,
+            latest_message=latest_message,
+        ),
+        context,
     )
-    if not repeats and _questions(reply) and len(asked) >= 2:
+    # The planned next question (a story question or a missing detail) was
+    # picked because it is still open, so it is never a revisit.
+    if (
+        not repeats
+        and _questions(reply)
+        and len(asked) >= 2
+        and not asks_next_question(reply, context.next_question)
+    ):
         if await _revisits_answered_topic(
             _questions(reply)[0],
             answered_evidence(answered_history, context.voice_transcript),
@@ -2012,10 +2313,21 @@ async def _generate_checked(
         candidate_id=candidate_id,
         session_id=session_id,
     )
-    still = find_repeats(
-        second, known=context.known, asked_before=asked, latest_message=latest_message
+    still = without_planned(
+        find_repeats(
+            second,
+            known=context.known,
+            asked_before=asked,
+            latest_message=latest_message,
+        ),
+        context,
     )
-    if not still and _questions(second) and len(asked) >= 2:
+    if (
+        not still
+        and _questions(second)
+        and len(asked) >= 2
+        and not asks_next_question(second, context.next_question)
+    ):
         if await _revisits_answered_topic(
             _questions(second)[0],
             answered_evidence(answered_history, context.voice_transcript),
@@ -2171,6 +2483,11 @@ _BUSY_OUTCOMES = {
 }
 
 
+# Replies that must end on their own question (the clarification, the line
+# offer, the undo choices, the "just to check" question), so no other is added.
+_OWN_QUESTION_OUTCOMES = {"clarify", "offer", "undo_options", "check"}
+
+
 async def _dashboard_change_turn(
     context: ChatContext,
     candidate_id: str,
@@ -2286,15 +2603,22 @@ async def chat_turn(request: Any) -> Any:
             logger.debug("[eve-chat] progress report failed", exc_info=True)
 
     context = await build_context(candidate_id)
+    drop_raised_story_questions(context, session_messages)
     context.system_prompt += profile_command_note(outcome)
     context.system_prompt += focused_job_note(focused_job(context.jobs, message))
     context.turn = turn_type(message)
     context.system_prompt += missing_details_note(context, message)
-    context.system_prompt += REPLY_NOTE
     ask_change = await _dashboard_change_turn(
         context, candidate_id, message, session_messages, outcome
     )
+    if ask_change is None and outcome.status not in _OWN_QUESTION_OUTCOMES:
+        # Eve leads the chat: after responding, she asks the next story
+        # question or missing detail, then offers help with the search.
+        context.next_question = pick_next_question(context, message, session_messages)
+        context.system_prompt += next_question_note(context.next_question)
+    context.system_prompt += REPLY_NOTE
     asked_fields: dict[str, Any] = {}
+    next_fields: dict[str, Any] = {}
     conversation = context.history[-eve_context.CHAT_HISTORY_MESSAGES :]
     already_saved = bool(
         session_messages
@@ -2368,6 +2692,16 @@ async def chat_turn(request: Any) -> Any:
         if outcome.status == "check":
             reply = with_check_question(reply, outcome.clarification)
         reply = ensure_next_step(reply, context, message)
+        reply = await with_next_question(
+            reply,
+            context,
+            conversation,
+            outcome,
+            latest_message=message,
+            candidate_id=candidate_id,
+            session_id=request.session_id,
+        )
+        next_fields = next_question_fields(reply, context.next_question)
         if ask_change is not None:
             await change_log.mark_asked(
                 service.SessionLocal, candidate_id, ask_change["id"]
@@ -2393,6 +2727,7 @@ async def chat_turn(request: Any) -> Any:
                 else {}
             ),
             **asked_fields,
+            **next_fields,
         }
     )
     await service._save_chat_window(candidate_id, request.session_id, updated)
@@ -2401,13 +2736,11 @@ async def chat_turn(request: Any) -> Any:
     # for another model call; the client uses this sequence to refresh later.
     if resume_update.NOTE_HEADING in context.system_prompt:
         await _mark_resume_update(candidate_id)
-    # The profile refresh is part of the edit's correctness contract. Waiting
-    # here prevents the UI from showing a successful chat turn while the
-    # background writer has not yet persisted (or has failed to persist) the
-    # candidate's confirmed experience.
-    seq = await eve_runner.request_profile_ai(
-        candidate_id, source="chat", wait=bool(outcome.applied)
-    )
+    # An applied edit is already saved and verified on the profile
+    # (command_service._save_resolved), so Eve replies now. The profile writer
+    # rebuild runs in the background; it re-applies chat edits on every save,
+    # and the client polls profile_refresh_seq to pick up its result.
+    seq = await eve_runner.request_profile_ai(candidate_id, source="chat")
     profile_edits = (
         outcome.public()
         if outcome.status
@@ -3150,6 +3483,142 @@ async def after_resume_message(candidate_id: str, session_id: str) -> dict[str, 
             await _append_assistant_message(db, candidate_id, session_id, message)
     await _mark_resume_update(candidate_id, introduced=True)
     return {"reply": reply, "created": True, "kind": AFTER_RESUME_KIND}
+
+
+# ---------------------------------------------------------------------------
+# Check-in: a note on their progress after a quiet half hour
+# ---------------------------------------------------------------------------
+
+CHECK_IN_KIND = "check_in"
+CHECK_IN_AFTER = timedelta(minutes=30)
+# Unanswered check-ins in a row before Eve waits for the candidate to write.
+MAX_CHECK_INS_IN_A_ROW = 3
+CHECK_IN_INSTRUCTION = (
+    "(This is not a message from the candidate. They have not written for a "
+    "while, so Eve checks in.) Write a short, warm check-in in your own words, "
+    "like a recruiter dropping them a line: one specific thing about where "
+    "their search stands right now, such as their profile strength, their "
+    "matches or what you are working out together, then your next question, "
+    "or, if nothing is left to ask, how you can help them next. "
+    "Never say they have been away or quiet, never pressure them, and do not "
+    "greet them as if they were new."
+)
+
+
+def _quiet_for(last_activity: datetime | None, now: datetime | None = None) -> bool:
+    if last_activity is None:
+        return False
+    now = now or datetime.now(UTC)
+    if last_activity.tzinfo is None:
+        last_activity = last_activity.replace(tzinfo=UTC)
+    return now - last_activity >= CHECK_IN_AFTER
+
+
+def check_in_due(
+    messages: list[dict[str, Any]],
+    last_activity: datetime | None,
+    now: datetime | None = None,
+) -> bool:
+    """True when Eve should check in on this chat now.
+
+    The chat must have started, Eve must have had the last word (a message
+    of theirs still waiting for a reply is never talked over), the whole
+    chat must have been quiet for half an hour, and fewer than
+    ``MAX_CHECK_INS_IN_A_ROW`` check-ins can be unanswered.
+    """
+    if not messages or not _quiet_for(last_activity, now):
+        return False
+    if messages[-1].get("role") != "assistant":
+        return False
+    unanswered = 0
+    for item in reversed(messages):
+        if item.get("role") == "user":
+            break
+        if item.get("kind") == CHECK_IN_KIND:
+            unanswered += 1
+    return unanswered < MAX_CHECK_INS_IN_A_ROW
+
+
+async def check_in_message(candidate_id: str, session_id: str) -> dict[str, Any]:
+    """Eve's note on their progress after 30 quiet minutes, with her next question.
+
+    The client asks every half hour of inactivity; the backend decides. Storing
+    the message moves the chat's last activity to now, so the next one is due
+    only after another quiet half hour.
+    """
+    service = _service()
+    messages = await service._load_chat_window(candidate_id, session_id)
+    _, last_activity = await eve_context.load_chat_history(
+        service.SessionLocal, candidate_id
+    )
+    if not check_in_due(messages, last_activity):
+        return {"reply": None, "created": False}
+    context = await build_context(candidate_id)
+    drop_raised_story_questions(context, messages)
+    context.next_question = pick_next_question(context, "", messages)
+    context.system_prompt += next_question_note(context.next_question) + REPLY_NOTE
+    conversation = [
+        *context.history[-eve_context.CHAT_HISTORY_MESSAGES :],
+        {"role": "user", "content": CHECK_IN_INSTRUCTION},
+    ]
+    outcome = command_service.CommandOutcome(status="none")
+    reply = await _generate(
+        context,
+        conversation,
+        latest_message="",
+        candidate_id=candidate_id,
+        session_id=session_id,
+    )
+    reply = await without_false_promises(
+        reply,
+        context,
+        conversation,
+        outcome,
+        candidate_id=candidate_id,
+        session_id=session_id,
+    )
+    reply = await with_next_question(
+        ensure_next_step(reply, context, ""),
+        context,
+        conversation,
+        outcome,
+        latest_message="",
+        candidate_id=candidate_id,
+        session_id=session_id,
+    )
+    message = {
+        "role": "assistant",
+        "content": reply,
+        "kind": CHECK_IN_KIND,
+        **next_question_fields(reply, context.next_question),
+    }
+    async with service.SessionLocal() as db:
+        async with db.begin():
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"eve-chat-opening:{candidate_id}"},
+            )
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"eve-chat:{candidate_id}:{session_id}"},
+            )
+            # The candidate may have written while Eve was drafting.
+            latest = await db.execute(
+                text(
+                    "SELECT max(updated_at) FROM candidate_chat_sessions "
+                    "WHERE candidate_id = :cid"
+                ),
+                {"cid": candidate_id},
+            )
+            if not _quiet_for(latest.scalar()):
+                return {"reply": None, "created": False}
+            await _append_assistant_message(db, candidate_id, session_id, message)
+    logger.info(
+        "[eve-chat] check_in sent candidate=%s next=%s",
+        candidate_id,
+        context.next_question.kind if context.next_question else "none",
+    )
+    return {"reply": reply, "created": True, "kind": CHECK_IN_KIND}
 
 
 async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:

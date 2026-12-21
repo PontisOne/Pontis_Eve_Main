@@ -90,7 +90,10 @@ def test_missing_details_note_names_topics_not_canned_questions() -> None:
     note = eve_v3.missing_details_note(_context(), "hi")
     assert "target roles, where they are based, work mode, availability" in note
     assert "in your own words" in note
-    assert "not a list to work through" in note
+    # She gets them one at a time, after responding, so the chat moves on.
+    assert "one at a time" in note
+    assert "answer that first, then move on to the next one" in note
+    assert "not a list to work through" not in note
     assert "What kind of role do you want next?" not in note
 
 
@@ -197,7 +200,10 @@ async def test_confused_turn_skips_the_repeat_check(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_chat_turn_adds_one_reply_note_and_keeps_eves_reply(monkeypatch) -> None:
+async def test_chat_turn_reply_without_a_question_gets_eves_next_question(
+    monkeypatch,
+) -> None:
+    """Eve leads: a reply with no question is written again with her next one."""
     from app.profile import command_service, eve_runner
 
     seen: dict[str, Any] = {}
@@ -226,7 +232,12 @@ async def test_chat_turn_adds_one_reply_note_and_keeps_eves_reply(monkeypatch) -
         assert "style" not in kwargs
         return "Good to know, you're targeting Python developer roles."
 
-    async def fake_queue(*_args, **_kwargs):
+    async def fake_complete(messages, **_kwargs):
+        seen["correction"] = messages[-1]["content"]
+        return "Good to know. What kind of role are you after next?"
+
+    async def fake_queue(*_args, **kwargs):
+        seen["queue"] = kwargs
         return 1
 
     class Request:
@@ -239,11 +250,16 @@ async def test_chat_turn_adds_one_reply_note_and_keeps_eves_reply(monkeypatch) -
     monkeypatch.setattr(eve_v3, "_run_profile_commands", fake_commands)
     monkeypatch.setattr(eve_v3, "build_context", fake_context)
     monkeypatch.setattr(eve_v3, "_generate", fake_generate)
+    monkeypatch.setattr(eve_v3, "_complete", fake_complete)
     monkeypatch.setattr(eve_runner, "request_profile_ai", fake_queue)
     response = await eve_v3.chat_turn(Request())
     assert "# Search details still unknown" in seen["prompt"]
+    assert "# Your next question" in seen["prompt"]
     assert seen["prompt"].endswith(eve_v3.REPLY_NOTE)
-    assert response.reply == "Good to know, you're targeting Python developer roles."
+    assert "What kind of role do you want next?" in seen["correction"]
+    assert response.reply == "Good to know. What kind of role are you after next?"
+    # Nothing was edited, and the profile rebuild never holds the reply.
+    assert "wait" not in seen["queue"]
 
 
 @pytest.mark.asyncio
@@ -275,9 +291,17 @@ async def test_chat_turn_edit_confirmation_is_sent_as_written(monkeypatch) -> No
         )
 
     async def fake_generate(*_args, **_kwargs):
-        return "Done, I've updated your notice period to 30 days."
+        return (
+            "Done, I've updated your notice period to 30 days. Which city are you in?"
+        )
 
-    async def fake_queue(*_args, **_kwargs):
+    async def no_rewrite(*_args, **_kwargs):
+        raise AssertionError("a reply with a question is sent as written")
+
+    queued: dict[str, Any] = {}
+
+    async def fake_queue(*_args, **kwargs):
+        queued.update(kwargs)
         return 1
 
     class Request:
@@ -292,9 +316,15 @@ async def test_chat_turn_edit_confirmation_is_sent_as_written(monkeypatch) -> No
     monkeypatch.setattr(eve_v3, "_run_profile_commands", fake_commands)
     monkeypatch.setattr(eve_v3, "build_context", fake_context)
     monkeypatch.setattr(eve_v3, "_generate", fake_generate)
+    monkeypatch.setattr(eve_v3, "_complete", no_rewrite)
     monkeypatch.setattr(eve_runner, "request_profile_ai", fake_queue)
     response = await eve_v3.chat_turn(Request())
-    assert response.reply == "Done, I've updated your notice period to 30 days."
+    assert response.reply == (
+        "Done, I've updated your notice period to 30 days. Which city are you in?"
+    )
+    # The edit is already saved and verified on the profile, so Eve replies
+    # at once; the profile writer rebuild runs in the background.
+    assert queued == {"source": "chat"}
 
 
 VOICE = (

@@ -118,12 +118,13 @@ function mockChatReplies(replies, opening = { reply: "What roles interest you ne
   axios.post.mockImplementation((url) => {
     if (url.includes("/chat/opening")) return Promise.resolve({ data: opening });
     if (url.includes("/chat/jobs-ready")) return Promise.resolve({ data: { reply: null, created: false } });
+    if (url.includes("/chat/check-in")) return Promise.resolve({ data: { reply: null, created: false } });
     return Promise.resolve(queue.shift());
   });
 }
 
 function chatTurnCalls() {
-  return axios.post.mock.calls.filter(([url]) => !url.includes("/chat/opening") && !url.includes("/chat/jobs-ready"));
+  return axios.post.mock.calls.filter(([url]) => !url.includes("/chat/opening") && !url.includes("/chat/jobs-ready") && !url.includes("/chat/check-in"));
 }
 
 function renderDashboard() {
@@ -689,6 +690,51 @@ describe("Dashboard chat flow regressions", () => {
     expect(calls[0][0]).toContain("/candidate/cand-123/chat/jobs-ready");
     expect(calls[0][2].params.session_id).toBeTruthy();
     expect(calls[0][2].__eveSilentError).toBe(true);
+  });
+
+  it("asks Eve to check in after 30 quiet minutes and shows her note", async () => {
+    mockRequests([makeProfile()]);
+    const note = "Your profile is at 55% now. What were you up to between Infosys and Wipro?";
+    axios.post.mockImplementation((url) => {
+      if (url.includes("/chat/opening")) return Promise.resolve({ data: { reply: "What roles interest you next?", created: true } });
+      if (url.includes("/chat/check-in")) return Promise.resolve({ data: { reply: note, created: true, kind: "check_in" } });
+      return Promise.resolve({ data: { reply: null, created: false } });
+    });
+
+    renderResult = renderDashboard();
+    await waitForSelector(renderResult.container, '[data-testid="chat-hub"]');
+    await waitForCondition(() => renderResult.container.textContent.includes("What roles interest you next?"));
+    const checkIns = () => axios.post.mock.calls.filter(([url]) => url.includes("/chat/check-in"));
+
+    await act(async () => { jest.advanceTimersByTime(29 * 60 * 1000); });
+    expect(checkIns()).toHaveLength(0);
+
+    await act(async () => { jest.advanceTimersByTime(60 * 1000); });
+    await waitForCondition(() => renderResult.container.textContent.includes("between Infosys and Wipro"));
+    expect(checkIns()).toHaveLength(1);
+    expect(checkIns()[0][0]).toContain("/candidate/cand-123/chat/check-in");
+    expect(checkIns()[0][2].params.session_id).toBeTruthy();
+    expect(checkIns()[0][2].__eveSilentError).toBe(true);
+  });
+
+  it("waits another 30 minutes when no check-in is due", async () => {
+    mockRequests([makeProfile()]);
+    axios.post.mockImplementation((url) => {
+      if (url.includes("/chat/opening")) return Promise.resolve({ data: { reply: "What roles interest you next?", created: true } });
+      return Promise.resolve({ data: { reply: null, created: false } });
+    });
+
+    renderResult = renderDashboard();
+    await waitForSelector(renderResult.container, '[data-testid="chat-hub"]');
+    await waitForCondition(() => renderResult.container.textContent.includes("What roles interest you next?"));
+    const checkIns = () => axios.post.mock.calls.filter(([url]) => url.includes("/chat/check-in"));
+
+    await act(async () => { jest.advanceTimersByTime(30 * 60 * 1000); });
+    await waitForCondition(() => checkIns().length === 1);
+    await act(async () => { jest.advanceTimersByTime(29 * 60 * 1000); });
+    expect(checkIns()).toHaveLength(1);
+    await act(async () => { jest.advanceTimersByTime(60 * 1000); });
+    await waitForCondition(() => checkIns().length === 2);
   });
 
   it("reloads New jobs when Eve finds fresh matches, now or after a slow search", async () => {

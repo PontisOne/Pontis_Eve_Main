@@ -1517,6 +1517,21 @@ async def get_chat_jobs_ready(
     return await eve_v3.jobs_ready_message(candidate_id, session_id)
 
 
+async def get_chat_check_in(
+    candidate_id: str,
+    session_id: str,
+    authorization: str | None = None,
+) -> dict[str, Any]:
+    """Eve's note on the candidate's progress after half an hour of quiet."""
+    _authorize_candidate(candidate_id, authorization)
+    await _get_candidate_row(candidate_id)
+    from app.chat import eve_v3
+
+    if not eve_v3.prompt_first_chat_enabled():
+        return {"reply": None, "created": False}
+    return await eve_v3.check_in_message(candidate_id, session_id)
+
+
 
 # ---------- Chat session persistence ----------
 
