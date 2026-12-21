@@ -199,6 +199,9 @@ async def update_profile(
         )
     )
     name = clean_text(supplied("name", body.name, existing.get("name") or ""), 300)
+    name_was_validly_supplied = "name" in fields_set and bool(name)
+    if "name" in fields_set and not name:
+        name = clean_text(existing.get("display_name") or existing.get("name") or "", 300)
     headline = clean_text(
         supplied("headline", body.headline, existing.get("current_role") or ""), 300
     )
@@ -292,7 +295,7 @@ async def update_profile(
     async with dependencies.persistence.session_local() as db:
         await db.execute(
             text(
-                '\n            UPDATE candidates SET name = :name, "current_role" = :headline, location = :location,\n'
+                '\n            UPDATE candidates SET name = :name, display_name = :name, display_name_source = :display_name_source, "current_role" = :headline, location = :location,\n'
                 '                experience_years = :experience_years, summary = :bio,\n'
                 '                work_experience = CAST(:work_experience AS json), education = CAST(:education AS json),\n'
                 '                skills = CAST(:skills AS json), raw_data = CAST(:raw_data AS jsonb),\n'
@@ -302,6 +305,7 @@ async def update_profile(
             {
                 "cid": candidate_id,
                 "name": name,
+                "display_name_source": "manual" if name_was_validly_supplied else (existing.get("display_name_source") or "legacy"),
                 "headline": headline,
                 "location": location,
                 "experience_years": years,

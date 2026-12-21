@@ -429,6 +429,7 @@ export function normalizePhone(raw) {
 
 export function getOnboardingDisplayName(state) {
   const candidates = [
+    state?.profile?.display_name,
     state?.profile?.name,
     state?.profile?.given_name,
     state?.parsedProfile?.name,
@@ -1078,6 +1079,28 @@ export default function Onboarding() {
   const [resumeProcessingStatus, setResumeProcessingStatus] = React.useState(persisted.resumeProcessingStatus || (persisted.parsedProfile ? "completed" : null));
   const [verificationErrors, setVerificationErrors] = React.useState([]);
 
+  React.useEffect(() => {
+    if (!candidateId) return undefined;
+    let cancelled = false;
+    const state = loadOnboardingState();
+    axios.get(`${API}/candidate/${candidateId}/profile`, {
+      headers: state.candidateToken ? { Authorization: `Bearer ${state.candidateToken}` } : {},
+      __eveSilentError: true,
+    }).then(({ data }) => {
+      if (cancelled || !data) return;
+      setParsedProfile((previous) => {
+        const next = { ...(previous || {}), ...data };
+        if (data.display_name !== undefined) {
+          next.display_name = data.display_name;
+          next.name = data.display_name;
+        }
+        saveOnboardingState({ ...loadOnboardingState(), parsedProfile: next });
+        return next;
+      });
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [candidateId]);
+
   const [transcription, setTranscription] = React.useState(!!persisted.transcription);
   const [muted, setMuted] = React.useState(!!persisted.muted);
   const [voiceElapsedMs, setVoiceElapsedMs] = React.useState(
@@ -1218,7 +1241,7 @@ export default function Onboarding() {
     persisted.certsMeta,
   ]);
 
-  const firstName = (parsedProfile?.name || "there")
+  const firstName = (parsedProfile?.display_name || parsedProfile?.name || "there")
     .split(" ")[0];
 
   const kickOffParsing = React.useCallback(async () => {

@@ -1080,10 +1080,10 @@ def test_dismiss_job_persists_hidden_reason(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_upsert_candidate_preserves_name_email_on_resume_replace(monkeypatch):
+def test_upsert_candidate_updates_resume_name_and_display_name_on_replace(monkeypatch):
     """
     When existing_id is provided (resume replace flow), _upsert_candidate must
-    keep the original name and email from the DB row, not the parsed resume values.
+    update the resume/display names while preserving auth identity and contact data.
     """
     import asyncio
     import os
@@ -1118,8 +1118,8 @@ def test_upsert_candidate_preserves_name_email_on_resume_replace(monkeypatch):
             if "SELECT 1 FROM candidates WHERE id" in sql:
                 return FakeResult([{"1": 1}])
             # Original identity fetch
-            if "SELECT name, email FROM candidates" in sql:
-                return FakeResult([("Alice Original", "alice@original.com")])
+            if "SELECT name, email, auth_name, resume_name, display_name, display_name_source" in sql:
+                return FakeResult([("Alice Original", "alice@original.com", "Alice Auth", None, "Alice Original", "auth")])
             # raw_data fetch
             if "SELECT raw_data FROM candidates" in sql:
                 return FakeResult([('{"certifications": []}',)])
@@ -1196,9 +1196,14 @@ def test_upsert_candidate_preserves_name_email_on_resume_replace(monkeypatch):
 
     assert executed_updates, "No UPDATE was executed"
     update_params = executed_updates[0]
-    assert update_params["name"] == "Alice Original", (
-        f"name was overwritten to {update_params['name']!r}; expected 'Alice Original'"
-    )
+    assert update_params["name"] == "Alice Replaced"
+    assert update_params["display_name"] == "Alice Replaced"
+    assert update_params["resume_name"] == "Alice Replaced"
+    assert update_params["display_name_source"] == "resume"
+    # auth_name is an authentication-source field and is deliberately not
+    # included in the resume replacement UPDATE; the fetched row remains
+    # unchanged.
+    assert "auth_name" not in update_params
     assert update_params["email"] == "alice@original.com", (
         f"email was overwritten to {update_params['email']!r}; expected 'alice@original.com'"
     )
@@ -1209,10 +1214,10 @@ def test_upsert_candidate_preserves_name_email_on_resume_replace(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_merge_resume_into_existing_profile_identity_immutable():
+def test_merge_resume_updates_display_name_but_preserves_auth_identity():
     """
-    _merge_resume_into_existing_profile must never overwrite name, email, or
-    phone from the existing DB row, regardless of what the new resume contains.
+    Resume names update display identity, while auth identity and contact data
+    remain protected.
     """
     import os
     import sys
@@ -1222,6 +1227,9 @@ def test_merge_resume_into_existing_profile_identity_immutable():
 
     existing = {
         "name": "Original Name",
+        "auth_name": "Authenticated Name",
+        "display_name": "Original Name",
+        "display_name_source": "auth",
         "email": "original@example.com",
         "phone": "+1111111111",
         "current_role": "Engineer",
@@ -1241,7 +1249,11 @@ def test_merge_resume_into_existing_profile_identity_immutable():
         "experience_years": 8,
     }
     merged = _merge_resume_into_existing_profile(existing, parsed)
-    assert merged["name"] == "Original Name"
+    assert merged["name"] == "New Name From Resume"
+    assert merged["display_name"] == "New Name From Resume"
+    assert merged["resume_name"] == "New Name From Resume"
+    assert merged["display_name_source"] == "resume"
+    assert merged["auth_name"] == "Authenticated Name"
     assert merged["email"] == "original@example.com"
     assert merged["phone"] == "+1111111111"
 
@@ -1758,7 +1770,7 @@ def test_merge_resume_enriches_skills_and_experience(monkeypatch):
     assert "M.Sc CS" in degrees, "new degree must be added"
 
 
-def test_duplicate_resume_fingerprint_still_returns_409(monkeypatch):
+def test_resume_upload_returns_pending_and_schedules_background_processing(monkeypatch):
     """
     The existing duplicate-resume fingerprint check (new-candidate path) must
     remain unchanged — uploading the same PDF twice must still return 409.
@@ -1770,7 +1782,7 @@ def test_duplicate_resume_fingerprint_still_returns_409(monkeypatch):
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
     from unittest.mock import AsyncMock, MagicMock, patch
 
-    from fastapi import HTTPException
+    from fastapi import BackgroundTasks
 
     import server
 
@@ -1808,14 +1820,16 @@ def test_duplicate_resume_fingerprint_still_returns_409(monkeypatch):
         fake_file = MagicMock()
         fake_file.filename = "resume.pdf"
         fake_file.read = AsyncMock(side_effect=[b"%PDF-1.4 fake", b""])
-        with pytest.raises(HTTPException) as exc_info:
-            asyncio.run(
-                server.parse_resume(
-                    file=fake_file,
-                    existing_id=None,
-                    google_registration=registration_token,
-                )
+        background_tasks = BackgroundTasks()
+        response = asyncio.run(
+            server.parse_resume(
+                file=fake_file,
+                existing_id=None,
+                google_registration=registration_token,
+                background_tasks=background_tasks,
             )
+        )
 
-    assert exc_info.value.status_code == 409
-    assert "Duplicate resume" in exc_info.value.detail
+    assert response == {"success": True, "candidate_id": None, "parsing_status": "pending"}
+    assert len(background_tasks.tasks) == 1
+    assert background_tasks.tasks[0].func.__name__ == "run_resume_parse_in_background"

@@ -67,7 +67,7 @@ export function buildVoiceIntakeAssistantOverrides({ firstName, candidateId, can
 
   const overrides = {
     variableValues: {
-      candidate_name: p.name || firstName || "",
+      candidate_name: p.display_name || p.name || firstName || "",
       candidate_id: resolvedCandidateId,
       candidate_email: p.email || "",
       candidate_phone: p.phone || "",
@@ -116,7 +116,7 @@ export function buildVoiceIntakeAssistantOverrides({ firstName, candidateId, can
   // A fresh call uses the assistant's own opening from the Vapi prompt, which
   // already has the resume. Only returning callers get a short welcome back;
   // the prompt's alreadyCovered context stops Eve repeating earlier answers.
-  const returningName = p.name ? p.name.split(" ")[0] : (firstName || "");
+  const returningName = (p.display_name || p.name) ? (p.display_name || p.name).split(" ")[0] : (firstName || "");
   if (isResume) {
     overrides.firstMessage =
       `Welcome back${returningName ? `, ${returningName}` : ""}. Let's pick up where we left off. ${currentQuestion}`;

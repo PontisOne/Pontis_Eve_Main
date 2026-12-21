@@ -46,8 +46,22 @@ def _merge_resume_into_existing_profile(existing: dict, parsed: dict) -> dict:
     if merged.get("location") and not _is_actual_location(merged.get("location")):
         merged["location"] = ""
 
-    # Identity is always immutable
-    merged["name"] = existing.get("name") or parsed.get("name") or ""
+    # Keep authentication, resume and manually selected names separate.
+    parsed_name = parsed.get("name")
+    if isinstance(parsed_name, str):
+        parsed_name = parsed_name.strip()
+    if not parsed_name or parsed_name.casefold() in {"unknown", "candidate", "n/a", "na"}:
+        parsed_name = ""
+    merged["auth_name"] = existing.get("auth_name")
+    merged["resume_name"] = existing.get("resume_name")
+    merged["display_name"] = existing.get("display_name") or existing.get("name") or ""
+    merged["display_name_source"] = existing.get("display_name_source") or "legacy"
+    if parsed_name:
+        merged["resume_name"] = parsed_name
+        if merged["display_name_source"] != "manual":
+            merged["display_name"] = parsed_name
+            merged["display_name_source"] = "resume"
+    merged["name"] = merged["display_name"]
     merged["email"] = existing.get("email") or ""
     merged["phone"] = existing.get("phone") or parsed.get("phone") or ""
 
@@ -271,7 +285,7 @@ async def _upsert_candidate(
             # Identity (name, email, phone) is always preserved from the DB.
             # All other fields are merged/enriched rather than replaced.
             identity_result = await db.execute(
-                text("SELECT name, email FROM candidates WHERE id = :cid LIMIT 1"),
+                text("SELECT name, email, auth_name, resume_name, display_name, display_name_source FROM candidates WHERE id = :cid LIMIT 1"),
                 {"cid": cid},
             )
             identity_row = identity_result.fetchone()
@@ -296,6 +310,10 @@ async def _upsert_candidate(
                         identity_row[1] if identity_row else existing_row[1]
                     )
                     or "",
+                    "auth_name": identity_row[2] if identity_row else None,
+                    "resume_name": identity_row[3] if identity_row else None,
+                    "display_name": identity_row[4] if identity_row else None,
+                    "display_name_source": identity_row[5] if identity_row else None,
                     "phone": existing_row[2] or "",
                     "current_role": existing_row[3] or "",
                     "current_company": existing_row[4] or "",
@@ -333,7 +351,8 @@ async def _upsert_candidate(
             await db.execute(
                 text(
                     "\n                    UPDATE candidates SET\n                   "
-                    "     name = :name, email = :email, phone = :phone,\n           "
+                    "     name = :name, display_name = :display_name, resume_name = :resume_name,\n"
+                    "     display_name_source = :display_name_source, email = :email, phone = :phone,\n           "
                     '             "current_role" = :current_role, current_company ='
                     " :current_company,\n                        location = :locatio"
                     "n, summary = :summary,\n                        skills = CAST(:"
@@ -352,6 +371,9 @@ async def _upsert_candidate(
                 ),
                 {
                     "name": merged["name"],
+                    "display_name": merged["display_name"],
+                    "resume_name": merged.get("resume_name"),
+                    "display_name_source": merged.get("display_name_source"),
                     "email": merged["email"],
                     "phone": merged["phone"],
                     "current_role": merged.get("current_role") or "",
@@ -375,7 +397,7 @@ async def _upsert_candidate(
             await db.execute(
                 text(
                     "\n                    INSERT INTO candidates\n              "
-                    '          (id, name, email, phone, "current_role", current'
+                    '          (id, name, auth_name, resume_name, display_name, display_name_source, email, phone, "current_role", current'
                     "_company,\n                         location, summary, skil"
                     "ls, work_experience, education,\n                         e"
                     "xperience_years, source, created_by_source, updated_by_sou"
@@ -384,7 +406,7 @@ async def _upsert_candidate(
                     "                parsed_resume_json, parsed_resume_text, op"
                     "portunity_type,\n                         created_at, updat"
                     "ed_at)\n                    VALUES\n                        "
-                    "(:cid, :name, :email, :phone, :current_role, :current_comp"
+                    "(:cid, :name, NULL, :name, :name, 'resume', :email, :phone, :current_role, :current_comp"
                     "any,\n                         :location, :summary, CAST(:s"
                     "kills AS json), CAST(:work_experience AS json), CAST(:educ"
                     "ation AS json),\n                         :exp_years, 'eve'"

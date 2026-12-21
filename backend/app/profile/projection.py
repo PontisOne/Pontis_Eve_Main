@@ -598,7 +598,11 @@ def normalize_for_frontend(
     )
     profile = {
         "candidate_id": str(candidate.get("id") or candidate.get("candidate_id") or ""),
-        "name": candidate.get("name", ""),
+        "name": candidate.get("display_name") or candidate.get("name", ""),
+        "auth_name": candidate.get("auth_name"),
+        "resume_name": candidate.get("resume_name"),
+        "display_name": candidate.get("display_name") or candidate.get("name", ""),
+        "display_name_source": candidate.get("display_name_source"),
         "email": candidate.get("email", ""),
         "phone": candidate.get("phone", ""),
         "opportunity_type": dependencies.public_opportunity_type(candidate.get("opportunity_type")) or "job",

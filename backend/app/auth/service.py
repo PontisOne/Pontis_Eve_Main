@@ -1051,10 +1051,10 @@ async def _find_or_create_linkedin_candidate(
         await db.execute(
             text("""
             INSERT INTO candidates
-                (id, name, email, source, created_by_source, updated_by_source,
+                (id, name, auth_name, display_name, display_name_source, email, source, created_by_source, updated_by_source,
                  parsing_status, created_at, updated_at)
             VALUES
-                (:id, :name, :email, 'eve', 'linkedin_oidc', 'linkedin_oidc',
+                (:id, :name, :name, :name, 'auth', :email, 'eve', 'linkedin_oidc', 'linkedin_oidc',
                  'pending', now(), now())
         """),
             {
@@ -1158,10 +1158,10 @@ async def _resolve_google_identity(
         await db.execute(
             text("""
                 INSERT INTO candidates
-                    (id, name, email, source, created_by_source, updated_by_source,
+                    (id, name, auth_name, display_name, display_name_source, email, source, created_by_source, updated_by_source,
                      parsing_status, created_at, updated_at)
                 VALUES
-                    (:id, :name, :email, 'eve', 'google_oidc', 'google_oidc',
+                    (:id, :name, :name, :name, 'auth', :email, 'eve', 'google_oidc', 'google_oidc',
                      'pending', now(), now())
             """),
             {
