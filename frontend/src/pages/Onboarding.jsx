@@ -12,6 +12,7 @@ import {
   X,
   ArrowRight,
   ArrowLeft,
+  Info,
 } from "lucide-react";
 
 import PhoneInput, { useCountryPhone } from "../components/onboarding/PhoneInput";
@@ -512,6 +513,19 @@ function StepUpload({
         Drop in a resume so Eve can extract your experience. Add certifications
         if you'd like them showcased too.
       </p>
+
+      <div
+        className="mb-3 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3"
+        role="note"
+        data-testid="resume-contact-match-note"
+      >
+        <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" strokeWidth={2} />
+        <p className="text-[12.5px] leading-relaxed text-amber-900">
+          <span className="font-medium">Use matching contact details.</span>{" "}
+          Your resume must show the email you signed in with and the phone
+          number you entered, or the upload will fail.
+        </p>
+      </div>
 
       <div className="space-y-3">
         <ResumeRow
