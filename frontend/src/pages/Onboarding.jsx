@@ -57,18 +57,30 @@ const FALLBACK_SUMMARY = [
 
 export const EVE_UNAVAILABLE_MESSAGE =
   "Eve is currently unavailable. Please come back after some time. Your resume is safe, and you can retry later.";
+export const RESUME_UNREADABLE_MESSAGE =
+  "We couldn't read any text in this resume. Please upload a text-based PDF or Word file, not a scanned image.";
+export const RESUME_NETWORK_MESSAGE =
+  "We couldn't reach Eve. Please check your internet connection and try again.";
+export const RESUME_REUPLOAD_MESSAGE =
+  "Please choose your resume file again to retry.";
+
+// The backend stores RESUME_UNREADABLE_ERROR (app/resumes/service.py) as
+// last_error when the file has no readable text.
+function isUnreadableResumeError(lastError) {
+  return String(lastError || "").toLowerCase().includes("read any text");
+}
 
 function isEveProviderFailure(error) {
   const status = error?.response?.status;
   const detail = String(error?.response?.data?.detail || error?.message || "").toLowerCase();
   return (
-    !error?.response ||
     [408, 429, 500, 502, 503, 504].includes(status) ||
-    /(llm|token|quota|rate.?limit|provider|sarvam|openai|groq|timeout|temporarily unavailable)/i.test(detail)
+    /(llm|token.?limit|max.?tokens|quota|rate.?limit|provider|sarvam|openai|groq|timeout|temporarily unavailable)/i.test(detail)
   );
 }
 
 function resumeFailureMessage(error) {
+  if (!error?.response) return RESUME_NETWORK_MESSAGE;
   if (isEveProviderFailure(error)) return EVE_UNAVAILABLE_MESSAGE;
   return error?.response?.data?.detail || "Couldn't read that resume. Please try again.";
 }
@@ -1321,6 +1333,8 @@ export default function Onboarding() {
             setVerificationErrors([identityError]);
             setParsingError(null);
             setStep(2);
+          } else if (isUnreadableResumeError(lastError)) {
+            setParsingError(RESUME_UNREADABLE_MESSAGE);
           } else {
             setParsingError(EVE_UNAVAILABLE_MESSAGE);
           }
@@ -1345,11 +1359,31 @@ export default function Onboarding() {
   const retryResumeProcessing = React.useCallback(async () => {
     const token = loadOnboardingState().candidateToken;
     setParsingError(null);
-    setResumeProcessingStatus("pending");
     if (resumeFile) {
+      setResumeProcessingStatus("pending");
       await kickOffParsing();
-    } else {
-      await axios.post(`${API}/candidate/${candidateId}/resume-processing/retry`, {}, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      return;
+    }
+    try {
+      await axios.post(`${API}/candidate/${candidateId}/resume-processing/retry`, {}, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        __eveSilentError: true,
+      });
+      // Only now: "pending" restarts the status poll, which would otherwise
+      // read the old "failed" status and undo a redirect to the upload step.
+      setResumeProcessingStatus("pending");
+    } catch (err) {
+      if (err?.response?.status === 404) {
+        // The server keeps a copy only after a successful read, so a resume
+        // that failed the first time has to be chosen again.
+        setResumeProcessingStatus(null);
+        setParsingError(RESUME_REUPLOAD_MESSAGE);
+        setStep(2);
+        saveOnboardingState({ ...loadOnboardingState(), resumeProcessingStatus: null, step: 2 });
+        return;
+      }
+      setResumeProcessingStatus("failed");
+      setParsingError(resumeFailureMessage(err));
     }
   }, [candidateId, resumeFile, kickOffParsing]);
 
@@ -1554,6 +1588,7 @@ export default function Onboarding() {
               certsFiles={certsFiles}
               setCertsFiles={setCertsFiles}
               verificationErrors={verificationErrors}
+              parsingError={parsingError}
               setParsingError={setParsingError}
             />
           )}
