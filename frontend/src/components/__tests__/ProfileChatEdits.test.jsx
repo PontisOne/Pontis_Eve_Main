@@ -2,7 +2,7 @@ import { act } from "react";
 import ReactDOM from "react-dom/client";
 
 import ChatHub, { ProfileEditCard, UndoOptionsCard } from "../ChatHub";
-import LivingProfile, { isProfileTextUpdated } from "../LivingProfile";
+import LivingProfile, { isProfileTextUpdated, isRoleFieldUpdated } from "../LivingProfile";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -287,6 +287,86 @@ describe("LivingProfile marks what a chat edit changed", () => {
     );
     expect(view.container.textContent).toContain("Fixed billing bugs");
     view.unmount();
+  });
+
+  const twoRoles = [
+    ...experience,
+    {
+      id: "exp-1",
+      title: "Intern",
+      company: "TCS",
+      start_date: "2020-01",
+      end_date: "2021-01",
+      description: "Fixed bugs in billing.",
+    },
+  ];
+
+  it("marks only the edited role's dates for a start date edit, not the summary or other roles", () => {
+    const view = mount(profileElement(null, twoRoles));
+    view.rerender(
+      profileElement(
+        {
+          sections: ["profile-work-experience"],
+          highlights: [
+            { text: "", match: "substring", target: { company: "TCS", title: "Intern", field: "start" } },
+          ],
+          quietSections: ["profile-work-experience"],
+          requestId: "r4",
+        },
+        twoRoles,
+      ),
+    );
+    const marked = Array.from(view.container.querySelectorAll(".profile-line--updated"));
+    expect(marked.map((node) => node.dataset.testid)).toEqual(["experience-dates-exp-1"]);
+    const section = view.container.querySelector("#profile-work-experience");
+    expect(section.className).not.toContain("profile-section--highlighted");
+    expect(section.querySelector('[data-testid="profile-section-updated"]')).not.toBeNull();
+    const summary = view.container.querySelector("#profile-summary");
+    expect(summary.className).not.toContain("profile-section--highlighted");
+    expect(summary.querySelector('[data-testid="profile-section-updated"]')).toBeNull();
+    view.unmount();
+  });
+
+  it("marks a retitled role by its target", () => {
+    const view = mount(profileElement(null, twoRoles));
+    view.rerender(
+      profileElement(
+        {
+          sections: ["profile-work-experience"],
+          highlights: [
+            { text: "", match: "substring", target: { company: "Pontis", title: "Backend Engineer", field: "title" } },
+          ],
+          requestId: "r5",
+        },
+        twoRoles,
+      ),
+    );
+    const title = Array.from(view.container.querySelectorAll("h4")).find(
+      (node) => node.textContent === "Backend Engineer",
+    );
+    expect(title.className).toContain("profile-line--updated");
+    expect(view.container.querySelectorAll(".profile-line--updated")).toHaveLength(1);
+    view.unmount();
+  });
+});
+
+describe("isRoleFieldUpdated", () => {
+  const role = { company: "TCS", title: "Intern", projects: [{ title: "Billing" }] };
+
+  it("matches the targeted role and field only", () => {
+    const highlights = [{ target: { company: " tcs ", title: "INTERN", field: "start" } }];
+    expect(isRoleFieldUpdated(role, ["start", "end"], highlights)).toBe(true);
+    expect(isRoleFieldUpdated(role, ["title"], highlights)).toBe(false);
+    expect(isRoleFieldUpdated({ ...role, company: "Pontis" }, ["start"], highlights)).toBe(false);
+  });
+
+  it("matches a grouped project's title and ignores highlights without a target", () => {
+    expect(
+      isRoleFieldUpdated(role, ["line"], [{ target: { company: "TCS", title: "Billing", field: "line" } }]),
+    ).toBe(true);
+    expect(isRoleFieldUpdated(role, ["line"], [{ target: { company: "TCS", title: "Other", field: "line" } }])).toBe(false);
+    expect(isRoleFieldUpdated(role, ["start"], [{ text: "Intern" }])).toBe(false);
+    expect(isRoleFieldUpdated(role, ["start"])).toBe(false);
   });
 });
 

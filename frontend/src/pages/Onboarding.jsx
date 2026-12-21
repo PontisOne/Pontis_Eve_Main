@@ -1473,14 +1473,20 @@ export default function Onboarding() {
     return null;
   })();
 
-  const uploadBackButton = step === 2 ? (
+  const stepBackButton = step === 2 ? (
     <button
-      onClick={() => setStep(1)}
-      data-testid="onboarding-upload-back"
+      onClick={() => {
+        if (showJobSearchStatus) {
+          setShowJobSearchStatus(false);
+          setJobSearchStatusError(null);
+        }
+        setStep((currentStep) => Math.max(1, currentStep - 1));
+      }}
+      data-testid="onboarding-step-back"
       className="flex items-center gap-1 text-[13px] font-bold text-[#1F1F1F] hover:opacity-70 transition-opacity"
     >
       <ArrowLeft className="w-4 h-4" strokeWidth={2.5} />
-      Back to mobile number
+      Back
     </button>
   ) : null;
 
@@ -1614,7 +1620,7 @@ export default function Onboarding() {
   }
 
   return (
-    <Shell step={step} actions={actions} hideActions={step === 3 || step === 4} backButton={uploadBackButton}>
+    <Shell step={step} actions={actions} hideActions={step === 3 || step === 4} backButton={stepBackButton}>
       <AnimatePresence mode="wait">
         <motion.div key={step} {...stepMotion}>
           {step === 1 && <StepPhone phone={phone} error={phoneSaveError} />}

@@ -119,10 +119,17 @@ class CommandOutcome:
         return bool(self.changes)
 
     def public(self) -> dict[str, Any]:
-        sections = [
-            change["section"] for change in self.changes if change.get("section")
-        ]
-        if any(change.get("section") is None for change in self.changes):
+        sections: list[str] = []
+        anywhere = False
+        for change in self.changes:
+            if change.get("section"):
+                sections.append(change["section"])
+            elif change.get("sections"):
+                # A rename lists the sections it really changed.
+                sections.extend(change["sections"])
+            else:
+                anywhere = True
+        if anywhere:
             sections.extend(
                 [
                     commands.EXPERIENCE_SECTION,

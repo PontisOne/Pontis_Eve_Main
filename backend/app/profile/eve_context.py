@@ -206,6 +206,39 @@ def resume_text(candidate: dict[str, Any]) -> str:
     return value[:RESUME_BUDGET]
 
 
+# Chat edits write these parsed-resume keys (app.profile.commands), so they
+# cannot tell one uploaded resume from another.
+_CHAT_EDITED_RESUME_KEYS = frozenset(
+    {"work_experience", "education", "skills", "certifications"}
+)
+
+
+def resume_identity_text(candidate: dict[str, Any]) -> str:
+    """What identifies the uploaded resume; a chat edit never changes it.
+
+    The resume text when there is one. Otherwise the stored file plus the
+    parsed fields chat never edits: the parsed JSON alone would look like a
+    new resume after every chat edit and rebuild the experience lines.
+    """
+    value = str(
+        candidate.get("parsed_resume_text") or candidate.get("resume_text") or ""
+    ).strip()
+    if value:
+        return value
+    parsed = _as_dict(candidate.get("parsed_resume_json"))
+    stable = {
+        key: item for key, item in parsed.items() if key not in _CHAT_EDITED_RESUME_KEYS
+    }
+    stored = str(
+        _as_dict(candidate.get("raw_data")).get("original_resume_storage_key") or ""
+    )
+    if not stable and not stored:
+        return ""
+    return json.dumps(
+        {"file": stored, "resume": stable}, ensure_ascii=False, sort_keys=True
+    )
+
+
 def _join(values: Any) -> str:
     items = [str(item).strip() for item in values or [] if str(item or "").strip()]
     return ", ".join(dict.fromkeys(items))
