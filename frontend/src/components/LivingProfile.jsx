@@ -1476,17 +1476,11 @@ export function JobsTab({
                   ? Math.round(job.match_score * (job.match_score <= 1 ? 100 : 1))
                   : null;
               const lockedRingValue = Math.min(Math.max(lockedMatchValue ?? 0, 0), 100);
-              const lockedSkills = (Array.isArray(job.skills || job.skills_required)
-                ? (job.skills || job.skills_required)
-                : String(job.skills || job.skills_required || "").split(/[,\n]/))
-                .map((skill) => typeof skill === "string" ? skill.trim() : skill?.name || skill?.skill || "")
-                .filter(Boolean)
-                .slice(0, 6);
-              const lockedDescription = typeof (job.description || job.requirements) === "string"
-                ? (job.description || job.requirements).replace(/<[^>]*>/g, "").trim()
-                : "";
-              const lockedCompany = "Company";
-              const lockedLocation = "Location not specified";
+              const lockedDetails = [
+                { icon: MapPin, label: "Location" },
+                { icon: Monitor, label: "Work mode" },
+                { icon: Clock3, label: "Experience" },
+              ];
               return (
                 <button
                   key={job.id}
@@ -1494,29 +1488,29 @@ export function JobsTab({
                   data-testid={`locked-job-card-${job.id}`}
                   aria-label="Locked job details. View plans to unlock."
                   onClick={onLockedJobClick}
-                  className="relative w-full overflow-hidden rounded-xl border border-black/[0.06] bg-white text-left shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#62578F]"
+                  className="w-full overflow-hidden rounded-2xl border border-black/[0.06] bg-white p-2.5 text-left shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#62578F] sm:p-3"
                 >
-                  <span className="block p-3">
-                    <span className="flex items-start justify-between gap-3">
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[15px] font-semibold text-[#1F1F1F]">{job.title || "Role"}</span>
-                        <span className="sr-only">Company and location are hidden until this match is unlocked.</span>
-                        <span className="mt-1 block text-[12px] text-[#4A4A48]" aria-hidden="true">
-                          <span className="blur-[7px] select-none">{lockedCompany}</span>
-                          {" · "}
-                          <span className="blur-[7px] select-none">{lockedLocation}</span>
+                  <span className="flex flex-col gap-2 sm:flex-row sm:items-stretch">
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-start gap-2.5">
+                        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#E7E3F0] text-[14px] font-semibold text-[#7B6FB8]" aria-hidden="true">?</span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[15px] font-semibold leading-tight text-[#1F1F1F]">{job.title || "Role"}</span>
+                          <span className="mt-0.5 block truncate text-[11.5px] text-[#9A9A98]" aria-hidden="true"><span className="inline-block select-none blur-[7px]">Company · Location</span></span>
                         </span>
                       </span>
-                      <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-[#F2F0F8] px-2.5 py-1 text-[11px] font-semibold text-[#62578F]"><LockKeyhole className="h-3 w-3" />Unlock</span>
+                      <span className="mt-3 flex flex-wrap gap-x-5 gap-y-2 text-[11.5px] text-[#4A4A48]" aria-hidden="true">
+                        {lockedDetails.map(({ icon: Icon, label }) => (
+                          <span key={label} className="flex min-w-0 items-center gap-1.5">
+                            <Icon className="h-3.5 w-3.5 shrink-0 text-[#8D8B88]" />
+                            <span className="inline-block select-none blur-[7px]">{label}</span>
+                          </span>
+                        ))}
+                      </span>
                     </span>
-                    {job.salary && <span className="mt-2 block text-[12px] font-medium text-[#1F1F1F]">{job.salary}</span>}
-                    {lockedDescription && <span className="mt-2 block line-clamp-3 text-[12px] leading-relaxed text-[#4A4A48]">{lockedDescription}</span>}
-                    {lockedSkills.length > 0 && <span className="mt-2 flex flex-wrap gap-1.5">{lockedSkills.map((skill) => <span key={skill} className="rounded-full bg-black/[0.04] px-2 py-1 text-[10.5px] text-[#4A4A48]">{skill}</span>)}</span>}
-                    <span className="mt-3 flex items-center gap-2 text-[11px] text-[#62578F]">Unlock this match · View plans</span>
-                  </span>
-                  <span className="absolute right-3 top-3">
-                    {lockedMatchValue != null && (
-                      <span className="relative flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-[#1F2621] shadow-sm">
+                    <span className="flex shrink-0 items-center justify-center rounded-xl bg-[#1F2621] px-2.5 py-2 sm:w-[104px]">
+                      {lockedMatchValue != null && (
+                        <span className="relative flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-[#1F2621]">
                         <svg
                           className="absolute inset-1.5 h-[calc(100%-0.75rem)] w-[calc(100%-0.75rem)] -rotate-90"
                           viewBox="0 0 36 36"
@@ -1547,8 +1541,12 @@ export function JobsTab({
                         <span className="relative text-[13px] font-semibold text-white">
                           {lockedMatchValue}%
                         </span>
-                      </span>
-                    )}
+                        </span>
+                      )}
+                    </span>
+                  </span>
+                  <span className="mt-2 flex items-center border-t border-black/[0.06] pt-2">
+                    <span className="flex items-center gap-1.5 rounded-full bg-[#F2F0F8] px-2.5 py-1 text-[11.5px] font-semibold text-[#62578F]"><LockKeyhole className="h-3.5 w-3.5" />Unlock</span>
                   </span>
                 </button>
               );

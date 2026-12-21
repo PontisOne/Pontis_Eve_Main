@@ -1566,7 +1566,21 @@ export default function Onboarding() {
 
   if (showJobSearchStatus) {
     return (
-      <Shell step={2} actions={null} hideActions>
+      <Shell step={2} actions={null} hideActions backButton={(
+        <button
+          type="button"
+          onClick={() => {
+            setShowJobSearchStatus(false);
+            setJobSearchStatusError(null);
+            setStep(1);
+          }}
+          data-testid="onboarding-job-status-back"
+          className="flex items-center gap-1 text-[13px] font-bold text-[#1F1F1F] hover:opacity-70 transition-opacity"
+        >
+          <ArrowLeft className="w-4 h-4" strokeWidth={2.5} />
+          Back to mobile number
+        </button>
+      )}>
         <AnimatePresence mode="wait">
           <motion.div key="job-search-status" {...stepMotion}>
             <StepJobSearchStatus

@@ -95,6 +95,27 @@ describe("ChatHub composer", () => {
     expect(onPause).toHaveBeenCalledTimes(1);
   });
 
+  it("offers Continue for a paused Eve response", () => {
+    const onResume = jest.fn();
+    act(() => {
+      root.render(
+        <ChatHub
+          chats={[]}
+          inputValue=""
+          setInputValue={jest.fn()}
+          onSend={onSend}
+          sending={false}
+          paused={true}
+          onResume={onResume}
+        />
+      );
+    });
+
+    expect(container.querySelector('[data-testid="chat-send-btn"]')).toBeNull();
+    act(() => { container.querySelector('[data-testid="chat-resume-btn"]').click(); });
+    expect(onResume).toHaveBeenCalledTimes(1);
+  });
+
   it("uses a phone control to talk to Eve", () => {
     const onMicClick = jest.fn();
     act(() => {

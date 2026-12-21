@@ -413,6 +413,8 @@ function Dashboard() {
   const [sending, setSending] = React.useState(false);
   const [chatError, setChatError] = React.useState(null);
   const [failedChatRequest, setFailedChatRequest] = React.useState(null);
+  const [pausedChatRequest, setPausedChatRequest] = React.useState(null);
+  const activeChatRequestRef = React.useRef(null);
   const [pendingConfirmation, setPendingConfirmation] = React.useState(null);
   const [confirmationState, setConfirmationState] = React.useState("idle");
   const [jobsLoading, setJobsLoading] = React.useState(true);
@@ -1168,6 +1170,8 @@ function Dashboard() {
   const _sendToEve = React.useCallback(async (historyPayload, turnId, requestId) => {
     const abortController = new AbortController();
     activeChatAbortControllerRef.current = abortController;
+    activeChatRequestRef.current = { historyPayload, turnId, requestId };
+    setPausedChatRequest(null);
     setSending(true);
     setChatProgress(null);
     const stopProgress = startChatProgressPolling(requestId, turnId);
@@ -1293,6 +1297,7 @@ function Dashboard() {
       stopProgress();
       if (activeChatAbortControllerRef.current === abortController) {
         activeChatAbortControllerRef.current = null;
+        activeChatRequestRef.current = null;
       }
       if (turnId === latestChatTurnRef.current) {
         setChatProgress(null);
@@ -1394,14 +1399,23 @@ function Dashboard() {
 
   const pauseChat = React.useCallback(() => {
     if (!sending || chatEditLocked) return;
+    const activeRequest = activeChatRequestRef.current;
+    if (!activeRequest) return;
     latestChatTurnRef.current += 1;
+    setPausedChatRequest({ ...activeRequest, turnId: latestChatTurnRef.current });
     activeChatAbortControllerRef.current?.abort();
     activeChatAbortControllerRef.current = null;
     setSending(false);
     setChatProgress(null);
     setFailedChatRequest(null);
-    setChatError("Eve paused this response. You can send another message when ready.");
+    setChatError(null);
   }, [sending, chatEditLocked]);
+
+  const resumeChat = React.useCallback(() => {
+    if (!pausedChatRequest || sending) return;
+    const { historyPayload, turnId, requestId } = pausedChatRequest;
+    void _sendToEve(historyPayload, turnId, requestId);
+  }, [_sendToEve, pausedChatRequest, sending]);
 
   React.useEffect(() => () => {
     activeChatAbortControllerRef.current?.abort();
@@ -1466,6 +1480,7 @@ function Dashboard() {
     setInputValue("");
     setChatError(null);
     setFailedChatRequest(null);
+    setPausedChatRequest(null);
 
     // The backend owns the durable transcript and supplies the complete
     // conversation to Sarvam. Send only this new turn so the request stays
@@ -1831,6 +1846,8 @@ function Dashboard() {
                 sending={sending}
                 chatReady={chatRestored}
                 onPause={pauseChat}
+                onResume={resumeChat}
+                paused={Boolean(pausedChatRequest)}
                 composerFocusToken={composerFocusToken}
                 pendingConfirmation={pendingConfirmation}
                 confirmationState={confirmationState}

@@ -779,26 +779,13 @@ def build_resume_chat_context(
 ) -> dict[str, Any]:
     """Build an authoritative, provenance-preserving context for Resume Chat.
 
-    The browser draft is isolated under ``current_editable_resume``. Candidate,
-    job, score, and diagnostics always come from server-loaded records.
+    Fix My Resume works on ONE job's copy of the resume, so Eve sees only
+    that: the uploaded resume, this job's edited copy and the editor's draft,
+    plus the job and its match. The main profile, preferences, profile
+    strength, other jobs' copies and the main chat are left out on purpose.
+    The browser draft is isolated under ``current_editable_resume``.
     """
-    from profile_strength_service import (
-        calculate_profile_strength_v2,
-        get_canonical_preferences,
-    )
-
     parsed = _parse_raw_data(candidate.get("parsed_resume_json"))
-    raw = _parse_raw_data(candidate.get("raw_data"))
-    preferences = get_canonical_preferences(candidate, candidate.get("_prefs_row"))
-    try:
-        strength = calculate_profile_strength_v2(candidate)
-        profile_strength = {
-            "percent": strength.get("percent"),
-            "label": strength.get("label"),
-            "roles_open": strength.get("roles_open"),
-        }
-    except (TypeError, ValueError, KeyError):
-        profile_strength = None
 
     required_skills = _job_required_skills(
         job.get("skills"), job.get("skills_required"), job.get("description"),
@@ -817,26 +804,12 @@ def build_resume_chat_context(
         except json.JSONDecodeError:
             match_reason = None
 
-    profile = {
-        "candidate_id": candidate_id,
-        "current_role": candidate.get("current_role"),
-        "summary": candidate.get("summary"),
-        "skills": _candidate_profile_skills(candidate),
-        "work_experience": candidate.get("work_experience") or [],
-        "education": candidate.get("education") or [],
-        "projects": candidate.get("projects") or [],
-        "certifications": candidate.get("certifications") or [],
-        "preferences": preferences,
-        "profile_strength": profile_strength,
-    }
+    # Who is chatting, and nothing else from their account.
+    profile = {"candidate_id": candidate_id, "name": candidate.get("name")}
     resume_sources = {
-        "canonical_candidate_profile": _bounded_context_value(profile),
         "original_parsed_resume": _bounded_context_value(parsed),
-        "latest_edited_resume": _bounded_context_value(
-            recommendation_resume
-            or raw.get("edited_resume")
-            or raw.get("edited_resume_json")
-        ),
+        # Only this job's own copy: another job's edits never leak in.
+        "latest_edited_resume": _bounded_context_value(recommendation_resume),
         "current_editable_resume": _bounded_context_value(current_resume or {}),
     }
     selected_job = {

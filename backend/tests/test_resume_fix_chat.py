@@ -88,6 +88,7 @@ def chat_env(monkeypatch):
                     "role": message["role"],
                     "content": message["content"],
                     "document_changes": message.get("document_changes") or [],
+                    **({"facts": message["facts"]} if message.get("facts") else {}),
                 }
             )
 
@@ -117,6 +118,13 @@ def chat_env(monkeypatch):
     monkeypatch.setattr(router, "clear_resume_fix_messages", clear)
     monkeypatch.setattr(router, "_get_job_match_improvement_row", job_row)
     monkeypatch.setattr(router, "_ask_eve", ask_eve)
+
+    async def keep_the_app_words(*_args):
+        # Rewording is off here so each test sees the app's exact words; the
+        # rewording itself is tested in test_resume_fix_own_voice.py.
+        return None
+
+    monkeypatch.setattr(router, "_say_like_eve", keep_the_app_words)
     return store, eve_calls, replies
 
 
