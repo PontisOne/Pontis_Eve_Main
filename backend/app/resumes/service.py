@@ -12,25 +12,41 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable
-
-from fastapi import HTTPException
-from sqlalchemy import text
+from typing import Any
 
 from app.storage.documents import extract_pdf_text, extract_word_text
+from fastapi import HTTPException
+from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
 
 RESUME_EMAIL_MISMATCH_ERROR = (
     "The email address on your resume does not match your login email. "
-    "Please upload a resume with the matching email or sign in with the correct account."
+    "Please upload a resume with the matching email or sign in with the "
+    "correct account."
 )
 RESUME_PHONE_MISMATCH_ERROR = (
-    "The mobile number on your resume does not match the mobile number on your account. "
+    "The mobile number on your resume does not match the mobile number on "
+    "your account. "
     "Please upload a resume with the matching number or update your account details."
 )
+# Stored as candidates.last_error; the onboarding page matches on
+# "read any text" to show the candidate a file-specific message.
+RESUME_UNREADABLE_ERROR = (
+    "We couldn't read any text in this resume. Please upload a text-based PDF "
+    "or Word file, not a scanned image."
+)
+RESUME_PROCESSING_FAILED_ERROR = (
+    "We couldn't process that resume. Please check the file and try again."
+)
+# Sarvam pads JSON with a lot of whitespace, so a long resume can run past a
+# small reply budget and arrive cut off (see WRITER_MAX_TOKENS in
+# app/profile/eve_ai.py). Only generated tokens are billed. The second value
+# is used once, when the first reply is not a readable JSON object.
+RESUME_PARSE_MAX_TOKENS = (12000, 16000)
 
 
 def _normalized_email(value: Any) -> str:
@@ -48,6 +64,7 @@ def _phones_match(left: Any, right: Any) -> bool:
         return True
     comparable_digits = min(len(left_digits), len(right_digits), 10)
     return left_digits[-comparable_digits:] == right_digits[-comparable_digits:]
+
 
 @dataclass(frozen=True)
 class ResumeProcessingDependencies:
@@ -97,9 +114,32 @@ def extract_resume_text(
         return pdf_extractor(file_bytes)
     try:
         return word_extractor(file_bytes, extension), False
-    except Exception:
-        logger.warning("Word resume extraction failed: %s", exc)
+    except Exception as exc:
+        logger.warning("Word resume extraction failed: %s", type(exc).__name__)
         return "", False
+
+
+def _resume_json_object(raw: Any) -> dict | None:
+    """Return the JSON object in a Sarvam reply, or None if there is none.
+
+    Sarvam can wrap the object in reasoning tags, a code fence or a few words
+    even in JSON mode. This removes only that noise and never invents fields.
+    """
+    if not isinstance(raw, str):
+        return None
+    cleaned = re.sub(
+        r"<think\b[^>]*>.*?</think>", "", raw, flags=re.IGNORECASE | re.DOTALL
+    )
+    cleaned = re.sub(r"<think\b[^>]*>.*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = json.loads(cleaned[start : end + 1])
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 PARSE_SYSTEM = (
@@ -114,13 +154,13 @@ PARSE_SYSTEM = (
     '"description":"","technologies":[]}],\n  "education": [{"degree":"",'
     '"institution":"","start_date":"","end_date":""}],\n'
     '  "certifications": ["cert1"]\n}\nFor education, extract the actual '
-    "stated start and completion dates. Do not use \"Present\" for a completed "
+    'stated start and completion dates. Do not use "Present" for a completed '
     "degree; use it only when the resume explicitly says the course is current "
     "or ongoing. If only a completion year is stated, place it in end_date and "
-    "leave start_date empty.\n\"current_role\" must be an actual job title "
-    "(for example, \"Python Developer\"), never a skill, technology, database, "
-    "company, or date range. \"location\" must be the candidate's actual "
-    "geographic location or \"Remote\", never an education/employment date or "
+    'leave start_date empty.\n"current_role" must be an actual job title '
+    '(for example, "Python Developer"), never a skill, technology, database, '
+    'company, or date range. "location" must be the candidate\'s actual '
+    'geographic location or "Remote", never an education/employment date or '
     "timeline.\nFor projects, extract only explicitly described named projects "
     "or products. Keep the candidate's project title, their stated work, and "
     "explicitly named technologies. Do not turn a general job responsibility "
@@ -151,39 +191,93 @@ async def parse_resume_with_llm(
             {"role": "user", "content": resume_text[:12000]},
         ],
         "temperature": 0,
+        "max_tokens": RESUME_PARSE_MAX_TOKENS[0],
         "response_format": {"type": "json_object"},
         "_telemetry": telemetry,
     }
-    try:
-        resp = await dependencies.openai_client.chat.completions.create(**request_kwargs)
-        raw = resp.choices[0].message.content or "{}"
-        return dependencies.sanitize_profile_mapping(json.loads(raw))
-    except dependencies.bad_request_error:
-        request_kwargs.pop("response_format", None)
-        telemetry["is_fallback"] = True
+    malformed_error: Exception | None = None
+    for attempt, max_tokens in enumerate(RESUME_PARSE_MAX_TOKENS, start=1):
+        request_kwargs["max_tokens"] = max_tokens
+        finish_reason = None
         try:
-            resp = await dependencies.openai_client.chat.completions.create(**request_kwargs)
-            raw = resp.choices[0].message.content or "{}"
-            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
-            return dependencies.sanitize_profile_mapping(json.loads(raw))
-        except Exception as retry_exc:
-            dependencies.log_provider_exception(retry_exc, str(uuid.uuid4()))
-            raise HTTPException(status_code=502, detail="Resume parsing provider rejected the request.") from retry_exc
-    except (json.JSONDecodeError, IndexError, AttributeError) as exc:
-        logger.warning("[parse-resume] malformed Sarvam response: %s", type(exc).__name__)
-        raise HTTPException(status_code=502, detail="Resume parsing returned an invalid response. Please retry.") from exc
-    except (dependencies.sarvam_rate_limit_error, dependencies.all_keys_rate_limited_error, dependencies.openai_rate_limit_error) as exc:
-        logger.warning("[parse-resume] Sarvam rate limit exhausted")
-        raise HTTPException(status_code=429, detail="Resume parsing is temporarily unavailable due to high demand. Please try again in a moment.") from exc
-    except dependencies.sarvam_authentication_error as exc:
-        logger.warning("[parse-resume] Sarvam authentication failed")
-        raise HTTPException(status_code=502, detail="Resume parsing provider authentication failed.") from exc
-    except dependencies.sarvam_timeout_error as exc:
-        logger.warning("[parse-resume] Sarvam request timed out")
-        raise HTTPException(status_code=502, detail="Resume parsing provider timed out. Please retry.") from exc
-    except dependencies.sarvam_error as exc:
-        logger.warning("[parse-resume] Sarvam provider failure: %s", type(exc).__name__)
-        raise HTTPException(status_code=502, detail="Resume parsing provider is temporarily unavailable. Please retry.") from exc
+            resp = await dependencies.openai_client.chat.completions.create(
+                **request_kwargs
+            )
+            choice = resp.choices[0]
+            finish_reason = getattr(choice, "finish_reason", None)
+            raw = choice.message.content or "{}"
+        except dependencies.bad_request_error:
+            request_kwargs.pop("response_format", None)
+            telemetry["is_fallback"] = True
+            try:
+                resp = await dependencies.openai_client.chat.completions.create(
+                    **request_kwargs
+                )
+                raw = resp.choices[0].message.content or "{}"
+                parsed = _resume_json_object(raw)
+                if parsed is None:
+                    raise ValueError("resume parse fallback returned no JSON object")
+                return dependencies.sanitize_profile_mapping(parsed)
+            except Exception as retry_exc:
+                dependencies.log_provider_exception(retry_exc, str(uuid.uuid4()))
+                raise HTTPException(
+                    status_code=502,
+                    detail="Resume parsing provider rejected the request.",
+                ) from retry_exc
+        except (IndexError, AttributeError) as exc:
+            malformed_error = exc
+            raw = None
+        except (
+            dependencies.sarvam_rate_limit_error,
+            dependencies.all_keys_rate_limited_error,
+            dependencies.openai_rate_limit_error,
+        ) as exc:
+            logger.warning("[parse-resume] Sarvam rate limit exhausted")
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Resume parsing is temporarily unavailable due to high demand. "
+                    "Please try again in a moment."
+                ),
+            ) from exc
+        except dependencies.sarvam_authentication_error as exc:
+            logger.warning("[parse-resume] Sarvam authentication failed")
+            raise HTTPException(
+                status_code=502, detail="Resume parsing provider authentication failed."
+            ) from exc
+        except dependencies.sarvam_timeout_error as exc:
+            logger.warning("[parse-resume] Sarvam request timed out")
+            raise HTTPException(
+                status_code=502,
+                detail="Resume parsing provider timed out. Please retry.",
+            ) from exc
+        except dependencies.sarvam_error as exc:
+            logger.warning(
+                "[parse-resume] Sarvam provider failure: %s", type(exc).__name__
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "Resume parsing provider is temporarily unavailable. Please retry."
+                ),
+            ) from exc
+        parsed = _resume_json_object(raw)
+        if parsed is not None:
+            return dependencies.sanitize_profile_mapping(parsed)
+        if malformed_error is None:
+            malformed_error = ValueError("resume parse returned no JSON object")
+        # Size and finish reason only: the reply holds the candidate's resume data.
+        logger.warning(
+            "[parse-resume] malformed Sarvam response "
+            "attempt=%d finish_reason=%s chars=%d",
+            attempt,
+            finish_reason,
+            len(raw) if isinstance(raw, str) else 0,
+        )
+    raise HTTPException(
+        status_code=502,
+        detail="Resume parsing returned an invalid response. Please retry.",
+    ) from malformed_error
 
 
 async def run_resume_parse_in_background(
@@ -202,7 +296,19 @@ async def run_resume_parse_in_background(
         extension = Path(filename).suffix.lower()
         resume_text, _ = dependencies.extract_resume_text(file_bytes, extension)
         if len(resume_text.strip()) < 50:
-            raise ValueError("Resume appears empty or unreadable")
+            logger.info(
+                "[resume-background] unreadable resume candidate_id=%s", candidate_id
+            )
+            async with dependencies.session_local() as db:
+                await db.execute(
+                    text(
+                        "UPDATE candidates SET parsing_status = 'failed', "
+                        "last_error = :error, updated_at = now() WHERE id = :cid"
+                    ),
+                    {"cid": candidate_id, "error": RESUME_UNREADABLE_ERROR},
+                )
+                await db.commit()
+            return
         parsed = await parse_resume(
             resume_text,
             candidate_id=candidate_id,
@@ -228,10 +334,16 @@ async def run_resume_parse_in_background(
                         {"cid": candidate_id, "error": RESUME_EMAIL_MISMATCH_ERROR},
                     )
                     await db.commit()
-                logger.info("[resume-background] email mismatch candidate_id=%s", candidate_id)
+                logger.info(
+                    "[resume-background] email mismatch candidate_id=%s", candidate_id
+                )
                 return
         resume_phone = parsed.get("phone") if isinstance(parsed, dict) else ""
-        if login_phone and resume_phone and not _phones_match(login_phone, resume_phone):
+        if (
+            login_phone
+            and resume_phone
+            and not _phones_match(login_phone, resume_phone)
+        ):
             async with dependencies.session_local() as db:
                 await db.execute(
                     text(
@@ -241,7 +353,9 @@ async def run_resume_parse_in_background(
                     {"cid": candidate_id, "error": RESUME_PHONE_MISMATCH_ERROR},
                 )
                 await db.commit()
-            logger.info("[resume-background] phone mismatch candidate_id=%s", candidate_id)
+            logger.info(
+                "[resume-background] phone mismatch candidate_id=%s", candidate_id
+            )
             return
         await dependencies.upsert_candidate(
             parsed,
@@ -252,18 +366,26 @@ async def run_resume_parse_in_background(
             existing_id=candidate_id,
         )
         if dependencies.run_profile_ai:
-            logger.info("[resume-background] profile_ai_trigger candidate_id=%s source=resume", candidate_id)
+            logger.info(
+                "[resume-background] profile_ai_trigger candidate_id=%s source=resume",
+                candidate_id,
+            )
             asyncio.create_task(dependencies.run_profile_ai(candidate_id))
         logger.info("[resume-background] completed candidate_id=%s", candidate_id)
         asyncio.ensure_future(dependencies.trigger_matching(candidate_id))
         if dependencies.seed_employment_gaps:
-            asyncio.ensure_future(dependencies.seed_employment_gaps(candidate_id, parsed))
-    except Exception as exc:
+            asyncio.ensure_future(
+                dependencies.seed_employment_gaps(candidate_id, parsed)
+            )
+    except Exception:
         logger.exception("[resume-background] failed candidate_id=%s", candidate_id)
         async with dependencies.session_local() as db:
             await db.execute(
-                text("UPDATE candidates SET parsing_status = 'failed', last_error = :error, updated_at = now() WHERE id = :cid"),
-                {"cid": candidate_id, "error": "We couldn't process that resume. Please check the file and try again."},
+                text(
+                    "UPDATE candidates SET parsing_status = 'failed', "
+                    "last_error = :error, updated_at = now() WHERE id = :cid"
+                ),
+                {"cid": candidate_id, "error": RESUME_PROCESSING_FAILED_ERROR},
             )
             await db.commit()
     finally:
@@ -292,7 +414,10 @@ async def seed_employment_gaps_after_parse(
         return
     try:
         async with dependencies.session_local() as db:
-            row = await db.execute(text("SELECT raw_data FROM candidates WHERE id = :cid LIMIT 1"), {"cid": candidate_id})
+            row = await db.execute(
+                text("SELECT raw_data FROM candidates WHERE id = :cid LIMIT 1"),
+                {"cid": candidate_id},
+            )
             result = row.fetchone()
         if not result:
             return
@@ -300,16 +425,39 @@ async def seed_employment_gaps_after_parse(
         voice_intake = dependencies.parse_raw_data(raw_data.get("voice_intake"))
         existing_gaps = voice_intake.get("employment_gaps") or []
         if any(
-            dependencies.normalize_profile_key(g.get("gap_key")) == dependencies.normalize_profile_key(gap["gap_key"])
+            dependencies.normalize_profile_key(g.get("gap_key"))
+            == dependencies.normalize_profile_key(gap["gap_key"])
             for g in existing_gaps
             if isinstance(g, dict)
         ):
             return
-        existing_gaps.append({**{key: gap[key] for key in ("gap_key", "question", "gap_days", "previous_label", "current_label", "previous_end_label", "current_start_label")}, "status": "unanswered"})
+        existing_gaps.append(
+            {
+                **{
+                    key: gap[key]
+                    for key in (
+                        "gap_key",
+                        "question",
+                        "gap_days",
+                        "previous_label",
+                        "current_label",
+                        "previous_end_label",
+                        "current_start_label",
+                    )
+                },
+                "status": "unanswered",
+            }
+        )
         voice_intake["employment_gaps"] = existing_gaps
         raw_data["voice_intake"] = voice_intake
         async with dependencies.session_local() as db:
-            await db.execute(text("UPDATE candidates SET raw_data = CAST(:rd AS jsonb), updated_at = now() WHERE id = :cid"), {"rd": json.dumps(raw_data), "cid": candidate_id})
+            await db.execute(
+                text(
+                    "UPDATE candidates SET raw_data = CAST(:rd AS jsonb), "
+                    "updated_at = now() WHERE id = :cid"
+                ),
+                {"rd": json.dumps(raw_data), "cid": candidate_id},
+            )
             await db.commit()
         await dependencies.profile_cache.invalidate(candidate_id)
         logger.info("[gap-seed] seeded unanswered gap for candidate %s", candidate_id)
