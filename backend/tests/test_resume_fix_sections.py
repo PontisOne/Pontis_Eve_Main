@@ -459,3 +459,97 @@ def test_scored_copy_removes_the_whole_skill_not_part_of_another():
     )
     untouched = chat.apply_changes_to_resume({"skills": ["JavaScript"]}, [edit])
     assert untouched.get("skills", ["JavaScript"]) == ["JavaScript"]
+
+
+def _skills_line_ending_in_docker():
+    import io
+
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    from tests.test_pdf_inplace_editor import _body, _heading
+
+    buffer = io.BytesIO()
+    c = canvas.Canvas(buffer, pagesize=A4)
+    y = A4[1] - 60
+    _heading(c, 50, y, "TECHNICAL SKILLS", 495)
+    y -= 14
+    label = "DevOps & Tools:"
+    _body(c, 50, y, label, font="Helvetica-Bold")
+    _body(
+        c,
+        50 + c.stringWidth(label, "Helvetica-Bold", 10) + 3,
+        y,
+        "Cloud Deployment, AWS (EC2, S3, VPC, IAM), Git, Docker",
+    )
+    y -= 26
+    _heading(c, 50, y, "EDUCATION", 495)
+    _body(c, 50, y - 18, "B.Tech, VTU")
+    c.save()
+    return buffer.getvalue()
+
+
+def _words_on_line(pdf: bytes, needle: str) -> list[tuple[float, str]]:
+    import fitz
+
+    page = fitz.open(stream=pdf, filetype="pdf")[0]
+    y = page.search_for(needle)[0].y0
+    return [(w[0], w[4]) for w in page.get_text("words") if abs(w[1] - y) < 2]
+
+
+def test_pdf_removes_the_last_skill_of_a_line():
+    # Taking ", Docker" off the end used to clip the "t" of "Git" and fail.
+    source = _skills_line_ending_in_docker()
+    removal = change(
+        section="skills", action="remove_text", original_text="Docker", content=""
+    )
+    result = edit_pdf_in_place(source, [removal])
+    assert result.fallback_ids == []
+    words = [w for _x, w in _words_on_line(result.pdf, "DevOps")]
+    assert words[-1] == "Git" and "Docker" not in words
+
+
+@pytest.mark.parametrize("removal_first", [False, True])
+def test_pdf_skill_added_to_a_line_follows_a_removal_without_a_gap(removal_first):
+    source = _skills_line_ending_in_docker()
+    added = change(
+        section="skills",
+        action="add_skill",
+        content="Kafka",
+        target_entry_identifier="DevOps & Tools",
+    )
+    removal = change(
+        section="skills", action="remove_text", original_text="Docker", content=""
+    )
+    changes = [removal, added] if removal_first else [added, removal]
+    result = edit_pdf_in_place(source, changes)
+    assert result.fallback_ids == []
+    words = _words_on_line(result.pdf, "DevOps")
+    names = [w for _x, w in words]
+    assert "Docker" not in names and names[-2:] == ["Git,", "Kafka"]
+    # Kafka starts right after "Git," where Docker was, not at the old end.
+    git_x = next(x for x, w in words if w == "Git,")
+    kafka_x = next(x for x, w in words if w == "Kafka")
+    assert kafka_x - git_x < 25
+
+
+def test_docx_change_that_cannot_be_placed_is_left_out_not_fatal(tmp_path):
+    # One bad change used to fail the whole save (and every retry after it).
+    import server
+
+    document = Document()
+    for text in ("SKILLS", "SQL, Python", "EDUCATION", "B.Tech, VTU"):
+        document.add_paragraph(text)
+    source = tmp_path / "resume.docx"
+    document.save(source)
+    good = change(
+        section="skills", action="remove_text", original_text="SQL", content=""
+    )
+    bad = change(
+        section="skills", action="remove_text", original_text="Rust", content=""
+    )
+    destination = tmp_path / "edited.docx"
+    unplaced = server._apply_docx_changes_that_fit(source, destination, [bad, good])
+    assert unplaced == [bad["change_id"]]
+    texts = [p.text for p in Document(str(destination)).paragraphs]
+    assert "Python" in texts and "SQL, Python" not in texts

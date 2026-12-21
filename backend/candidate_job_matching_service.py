@@ -4946,6 +4946,21 @@ def _candidate_with_recommendation_resume(
         scoped = recommendation_resume.get(resume_field)
         if not isinstance(scoped, list) or not scoped:
             continue
+        if resume_field == "skills":
+            # This job's resume starts from every profile skill, so its list
+            # is complete: a skill missing from it was removed for this job
+            # and must not come back from the profile (or voice intake).
+            merged["skills"] = list(scoped)
+            parsed["skills"] = list(scoped)
+            raw = merged.get("raw_data")
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except json.JSONDecodeError:
+                    raw = {}
+            if isinstance(raw, dict) and "skills" in raw:
+                merged["raw_data"] = {**raw, "skills": list(scoped)}
+            continue
         baseline_value = candidate.get(resume_field)
         baseline = baseline_value if isinstance(baseline_value, list) else []
         combined = list(baseline)

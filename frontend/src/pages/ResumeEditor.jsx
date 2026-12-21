@@ -729,7 +729,8 @@ export default function ResumeEditor() {
       // Rotate before the next save; the claim just used is now consumed.
       try {
         const { data: nextCredit } = await axios.post(`${API}/candidate/${candidateId}/jobs/${recommendationId}/resume-fix-credit-claim`);
-        if (!nextCredit?.claim_id) throw new Error("The next resume-fix claim was not issued.");
+        // A subscriber needs no claim to save.
+        if (!nextCredit?.claim_id && !nextCredit?.is_subscribed) throw new Error("The next resume-fix claim was not issued.");
         setFixCreditClaimId(nextCredit.claim_id);
         latest.current = { ...latest.current, fixCreditClaimId: nextCredit.claim_id };
       } catch {
@@ -739,10 +740,11 @@ export default function ResumeEditor() {
     } catch (e) {
       if (e?.response?.status === 403 && e.response.data?.detail?.code === "resume_fix_credits_insufficient") {
         window.opener?.postMessage({ type: "eve:resume-fix-credits-insufficient" }, window.location.origin);
-      } else if (!saved) {
+      }
+      if (!saved) {
         // The server may have used the claim before the save failed; retrying
-        // with it would be refused. The next attempt asks for a fresh one,
-        // which is free for a job this editor is already open for.
+        // with it would be refused. The next attempt (Retry save included)
+        // asks for a fresh one, free for a job this editor is already open for.
         setFixCreditClaimId(null);
         latest.current = { ...latest.current, fixCreditClaimId: null };
       }

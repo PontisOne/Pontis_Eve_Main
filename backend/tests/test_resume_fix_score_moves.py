@@ -130,3 +130,20 @@ def test_written_skills_only_count_job_skills():
     assert matcher._with_written_job_skills(resume, ["Kubernetes", "Docker"])[
         "skills"
     ] == ["Python", "Kubernetes"]
+
+
+def test_removing_a_job_skill_the_profile_also_has_lowers_the_score(monkeypatch):
+    # Python is in the canonical profile too; removing it from this job's
+    # resume used to be undone by merging the profile's skills back in.
+    removed = {**BEFORE, "skills": ["FastAPI"]}
+    assert _run(monkeypatch, removed, allow_decrease=True) < 0.80
+
+
+def test_this_jobs_resume_skills_replace_the_profile_skills():
+    view = matcher._candidate_with_recommendation_resume(
+        {"skills": ["Python", "Docker"], "raw_data": {"skills": ["Docker"]}},
+        {"skills": ["Python"]},
+    )
+    assert view["skills"] == ["Python"]
+    assert view["parsed_resume_json"]["skills"] == ["Python"]
+    assert view["raw_data"]["skills"] == ["Python"]

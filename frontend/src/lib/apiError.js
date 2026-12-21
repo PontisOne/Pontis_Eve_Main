@@ -24,7 +24,9 @@ export function getApiErrorMessage(error) {
   if (status === 429) return API_ERROR_MESSAGES.rateLimit;
   if (status === 500 || status === 502 || status === 503) return API_ERROR_MESSAGES.server;
   if (status === 401) return API_ERROR_MESSAGES.unauthorized;
-  if (!error?.response || error?.request) return API_ERROR_MESSAGES.network;
+  // Axios sets `request` on every failure, answered or not: only a missing
+  // response means the server could not be reached.
+  if (!error?.response) return API_ERROR_MESSAGES.network;
   return responseMessage(error) || API_ERROR_MESSAGES.fallback;
 }
 

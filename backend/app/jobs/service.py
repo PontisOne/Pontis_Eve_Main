@@ -651,6 +651,7 @@ def classify_resume_job_skills(
         canonical_skill_key(name)
         for name in _skill_names((current_resume or {}).get("skills"))
     }
+    scoped_skills = bool(resume_keys)
     results = []
     seen = set()
     for raw_skill in _skill_names(required) + preferred:
@@ -659,9 +660,15 @@ def classify_resume_job_skills(
             continue
         seen.add(key)
         evidence = skill_sources.get(key, [])
-        in_resume = key in resume_keys or any(
-            item["source"] in {"original_parsed_resume", "latest_edited_resume"}
-            for item in evidence
+        # This job's resume, when given, decides what the resume shows: a
+        # skill removed from it is a gap again, even though the uploaded
+        # resume (and the profile) still list it.
+        in_resume = key in resume_keys or (
+            not scoped_skills
+            and any(
+                item["source"] in {"original_parsed_resume", "latest_edited_resume"}
+                for item in evidence
+            )
         )
         requirement_type = "preferred" if key in preferred_keys and key not in required_keys else "required"
         classification = "matched" if evidence and in_resume else "underrepresented" if evidence else "missing"

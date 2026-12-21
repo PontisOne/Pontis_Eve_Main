@@ -24,6 +24,12 @@ describe("central API error messages", () => {
       .toBe("Please choose a resume file.");
   });
 
+  it("shows the server's reason, not a connection error, for an answered Axios request", () => {
+    // Axios puts `request` on every failure, including answered ones.
+    expect(getApiErrorMessage({ request: {}, response: { status: 403, data: { detail: "Confirm each missing job skill before adding it to your resume." } } }))
+      .toBe("Confirm each missing job skill before adding it to your resume.");
+  });
+
   it("does not expose technical response details", () => {
     expect(getApiErrorMessage({ response: { status: 400, data: { detail: "Traceback: secret token=abc" } } }))
       .toBe("We couldn't complete that request. Please try again.");

@@ -2647,6 +2647,16 @@ async def resume_chat(
     }
 
 
+def _skills_were_removed(scoped_state: dict | None, proposed: object) -> bool:
+    """The text resume's skills list lost a skill this job's resume had."""
+    if not scoped_state or not isinstance(proposed, list):
+        return False
+    saved = _parse_raw_data(scoped_state.get("parsed_resume_json")) or {}
+    before = {canonical_skill_key(skill) for skill in saved.get("skills") or []}
+    after = {canonical_skill_key(skill) for skill in proposed}
+    return bool(before - after)
+
+
 @router.post("/candidate/{candidate_id}/jobs/{rec_id}/match-improvement")
 async def improve_job_match(
     candidate_id: str,
@@ -2787,6 +2797,7 @@ async def improve_job_match(
                 else {}
             ),
             allow_decrease=bool(request.removed_change_ids)
+            or _skills_were_removed(scoped_state, proposed_skills)
             or any(
                 isinstance(change, dict)
                 and change.get("action") in {"remove_text", "remove_item"}

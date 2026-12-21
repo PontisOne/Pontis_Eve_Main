@@ -4711,6 +4711,36 @@ async def _recommendation_original_resume(
     return usable(row.get("source_path")) if row else None
 
 
+def _apply_docx_changes_that_fit(
+    source: Path, destination: Path, changes: list[dict]
+) -> list[str]:
+    """Write every change that applies; return the ids of those that don't.
+
+    As with a PDF, one change that cannot be placed is left out (and the
+    candidate told) instead of failing the save, so it never blocks every
+    later save and every retry.
+    """
+    try:
+        apply_docx_changes(source, destination, changes)
+        return []
+    except UnsupportedDocxEdit:
+        destination.unlink(missing_ok=True)
+    accepted: list[dict] = []
+    unplaced: list[str] = []
+    for change in changes:
+        try:
+            apply_docx_changes(source, destination, [*accepted, change])
+        except UnsupportedDocxEdit:
+            unplaced.append(str(change.get("change_id")))
+            continue
+        accepted.append(change)
+    if accepted:
+        apply_docx_changes(source, destination, accepted)
+    else:
+        destination.write_bytes(source.read_bytes())
+    return unplaced
+
+
 async def _save_recommendation_resume_updates(
     candidate_id: str, recommendation_id: str, updates: dict
 ) -> dict:
@@ -4845,10 +4875,12 @@ async def _save_recommendation_resume_updates(
         destination = scoped_root / f"edited_resume_v{version + 1}.docx"
         try:
             if docx_changes:
-                apply_docx_changes(source, destination, docx_changes)
+                unplaced_ids = _apply_docx_changes_that_fit(
+                    source, destination, docx_changes
+                )
             else:
                 destination.write_bytes(source.read_bytes())
-        except (UnsupportedDocxEdit, OSError) as exc:
+        except OSError as exc:
             destination.unlink(missing_ok=True)
             raise HTTPException(status_code=422, detail=f"The DOCX resume could not be updated safely: {exc}") from exc
         mime = original_mime
