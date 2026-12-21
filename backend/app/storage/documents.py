@@ -16,7 +16,29 @@ logger = logging.getLogger(__name__)
 MAX_RESUME_PAGES = 12
 MAX_UPLOAD_READ_CHUNK = 1024 * 1024
 CERTIFICATE_EXTENSIONS = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg")
+REPLACEMENT_EXTENSIONS = (".pdf", ".doc", ".docx")
+REPLACEMENT_MIME_TYPES = {
+    ".pdf": "application/pdf",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
 MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024
+
+
+def validate_replacement_upload(filename: str, content_type: str | None, file_bytes: bytes) -> str:
+    """Validate a replacement by extension, declared MIME, and file signature."""
+    extension = Path(filename or "").suffix.lower()
+    expected_mime = REPLACEMENT_MIME_TYPES.get(extension)
+    if not expected_mime or (content_type or "").split(";", 1)[0].strip().lower() != expected_mime:
+        raise HTTPException(status_code=400, detail="Unsupported file type. Please upload a PDF, DOC, or DOCX file.")
+    signatures = {
+        ".pdf": file_bytes.startswith(b"%PDF"),
+        ".doc": file_bytes.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
+        ".docx": file_bytes.startswith(b"PK\x03\x04"),
+    }
+    if not signatures[extension]:
+        raise HTTPException(status_code=400, detail="Uploaded file content does not match its declared type.")
+    return extension
 
 
 def store_certificate_file(

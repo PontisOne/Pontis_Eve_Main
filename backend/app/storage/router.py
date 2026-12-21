@@ -24,6 +24,7 @@ from app.storage.documents import (
     MAX_CERTIFICATE_BYTES,
     read_upload_limited,
     store_certificate_file,
+    validate_replacement_upload,
 )
 from app.storage.paths import (
     MAX_PROFILE_PHOTO_BYTES,
@@ -557,12 +558,6 @@ async def replace_certificate(
     deps = _deps()
     deps.verify_candidate_session(deps.get_bearer_token(authorization), candidate_id)
     await deps.get_candidate_row(candidate_id)
-    if not any(
-        (file.filename or "").lower().endswith(ext)
-        for ext in CERTIFICATE_EXTENSIONS
-    ):
-        raise HTTPException(status_code=400, detail="Unsupported file type.")
-
     async with deps.session_local() as db:
         row = await db.execute(
             text(
@@ -578,6 +573,7 @@ async def replace_certificate(
     file_bytes = await read_upload_limited(file, MAX_CERTIFICATE_BYTES)
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Certificate file is empty.")
+    validate_replacement_upload(file.filename or "certificate.pdf", file.content_type, file_bytes)
     dest_path = store_certificate_file(
         deps.docs_dir, candidate_id, file.filename or "cert", file_bytes
     )

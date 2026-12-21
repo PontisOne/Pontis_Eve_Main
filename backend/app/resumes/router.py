@@ -14,6 +14,7 @@ from sqlalchemy import text
 from app.profile import change_log
 from app.resumes.service import ResumeProcessingDependencies, run_resume_parse_in_background
 from app.storage.paths import DOCS_DIR
+from app.storage.documents import extract_word_text, validate_replacement_upload
 
 router = APIRouter()
 
@@ -165,12 +166,9 @@ async def replace_resume(candidate_id: str, file: UploadFile = File(...), author
     deps = _deps().processing
     deps.verify_candidate_session(deps.get_bearer_token(authorization), candidate_id)
     old_row = await deps.get_candidate_row(candidate_id)
-    if not (file.filename or "").lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
     file_bytes = await deps.read_upload_limited(file, deps.max_resume_bytes)
-    if not file_bytes.startswith(b"%PDF"):
-        raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
-    resume_text, _ = _deps().extract_pdf_text(file_bytes)
+    extension = validate_replacement_upload(file.filename or "resume.pdf", file.content_type, file_bytes)
+    resume_text = (_deps().extract_pdf_text(file_bytes)[0] if extension == ".pdf" else extract_word_text(file_bytes, extension))
     if len(resume_text.strip()) < 50:
         raise HTTPException(status_code=400, detail="Resume appears empty or unreadable.")
     parsed = await _deps().parse_resume_with_llm(resume_text, candidate_id=candidate_id, endpoint=f"/api/candidate/{candidate_id}/resume/replace")

@@ -34,6 +34,9 @@ import {
 import { useApplicationFollowUp } from "./ApplicationFollowUp";
 import { ImproveMatchModal, JobDetailModal, NotInterestedReasonModal } from "./SwipeJobCard";
 
+const REPLACEMENT_ACCEPT = ".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const REPLACEMENT_MIMES = new Set(["application/pdf", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"]);
+
 function _sanitizeHtml(str) {
   if (!str || typeof str !== "string") return "";
   return DOMPurify.sanitize(str, { USE_PROFILES: { html: true } });
@@ -2073,6 +2076,10 @@ function DocumentsTab({
 
   const handleResumeReplace = async (file) => {
     if (!file || !candidateId) return;
+    if (!REPLACEMENT_MIMES.has(file.type)) {
+      setDeleteError("Unsupported file format. Please upload a PDF, DOC, or DOCX file.");
+      return;
+    }
     setBusy(true);
     try {
       const arrayBuffer = await file.arrayBuffer();
@@ -2117,6 +2124,10 @@ function DocumentsTab({
 
   const handleCertReplace = async (certId, file) => {
     if (!file || !candidateId) return;
+    if (!REPLACEMENT_MIMES.has(file.type)) {
+      setDeleteError("Unsupported file format. Please upload a PDF, DOC, or DOCX file.");
+      return;
+    }
     setBusy(true);
     try {
       const fd = new FormData();
@@ -2227,7 +2238,7 @@ function DocumentsTab({
               <input
                 ref={resumeInputRef}
                 type="file"
-                accept=".pdf"
+                accept={REPLACEMENT_ACCEPT}
                 className="hidden"
                 onChange={(e) => e.target.files?.[0] && handleResumeReplace(e.target.files[0])}
               />
@@ -2255,7 +2266,7 @@ function DocumentsTab({
             <input
               ref={resumeInputRef}
               type="file"
-              accept=".pdf"
+              accept={REPLACEMENT_ACCEPT}
               className="hidden"
               onChange={(e) => e.target.files?.[0] && handleResumeReplace(e.target.files[0])}
             />
@@ -2361,7 +2372,7 @@ function DocumentsTab({
                       certReplaceRefs.current[cert.id] = el;
                     }}
                     type="file"
-                    accept=".pdf,.doc,.docx,.png,.jpg,.jpeg"
+                    accept={REPLACEMENT_ACCEPT}
                     className="hidden"
                     onChange={(e) =>
                       e.target.files?.[0] && handleCertReplace(cert.id, e.target.files[0])

@@ -113,7 +113,7 @@ describe("Resume empty state", () => {
       { onResumeReplaced }
     );
 
-    const fileInput = container.querySelector("input[type='file'][accept='.pdf']");
+    const fileInput = container.querySelector("input[type='file'][accept^='.pdf,.doc,.docx']");
     const file = makeResumeFile("new-resume.pdf");
     await act(async () => {
       Object.defineProperty(fileInput, "files", { value: [file], configurable: true });
@@ -176,7 +176,7 @@ describe("Resume empty state", () => {
 
     expect(container.textContent).toContain("No resume on file.");
     const addResume = container.querySelector("[data-testid='add-resume-btn']");
-    const fileInput = container.querySelector("input[type='file'][accept='.pdf']");
+    const fileInput = container.querySelector("input[type='file'][accept^='.pdf,.doc,.docx']");
     const clickSpy = jest.spyOn(fileInput, "click");
     act(() => addResume.click());
     expect(clickSpy).toHaveBeenCalledTimes(1);
