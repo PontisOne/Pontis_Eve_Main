@@ -842,6 +842,18 @@ async def _complete_writer(
                 candidate_id,
                 len(filled),
             )
+    added = role_evidence.add_missing_resume_roles(
+        writer,
+        evidence,
+        shorten=eve_ai.concise_line,
+        max_bullets=eve_ai.MAX_ROLE_BULLETS,
+    )
+    if added:
+        logger.info(
+            "[eve-runner] added resume roles the writer left out candidate=%s roles=%d",
+            candidate_id,
+            len(added),
+        )
     changed = role_evidence.enforce_resume_periods(writer, evidence)
     if changed:
         logger.info(

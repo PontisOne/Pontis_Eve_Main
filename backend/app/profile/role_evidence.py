@@ -19,6 +19,8 @@ import json
 import re
 from typing import Any
 
+# Call points are capped; resume points never are, so every resume line
+# reaches the writer and the profile's "full resume details" view.
 MAX_POINTS_PER_SOURCE = 8
 MAX_POINT_CHARS = 300
 
@@ -191,8 +193,10 @@ def _split_period(item: dict[str, Any]) -> tuple[str | None, str | None]:
     return start, end
 
 
-def _points(description: Any) -> list[str]:
-    """Split a description into separate short facts."""
+def _points(
+    description: Any, limit: int | None = MAX_POINTS_PER_SOURCE
+) -> list[str]:
+    """Split a description into separate short facts; ``limit`` None keeps all."""
     if isinstance(description, list):
         description = "\n".join(_text(item) for item in description)
     raw = str(description or "")
@@ -208,19 +212,21 @@ def _points(description: Any) -> list[str]:
             continue
         seen.add(key)
         points.append(point[:MAX_POINT_CHARS])
-        if len(points) >= MAX_POINTS_PER_SOURCE:
+        if limit is not None and len(points) >= limit:
             break
     return points
 
 
-def _role(item: dict[str, Any]) -> dict[str, Any]:
+def _role(
+    item: dict[str, Any], limit: int | None = MAX_POINTS_PER_SOURCE
+) -> dict[str, Any]:
     start, end = _split_period(item)
     return {
         "title": _field(item, "title", "role", "position"),
         "company": _field(item, "company", "company_name", "employer"),
         "start": start,
         "end": end,
-        "points": _points(item.get("description") or item.get("summary")),
+        "points": _points(item.get("description") or item.get("summary"), limit),
     }
 
 
@@ -253,8 +259,21 @@ def resume_roles(candidate: dict[str, Any]) -> list[dict[str, Any]]:
     records = _as_list(parsed.get("work_experience"))
     if not records:
         records = _as_list(candidate.get("work_experience"))
-    roles = [_role(item) for item in records if isinstance(item, dict)]
+    roles = [_role(item, None) for item in records if isinstance(item, dict)]
     return [role for role in roles if role["title"] or role["company"]]
+
+
+def resume_points_for(
+    role: dict[str, Any], resumes: list[dict[str, Any]]
+) -> list[str]:
+    """Every resume point of the resume role that best matches ``role``."""
+    candidate = {"title": _text(role.get("title")), "company": _text(role.get("company"))}
+    best, best_score = None, 0
+    for resume in resumes:
+        score = _same_role(resume, candidate)
+        if score > best_score:
+            best, best_score = resume, score
+    return list(best["points"]) if best else []
 
 
 def call_roles(candidate: dict[str, Any]) -> list[dict[str, Any]]:
@@ -463,6 +482,68 @@ def add_missing_call_points(
             " at ".join(part for part in (item["title"], item["company"]) if part)
         )
     return filled
+
+
+def add_missing_resume_roles(
+    writer: dict[str, Any],
+    evidence: list[dict[str, Any]],
+    *,
+    shorten: Any = None,
+    max_bullets: int = 3,
+) -> list[str]:
+    """Add every resume role the writer left out; return the roles added.
+
+    A resume role is never dropped from the profile by the model: the
+    candidate removes a role through the chat, and that removal is an override
+    re-applied on every save, so it still wins. The added role keeps its
+    resume title, company and period, with its first resume points as bullets.
+    """
+    display = writer.get("display") if isinstance(writer, dict) else None
+    if not isinstance(display, dict):
+        return []
+    experience = display.get("experience")
+    if not isinstance(experience, list):
+        experience = display["experience"] = []
+    roles = [role for role in experience if isinstance(role, dict)]
+    added: list[str] = []
+    for item in evidence:
+        if item.get("source") != "resume" or _written_role(item, roles) is not None:
+            continue
+        bullets = []
+        for point in (item.get("resume_points") or [])[:max_bullets]:
+            text_value = shorten(point) if callable(shorten) else point
+            bullets.append(
+                {
+                    "text": text_value,
+                    "number_status": "stated" if re.search(r"\d", text_value) else "none",
+                }
+            )
+        role = {
+            "kind": "job",
+            "title": item.get("title") or "",
+            "equivalent_titles": [],
+            "company": item.get("company") or "",
+            "start": item.get("start"),
+            "end": item.get("end"),
+            "location": None,
+            "industry": None,
+            "scope": None,
+            "bullets": bullets,
+            "skills_used": [],
+            "counts_toward_experience": "yes",
+        }
+        experience.append(role)
+        roles.append(role)
+        added.append(" at ".join(part for part in (role["title"], role["company"]) if part))
+    if added:
+        # Newest first (YYYY-MM sorts as text); current roles lead.
+        experience.sort(
+            key=lambda role: str(_as_dict(role).get("start") or ""), reverse=True
+        )
+        experience.sort(
+            key=lambda role: _as_dict(role).get("end") not in (None, "", "present")
+        )
+    return added
 
 
 def roles_missing_call_details(

@@ -157,7 +157,15 @@ PARSE_SYSTEM = (
     '"end_date":"","description":""}],\n  "projects": [{"title":"",'
     '"description":"","technologies":[]}],\n  "education": [{"degree":"",'
     '"institution":"","start_date":"","end_date":""}],\n'
-    '  "certifications": ["cert1"]\n}\nFor education, extract the actual '
+    '  "certifications": ["cert1"]\n}\nExtract everything; never summarise or '
+    "skip. work_experience lists every role in the resume, newest first, "
+    "including the current one, freelance work and internships. Each role's "
+    "description holds every bullet and line of that role word for word, one "
+    "per line, including tools or skills lines. skills lists every skill, "
+    "tool and technology named anywhere in the resume (skills sections, "
+    "tools lines, project technologies). projects lists every named project, "
+    "its description holding every bullet word for word.\n"
+    "For education, extract the actual "
     'stated start and completion dates. Do not use "Present" for a completed '
     "degree; use it only when the resume explicitly says the course is current "
     "or ongoing. If only a completion year is stated, place it in end_date and "
