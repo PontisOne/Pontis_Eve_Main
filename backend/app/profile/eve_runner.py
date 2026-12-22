@@ -580,6 +580,14 @@ async def run_latest(candidate_id: str) -> None:
         "RESUME": inputs["RESUME"],
         "PROFILE": _as_dict(_as_dict(timeline_writer).get("display")),
         "TIMELINE_FACTS": story_review.candidate_timeline(candidate, timeline_writer),
+        # The planner decides which of these are still worth asking, so the
+        # chat has one list of questions instead of several.
+        "WRITER_CHECKS": _as_dict(timeline_writer).get("to_confirm") or [],
+        "ROLE_GAPS": {
+            key: value
+            for key, value in (cached_role_evaluation or {}).items()
+            if key in {"role", "missing", "partially_demonstrated", "underrepresented"}
+        },
         "VOICE_TRANSCRIPT": inputs["VOICE_TRANSCRIPT"],
         "CHAT_TRANSCRIPT": inputs["CHAT_TRANSCRIPT"],
     }
@@ -834,6 +842,18 @@ async def _complete_writer(
                 candidate_id,
                 len(filled),
             )
+    added = role_evidence.add_missing_resume_roles(
+        writer,
+        evidence,
+        shorten=eve_ai.concise_line,
+        max_bullets=eve_ai.MAX_ROLE_BULLETS,
+    )
+    if added:
+        logger.info(
+            "[eve-runner] added resume roles the writer left out candidate=%s roles=%d",
+            candidate_id,
+            len(added),
+        )
     changed = role_evidence.enforce_resume_periods(writer, evidence)
     if changed:
         logger.info(

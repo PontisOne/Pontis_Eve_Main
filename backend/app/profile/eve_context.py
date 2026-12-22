@@ -393,11 +393,60 @@ def missing_detail(analyst: dict[str, Any] | None) -> str:
     return gaps[0] if gaps else ""
 
 
+# Details a resume already gives once it describes the work: what someone
+# did, owned, built or ran, and which skills and tools they used where.
+# Asking for them again tells the candidate Eve did not read their resume.
+# What a resume cannot give (the roles they want, where and how they want
+# to work, pay, notice, why they are looking, a result number) stays open.
+_WORK_DESCRIPTION_DETAIL = re.compile(
+    r"\b(skills?|tools?|technolog\w*|stack|how deep|depth|duties|"
+    r"responsibilit\w*|day[- ]to[- ]day|what they (?:did|own|owned|built|ran|"
+    r"handled|worked on)|things they did|ownership|scope of (?:their|the) "
+    r"(?:work|role)|summary of their background|most recent role, with title)\b",
+    re.I,
+)
+# A result number is missing only when the resume shows none.
+_RESULT_DETAIL = re.compile(r"\b(result|outcome|impact|number|metric)\b", re.I)
+
+
+def resume_describes_work(writer: dict[str, Any] | None) -> bool:
+    """True when the profile shows what the candidate did in their roles."""
+    display = _as_dict(_as_dict(writer).get("display"))
+    for role in display.get("experience") or []:
+        if not isinstance(role, dict):
+            continue
+        if str(role.get("scope") or "").strip() or any(
+            (bullet.get("text") if isinstance(bullet, dict) else bullet)
+            for bullet in role.get("bullets") or []
+        ):
+            return True
+    return False
+
+
+def resume_answers(detail: str, writer: dict[str, Any] | None) -> bool:
+    """True when the resume already answers a missing-detail hint.
+
+    The meter and the analyst judge the saved profile and the conversation,
+    so with a full resume they can still name "how and where they used their
+    key skills". That is in the resume; it is never a question for the chat.
+    """
+    if not detail or not resume_describes_work(writer):
+        return False
+    if _RESULT_DETAIL.search(detail):
+        return False
+    return bool(_WORK_DESCRIPTION_DETAIL.search(detail))
+
+
 def open_questions(writer: dict[str, Any] | None) -> str:
     asks = [
         str(item.get("ask") or "").strip()
         for item in _as_dict(writer).get("to_confirm") or []
-        if isinstance(item, dict) and str(item.get("ask") or "").strip()
+        if isinstance(item, dict)
+        and str(item.get("ask") or "").strip()
+        and not (
+            item.get("kind") == "skill_mapping"
+            and resume_answers(str(item.get("ask") or "skills"), writer)
+        )
     ]
     return "; ".join(asks)
 
@@ -423,6 +472,7 @@ def build_system_notes(
     meter: dict[str, Any] | None = None,
     already_covered: Callable[[str], bool] | None = None,
     prepared: str = "",
+    plan: bool = False,
 ) -> str:
     """Build the chat agent's optional system notes (chat setup, section 1).
 
@@ -432,25 +482,33 @@ def build_system_notes(
     skips a detail the resume, the voice call or the chat already answered
     but the saved profile has not caught up with yet, so Eve never asks it.
     ``prepared`` is the story review's open questions
-    (``story_review.format_prepared_notes``), placed first.
+    (``story_review.format_prepared_notes``), placed first. With ``plan``,
+    ``prepared`` is the full question plan, the only list of what to ask, so
+    the meter's missing detail and the writer's checks are left out: the
+    planner already chose which of them are still open.
     """
     from app.profile.profile_meter import ranked_missing_details
 
     lines: list[str] = [prepared] if prepared else []
-    detail = next(
-        (
-            item
-            for item in [
-                *ranked_missing_details(meter, MISSING_DETAIL_ORDER),
-                *analyst_gaps(analyst),
-            ]
-            if not (already_covered and already_covered(item))
-        ),
-        "",
+    detail = (
+        ""
+        if plan
+        else next(
+            (
+                item
+                for item in [
+                    *ranked_missing_details(meter, MISSING_DETAIL_ORDER),
+                    *analyst_gaps(analyst),
+                ]
+                if not (already_covered and already_covered(item))
+                and not resume_answers(item, writer)
+            ),
+            "",
+        )
     )
     if detail:
         lines.append(f"Missing detail: {detail}")
-    asks = open_questions(writer)
+    asks = "" if plan else open_questions(writer)
     if asks:
         lines.append(f"Open questions: {asks}")
     if not_suitable_in_a_row >= 3:

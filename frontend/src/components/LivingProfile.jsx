@@ -287,8 +287,15 @@ function groupExperienceByEmployment(experience) {
             },
           ];
 
-    if (!groups.has(key)) groups.set(key, { ...exp, title, company, projects });
-    else groups.get(key).projects.push(...projects);
+    const resumePoints = Array.isArray(exp?.resume_points) ? exp.resume_points : [];
+    if (!groups.has(key)) groups.set(key, { ...exp, title, company, projects, resume_points: [...resumePoints] });
+    else {
+      const group = groups.get(key);
+      group.projects.push(...projects);
+      resumePoints.forEach((point) => {
+        if (!group.resume_points.includes(point)) group.resume_points.push(point);
+      });
+    }
   });
 
   return [...groups.values()];
@@ -378,6 +385,78 @@ function ExperienceDescription({ text, highlights }) {
   );
 }
 
+/** Every resume line of a role, behind a toggle under its short summary. */
+export function ResumeDetails({ id, points }) {
+  const [open, setOpen] = React.useState(false);
+  const lines = (Array.isArray(points) ? points : [])
+    .map((point) => String(point ?? "").trim())
+    .filter(Boolean);
+  if (!lines.length) return null;
+  return (
+    <div className="mt-2">
+      <button
+        type="button"
+        onClick={() => setOpen((current) => !current)}
+        aria-expanded={open}
+        data-testid={`experience-resume-toggle-${id}`}
+        className="text-[11.5px] font-medium text-[#6A5E9D] hover:underline"
+      >
+        {open ? "Hide full resume details" : "Show full resume details"}
+      </button>
+      {open && (
+        <ul
+          className="mt-1.5 list-disc space-y-1 pl-4 text-[12px] leading-relaxed text-[#5A5A58]"
+          data-testid={`experience-resume-points-${id}`}
+        >
+          {lines.map((line, index) => (
+            <li key={`${index}-${line}`}>{line}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** Resume skills the short skill list leaves out, behind a toggle. */
+export function MoreResumeSkills({ shown, all }) {
+  const [open, setOpen] = React.useState(false);
+  const shownKeys = new Set((shown || []).map((skill) => String(skill).trim().toLowerCase()));
+  const extra = [];
+  (Array.isArray(all) ? all : []).forEach((skill) => {
+    const key = String(skill ?? "").trim().toLowerCase();
+    if (key && !shownKeys.has(key)) {
+      shownKeys.add(key);
+      extra.push(String(skill).trim());
+    }
+  });
+  if (!extra.length) return null;
+  return (
+    <div className="mt-2">
+      <button
+        type="button"
+        onClick={() => setOpen((current) => !current)}
+        aria-expanded={open}
+        data-testid="skills-resume-toggle"
+        className="text-[11.5px] font-medium text-[#6A5E9D] hover:underline"
+      >
+        {open ? "Hide other resume skills" : `Show ${extra.length} more from your resume`}
+      </button>
+      {open && (
+        <div className="mt-2 flex flex-wrap gap-2" data-testid="skills-resume-extra">
+          {extra.map((skill) => (
+            <span
+              key={skill}
+              className="border border-black/[0.07] bg-[#FAFAF8] text-[#5A5A58] text-[12px] px-3 py-1.5 rounded-full font-medium"
+            >
+              {skill}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ResumeExperienceEntry({ exp, highlights = [] }) {
   const _highlights = String(exp.description || exp.summary || "")
     .split(/\n+|(?<=\.)\s+(?=[A-Z])/)
@@ -420,6 +499,7 @@ function ResumeExperienceEntry({ exp, highlights = [] }) {
           ))}
         </div>
       )}
+      <ResumeDetails id={exp.id} points={exp.resume_points} />
     </div>
   );
 }
@@ -1153,6 +1233,7 @@ export function ProfileTab({
         ) : (
           <p className="text-[13px] text-[#9A9A98] font-normal">Not provided yet</p>
         )}
+        <MoreResumeSkills shown={profile.keySkills} all={profile.resume_skills} />
       </section>
 
       <section id={profileSectionId("certifications")} className={highlightedSections.includes("profile-certifications") ? "profile-section--highlighted" : ""}>

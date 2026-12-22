@@ -80,7 +80,9 @@ def test_job_help_is_offered_once_everything_is_known() -> None:
     question = eve_v3.pick_next_question(context, "ok", [])
     assert question is not None and question.kind == "job_help"
     offered = [{"role": "assistant", "content": "...", "job_help_offer": True}]
-    assert eve_v3.pick_next_question(context, "ok", offered) is None
+    # After the offer the chat still moves on, with a concrete next step.
+    after = eve_v3.pick_next_question(context, "ok", offered)
+    assert after.kind == "next_step" and after.ask
 
 
 @pytest.mark.parametrize("message", ["bye", "ok thanks, that's all", "Talk later!"])
@@ -681,3 +683,87 @@ async def test_eve_asks_every_gap_then_every_detail_then_offers_help(
     assert stored[2 * offer + 1][eve_v3.JOB_HELP_FIELD] is True
     assert eve_v3.JOB_HELP_QUESTION not in " ".join(asked[offer + 1 :])
     assert all("?" in reply for reply in asked[: offer + 1])
+
+
+# ---------------------------------------------------------------------------
+# Below Strong, Eve keeps going; every reply says what comes next
+# ---------------------------------------------------------------------------
+
+_ALL_KNOWN = {
+    "target roles": "AI Engineer",
+    "where they are based": "Hyderabad",
+    "work mode": "hybrid",
+    "availability": "immediately",
+    "pay expectation": "10 LPA",
+    "relocation": "yes",
+    "employment type": "full-time",
+    "certifications": "AWS",
+}
+_METER = {
+    "ninety_percent_guidance": {
+        "items": [
+            {
+                "question": (
+                    "one result from their most recent role, with a rough number"
+                ),
+                "topic_id": "recent_impact",
+                "points": 4,
+            },
+            {
+                "question": "how and where they used their key skills",
+                "topic_id": "skills_depth",
+                "points": 5,
+            },
+            {
+                "question": "the pay they are looking for",
+                "topic_id": "comp_logistics",
+                "points": 6,
+            },
+        ]
+    }
+}
+_WRITER = {
+    "display": {
+        "experience": [
+            {"company": "Pontisone", "bullets": [{"text": "Built AI products."}]}
+        ]
+    }
+}
+
+
+def test_below_strong_the_profile_gap_comes_before_job_help() -> None:
+    gaps = eve_v3.profile_gaps(_METER, _WRITER, percent=86, plan_active=True)
+    # Search details and what the resume shows are not profile gaps.
+    assert [gap["about"] for gap in gaps] == [
+        "one result from their most recent role, with a rough number"
+    ]
+    assert gaps[0]["ask"] == (
+        "Could you tell me one result from your most recent role, with a rough number?"
+    )
+    context = _context(facts=_ALL_KNOWN)
+    context.profile_gaps = gaps
+    question = eve_v3.pick_next_question(context, "ok", [])
+    assert question.kind == "profile"
+    # Asked once in this chat: then help is offered, never the same ask again.
+    asked = [
+        {"role": "assistant", "content": "x?", eve_v3.STORY_ITEM_FIELD: gaps[0]["id"]}
+    ]
+    assert eve_v3.pick_next_question(context, "no idea", asked).kind == "job_help"
+
+
+def test_strong_profile_has_no_profile_gaps() -> None:
+    assert eve_v3.profile_gaps(_METER, _WRITER, percent=92, plan_active=True) == []
+
+
+def test_progress_note_names_what_is_left() -> None:
+    context = _context(facts=_ALL_KNOWN)
+    context.strength = 86
+    context.profile_gaps = eve_v3.profile_gaps(
+        _METER, _WRITER, percent=86, plan_active=True
+    )
+    note = eve_v3.next_question_note(
+        eve_v3.pick_next_question(context, "ok", []), context
+    )
+    assert "Their profile is at 86%." in note
+    assert "one result from your most recent role" in note
+    assert "Never say everything is in place" in note

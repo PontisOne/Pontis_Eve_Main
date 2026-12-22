@@ -25,6 +25,7 @@ import logging
 import os
 import random
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -78,21 +79,29 @@ SEARCH_PLAN = (
     "doing it well is the whole message, with specifics from their own "
     "resume, call, profile and matches. If they shared a worry, deal with "
     "that first, honestly. If they answered you, react to the answer itself "
-    "the way a person would. If what they said does not quite make sense, "
-    "does not fit your question, or seems to clash with their resume or "
-    "profile, do not guess and do not silently go along with it: say back "
-    "what you think they mean in a few words and ask if that is right. Keep "
-    "their whole story in mind, not only the last message: if something in "
-    "their resume, call or profile stands out when you read it against "
-    "today's date and against each other, and it matters for their search, "
-    "it is yours to notice and ask about, even if no note mentions it. Their "
+    "the way a person would, and read it as the answer to what you just "
+    "asked. Take their answers as they are: never check them against their "
+    "resume dates or ask them to reconcile anything. Only if you truly "
+    "cannot tell what they mean, ask one short question about that same "
+    "thing. Keep the whole conversation and the call in mind, not only the "
+    "last message, and never ask what they have already told you or what "
+    "their resume already shows, such as what they did in a role or how "
+    "they used a skill. Gaps, overlaps and short roles in their dates are "
+    "worked out for you in the prepared questions; never work them out "
+    "yourself. Their "
     "search still needs a few details (roles, where they want to work, work "
     "mode, availability, pay, employment type, work authorization when it "
     "matters) and their story may need a few things explained. You lead the "
     "conversation: after you respond to what they said, ask the next one, one "
     "per message, in your own words and never as a form, so the chat keeps "
-    "moving until everything is known. Then ask whether they would like your "
-    "help with their search. Write only what you would send them."
+    "moving until everything is known. Until their profile is Strong, keep "
+    "gathering what is missing: never offer to walk them through jobs or "
+    "Fix My Resume unless they ask, and when they take a detour (new jobs, a "
+    "question about the app), help fully, then bring them back to the next "
+    "missing detail in a few friendly words. Never leave them guessing what "
+    "comes next: every message ends with the next question or a clear next "
+    "step. Once everything is known, ask whether they would like your help "
+    "with their search. Write only what you would send them."
 )
 
 
@@ -994,6 +1003,13 @@ class ChatContext:
     # Open story questions (story_review.prepared_questions), most important
     # first, and the one question this reply ends with. Set per turn.
     prepared: list[dict[str, Any]] = field(default_factory=list)
+    # True when ``prepared`` is a full question plan: then it is the only
+    # list of questions; otherwise the code's search details follow it.
+    plan_active: bool = False
+    # Profile strength, and the meter's details still missing below Strong
+    # that the resume does not already answer (see ``profile_gaps``).
+    strength: int = 0
+    profile_gaps: list[dict[str, Any]] = field(default_factory=list)
     next_question: NextQuestion | None = None
 
 
@@ -1435,7 +1451,8 @@ def story_notes(
     return story_review.format_prepared_notes(
         story_questions(
             candidate, writer, review, known=known, asked_before=asked_before
-        )
+        ),
+        plan=story_review.is_plan(eve_context._as_dict(review)),
     )
 
 
@@ -1446,15 +1463,126 @@ def story_questions(
     *,
     known: KnownFacts,
     asked_before: list[str],
+    said: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """The open story questions, most important first (see ``story_notes``)."""
-    return story_review.prepared_questions(
+    """The open questions, in the order Eve raises them (see ``story_notes``).
+
+    With a question plan this is everything still missing: story, search
+    details and checks. The plan lags a turn behind, so a search detail
+    already saved on the profile, or said by the candidate in any words the
+    answer patterns recognise, is left out at once. The planner numbers its
+    own, check and role questions afresh on every run, so the id Eve stored
+    when she asked one says nothing next time: one close to a question she
+    already asked is left out, so it is never asked twice.
+    """
+    prepared = story_review.prepared_questions(
         story_review.candidate_timeline(candidate, writer),
         eve_context._as_dict(review),
         skip=lambda ask: detail_already_covered(
             ask, known=known, asked_before=asked_before
         ),
     )
+    return [
+        item
+        for item in prepared
+        if not (
+            item.get("kind") == "search"
+            and search_detail_known(str(item.get("topic") or ""), known, said or [])
+        )
+        and not (
+            item.get("kind") in _RENUMBERED_KINDS
+            and any(
+                _similarity(str(item.get("ask") or ""), question)
+                >= OWN_STORY_ASKED_SIMILARITY
+                for question in asked_before
+            )
+        )
+    ]
+
+
+OWN_STORY_ASKED_SIMILARITY = 0.35
+# Plan items whose ids change between planner runs.
+_RENUMBERED_KINDS = frozenset({"own", "check", "role"})
+
+
+def search_detail_known(topic: str, known: KnownFacts, said: list[str]) -> bool:
+    """True when a search detail is saved, said, or does not apply."""
+    if topic in known.facts:
+        return True
+    if topic == "work authorization" and not known.foreign_countries:
+        return True  # only matters for roles abroad
+    answer = _ANSWER_PATTERNS.get(topic)
+    return bool(answer and any(answer.search(line) for line in said))
+
+
+# Meter dimensions whose gaps are search details: the question plan, or the
+# code's own search list, already covers them.
+_SEARCH_DIMENSIONS = frozenset(
+    {"target_direction", "location_auth", "comp_logistics", "preferences"}
+)
+# With a question plan these are on it too (why looking now, certifications).
+_PLAN_DIMENSIONS = frozenset({"story_motivation", "education_credentials"})
+# Below Strong, Eve keeps asking for what would raise the profile.
+STRONG_PERCENT = 90
+
+
+def profile_gaps(
+    meter: dict[str, Any] | None,
+    writer: dict[str, Any],
+    *,
+    percent: int,
+    plan_active: bool,
+    covered: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """What would lift the profile to Strong, as questions Eve can still ask.
+
+    The search details come from the plan or the code's list, so only the
+    meter's other gaps are kept, and never one the resume already answers
+    or the candidate already covered. Empty once the profile is Strong.
+    """
+    if percent >= STRONG_PERCENT:
+        return []
+    items = ((meter or {}).get("ninety_percent_guidance") or {}).get("items") or []
+    skip = _SEARCH_DIMENSIONS | (_PLAN_DIMENSIONS if plan_active else frozenset())
+    gaps: list[dict[str, Any]] = []
+    for item in sorted(items, key=lambda entry: -float(entry.get("points") or 0)):
+        detail = str(item.get("question") or "").strip()
+        topic = str(item.get("topic_id") or "")
+        if not detail or topic in skip:
+            continue
+        if eve_context.resume_answers(detail, writer) or (covered and covered(detail)):
+            continue
+        slug = re.sub(r"[^a-z0-9]+", "-", detail.lower()).strip("-")[:40]
+        gaps.append(
+            {
+                "id": f"profile:{topic}:{slug}",
+                "kind": "profile",
+                "about": detail,
+                "ask": _as_question(detail),
+            }
+        )
+    return gaps
+
+
+def _as_question(detail: str) -> str:
+    """A meter detail ("what they own in their most recent role") as a question."""
+    text_value = re.sub(r"\btheir\b", "your", detail)
+    text_value = re.sub(r"\bthey\b", "you", text_value)
+    text_value = re.sub(r"\bthem\b", "you", text_value)
+    return f"Could you tell me {text_value.rstrip('.?')}?"
+
+
+def _said(history: list[dict[str, Any]], voice: str) -> list[str]:
+    """Everything the candidate said, in chat and on the voice call."""
+    lines = [
+        str(item.get("content") or "") for item in history if item.get("role") == "user"
+    ]
+    lines.extend(
+        line[len("Caller:") :]
+        for line in (voice or "").splitlines()
+        if line.startswith("Caller:")
+    )
+    return lines
 
 
 def chat_system_prompt(rendered_prompt: str) -> str:
@@ -1506,15 +1634,19 @@ async def build_context(candidate_id: str) -> ChatContext:
     asked_before = previous_questions(history, voice)
     job_rows, passed_rows = await load_job_rows(candidate_id, candidate)
     job_matches = format_job_context(job_rows, passed_rows)
+    review = eve_context._as_dict(eve_ai_state.get("story_review"))
+    plan_active = story_review.is_plan(review)
     prepared = story_questions(
         candidate,
         writer,
-        eve_ai_state.get("story_review"),
+        review,
         known=known,
         asked_before=asked_before,
+        said=_said(history, voice),
     )
     notes = eve_context.build_system_notes(
-        prepared=story_review.format_prepared_notes(prepared),
+        prepared=story_review.format_prepared_notes(prepared, plan=plan_active),
+        plan=plan_active,
         writer=writer,
         analyst=analyst,
         meter=meter,
@@ -1543,7 +1675,11 @@ async def build_context(candidate_id: str) -> ChatContext:
                         "partially_demonstrated", []
                     ),
                     "underrepresented": role_evaluation.get("underrepresented", []),
-                    "questions": role_evaluation.get("questions", []),
+                    # With a question plan, the planner already chose which
+                    # of these questions are worth asking.
+                    "questions": []
+                    if plan_active
+                    else role_evaluation.get("questions", []),
                 },
                 ensure_ascii=False,
             )
@@ -1622,6 +1758,17 @@ async def build_context(candidate_id: str) -> ChatContext:
         candidate_name=str(candidate.get("name") or ""),
         jobs=job_rows,
         prepared=prepared,
+        plan_active=plan_active,
+        strength=int(percent or 0),
+        profile_gaps=profile_gaps(
+            meter,
+            writer,
+            percent=int(percent or 0),
+            plan_active=plan_active,
+            covered=lambda detail: detail_already_covered(
+                detail, known=known, asked_before=asked_before
+            ),
+        ),
     )
 
 
@@ -1650,12 +1797,17 @@ REPLY_NOTE = (
     "with no lists or headings. Use contractions and everyday words. It is "
     "fine to start with a natural reaction (oh nice, ah okay, makes sense), "
     "just do not start every reply the same way or reuse a line you already "
-    "sent. If they did not understand you, say it again more simply with a "
-    "small example. If something they said seems off or could mean two "
-    "things, say back what you understood and ask if that is right. Ask at "
-    "most one question. When a note names your next question, end with it in "
-    "your own words after responding to what they said, unless they are "
-    "saying goodbye. If "
+    "sent. React to the specifics of what they said, the way a friend who "
+    "is genuinely interested would: pick up a detail, show you get why it "
+    "matters, and when it fits, say in a few words what it means for their "
+    "search. Take their answers at face value; never check them against "
+    "their resume or ask them to confirm what they just told you. If they "
+    "did not understand you, say it again more simply with a small example. "
+    "Only if you truly cannot tell what they mean, ask one short question "
+    "about that same thing. Ask at most one question. When a note names "
+    "your next question, end with it in your own words after responding to "
+    "what they said, unless they are saying goodbye; a short bridge from "
+    "what they said to it makes it feel like a conversation, not a form. If "
     "they asked where something is or how the app works, answer from the app "
     "guide. If they asked about something outside their search and this "
     "app, follow the rules for questions outside the job search."
@@ -1843,7 +1995,20 @@ def ensure_next_step(reply: str, context: ChatContext, latest_message: str) -> s
 
 def missing_details_note(context: ChatContext, latest_message: str) -> str:
     """The search details still unknown, for Eve to raise in her own words."""
-    missing = [topic for topic, _ in missing_questions(context, latest_message)]
+    if context.plan_active:
+        missing = [
+            str(item.get("topic"))
+            for item in context.prepared
+            if item.get("kind") == "search"
+            and item.get("topic")
+            and not search_detail_known(
+                str(item["topic"]),
+                context.known,
+                [latest_message] if latest_message else [],
+            )
+        ]
+    else:
+        missing = [topic for topic, _ in missing_questions(context, latest_message)]
     if not missing:
         return (
             "\n\n# Search details still unknown\nNone: the details their search "
@@ -1935,10 +2100,11 @@ def drop_raised_story_questions(
     ]
     if len(still_open) == len(context.prepared):
         return
-    written = story_review.format_prepared_notes(context.prepared)
+    plan = context.plan_active
+    written = story_review.format_prepared_notes(context.prepared, plan=plan)
     if written:
         context.system_prompt = context.system_prompt.replace(
-            written, story_review.format_prepared_notes(still_open), 1
+            written, story_review.format_prepared_notes(still_open, plan=plan), 1
         )
     context.prepared = still_open
 
@@ -1956,30 +2122,101 @@ def pick_next_question(
     for item in context.prepared:
         story_id = str(item.get("id") or "")
         ask = str(item.get("ask") or "").strip()
-        if story_id and ask and story_id not in asked:
+        if not story_id or not ask or story_id in asked:
+            continue
+        if item.get("kind") == "search":
+            # The plan was made before this message: it may answer it.
+            if search_detail_known(
+                str(item.get("topic") or ""),
+                context.known,
+                [latest_message] if latest_message else [],
+            ):
+                continue
             return NextQuestion(
-                "story", ask, str(item.get("observation") or ""), story_id
+                "detail", ask, str(item.get("observation") or ""), story_id
             )
-    missing = missing_questions(context, latest_message)
+        return NextQuestion("story", ask, str(item.get("observation") or ""), story_id)
+    # With a question plan, nothing missing is left once it is done.
+    missing = [] if context.plan_active else missing_questions(context, latest_message)
     if missing:
         topic, question = missing[0]
         return NextQuestion("detail", question, topic)
+    # Below Strong, what would raise the profile comes before any offer.
+    for gap in context.profile_gaps:
+        if gap["id"] not in asked:
+            return NextQuestion("profile", gap["ask"], gap["about"], gap["id"])
     if not job_help_offered(session_messages):
         return NextQuestion("job_help", JOB_HELP_QUESTION)
-    return None
+    # Everything is known and help was offered: the chat still moves on.
+    return NextQuestion("next_step", closing_offer(context))
 
 
-def next_question_note(question: NextQuestion | None) -> str:
+def remaining_asks(context: ChatContext | None, limit: int = 3) -> list[str]:
+    """What is still to learn, in the order Eve will ask it."""
+    if context is None:
+        return []
+    asks = [str(item.get("ask") or "") for item in context.prepared]
+    if not context.plan_active:
+        asks.extend(question for _topic, question in missing_questions(context))
+    asks.extend(gap["ask"] for gap in context.profile_gaps)
+    return [ask for ask in asks if ask][:limit]
+
+
+def progress_note(context: ChatContext | None) -> str:
+    """Where they stand, for Eve to tell them after an edit or when asked."""
+    if context is None:
+        return ""
+    left = remaining_asks(context)
+    standing = (
+        f"Their profile is at {context.strength}%"
+        + (" (Strong)" if context.strength >= STRONG_PERCENT else "")
+        + "."
+    )
+    still = (
+        " Still to learn, in this order: " + " | ".join(left) + "."
+        if left
+        else " Nothing more to learn for their profile."
+    )
+    return (
+        "\n\n# Where they stand\n"
+        + standing
+        + still
+        + " When an edit was just saved, or they ask what is missing or what "
+        "is next, tell them in a few words where they stand and what comes "
+        "next, naming up to three of these in plain words, then ask the next "
+        "question. Never say everything is in place while anything is still "
+        "to learn. Do not mention the percentage in every message."
+    )
+
+
+def next_question_note(
+    question: NextQuestion | None, context: ChatContext | None = None
+) -> str:
     """Tell Eve the question this reply ends with, to ask in her own words."""
     if question is None:
-        return ""
+        return progress_note(context)
     if question.kind == "story":
         what = (
             f"From your read of their story: {question.about} Ask about it "
             "openly, with curiosity, and accept any answer"
         )
     elif question.kind == "detail":
-        what = f"Their search still needs this: {question.about}"
+        what = (
+            f"Their search still needs this: {question.about} Nothing they "
+            "have said or written covers it yet"
+        )
+    elif question.kind == "profile":
+        what = (
+            f"Their profile is not Strong yet; this would raise it: "
+            f"{question.about}. Ask it once; if they do not have it, accept "
+            "that and move on"
+        )
+    elif question.kind == "next_step":
+        what = (
+            "Everything is known and you already offered help. Keep the chat "
+            "moving with one concrete next step for their search, such as "
+            "their New jobs tab, an application or getting ready for a role"
+        )
     else:
         what = (
             "Everything their search needs is known, their story included. "
@@ -1989,8 +2226,10 @@ def next_question_note(question: NextQuestion | None) -> str:
         "\n\n# Your next question\n"
         f"{what}. First respond to what they just said; if they asked "
         "something or shared a worry, answer it well. Then end your message "
-        f'with this question in your own words, for example: "{question.ask}"'
-    )
+        f'with this question in your own words, for example: "{question.ask}". '
+        "If the conversation above already answers it after all, do not ask "
+        "it; use what they said instead."
+    ) + progress_note(context)
 
 
 def _proper_names(value: str) -> set[str]:
@@ -2092,7 +2331,11 @@ def next_question_fields(reply: str, question: NextQuestion | None) -> dict[str,
     """Markers for Eve's stored message: which planned question she asked."""
     if question is None or not _questions(reply):
         return {}
-    if question.kind == "story" and asks_next_question(reply, question):
+    if (
+        question.kind in {"story", "detail", "profile"}
+        and question.story_id
+        and asks_next_question(reply, question)
+    ):
         return {STORY_ITEM_FIELD: question.story_id}
     if question.kind == "job_help":
         return {JOB_HELP_FIELD: True}
@@ -2615,7 +2858,7 @@ async def chat_turn(request: Any) -> Any:
         # Eve leads the chat: after responding, she asks the next story
         # question or missing detail, then offers help with the search.
         context.next_question = pick_next_question(context, message, session_messages)
-        context.system_prompt += next_question_note(context.next_question)
+        context.system_prompt += next_question_note(context.next_question, context)
     context.system_prompt += REPLY_NOTE
     asked_fields: dict[str, Any] = {}
     next_fields: dict[str, Any] = {}
@@ -2665,10 +2908,20 @@ async def chat_turn(request: Any) -> Any:
         session_messages=session_messages,
         run_profile_commands=run_edit,
     )
-    if jobs_turn is not None:
-        reply = jobs_turn.reply
-    elif role_turn is not None and role_turn.reply:
-        reply = role_turn.reply
+    if jobs_turn is not None or (role_turn is not None and role_turn.reply):
+        reply = jobs_turn.reply if jobs_turn is not None else role_turn.reply
+        # These replies are written by their own flows; one that ends without
+        # a question still moves the chat on with the next one.
+        reply = await with_next_question(
+            reply,
+            context,
+            conversation,
+            outcome,
+            latest_message=message,
+            candidate_id=candidate_id,
+            session_id=request.session_id,
+        )
+        next_fields = next_question_fields(reply, context.next_question)
     else:
         reply = await _generate(
             context,
@@ -2797,10 +3050,21 @@ async def undo_profile_edits(
     )
     reply = undo_reply(outcome)
     messages = await service._load_chat_window(candidate_id, session_id)
+    fields: dict[str, Any] = {}
+    try:
+        # An undo confirmation still says what comes next.
+        context = await build_context(candidate_id)
+        drop_raised_story_questions(context, messages)
+        question = pick_next_question(context, "", messages)
+        if question is not None and question.ask:
+            reply = f"{reply} {question.ask}"
+            fields = next_question_fields(reply, question)
+    except Exception:
+        logger.warning("[eve-chat] next question after undo failed", exc_info=True)
     await service._save_chat_window(
         candidate_id,
         session_id,
-        [*messages, {"role": "assistant", "content": reply}],
+        [*messages, {"role": "assistant", "content": reply, **fields}],
     )
     seq = None
     if outcome.applied:
@@ -3556,7 +3820,9 @@ async def check_in_message(candidate_id: str, session_id: str) -> dict[str, Any]
     context = await build_context(candidate_id)
     drop_raised_story_questions(context, messages)
     context.next_question = pick_next_question(context, "", messages)
-    context.system_prompt += next_question_note(context.next_question) + REPLY_NOTE
+    context.system_prompt += (
+        next_question_note(context.next_question, context) + REPLY_NOTE
+    )
     conversation = [
         *context.history[-eve_context.CHAT_HISTORY_MESSAGES :],
         {"role": "user", "content": CHECK_IN_INSTRUCTION},

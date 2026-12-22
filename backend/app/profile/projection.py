@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from app.profile.availability import is_start_timing
 from app.profile.experience_text import dedupe_description
+from app.profile.role_evidence import resume_points_for, resume_roles
 from app.profile.salary import normalize as normalize_salary
 
 
@@ -715,6 +716,13 @@ def normalize_for_frontend(
             ]
         if writer_filters.get("target_titles"):
             profile["preferred_roles"] = writer_filters["target_titles"]
+    # The profile shows a short version of each role; the "full resume
+    # details" view lists every resume line of that role and every skill.
+    resumes = resume_roles({**candidate, "raw_data": raw_data})
+    for role in profile["experience"]:
+        if isinstance(role, dict):
+            role["resume_points"] = resume_points_for(role, resumes)
+    profile["resume_skills"] = key_skills
     if isinstance(raw_data.get("voice_intake_summary"), dict):
         profile["voice_intake_summary_source"] = raw_data["voice_intake_summary"]
     if voice_resume:
