@@ -43,6 +43,13 @@ REMOTE = {
         "the recommendations are not relevant at all",
         "My matches don't fit me",
         "any new openings?",
+        "can you please recommend me better jobs other than the one's now.",
+        "recommend better jobs",
+        "suggest some other jobs",
+        "jobs better than these",
+        "can you look for better matches",
+        "I don't like these jobs",
+        "these roles are too junior for me",
     ],
 )
 def test_requests_for_better_jobs_are_recognised(message: str) -> None:
@@ -118,14 +125,18 @@ def test_count_words_agree_with_the_number() -> None:
 
 
 def _context() -> eve_v3.ChatContext:
-    return eve_v3.ChatContext(
+    context = eve_v3.ChatContext(
         "base", [], "", eve_v3.KnownFacts({"target roles": "Backend Developer"})
     )
+    context.jobs = [
+        {"title": "Junior Backend Developer", "company_name": "TCS", "location": "Pune"}
+    ]
+    return context
 
 
 @pytest.fixture
 def turn_env(monkeypatch):
-    """Roles open, scripted search results and widening options."""
+    """Roles open, scripted answers, search results and widening options."""
     import app.jobs.router as jobs_router
 
     state: dict[str, Any] = {
@@ -134,6 +145,11 @@ def turn_env(monkeypatch):
         "options": [],
         "edits": [],
         "edit_applied": True,
+        "plans": [],
+        "read": [],
+        "saved_notes": [],
+        "raw": {},
+        "fail_notes": False,
     }
 
     class Service:
@@ -152,10 +168,21 @@ def turn_env(monkeypatch):
     async def fake_preferences(_cid):
         return {}
 
+    async def fake_read(message, _context, _preferences, **kwargs):
+        state["read"].append((message, kwargs["eve_asked"]))
+        return state["plans"].pop(0) if state["plans"] else better_jobs.Plan()
+
+    async def fake_save_notes(_cid, notes):
+        if state["fail_notes"]:
+            raise RuntimeError("db down")
+        state["saved_notes"].append(notes)
+
     monkeypatch.setattr(eve_v3, "_service", lambda: Service)
     monkeypatch.setattr(jobs_router, "_roles_are_open", lambda _c: state["roles_open"])
     monkeypatch.setattr(better_jobs, "fresh_search", fake_search)
     monkeypatch.setattr(better_jobs, "widen_options", fake_options)
+    monkeypatch.setattr(better_jobs, "read_answer", fake_read)
+    monkeypatch.setattr(better_jobs, "save_notes", fake_save_notes)
     monkeypatch.setattr(eve_v3, "_load_preferences", fake_preferences)
     monkeypatch.setattr(eve_v3, "_choose_wording", lambda options: options[0])
     return state
@@ -180,6 +207,7 @@ async def _turn(state, message: str, session_messages=None):
         session_id="s",
         session_messages=session_messages or [],
         run_profile_commands=run_edit,
+        raw=state["raw"],
     )
 
 
@@ -192,45 +220,203 @@ def _offer_message(options) -> dict[str, Any]:
     }
 
 
-@pytest.mark.asyncio
-async def test_fresh_matches_are_announced(turn_env) -> None:
-    turn_env["searches"] = [("found", 6)]
-    result = await _turn(turn_env, "show me better jobs")
-    assert result.reply == (
-        "I've found 6 new matches you haven't seen yet, and they're now in your "
-        "New jobs tab. Your earlier matches are saved under Earlier matches. "
-        + better_jobs.FOUND_QUESTION
-    )
-    assert result.jobs_refresh == "done"
-    assert result.fields == {}
+def _ask_message(attempt: int = 1) -> dict[str, Any]:
+    return {
+        "role": "assistant",
+        "content": better_jobs.ASK_TEMPLATES[0],
+        "kind": better_jobs.ASK_KIND,
+        "attempt": attempt,
+    }
+
+
+PUNE_EDIT = {
+    "label": "add Pune to your preferred locations",
+    "done": "added Pune to your preferred locations",
+    "edit": "Add Pune to my preferred location.",
+}
+JUNIOR_NOTE = {"kind": "level", "value": "more_senior"}
+TCS_NOTE = {"kind": "avoid_company", "value": "TCS"}
+
+
+def _plan(edits=(), notes=(), just_search=False) -> better_jobs.Plan:
+    return better_jobs.Plan(list(edits), list(notes), just_search)
+
+
+def _confirm_message(plan: better_jobs.Plan) -> dict[str, Any]:
+    return {
+        "role": "assistant",
+        "content": "Shall I go ahead?",
+        "kind": better_jobs.CONFIRM_KIND,
+        "plan": plan.to_fields(),
+    }
 
 
 @pytest.mark.asyncio
-async def test_no_matches_offers_to_widen_the_search(turn_env) -> None:
-    turn_env["searches"] = [("none", 0)]
-    turn_env["options"] = [BANGALORE, REMOTE]
-    result = await _turn(turn_env, "these jobs are bad")
+@pytest.mark.parametrize(
+    "message",
+    [
+        "show me better jobs",
+        "can you please recommend me better jobs other than the one's now.",
+    ],
+)
+async def test_a_request_is_answered_with_a_question_first(turn_env, message) -> None:
+    result = await _turn(turn_env, message)
+    assert result.reply == better_jobs.ASK_TEMPLATES[0]
+    assert result.fields == {"kind": better_jobs.ASK_KIND, "attempt": 1}
+    assert result.jobs_refresh is None
+    # Nothing is searched or read before the candidate says what is off.
+    assert turn_env["read"] == []
+    assert turn_env["edits"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_says_why_goes_straight_to_a_proposal(turn_env) -> None:
+    turn_env["plans"] = [_plan(notes=[JUNIOR_NOTE])]
+    result = await _turn(turn_env, "show me better jobs, these are all too junior")
     assert result.reply == (
-        "There aren't any new matches for your current preferences right now. "
-        "If you're open to roles in Bangalore or remote roles, I can widen your "
-        "search. Want me to do that?"
+        "Got it. I'll leave out junior roles, then look for matches you haven't "
+        "seen yet. Shall I go ahead?"
     )
     assert result.fields == {
-        "kind": better_jobs.OFFER_KIND,
-        "offer": [BANGALORE, REMOTE],
+        "kind": better_jobs.CONFIRM_KIND,
+        "plan": {"edits": [], "notes": [JUNIOR_NOTE]},
     }
-    assert result.jobs_refresh is None
+    assert turn_env["saved_notes"] == []
 
 
 @pytest.mark.asyncio
-async def test_no_matches_and_nothing_to_widen_promises_to_keep_looking(
-    turn_env,
-) -> None:
+async def test_a_request_with_no_usable_reason_still_asks(turn_env) -> None:
+    result = await _turn(turn_env, "show me better jobs, not these")
+    assert len(turn_env["read"]) == 1
+    assert result.fields["kind"] == better_jobs.ASK_KIND
+
+
+@pytest.mark.asyncio
+async def test_the_answer_becomes_a_proposal_and_nothing_changes_yet(turn_env) -> None:
+    turn_env["plans"] = [_plan([PUNE_EDIT], [TCS_NOTE, JUNIOR_NOTE])]
+    result = await _turn(
+        turn_env, "wrong city and too junior, and no TCS", [_ask_message()]
+    )
+    assert turn_env["read"] == [
+        ("wrong city and too junior, and no TCS", better_jobs.ASK_TEMPLATES[0])
+    ]
+    assert result.reply == (
+        "Got it. I'll add Pune to your preferred locations and leave out jobs at "
+        "TCS and junior roles, then look for matches you haven't seen yet. Shall "
+        "I go ahead?"
+    )
+    assert turn_env["edits"] == []
+    assert turn_env["saved_notes"] == []
+    assert turn_env["searches"] == []
+
+
+@pytest.mark.asyncio
+async def test_yes_applies_the_changes_then_searches(turn_env) -> None:
+    turn_env["searches"] = [("found", 3)]
+    turn_env["raw"] = {"search_notes": [{"kind": "avoid_keyword", "value": "Java"}]}
+    plan = _plan([PUNE_EDIT], [JUNIOR_NOTE])
+    result = await _turn(turn_env, "yes please", [_confirm_message(plan)])
+    assert turn_env["edits"] == ["Add Pune to my preferred location."]
+    [saved] = turn_env["saved_notes"]
+    assert [(note["kind"], note["value"]) for note in saved] == [
+        ("avoid_keyword", "Java"),
+        ("level", "more_senior"),
+    ]
+    assert result.reply == (
+        "Done, I've added Pune to your preferred locations and left out junior "
+        "roles. I found 3 new matches, and they're in your New jobs tab now, with "
+        "the earlier ones under Earlier matches. Want me to walk you through them?"
+    )
+    assert result.jobs_refresh == "done"
+    assert result.profile_edits["status"] == "applied"
+
+
+@pytest.mark.asyncio
+async def test_yes_with_no_new_matches_offers_to_widen(turn_env) -> None:
     turn_env["searches"] = [("none", 0)]
-    result = await _turn(turn_env, "show me better jobs")
+    turn_env["options"] = [REMOTE]
+    result = await _turn(turn_env, "ok", [_confirm_message(_plan(notes=[TCS_NOTE]))])
+    assert result.reply == (
+        "Done, I've left out jobs at TCS. There aren't any new matches for your "
+        "current preferences right now. If you're open to remote roles, I can "
+        "widen your search. Want me to do that?"
+    )
+    assert result.fields == {"kind": better_jobs.OFFER_KIND, "offer": [REMOTE]}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_edit_does_not_search_and_keeps_the_proposal(turn_env) -> None:
+    turn_env["edit_applied"] = False
+    plan = _plan([PUNE_EDIT], [JUNIOR_NOTE])
+    result = await _turn(turn_env, "yes", [_confirm_message(plan)])
+    assert result.reply == better_jobs.CHANGE_FAILED_TEXT
+    assert result.fields == {"kind": better_jobs.CONFIRM_KIND, "plan": plan.to_fields()}
+    assert turn_env["saved_notes"] == []
+
+
+@pytest.mark.asyncio
+async def test_notes_that_cannot_be_saved_are_not_searched(turn_env) -> None:
+    turn_env["fail_notes"] = True
+    result = await _turn(turn_env, "yes", [_confirm_message(_plan(notes=[TCS_NOTE]))])
+    assert result.reply == better_jobs.NOTES_SAVE_FAILED_TEXT
+    assert result.fields["plan"]["notes"] == [TCS_NOTE]
+
+
+@pytest.mark.asyncio
+async def test_no_to_the_proposal_changes_nothing(turn_env) -> None:
+    result = await _turn(turn_env, "no", [_confirm_message(_plan([PUNE_EDIT]))])
+    assert result.reply == better_jobs.CONFIRM_DECLINED_TEXT
+    assert result.fields == {"kind": better_jobs.ASK_KIND, "attempt": 2}
+    assert turn_env["edits"] == []
+
+
+@pytest.mark.asyncio
+async def test_also_adds_to_the_proposal(turn_env) -> None:
+    turn_env["plans"] = [_plan(notes=[TCS_NOTE])]
+    result = await _turn(
+        turn_env,
+        "yes, and also leave out TCS please",
+        [_confirm_message(_plan([PUNE_EDIT]))],
+    )
+    assert result.fields["plan"] == {"edits": [PUNE_EDIT], "notes": [TCS_NOTE]}
+    assert turn_env["edits"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_different_answer_replaces_the_proposal(turn_env) -> None:
+    turn_env["plans"] = [_plan(notes=[TCS_NOTE])]
+    result = await _turn(
+        turn_env,
+        "actually the city is fine, it's the TCS jobs I don't want",
+        [_confirm_message(_plan([PUNE_EDIT]))],
+    )
+    assert result.fields["plan"] == {"edits": [], "notes": [TCS_NOTE]}
+
+
+@pytest.mark.asyncio
+async def test_a_vague_answer_gets_one_more_question_then_a_search(turn_env) -> None:
+    first = await _turn(turn_env, "they just feel off", [_ask_message(1)])
+    assert first.reply == better_jobs.CLARIFY_TEXT
+    assert first.fields == {"kind": better_jobs.ASK_KIND, "attempt": 2}
+    turn_env["searches"] = [("found", 2)]
+    second = await _turn(turn_env, "not sure really", [_ask_message(2)])
+    assert second.reply == (
+        "I've found 2 new matches you haven't seen yet, and they're now in your "
+        "New jobs tab. Your earlier matches are saved under Earlier matches. "
+        "Want me to walk you through them?"
+    )
+    assert second.jobs_refresh == "done"
+
+
+@pytest.mark.asyncio
+async def test_just_other_jobs_searches_with_current_preferences(turn_env) -> None:
+    turn_env["plans"] = [_plan(just_search=True)]
+    turn_env["searches"] = [("none", 0)]
+    result = await _turn(turn_env, "nothing specific, just others", [_ask_message()])
     assert result.reply == f"{better_jobs.NONE_TEXT} {better_jobs.WAIT_TEXT}"
     assert result.fields["kind"] == better_jobs.WAIT_KIND
     datetime.fromisoformat(result.fields["at"])
+    assert turn_env["edits"] == []
 
 
 @pytest.mark.asyncio
@@ -243,11 +429,143 @@ async def test_no_matches_and_nothing_to_widen_promises_to_keep_looking(
     ],
 )
 async def test_search_still_running_or_failing(turn_env, status, text, refresh) -> None:
+    turn_env["plans"] = [_plan(just_search=True)]
     turn_env["searches"] = [(status, 0)]
-    result = await _turn(turn_env, "show me better jobs")
+    result = await _turn(turn_env, "just show me others", [_ask_message()])
     assert result.reply == text
     assert result.jobs_refresh == refresh
     assert result.reply.endswith("?")
+
+
+@pytest.mark.asyncio
+async def test_a_question_about_something_else_is_left_to_eve(turn_env) -> None:
+    assert (
+        await _turn(turn_env, "how do I prepare for interviews?", [_ask_message()])
+        is None
+    )
+    assert turn_env["read"] == []
+
+
+@pytest.mark.asyncio
+async def test_asking_for_left_out_jobs_back(turn_env) -> None:
+    turn_env["raw"] = {"search_notes": [TCS_NOTE, JUNIOR_NOTE]}
+    result = await _turn(turn_env, "show me jobs at TCS again")
+    assert turn_env["saved_notes"] == [[JUNIOR_NOTE]]
+    assert result.reply == (
+        "Done, jobs at TCS can show up in your matches again. Shall I look for "
+        "new matches now?"
+    )
+    assert result.fields == {
+        "kind": better_jobs.CONFIRM_KIND,
+        "plan": {"edits": [], "notes": []},
+    }
+    turn_env["searches"] = [("found", 1)]
+    turn_env["raw"] = {"search_notes": [JUNIOR_NOTE]}
+    after = await _turn(turn_env, "yes", [result.fields | {"role": "assistant"}])
+    assert after.jobs_refresh == "done"
+    assert turn_env["edits"] == []
+
+
+# ---------------------------------------------------------------------------
+# Reading the answer and owning the turn
+# ---------------------------------------------------------------------------
+
+
+def test_plan_keeps_only_new_valid_changes() -> None:
+    plan = better_jobs.plan_from_payload(
+        {
+            "locations": ["Pune", "Mumbai", 7],
+            "work_mode": "remote",
+            "min_salary": "12 LPA",
+            "add_roles": ["Backend Developer"],
+            "add_industries": [],
+            "avoid_companies": ["TCS", "tcs"],
+            "avoid_keywords": ["Java"],
+            "avoid_industries": ["Insurance"],
+            "level": "far_too_junior",
+        },
+        {"preferred_locations": ["mumbai"], "preferred_roles": ["Backend Developer"]},
+    )
+    assert [edit["edit"] for edit in plan.edits] == [
+        "Add Pune to my preferred location.",
+        "I want remote roles, so please set my work mode to remote.",
+        "Set my expected salary to 12 LPA.",
+    ]
+    assert plan.notes == [
+        {"kind": "avoid_company", "value": "TCS"},
+        {"kind": "avoid_keyword", "value": "Java"},
+        {"kind": "avoid_industry", "value": "Insurance"},
+    ]
+    assert plan.labels()[-1] == (
+        "leave out jobs at TCS, roles mentioning Java and the Insurance industry"
+    )
+
+
+def test_plan_skips_a_work_mode_they_already_have() -> None:
+    plan = better_jobs.plan_from_payload(
+        {"work_mode": "onsite"}, {"remote_preference": "On-site"}
+    )
+    assert not plan.changes
+
+
+def test_an_unreadable_answer_is_an_empty_plan() -> None:
+    assert not better_jobs.plan_from_payload("nonsense", {}).changes
+    assert not better_jobs.plan_from_payload(None, {}).just_search
+
+
+@pytest.mark.asyncio
+async def test_read_answer_sends_the_current_matches(monkeypatch) -> None:
+    seen: list[Any] = []
+
+    async def complete(messages, **_kwargs):
+        seen.append(json.loads(messages[1]["content"]))
+        return '{"level": "more_senior", "avoid_companies": ["TCS"]}'
+
+    monkeypatch.setattr(eve_v3, "_complete_json", complete)
+    plan = await better_jobs.read_answer(
+        "too junior and no TCS",
+        _context(),
+        {"preferred_locations": ["Pune"], "notes": "x"},
+        eve_asked="What's off?",
+        candidate_id="c",
+        session_id="s",
+    )
+    assert plan.notes == [TCS_NOTE, JUNIOR_NOTE]
+    [payload] = seen
+    assert payload["current_matches"] == [
+        {"title": "Junior Backend Developer", "company": "TCS", "location": "Pune"}
+    ]
+    assert payload["preferences"] == {"preferred_locations": ["Pune"]}
+
+
+@pytest.mark.asyncio
+async def test_read_answer_survives_a_bad_reply(monkeypatch) -> None:
+    async def complete(*_args, **_kwargs):
+        return "not json {"
+
+    monkeypatch.setattr(eve_v3, "_complete_json", complete)
+    plan = await better_jobs.read_answer(
+        "x", _context(), {}, eve_asked="", candidate_id="c", session_id="s"
+    )
+    assert not plan.changes
+
+
+def test_the_answer_to_eves_question_belongs_to_the_flow() -> None:
+    ask = [_ask_message(), {"role": "user", "content": "Pune please"}]
+    assert better_jobs.owns_turn("Pune please", ask)
+    assert better_jobs.owns_turn("yes", [_confirm_message(_plan([PUNE_EDIT]))])
+    assert not better_jobs.owns_turn("what's your name?", ask)
+    assert better_jobs.owns_turn("can you show remote roles?", ask)
+    assert not better_jobs.owns_turn("add Python to my skills", [])
+    assert better_jobs.owns_turn(
+        "show jobs at TCS again", [], {"search_notes": [TCS_NOTE]}
+    )
+
+
+def test_eve_is_told_about_the_search_notes() -> None:
+    assert better_jobs.context_note({}) == ""
+    note = better_jobs.context_note({"search_notes": [TCS_NOTE, JUNIOR_NOTE]})
+    assert "leave out jobs at TCS and junior roles" in note
 
 
 @pytest.mark.asyncio
@@ -599,7 +917,8 @@ async def test_chat_turn_stores_the_offer_and_reports_the_jobs_change(chat_env):
         "kind": better_jobs.OFFER_KIND,
         "offer": [BANGALORE],
     }
-    assert chat_env["command_messages"] == ["show me better jobs"]
+    # What the request asks to change waits for a yes to Eve's proposal.
+    assert chat_env["command_messages"] == []
 
 
 @pytest.mark.asyncio
@@ -607,6 +926,19 @@ async def test_yes_to_an_offer_is_not_also_run_as_an_edit(chat_env) -> None:
     chat_env["window"] = [_offer_message([BANGALORE])]
     await eve_v3.chat_turn(_request("yes"))
     assert chat_env["command_messages"] == []
+
+
+@pytest.mark.asyncio
+async def test_the_answer_to_whats_off_is_not_run_as_an_edit(chat_env) -> None:
+    chat_env["window"] = [_ask_message()]
+    await eve_v3.chat_turn(_request("I only want jobs in Pune"))
+    assert chat_env["command_messages"] == []
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_message_still_runs_as_an_edit(chat_env) -> None:
+    await eve_v3.chat_turn(_request("add Python to my skills"))
+    assert chat_env["command_messages"] == ["add Python to my skills"]
 
 
 # ---------------------------------------------------------------------------
