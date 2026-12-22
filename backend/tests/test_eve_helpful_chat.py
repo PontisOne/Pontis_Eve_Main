@@ -91,7 +91,7 @@ async def test_answer_within_limits_is_not_cut(monkeypatch) -> None:
 
 def test_reply_note_lets_eve_match_the_candidate() -> None:
     assert "Write like a real person typing in a chat" in eve_v3.REPLY_NOTE
-    assert "say back what you understood" in eve_v3.REPLY_NOTE
+    assert "Take their answers at face value" in eve_v3.REPLY_NOTE
 
 
 # ---------------------------------------------------------------------------

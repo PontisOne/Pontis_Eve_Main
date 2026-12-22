@@ -24,8 +24,8 @@ def test_chat_prompt_asks_eve_to_read_the_story_herself() -> None:
     prompt = eve_prompts.CHAT_PROMPT
     assert "## Reading their story" in prompt
     assert "Work things out for yourself." in prompt
-    # Dates are read against today, and the notes are not the whole picture.
-    assert "with each other and with today's date" in prompt
+    # Dates are worked out by code; the notes are not the whole picture.
+    assert "Dates are already worked out for you" in prompt
     assert "They are not the whole picture" in prompt
     # Privacy and accuracy still hold for what she notices.
     assert "never about personal reasons or circumstances" in prompt
@@ -40,4 +40,5 @@ def test_story_reading_comes_before_the_today_context_it_uses() -> None:
 
 def test_first_message_and_plan_allow_her_own_findings() -> None:
     assert "something you noticed yourself" in eve_prompts.CHAT_PROMPT
-    assert "even if no note mentions it" in eve_v3.SEARCH_PLAN
+    # Her own findings never include date arithmetic.
+    assert "never work them out yourself" in eve_v3.SEARCH_PLAN
