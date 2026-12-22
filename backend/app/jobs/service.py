@@ -828,8 +828,19 @@ def build_resume_chat_context(
         "employment_type": job.get("employment_type"),
         "remote_policy": job.get("remote_policy"),
     }
+    raw_score = job.get("match_score")
+    try:
+        score_value = float(raw_score) if raw_score is not None else None
+    except (TypeError, ValueError):
+        score_value = None
     matching = {
-        "match_score": job.get("match_score"),
+        "match_score": raw_score,
+        # What Eve says: "66%", never "0.66".
+        "match_score_percent": (
+            f"{round(score_value * 100 if score_value <= 1 else score_value)}%"
+            if score_value is not None
+            else None
+        ),
         "match_reason": _bounded_context_value(match_reason),
         "missing_required_skills": gaps["missing_skills"],
         "missing_requirements": gaps["requirements"],

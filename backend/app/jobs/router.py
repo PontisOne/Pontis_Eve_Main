@@ -85,6 +85,9 @@ from app.resume_fix.chat_service import (
     hold_unused_skills as resume_fix_hold_unused_skills,
     confirmed_unused_skills as resume_fix_confirmed_unused_skills,
     unused_skills_from_history as resume_fix_unused_skills_from_history,
+    declined_skills_from_history as resume_fix_declined_skills_from_history,
+    plan_skill_turn as resume_fix_plan_skill_turn,
+    next_skill_question as resume_fix_next_skill_question,
     drop_lines_still_asked as resume_fix_drop_lines_still_asked,
     promote_confirmed as resume_fix_promote_confirmed,
     promote_spelled_out as resume_fix_promote_spelled_out,
@@ -309,6 +312,9 @@ class ResumeChatRequest(BaseModel):
     # The part they pointed at with "Ask Eve" on the resume: its words,
     # kind and section. ``ask_only`` when they asked nothing more yet.
     focus: dict[str, Any] | None = None
+    # Changes the candidate just approved on Eve's card: Eve says what went
+    # in and moves on to the next step.
+    approved_change_ids: list[str] = Field(default_factory=list, max_length=40)
 
 
 class ResumeDraftRequest(BaseModel):
@@ -1870,12 +1876,25 @@ def _validated_confirmations(
 
 
 async def _write_skill_line(
-    candidate_id: str, rec_id: str, skill: str, section: str, entry: dict[str, Any]
+    candidate_id: str,
+    rec_id: str,
+    skill: str,
+    section: str,
+    entry: dict[str, Any],
+    *,
+    basic: bool = False,
+    said: str = "",
 ) -> dict[str, Any] | None:
     """Eve's reply adding one line she wrote for the role the candidate
-    picked; None when no good line came back."""
+    picked; None when no good line came back. ``basic``: a beginner's line,
+    for a skill the candidate has not used yet."""
     from app.providers.registry import SARVAM_MODEL, openai_client
 
+    options: dict[str, Any] = {}
+    if basic:
+        options["basic"] = True
+    if said:
+        options["said"] = said
     try:
         line = await resume_fix_write_skill_line(
             openai_client,
@@ -1887,6 +1906,7 @@ async def _write_skill_line(
                 "candidate_id": candidate_id,
                 "job_id": rec_id,
             },
+            **options,
         )
     except Exception as exc:
         logger.warning("Resume skill line generation failed: %s", type(exc).__name__)
@@ -1899,7 +1919,7 @@ async def _write_skill_line(
     from app.resume_fix.chat_service import skill_line_fallback
 
     if not line:
-        line = skill_line_fallback(skill)
+        line = skill_line_fallback(skill, basic=basic)
     return {
         "message": "",
         "question": None,
@@ -1916,6 +1936,92 @@ async def _write_skill_line(
                 "_eve_wrote": True,
             }
         ],
+        "undo": {"scope": "none", "text": None},
+    }
+
+
+def _resume_chat_gap_skills(context: dict[str, Any]) -> list[str]:
+    """The job's skills the resume does not show yet, required ones first."""
+    matching = context.get("matching") or {}
+    gaps = [
+        item
+        for item in matching.get("skill_gaps") or []
+        if isinstance(item, dict) and item.get("classification") != "matched"
+    ]
+    gaps.sort(key=lambda item: item.get("requirement_type") == "preferred")
+    names = [str(item.get("skill") or "") for item in gaps]
+    names += [str(skill) for skill in matching.get("missing_required_skills") or []]
+    seen: set[str] = set()
+    ordered = []
+    for name in names:
+        key = canonical_skill_key(name)
+        if name.strip() and key not in seen:
+            seen.add(key)
+            ordered.append(name.strip())
+    return ordered
+
+
+def _added_skill_change(skill: str, said: str) -> dict[str, Any]:
+    """A skill the candidate's answer adds: their answer is the approval."""
+    return {
+        "section": "skills",
+        "action": "add_skill",
+        "target_entry_identifier": None,
+        "original_text": None,
+        "content": skill,
+        "candidate_evidence": said,
+        "direct": True,
+        "all_occurrences": False,
+        "_confirmed_unused": True,
+    }
+
+
+async def _skill_lines_reply(
+    candidate_id: str,
+    rec_id: str,
+    plan: dict[str, Any],
+    resume: dict[str, Any],
+    added_skills: list[str],
+    said: str,
+) -> dict[str, Any] | None:
+    """Each skill (added if it is not listed yet) with one line Eve writes
+    under the role the candidate picked: written together, in one turn."""
+    section, index = plan["target"]["section"], plan["target"]["entry"]
+    entries = resume.get(section) or []
+    if not 0 <= index < len(entries):
+        return None
+    entry = entries[index]
+    basic = plan.get("basic") or set()
+    replies = await asyncio.gather(
+        *(
+            _write_skill_line(
+                candidate_id,
+                rec_id,
+                skill,
+                section,
+                entry,
+                basic=canonical_skill_key(skill) in basic,
+                said=said,
+            )
+            for skill in plan["skills"]
+        )
+    )
+    listed_keys = {
+        canonical_skill_key(str(skill))
+        for skill in [*(resume.get("skills") or []), *added_skills]
+    }
+    changes: list[dict[str, Any]] = []
+    for skill, reply in zip(plan["skills"], replies, strict=True):
+        if canonical_skill_key(skill) not in listed_keys:
+            changes.append(_added_skill_change(skill, said))
+        if reply:
+            changes.extend(reply["document_changes"])
+    if not changes:
+        return None
+    return {
+        "message": "",
+        "question": None,
+        "document_changes": changes,
         "undo": {"scope": "none", "text": None},
     }
 
@@ -2311,11 +2417,158 @@ async def resume_chat(
         if canonical_skill_key(skill) not in unused_skills
     ]
     focus = _chat_focus(request.focus)
+    last_eve = next(
+        (
+            resume_fix_asked_text(item)
+            for item in reversed(history)
+            if item.get("role") == "assistant"
+        ),
+        "",
+    )
+    gap_skills = _resume_chat_gap_skills(context)
+    added_skills = [
+        str(change.get("content") or "")
+        for change in already_added
+        if change.get("action") == "add_skill"
+    ]
+    declined = resume_fix_declined_skills_from_history(history)
+
+    def next_question(changes: list[dict[str, Any]]) -> str | None:
+        """One skill at a time: the next line to place, else the next gap."""
+        # Read when asked: this turn's answer ("skills only") counts too.
+        left_off = unused_skills | declined
+        made = [*already_added, *changes]
+        listed_now = {
+            **current_resume,
+            "skills": [
+                *(current_resume.get("skills") or []),
+                *(
+                    change.get("content")
+                    for change in made
+                    if change.get("action") == "add_skill"
+                ),
+            ],
+        }
+        pending_now = [
+            skill
+            for skill in resume_fix_skills_without_experience_line(made, current_resume)
+            if canonical_skill_key(skill) not in left_off
+        ]
+        return resume_fix_next_skill_question(
+            listed_now, gap_skills, pending_now, left_off
+        )
+
+    if request.approved_change_ids and not focus and not request.undo_change_ids:
+        # Approved on Eve's card: she says what went in, then the next step.
+        wanted = set(map(str, request.approved_change_ids))
+        approved = [
+            change
+            for change in already_added
+            if str(change.get("change_id") or "") in wanted
+        ]
+        done = "; ".join(
+            dict.fromkeys(describe_resume_fix_change(change) for change in approved)
+        )
+        facts = resume_fix_direct_edit_message(
+            done or "applied those changes", next_question([]),
+            sum(1 for item in history if item.get("role") == "assistant"),
+        )
+        message = (
+            await _say_like_eve(candidate_id, rec_id, history, request.message, facts)
+            or facts
+        )
+        await append_resume_fix_messages(
+            SessionLocal,
+            candidate_id,
+            rec_id,
+            [
+                {"role": "user", "content": request.message},
+                {
+                    "role": "assistant",
+                    "content": message,
+                    "document_changes": [],
+                    **({"facts": facts} if message != facts else {}),
+                },
+            ],
+        )
+        return {
+            "message": message,
+            "question": None,
+            "affected_sections": [],
+            "resume_changes": None,
+            "document_changes": [],
+            "direct_change_ids": [],
+            "undo_change_ids": [],
+            "undo_options": [],
+            "approval_required": False,
+        }
+    # Where each skill goes, decided as a resume editor would: "used both at
+    # Pontis", "no, never used it", "skills only", "add a line for each".
+    plan = (
+        None
+        if focus or request.undo_change_ids
+        else resume_fix_plan_skill_turn(
+            request.message,
+            last_eve,
+            history,
+            current_resume,
+            list(
+                dict.fromkeys(
+                    [
+                        *context["skills_without_experience_line"],
+                        *gap_skills,
+                        *added_skills,
+                        *map(str, current_resume.get("skills") or []),
+                    ]
+                )
+            ),
+            context["skills_without_experience_line"],
+        )
+    )
+    asked_message: str | None = None
+    plan_question: str | None = None
+    written = None
+    if plan and plan["kind"] == "ask":
+        asked_message = plan["message"]
+    elif plan and plan["kind"] == "skills":
+        if plan.get("skills_only"):
+            unused_skills |= {canonical_skill_key(s) for s in plan["skills"]}
+        listed_keys = {
+            canonical_skill_key(str(skill))
+            for skill in [*(current_resume.get("skills") or []), *added_skills]
+        }
+        fresh = [
+            skill
+            for skill in plan["skills"]
+            if canonical_skill_key(skill) not in listed_keys
+        ]
+        if plan.get("question"):
+            # The line still comes: not asked as "which role did you use it in".
+            unused_skills |= {canonical_skill_key(s) for s in plan["skills"]}
+        plan_question = plan.get("question")
+        if fresh:
+            written = {
+                "message": "",
+                "question": None,
+                "document_changes": [
+                    _added_skill_change(skill, request.message) for skill in fresh
+                ],
+                "undo": {"scope": "none", "text": None},
+            }
+        else:
+            asked_message = plan_question or (
+                f"Okay, {' and '.join(plan['skills'])} stays in your skills only."
+                f" {next_question([]) or 'What should we work on next?'}"
+            )
+    elif plan and plan["kind"] == "lines":
+        written = await _skill_lines_reply(
+            candidate_id, rec_id, plan, current_resume, added_skills, request.message
+        )
     # "At free...", in answer to "Which role did you use Kubernetes in?": the
     # role it most nearly names, confirmed back, then what they did there.
     named_role = (
         None
-        if focus or request.undo_change_ids
+        if focus or request.undo_change_ids or plan is not None
         else resume_fix_role_answer(
             request.message,
             next(
@@ -2339,9 +2592,13 @@ async def resume_chat(
             ),
         )
     )
-    if named_role is None and not focus and not request.undo_change_ids:
+    if (
+        named_role is None
+        and not focus
+        and not request.undo_change_ids
+        and plan is None
+    ):
         named_role = resume_fix_line_request(request.message, current_resume)
-    written = None
     if named_role and named_role["skill"].casefold() not in {"it", "this", "that"}:
         # The candidate picked the role: Eve writes the line and adds it.
         entry = (current_resume.get(named_role["section"]) or [])[named_role["entry"]]
@@ -2378,11 +2635,18 @@ async def resume_chat(
             logger.warning("Resume skill line fell back: %s", type(exc).__name__)
         if written:
             named_role = None
-    if request.undo_change_ids or (focus and focus.get("ask_only")) or named_role:
+    if (
+        request.undo_change_ids
+        or (focus and focus.get("ask_only"))
+        or named_role
+        or asked_message
+    ):
         # Ticked changes to undo, or "Ask Eve" on a part with nothing more
         # asked: answered from the resume itself, no model needed.
         undone = resume_fix_picked_for_undo(request.undo_change_ids, already_added)
-        if named_role:
+        if asked_message:
+            message = asked_message
+        elif named_role:
             message = named_role["message"]
         elif request.undo_change_ids:
             message = (
@@ -2498,7 +2762,7 @@ async def resume_chat(
     pointed = resume_fix_focus_change(request.message, focus)
     # The edit came from the candidate's own words, not Eve's reply: her
     # words were about something else and are not kept.
-    made_from_words = pointed is not None or everywhere is not None
+    made_from_words = pointed is not None or everywhere is not None or plan is not None
     if pointed is not None:
         proposed = [pointed]  # "remove this" about the part they picked
         which_place = None
@@ -2668,7 +2932,13 @@ async def resume_chat(
                     if item.get("role") == "assistant"
                 ],
             )
-        follow_up = held_question or (questions[0] if questions else None) or own
+        follow_up = (
+            plan_question
+            or held_question
+            or (questions[0] if questions else None)
+            or own
+            or (next_question(changes) if plan is not None else None)
+        )
         message = resume_fix_direct_edit_message(done, follow_up, turn)
         # Without the stock closing line: Eve adds her own next step.
         plain_facts = resume_fix_direct_edit_message(
@@ -2692,7 +2962,7 @@ async def resume_chat(
             resume_fix_experience_line_question(
                 needing[0], current_resume, lead=False, said=request.message
             )
-            if needing
+            if needing and not plan_question
             else None
         )
         if question:
