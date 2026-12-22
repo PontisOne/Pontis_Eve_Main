@@ -24,6 +24,7 @@ from embedding_service import (
     EMBEDDING_VERSION,
     generate_embedding,
 )
+from app.jobs import search_notes
 from app.profile.salary import parse as parse_salary
 from location_matching import (
     candidate_location,
@@ -175,6 +176,10 @@ def _matching_snapshot_hash(candidate: dict[str, Any]) -> str:
                 str(item.get("value") or "").casefold(),
             )
             for item in candidate.get("_application_feedback") or []
+        ),
+        "search_notes": sorted(
+            (note["kind"], note["value"].casefold())
+            for note in search_notes.from_raw(raw_data)
         ),
     }
     serialized = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
@@ -2415,6 +2420,21 @@ def _preference_score(
     return (sum(scored.values()) / len(scored) if scored else 0.5), scored
 
 
+def _job_experience_bounds_for_notes(
+    job: dict[str, Any],
+) -> tuple[float | None, float | None]:
+    """A job's (min, max) years, for the candidate's level search note."""
+    return normalize_job_experience(
+        _job_text(
+            job.get("title", ""),
+            job.get("description", ""),
+            job.get("requirements", ""),
+            job.get("skills"),
+        ),
+        job.get("experience_required"),
+    )
+
+
 def _application_feedback_factor(signals: dict[str, Any], job: dict[str, Any]) -> float:
     """Gently demote jobs matching an explicitly rejected attribute."""
     job_field = {
@@ -2589,6 +2609,8 @@ def _build_candidate_signals(candidate: dict[str, Any]) -> dict[str, Any]:
         "willing_to_relocate": preferences.get("willing_to_relocate"),
         "opportunity_type": preferences.get("opportunity_type", "jobs"),
         "application_feedback": candidate.get("_application_feedback") or [],
+        # What the candidate asked Eve to leave out (app.jobs.search_notes).
+        "search_notes": search_notes.from_raw(raw_data),
         "_target_role_query": _build_target_role_retrieval_text(
             target_roles,
             current_role=current_role,
@@ -4638,6 +4660,19 @@ async def refresh_candidate_job_matches(
     telemetry["ranking"]["final_ranking_input"] = len(scored)
     excluded = {str(job_id) for job_id in exclude_job_ids or ()}
     excluded |= await _recently_replaced_job_ids(SessionLocal, candidate_id)
+    if signals.get("search_notes"):
+        note_blocked = {
+            str(job_id)
+            for job_id, job_data in job_details.items()
+            if search_notes.blocked_by(
+                signals["search_notes"],
+                job_data,
+                candidate_years,
+                _job_experience_bounds_for_notes,
+            )
+        }
+        telemetry["ranking"]["excluded_by_search_notes"] = len(note_blocked)
+        excluded |= note_blocked
     if excluded:
         scored = [item for item in scored if str(item[0]) not in excluded]
         v2_scored = [item for item in v2_scored if str(item[0]) not in excluded]

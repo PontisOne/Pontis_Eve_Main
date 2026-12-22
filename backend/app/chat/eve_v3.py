@@ -2787,9 +2787,11 @@ async def chat_turn(request: Any) -> Any:
     # Explicit edits are applied by code, before Eve replies, so the reply can
     # only describe what is actually on the profile now.
     report = _progress_reporter(request)
-    # "Yes" to Eve's offer to widen the search is applied by the better-jobs
-    # flow itself, so it must not also run as an edit here.
-    answers_offer = better_jobs.answers_offer(message, session_messages)
+    # A better-jobs request, the candidate's answer to "what's not working
+    # with these?" and their yes to Eve's proposal belong to the better-jobs
+    # flow: it applies changes only once they say yes, so this message must
+    # not also run as an edit here.
+    jobs_flow = better_jobs.owns_turn(message, session_messages, before_raw)
     # A yes or no to Eve's question "Should I add ... to your experience?"
     # decides that one line; anything else goes to the edit planner as usual.
     line_offer = experience_offer.pending_offer(session_messages)
@@ -2798,7 +2800,7 @@ async def chat_turn(request: Any) -> Any:
     # held edit; "no, I meant 2023" goes to the planner as a fresh request.
     held_check = edit_check.pending_check(session_messages)
     check_choice = edit_check.choice(message) if held_check else None
-    if answers_offer:
+    if jobs_flow:
         outcome = command_service.CommandOutcome(status="none")
     elif held_check is not None and check_choice is True:
         outcome = await _apply_checked_edit(held_check, candidate_id, report=report)
@@ -2849,6 +2851,7 @@ async def chat_turn(request: Any) -> Any:
     drop_raised_story_questions(context, session_messages)
     context.system_prompt += profile_command_note(outcome)
     context.system_prompt += focused_job_note(focused_job(context.jobs, message))
+    context.system_prompt += better_jobs.context_note(before_raw)
     context.turn = turn_type(message)
     context.system_prompt += missing_details_note(context, message)
     ask_change = await _dashboard_change_turn(
@@ -2876,7 +2879,7 @@ async def chat_turn(request: Any) -> Any:
             edit_text, candidate_id, request.session_id, session_messages, report=report
         )
 
-    searching = answers_offer or better_jobs.asks_for_better_jobs(message)
+    searching = jobs_flow
     if role_turn is None and not searching:
         # During a switch to an unrelated role, this message answers Eve's
         # last question about it.
@@ -2897,7 +2900,7 @@ async def chat_turn(request: Any) -> Any:
         context.system_prompt += role_turn.note
     if report is not None and searching:
         try:
-            await report("searching", "Eve is looking for new matches…")
+            await report("searching", "Eve is checking your matches…")
         except Exception:
             logger.debug("[eve-chat] progress report failed", exc_info=True)
     jobs_turn = await better_jobs.handle_turn(
@@ -2907,6 +2910,7 @@ async def chat_turn(request: Any) -> Any:
         session_id=request.session_id,
         session_messages=session_messages,
         run_profile_commands=run_edit,
+        raw=before_raw or None,
     )
     if jobs_turn is not None or (role_turn is not None and role_turn.reply):
         reply = jobs_turn.reply if jobs_turn is not None else role_turn.reply
