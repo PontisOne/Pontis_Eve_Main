@@ -5082,13 +5082,17 @@ async def refresh_candidate_job_match(
         _with_written_job_skills(recommendation_resume, job_skills, required_skills),
     )
     signals = _build_candidate_signals(match_candidate)
+    # Embeddings are CPU work: worker threads keep the server answering
+    # every other user while this job is rescored.
     if signals.get("target_roles"):
-        semantic_role_score = _semantic_role_score(
+        semantic_role_score = await asyncio.to_thread(
+            _semantic_role_score,
             signals["target_roles"],
             build_job_text(job_metadata),
             signals.get("_target_role_query"),
         )
-    semantic_score = _semantic_similarity_score(
+    semantic_score = await asyncio.to_thread(
+        _semantic_similarity_score,
         build_candidate_text(match_candidate),
         build_job_text(job_metadata),
     )
@@ -5205,7 +5209,8 @@ async def refresh_candidate_job_match(
         )
         before_signals = _build_candidate_signals(before_candidate)
         before_role = (
-            _semantic_role_score(
+            await asyncio.to_thread(
+                _semantic_role_score,
                 before_signals["target_roles"],
                 build_job_text(job_metadata),
                 before_signals.get("_target_role_query"),
@@ -5213,15 +5218,18 @@ async def refresh_candidate_job_match(
             if before_signals.get("target_roles")
             else None
         )
+        before_semantic = await asyncio.to_thread(
+            _semantic_similarity_score,
+            build_candidate_text(before_candidate),
+            build_job_text(job_metadata),
+        )
         before_score, _ = _hybrid_score(
             before_signals,
             selected["title"] or "",
             selected["description"] or "",
             job_requirements,
             job_skills,
-            _semantic_similarity_score(
-                build_candidate_text(before_candidate), build_job_text(job_metadata)
-            ),
+            before_semantic,
             intelligence=_get_candidate_intelligence(before_candidate),
             job_metadata=job_metadata,
             candidate_years=_candidate_experience_reconciliation(before_candidate)[

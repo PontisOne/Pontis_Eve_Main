@@ -70,7 +70,13 @@ async def parse_resume(
         candidate = await db.execute(text("SELECT id FROM candidates WHERE id = :cid LIMIT 1"), {"cid": existing_id})
         if not candidate.fetchone():
             raise HTTPException(status_code=404, detail="Candidate was not found.")
-        await db.execute(text("UPDATE candidates SET parsing_status = 'pending', last_error = NULL, updated_at = now() WHERE id = :cid"), {"cid": existing_id})
+        await db.execute(
+            text(
+                "UPDATE candidates SET parsing_status = 'pending', last_error = NULL,"
+                " parsing_started_at = now(), updated_at = now() WHERE id = :cid"
+            ),
+            {"cid": existing_id},
+        )
         await db.commit()
     background_tasks.add_task(
         run_resume_parse_in_background,
@@ -101,7 +107,13 @@ async def retry_resume_processing(candidate_id: str, background_tasks: Backgroun
         raise HTTPException(status_code=404, detail="Stored resume file was not found.")
     file_bytes = await asyncio.to_thread(resume_path.read_bytes)
     async with deps.session_local() as db:
-        await db.execute(text("UPDATE candidates SET parsing_status = 'pending', updated_at = now() WHERE id = :cid"), {"cid": candidate_id})
+        await db.execute(
+            text(
+                "UPDATE candidates SET parsing_status = 'pending',"
+                " parsing_started_at = now(), updated_at = now() WHERE id = :cid"
+            ),
+            {"cid": candidate_id},
+        )
         await db.commit()
     background_tasks.add_task(run_resume_parse_in_background, candidate_id, file_bytes, stored_name, dependencies=deps, active_candidates=_deps().active_candidates, parse_resume=_deps().parse_resume_with_llm)
     return {"success": True, "candidate_id": candidate_id, "parsing_status": "pending"}
@@ -154,7 +166,9 @@ async def verify_resume_identity(candidate_id: str, file: UploadFile = File(...)
     if not (file.filename or "").lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
     file_bytes = await deps.read_upload_limited(file, deps.max_resume_bytes)
-    resume_text, _ = _deps().extract_pdf_text(file_bytes)
+    # Reading a PDF (OCR for scanned ones) is slow CPU work: a worker
+    # thread keeps every other user's requests moving meanwhile.
+    resume_text, _ = await asyncio.to_thread(_deps().extract_pdf_text, file_bytes)
     if len(resume_text.strip()) < 50:
         raise HTTPException(status_code=400, detail="Resume appears empty or unreadable.")
     parsed = await _deps().parse_resume_with_llm(resume_text, candidate_id=candidate_id, endpoint=f"/api/candidate/{candidate_id}/resume/verify")
@@ -168,7 +182,11 @@ async def replace_resume(candidate_id: str, file: UploadFile = File(...), author
     old_row = await deps.get_candidate_row(candidate_id)
     file_bytes = await deps.read_upload_limited(file, deps.max_resume_bytes)
     extension = validate_replacement_upload(file.filename or "resume.pdf", file.content_type, file_bytes)
-    resume_text = (_deps().extract_pdf_text(file_bytes)[0] if extension == ".pdf" else extract_word_text(file_bytes, extension))
+    resume_text = (
+        (await asyncio.to_thread(_deps().extract_pdf_text, file_bytes))[0]
+        if extension == ".pdf"
+        else await asyncio.to_thread(extract_word_text, file_bytes, extension)
+    )
     if len(resume_text.strip()) < 50:
         raise HTTPException(status_code=400, detail="Resume appears empty or unreadable.")
     parsed = await _deps().parse_resume_with_llm(resume_text, candidate_id=candidate_id, endpoint=f"/api/candidate/{candidate_id}/resume/replace")

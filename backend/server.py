@@ -352,7 +352,12 @@ _voice_intake_gate = _KeyedAsyncGate()
 MAX_RESUME_BYTES = 10 * 1024 * 1024
 RESUME_REQUESTS_PER_WINDOW = 8
 RESUME_RATE_WINDOW_SECONDS = 300
-RESUME_PROCESSING_CONCURRENCY = 2
+# Resume replacements processed at the same time (each holds a slot while
+# it reads and parses); others wait in line for one. Uploads during
+# onboarding run in the background and never take a slot.
+RESUME_PROCESSING_CONCURRENCY = max(
+    1, int(os.environ.get("RESUME_PROCESSING_CONCURRENCY", "6"))
+)
 RESUME_PROCESSING_TIMEOUT_SECONDS = 180
 _PRODUCTION_ENVIRONMENTS = {"production", "prod"}
 _DEVELOPMENT_ENVIRONMENTS = {"development", "dev", "local"}
@@ -3851,8 +3856,10 @@ async def download_candidate_profile(
     profile["raw_data"] = _parse_raw_data(candidate_row.get("raw_data"))
     candidate_name = _pdf_safe_text(profile.get("name")) or f"candidate_{candidate_id}"
     filename = _pdf_filename(candidate_name, candidate_id)
+    # Building a PDF is CPU work; a worker thread keeps other users moving.
+    content = await asyncio.to_thread(_build_candidate_profile_pdf, profile)
     return Response(
-        content=_build_candidate_profile_pdf(profile),
+        content=content,
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
@@ -4014,6 +4021,11 @@ ALTER TABLE candidate_voice_provider_events
 ALTER_CANDIDATES_ADD_RESUME_ERROR = """
 ALTER TABLE candidates ADD COLUMN IF NOT EXISTS last_error TEXT
 """
+# Also in migrations/20261222_resume_parsing_started_at.sql; kept here so the
+# resume upload works even when MIGRATIONS_ON_STARTUP is off.
+ALTER_CANDIDATES_ADD_PARSING_STARTED_AT = """
+ALTER TABLE candidates ADD COLUMN IF NOT EXISTS parsing_started_at TIMESTAMPTZ
+"""
 CREATE_EVE_AI_STATE_TABLE = """
 CREATE TABLE IF NOT EXISTS candidate_eve_ai_state (
     candidate_id UUID PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE,
@@ -4084,6 +4096,7 @@ async def _ensure_voice_intake_table():
         await db.execute(text(CREATE_VOICE_INTAKES_CALL_INDEX))
         await db.execute(text(ALTER_VAPI_EVENTS_ADD_RETRY))
         await db.execute(text(ALTER_CANDIDATES_ADD_RESUME_ERROR))
+        await db.execute(text(ALTER_CANDIDATES_ADD_PARSING_STARTED_AT))
         await db.execute(text(CREATE_EVE_AI_STATE_TABLE))
         await db.execute(text(CREATE_EVE_AI_STATE_INDEX))
         await db.commit()
@@ -4506,7 +4519,8 @@ async def _save_resume_editor_updates(candidate_id: str, updates: dict) -> dict:
             edited_name = f"edited_resume_v{int(raw.get('document_edit_version') or 0) + 1}.pdf"
             edited_document_path = (resume_dir / edited_name).resolve()
             try:
-                generated_artifact, new_ids = apply_continuation_page(
+                generated_artifact, new_ids = await asyncio.to_thread(
+                    apply_continuation_page,
                     pdf_source,
                     edited_document_path,
                     pending_changes,
@@ -4522,7 +4536,10 @@ async def _save_resume_editor_updates(candidate_id: str, updates: dict) -> dict:
         elif not pending_changes and latest_path and latest_path.is_file():
             generated_artifact = latest_path
         else:
-            pdf_bytes = _build_candidate_profile_pdf(_resume_editor_pdf_profile(next_values, raw))
+            pdf_profile = _resume_editor_pdf_profile(next_values, raw)
+            pdf_bytes = await asyncio.to_thread(
+                _build_candidate_profile_pdf, pdf_profile
+            )
             generated_artifact = None
     if generated_artifact is None:
         resume_dir = _candidate_storage_dir(candidate_id) / "resume"
@@ -4893,8 +4910,11 @@ async def _save_recommendation_resume_updates(
             # placed in its own section is left out; no section is ever added.
             destination = scoped_root / f"edited_resume_v{version + 1}.pdf"
             try:
-                rendered = render_job_resume_pdf(
-                    original_pdf, destination, [*existing_document_changes, *pending]
+                rendered = await asyncio.to_thread(
+                    render_job_resume_pdf,
+                    original_pdf,
+                    destination,
+                    [*existing_document_changes, *pending],
                 )
             except (PdfEditError, OSError) as exc:
                 destination.unlink(missing_ok=True)
@@ -4910,7 +4930,12 @@ async def _save_recommendation_resume_updates(
             # so this job's resume is built from exactly that text (including
             # undone changes and edits typed in the editor).
             destination = scoped_root / f"edited_resume_v{version + 1}.pdf"
-            destination.write_bytes(_build_candidate_profile_pdf(_resume_editor_pdf_profile(next_values, raw)))
+            destination.write_bytes(
+                await asyncio.to_thread(
+                    _build_candidate_profile_pdf,
+                    _resume_editor_pdf_profile(next_values, raw),
+                )
+            )
         mime = "application/pdf"
     fingerprint = hashlib.sha256(destination.read_bytes()).hexdigest()
     parsed = {
@@ -5933,6 +5958,7 @@ async def _ensure_schema() -> None:
             CREATE_VOICE_INTAKES_CALL_INDEX,
             ALTER_VAPI_EVENTS_ADD_RETRY,
             ALTER_CANDIDATES_ADD_RESUME_ERROR,
+            ALTER_CANDIDATES_ADD_PARSING_STARTED_AT,
             CREATE_EVE_AI_STATE_TABLE,
             CREATE_EVE_AI_STATE_INDEX,
             ALTER_CANDIDATE_JOB_RECS_ADD_REASON,
@@ -5979,6 +6005,7 @@ def _configure_retry_worker_dependencies() -> None:
             "_trigger_matching": _trigger_matching,
             "_resume_stale_eve_runs": _eve_resume_stale_runs,
             "_reprocess_failed_voice_events": _reprocess_failed_voice_events,
+            "_recover_stuck_resumes": _recover_stuck_resumes,
             "logger": logger,
         }
     )
@@ -6004,6 +6031,14 @@ async def _eve_resume_stale_runs() -> int:
 
     _configure_eve_runner_dependencies()
     return await _eve_runner.resume_stale_runs()
+
+
+async def _recover_stuck_resumes() -> int:
+    from app.resumes.service import recover_stuck_resume_processing
+
+    return await recover_stuck_resume_processing(
+        SessionLocal, _active_resume_background_candidates
+    )
 
 
 async def _reprocess_failed_voice_events() -> int:

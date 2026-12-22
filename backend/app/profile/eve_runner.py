@@ -173,12 +173,17 @@ def _schedule(candidate_id: str) -> None:
 
 
 async def _drain(candidate_id: str) -> None:
+    from sarvam_client import background_priority
+
     try:
-        while True:
-            _rerun.discard(candidate_id)
-            await run_latest(candidate_id)
-            if candidate_id not in _rerun:
-                return
+        # A profile rebuild runs in the background: its model calls wait
+        # behind anyone's live chat reply or resume parse, never the reverse.
+        with background_priority():
+            while True:
+                _rerun.discard(candidate_id)
+                await run_latest(candidate_id)
+                if candidate_id not in _rerun:
+                    return
     finally:
         _active.pop(candidate_id, None)
 
