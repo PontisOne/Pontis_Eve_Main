@@ -8,9 +8,10 @@ import re
 from typing import Any
 
 from app.job_ingestion.normalize import _html_text, validate_skill_values
+
 # LEGACY GROQ IMPLEMENTATION - INACTIVE
 # from groq_client import AllKeysRateLimitedError
-from sarvam_client import AllKeysRateLimitedError
+from sarvam_client import AllKeysRateLimitedError, background_priority
 from skill_normalization import canonical_skill_key, merge_skills
 
 logger = logging.getLogger(__name__)
@@ -75,14 +76,34 @@ MAX_MUST_HAVE_SKILLS = 10
 _SOFT_SKILL_KEYS = {
     canonical_skill_key(value)
     for value in (
-        "communication", "communication skills", "verbal communication",
-        "written communication", "teamwork", "team player", "collaboration",
-        "leadership", "problem solving", "problem-solving", "critical thinking",
-        "time management", "attention to detail", "interpersonal skills",
-        "adaptability", "creativity", "work ethic", "self-motivated",
-        "multitasking", "organizational skills", "analytical skills",
-        "stakeholder management", "customer service", "presentation skills",
-        "negotiation", "decision making", "ownership", "fast learner",
+        "communication",
+        "communication skills",
+        "verbal communication",
+        "written communication",
+        "teamwork",
+        "team player",
+        "collaboration",
+        "leadership",
+        "problem solving",
+        "problem-solving",
+        "critical thinking",
+        "time management",
+        "attention to detail",
+        "interpersonal skills",
+        "adaptability",
+        "creativity",
+        "work ethic",
+        "self-motivated",
+        "multitasking",
+        "organizational skills",
+        "analytical skills",
+        "stakeholder management",
+        "customer service",
+        "presentation skills",
+        "negotiation",
+        "decision making",
+        "ownership",
+        "fast learner",
     )
 }
 
@@ -109,7 +130,15 @@ def _clean_extracted_skills(values: Any, job: dict[str, Any]) -> list[str]:
     excluded = {canonical_skill_key(title), canonical_skill_key(company)} - {""}
     cleaned, seen = [], set()
     for value in validate_skill_values(
-        values, excluded=(title, company, job.get("location"), job.get("city"), job.get("state"), job.get("country"))
+        values,
+        excluded=(
+            title,
+            company,
+            job.get("location"),
+            job.get("city"),
+            job.get("state"),
+            job.get("country"),
+        ),
     ):
         text = " ".join(str(value).split()).strip(" .,:;-")
         if not text or canonical_skill_key(text) in excluded:
@@ -297,28 +326,33 @@ async def extract_missing_job_skills(job: dict[str, Any]) -> dict[str, Any]:
 
         client = SarvamClient()
         model = os.environ.get("SARVAM_MODEL", "sarvam-105b")
+        # Job imports run in the background, behind people waiting on Eve.
         async with _EXTRACTION_SEMAPHORE:
-            response = await client.chat.completions.create(
-                model=model,
-                temperature=0,
-                response_format={"type": "json_object"},
-                _telemetry={
-                    "workflow": "job_skill_extraction",
-                    "function_name": "extract_missing_job_skills",
-                    "job_id": job.get("id") or job.get("job_id"),
-                    "model": model,
-                },
-                messages=[
-                    {"role": "system", "content": _SYSTEM},
-                    {
-                        "role": "user",
-                        "content": json.dumps(
-                            {"requested_fields": requested_fields, **_extraction_input(job)},
-                            default=str,
-                        ),
+            with background_priority():
+                response = await client.chat.completions.create(
+                    model=model,
+                    temperature=0,
+                    response_format={"type": "json_object"},
+                    _telemetry={
+                        "workflow": "job_skill_extraction",
+                        "function_name": "extract_missing_job_skills",
+                        "job_id": job.get("id") or job.get("job_id"),
+                        "model": model,
                     },
-                ],
-            )
+                    messages=[
+                        {"role": "system", "content": _SYSTEM},
+                        {
+                            "role": "user",
+                            "content": json.dumps(
+                                {
+                                    "requested_fields": requested_fields,
+                                    **_extraction_input(job),
+                                },
+                                default=str,
+                            ),
+                        },
+                    ],
+                )
         payload = json.loads(response.choices[0].message.content or "{}")
         if not isinstance(payload, dict):
             raise ValueError("LLM returned non-object JSON")

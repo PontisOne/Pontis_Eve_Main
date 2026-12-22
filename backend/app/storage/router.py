@@ -6,6 +6,7 @@ not depend on importing the FastAPI composition module.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -321,8 +322,9 @@ async def view_resume(
             "education": candidate.get("education") or parsed.get("education") or [],
             "certifications": candidate.get("certifications") or parsed.get("certifications") or raw_data.get("certifications") or [],
         }
+        content = await asyncio.to_thread(_build_candidate_profile_pdf, profile)
         return Response(
-            content=_build_candidate_profile_pdf(profile),
+            content=content,
             media_type="application/pdf",
             headers={"Content-Disposition": f'inline; filename="{filename}"'},
         )

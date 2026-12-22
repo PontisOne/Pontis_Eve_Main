@@ -1331,6 +1331,19 @@ export default function Onboarding() {
   React.useEffect(() => {
     if (step !== 3 || !candidateId || resumeProcessingStatus === "completed") return undefined;
     let stopped = false;
+    let timer = null;
+    const startedAt = Date.now();
+    // Each check waits for the previous one to finish, so a slow server
+    // never gets a pile of overlapping requests; after a minute it checks
+    // less often.
+    const scheduleNext = () => {
+      if (stopped) return;
+      const delay = Date.now() - startedAt > 60000 ? 4000 : 2000;
+      timer = window.setTimeout(async () => {
+        await poll();
+        scheduleNext();
+      }, delay);
+    };
     const poll = async () => {
       try {
         const token = loadOnboardingState().candidateToken;
@@ -1374,9 +1387,8 @@ export default function Onboarding() {
         if (!stopped) setParsingError("We couldn't check resume processing. Please try again.");
       }
     };
-    poll();
-    const timer = window.setInterval(poll, 2000);
-    return () => { stopped = true; window.clearInterval(timer); };
+    poll().then(scheduleNext);
+    return () => { stopped = true; if (timer) window.clearTimeout(timer); };
   }, [step, candidateId, resumeProcessingStatus]);
 
   const retryResumeProcessing = React.useCallback(async () => {

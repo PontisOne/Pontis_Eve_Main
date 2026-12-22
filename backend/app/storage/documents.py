@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import subprocess
+import threading
 import uuid
 from pathlib import Path
 
@@ -14,6 +16,11 @@ from fastapi import HTTPException, UploadFile
 logger = logging.getLogger(__name__)
 
 MAX_RESUME_PAGES = 12
+# OCR is the heaviest CPU work in the app. A few at a time keeps it from
+# starving every other request when many scanned resumes arrive together;
+# the rest wait their turn in their own worker threads.
+OCR_MAX_CONCURRENCY = max(1, int(os.environ.get("OCR_MAX_CONCURRENCY", "2")))
+_ocr_slots = threading.BoundedSemaphore(OCR_MAX_CONCURRENCY)
 MAX_UPLOAD_READ_CHUNK = 1024 * 1024
 CERTIFICATE_EXTENSIONS = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg")
 REPLACEMENT_EXTENSIONS = (".pdf", ".doc", ".docx")
@@ -25,19 +32,30 @@ REPLACEMENT_MIME_TYPES = {
 MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024
 
 
-def validate_replacement_upload(filename: str, content_type: str | None, file_bytes: bytes) -> str:
+def validate_replacement_upload(
+    filename: str, content_type: str | None, file_bytes: bytes
+) -> str:
     """Validate a replacement by extension, declared MIME, and file signature."""
     extension = Path(filename or "").suffix.lower()
     expected_mime = REPLACEMENT_MIME_TYPES.get(extension)
-    if not expected_mime or (content_type or "").split(";", 1)[0].strip().lower() != expected_mime:
-        raise HTTPException(status_code=400, detail="Unsupported file type. Please upload a PDF, DOC, or DOCX file.")
+    if (
+        not expected_mime
+        or (content_type or "").split(";", 1)[0].strip().lower() != expected_mime
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file type. Please upload a PDF, DOC, or DOCX file.",
+        )
     signatures = {
         ".pdf": file_bytes.startswith(b"%PDF"),
         ".doc": file_bytes.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
         ".docx": file_bytes.startswith(b"PK\x03\x04"),
     }
     if not signatures[extension]:
-        raise HTTPException(status_code=400, detail="Uploaded file content does not match its declared type.")
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded file content does not match its declared type.",
+        )
     return extension
 
 
@@ -72,8 +90,9 @@ def extract_pdf_text(file_bytes: bytes) -> tuple[str, bool]:
         import pytesseract
         from pdf2image import convert_from_bytes
 
-        images = convert_from_bytes(file_bytes, dpi=200)
-        text = "\n".join(pytesseract.image_to_string(img) for img in images).strip()
+        with _ocr_slots:
+            images = convert_from_bytes(file_bytes, dpi=200)
+            text = "\n".join(pytesseract.image_to_string(img) for img in images).strip()
         logger.info("[resume] pdf_extracted chars=%d ocr_used=true", len(text))
         return text, True
     except Exception as exc:

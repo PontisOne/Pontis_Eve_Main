@@ -309,6 +309,51 @@ async def parse_resume_with_llm(
     ) from malformed_error
 
 
+# A resume still "pending" this long after processing started was left
+# behind by a stopped server (a deploy or restart drops background work).
+STUCK_PROCESSING_SECONDS = 8 * 60
+
+
+async def recover_stuck_resume_processing(
+    session_factory: Callable[[], Any],
+    active_candidates: set[str],
+    *,
+    stuck_after_seconds: int = STUCK_PROCESSING_SECONDS,
+) -> int:
+    """Mark resumes left in processing as failed, so the candidate can retry.
+
+    Without this, the onboarding button waits for "completed" forever. Only
+    rows whose processing actually started are touched (sign-up rows are
+    "pending" without ever starting), and never one this server is still
+    processing.
+    """
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                "UPDATE candidates SET parsing_status = 'failed', "
+                "last_error = :error, updated_at = now() "
+                "WHERE parsing_status = 'pending' "
+                "AND parsing_started_at IS NOT NULL "
+                "AND parsing_started_at < now() - make_interval(secs => :stuck) "
+                "AND NOT (id::text = ANY(:active)) "
+                "RETURNING id"
+            ),
+            {
+                "error": RESUME_PROCESSING_FAILED_ERROR,
+                "stuck": stuck_after_seconds,
+                "active": sorted(active_candidates),
+            },
+        )
+        recovered = [str(row[0]) for row in result.fetchall()]
+        await db.commit()
+    for candidate_id in recovered:
+        logger.warning(
+            "[resume-background] stuck processing marked failed candidate_id=%s",
+            candidate_id,
+        )
+    return len(recovered)
+
+
 async def run_resume_parse_in_background(
     candidate_id: str,
     file_bytes: bytes,
@@ -325,7 +370,11 @@ async def run_resume_parse_in_background(
     logger.info("[resume-background] started candidate_id=%s bytes=%d", candidate_id, len(file_bytes))
     try:
         extension = Path(filename).suffix.lower()
-        resume_text, _ = dependencies.extract_resume_text(file_bytes, extension)
+        # Text extraction (OCR for scanned PDFs, antiword for .doc) is slow
+        # CPU work; a worker thread keeps the server answering everyone else.
+        resume_text, _ = await asyncio.to_thread(
+            dependencies.extract_resume_text, file_bytes, extension
+        )
         if len(resume_text.strip()) < 50:
             logger.info(
                 "[resume-background] unreadable resume candidate_id=%s", candidate_id
