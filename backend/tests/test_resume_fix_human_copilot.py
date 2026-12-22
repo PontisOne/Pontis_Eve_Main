@@ -762,7 +762,7 @@ async def test_route_adds_the_line_eve_writes_for_the_picked_role(
     )
     asked = []
 
-    async def write(_client, _model, skill, entry, telemetry=None):
+    async def write(_client, _model, skill, entry, telemetry=None, **_options):
         asked.append((skill, entry["company"]))
         return "Deployed n8n workflows on Kubernetes for client automations."
 

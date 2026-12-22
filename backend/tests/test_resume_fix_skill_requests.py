@@ -139,7 +139,9 @@ def test_plain_skill_requests_are_not_no_experience():
 
 
 @pytest.mark.asyncio
-async def test_unused_skill_waits_for_a_yes_then_goes_in_skills_only(chat_env):  # noqa: F811
+async def test_unused_skill_gets_a_basic_line_in_the_role_they_pick(
+    chat_env, monkeypatch  # noqa: F811
+):
     store, _calls, replies = chat_env
     replies.append(_reply("Adding Kafka.", [_add_skill("Kafka")]))
 
@@ -152,10 +154,9 @@ async def test_unused_skill_waits_for_a_yes_then_goes_in_skills_only(chat_env): 
     )
     assert first["document_changes"] == []
     assert "haven't used Kafka yet" in first["message"]
-    assert "still add it" in first["message"]
+    assert "basic line" in first["message"]
 
-    # Whatever Eve's model says, the candidate's yes adds the skill only.
-    replies.append(_reply("Which role did you use Kafka in?", []))
+    # The yes adds the skill; Eve then asks where its basic line goes.
     second = await router.resume_chat(
         "cand", "rec", router.ResumeChatRequest(message="yes", resume=ROLES)
     )
@@ -165,8 +166,48 @@ async def test_unused_skill_waits_for_a_yes_then_goes_in_skills_only(chat_env): 
         "Kafka",
         True,
     )
-    assert "which role" not in second["message"].casefold()
-    # Later turns do not ask for a role line for it either.
+    assert "which role should the basic line for kafka" in second["message"].casefold()
+
+    written = []
+
+    async def write(_client, _model, skill_name, entry, telemetry=None, **options):
+        written.append((skill_name, entry["company"], options.get("basic")))
+        return "Worked with Kafka to send simple event messages between services."
+
+    monkeypatch.setattr(router, "resume_fix_write_skill_line", write)
+    third = await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(
+            message="acme pay", resume={**ROLES, "document_changes": [skill]}
+        ),
+    )
+    assert written == [("Kafka", "Acme Pay", True)]
+    [line] = third["document_changes"]  # the skill is already in
+    assert (line["action"], line["target_entry"], line["direct"]) == (
+        "add_detail",
+        1,
+        True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_skills_only_keeps_the_unused_skill_out_of_roles(chat_env):  # noqa: F811
+    store, _calls, replies = chat_env
+    replies.append(_reply("Adding Kafka.", [_add_skill("Kafka")]))
+    await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(
+            message="add Kafka, I have no experience in it", resume=ROLES
+        ),
+    )
+    answer = await router.resume_chat(
+        "cand", "rec", router.ResumeChatRequest(message="skills only", resume=ROLES)
+    )
+    [skill] = answer["document_changes"]
+    assert (skill["action"], skill["content"]) == ("add_skill", "Kafka")
+    assert "which role" not in answer["message"].casefold()
     assert chat.unused_skills_from_history(store) == {"kafka"}
 
 

@@ -169,7 +169,7 @@ async def test_turn_proposes_validated_change_and_stores_both_messages(chat_env)
     store, eve_calls, replies = chat_env
     replies.append(_reply("Want me to add Kubernetes?", [_change()]))
     request = router.ResumeChatRequest(
-        message="Yes, I deployed our services on Kubernetes at Acme Pay", resume=RESUME
+        message="Yes, I deployed our services on Kubernetes", resume=RESUME
     )
 
     result = await router.resume_chat("cand", "rec", request)

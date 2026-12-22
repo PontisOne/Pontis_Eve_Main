@@ -33,14 +33,28 @@ const experienceText = (resume) => ["work_experience", "projects"]
   .join("\n");
 // A new reply's proposals come first; ones still open from earlier replies
 // stay (a follow-up question must not drop a skill waiting for approval).
+// Eve's newest suggestion replaces the one before it; a reply that only asks
+// something leaves the open one in place. An open skill stays when the new
+// line is about it ("Add Docker", then "this Docker line for Acme").
 const mergeSuggestion = (previous, next) => {
   const fresh = list(next?.document_changes);
   if (!fresh.length) return previous;
   const keys = new Set(fresh.map(changeKey).filter(Boolean));
   const ids = new Set(fresh.map((change) => change.change_id));
-  const kept = list(previous?.document_changes).filter((change) => !ids.has(change.change_id) && !keys.has(changeKey(change)));
+  const kept = list(previous?.document_changes).filter((change) => change.action === "add_skill"
+    && !ids.has(change.change_id) && !keys.has(changeKey(change))
+    && fresh.some((item) => item.action !== "add_skill" && mentionsSkill(item.content, change.content)));
   return { ...next, document_changes: [...fresh, ...kept] };
 };
+// What the candidate approved, in a few words, for their chat bubble.
+const approvalText = (changes) => `Approved: ${changes.map((change) => {
+  const content = plain(change?.content).trim();
+  if (change?.action === "add_skill") return `${content} in skills`;
+  if (change?.action === "add_detail") return change?.target_entry_identifier ? `a line under ${change.target_entry_identifier}` : "a new line";
+  if (change?.action === "remove_text") return `removing "${plain(change?.original_text).trim()}"`;
+  if (change?.action === "replace_text") return `the new wording "${content.slice(0, 40)}"`;
+  return "that change";
+}).join(", ")}`;
 const parseSkills = (value) => plain(value).split(/[,;|\n•]+/).map((item) => item.trim()).filter(Boolean);
 const score = (value) => value == null || !Number.isFinite(Number(value)) ? null : Math.round(Number(value) * (Number(value) <= 1 ? 100 : 1));
 const newChangeId = () => (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `change-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -399,7 +413,7 @@ export default function ResumeEditor() {
   const hasExperienceEntries = list(resume?.work_experience).length > 0 || list(resume?.projects).length > 0;
   // Apply some of Eve's open suggestion. The server turns each approved
   // change into the scored resume, so the editor only records the approval.
-  const applyChanges = (ids, { rejectRest }) => {
+  const applyChanges = (ids, { rejectRest, announce = true }) => {
     const wanted = new Set(ids);
     const approved = openChanges.filter((change, index) => wanted.has(change.change_id || `index-${index}`))
       .map((change) => ({ ...change, change_id: change.change_id || newChangeId() }));
@@ -418,9 +432,14 @@ export default function ResumeEditor() {
     window.setTimeout(() => setApplyingSuggestion(false), 900);
     showUndo(approved);
     requestSave();
+    // Once nothing is left on the card, Eve says what went in and goes on
+    // to the next step (the line for a skill, or the next gap).
+    if (announce && (rejectRest || !rest.length)) {
+      askEve(approvalText(approved), { addedChanges: approved, extra: { approved_change_ids: approved.map((change) => change.change_id) } });
+    }
     return approved;
   };
-  const applySuggestion = (ids) => applyChanges(ids ?? openChanges.map((change, index) => change.change_id || `index-${index}`).filter((id) => !previewUnplacedIds.includes(id)), { rejectRest: true });
+  const applySuggestion = (ids, options = {}) => applyChanges(ids ?? openChanges.map((change, index) => change.change_id || `index-${index}`).filter((id) => !previewUnplacedIds.includes(id)), { rejectRest: true, ...options });
   const rejectSuggestion = () => {
     const ids = openChanges.map((change) => change.change_id).filter(Boolean);
     setRejectedChangeIds((old) => new Set([...old, ...ids]));
@@ -505,17 +524,14 @@ export default function ResumeEditor() {
         setChatMessages((old) => [...old, { role: "assistant", content: "Okay, I won't apply those changes." }]);
         return true;
       }
-      const approved = applySuggestion();
+      const approved = applySuggestion(undefined, { announce: false });
       if (!approved.length) {
         setChatMessages((old) => [...old, { role: "assistant", content: "Those changes don't fit into an existing section of your resume, so I left them out. Tell me where they belong and I'll suggest a different wording." }]);
         return true;
       }
-      if (asksAboutExperience && approved.some((change) => change.action === "add_skill")) {
-        // The skill is applied; Eve goes on to the line in that role.
-        return askEve(message, { confirmationState, addedChanges: approved, shown: true });
-      }
-      setChatMessages((old) => [...old, { role: "assistant", content: "Done! I've applied those changes and I'm updating your match score." }]);
-      return true;
+      // Applied; Eve says what went in and goes on (the line in a role for
+      // a skill, or the next gap).
+      return askEve(message, { confirmationState, addedChanges: approved, shown: true, extra: { approved_change_ids: approved.map((change) => change.change_id) } });
     }
     const removal = message.match(/^(?:remove|delete|drop)\s+(.+?)(?:\s+from\s+(?:the\s+)?skills?(?:\s+section)?)?\.?$/i);
     if (removal) {

@@ -39,7 +39,10 @@ from skill_normalization import canonical_skill_key
 logger = logging.getLogger(__name__)
 
 MAX_HISTORY_MESSAGES = 40
+# Eve's own suggestions per reply; edits the candidate asks for are made in
+# full ("change PontisOne everywhere", "remove these 8 skills").
 MAX_CHANGES_PER_REPLY = 5
+MAX_DIRECT_CHANGES_PER_REPLY = 40
 MAX_CHANGE_CHARS = 1200
 # An added bullet must stay one short line. Eve is told to keep it to about 15
 # words; this is a hard stop with some slack so a paragraph never lands.
@@ -104,10 +107,13 @@ START_INSTRUCTION = "Start the Fix My Resume session for this job."
 OPENING_INSTRUCTION = (
     "This is the start of the session. In under 80 words: greet the candidate "
     "(by first name if known) in a few words, give the current match score for "
-    "this job if it is available, list the top two or three gaps as short "
-    "bullets (a few words each, no explanations), note in one short line "
-    "anything editing cannot fix, and end with one short question about the "
-    "first gap. Do not propose document changes yet."
+    "this job as a percent (match_score_percent, e.g. 66%) if it is "
+    "available, list the top two or three gaps as short bullets (a few words "
+    "each, no explanations), note in one short line anything editing cannot "
+    "fix, and end with one short question about ONE skill, the first gap, "
+    "naming the candidate's roles (\"Where have you used Go: AI Engineer at "
+    "Acme or Intern at Globex? Or not yet?\"). Do not propose document changes "
+    "yet."
 )
 
 SYSTEM_PROMPT = (
@@ -429,7 +435,7 @@ async def generate_reply(
         model=model,
         messages=build_llm_messages(context, history, latest_message),
         temperature=0.3,
-        max_tokens=1000,
+        max_tokens=3000,
         response_format=RESPONSE_SCHEMA,
         _telemetry=telemetry or {},
     )
@@ -505,10 +511,29 @@ def strip_place_names(line: str, entry: Any, skill: str = "") -> str | None:
     return f"{text_value}."
 
 
-def skill_line_fallback(skill: str) -> str:
+def skill_line_fallback(skill: str, *, basic: bool = False) -> str:
     """A plain, technical line when Eve's writing call gives nothing usable:
-    the skill only, never the role or company it sits under."""
+    the skill only, never the role or company it sits under. A basic line
+    (a skill the candidate has not used yet) claims no expertise."""
+    if basic:
+        return f"Worked with {skill} on basic tasks while learning it hands-on."
     return f"Applied {skill} hands-on to build, test and maintain production features."
+
+
+_EXPERIENCED_LINE = (
+    "Write ONE technical resume bullet, 8-16 words, past tense,"
+    " starting with a strong verb, saying what was built or done"
+    " with the skill (e.g. 'Built containerized microservices with"
+    " Docker for consistent deployments.'). Fit the tone of the"
+    " role's existing lines."
+)
+_BASIC_LINE = (
+    "Write ONE simple, beginner-level resume bullet, 8-14 words, past tense,"
+    " showing basic hands-on use of the skill in this role (e.g. 'Worked with"
+    " Go to build small internal scripts and utilities.'). The candidate is"
+    " new to the skill: never claim expertise, leading, designing systems,"
+    " scale, optimisation or production ownership."
+)
 
 
 async def write_skill_line(
@@ -517,29 +542,36 @@ async def write_skill_line(
     skill: str,
     entry: dict[str, Any],
     telemetry: dict[str, Any] | None = None,
+    *,
+    basic: bool = False,
+    said: str = "",
 ) -> str | None:
     """One short, technical resume line on how the skill was used in this
     role, in the voice of the role's own lines. It never names the role or
-    the company: it is written under that role already. A small call."""
+    the company: it is written under that role already. A small call.
+
+    ``basic``: the candidate has not used the skill yet, so the line is a
+    beginner's. ``said``: their own words, when they told Eve what they did.
+    """
     lines = _normalize_space(_entry_text(entry))[:600]
+    told = _normalize_space(said)[:300]
     response = await client.chat.completions.create(
         model=model,
         messages=[
             {
                 "role": "system",
                 "content": (
-                    "Write ONE technical resume bullet, 8-16 words, past tense,"
-                    " starting with a strong verb, saying what was built or done"
-                    " with the skill (e.g. 'Built containerized microservices with"
-                    " Docker for consistent deployments.'). Fit the tone of the"
-                    " role's existing lines. Never name the company, employer, job"
+                    (_BASIC_LINE if basic else _EXPERIENCED_LINE)
+                    + " If the candidate said what they did with it, build the"
+                    " line around that. Never name the company, employer, job"
                     " title or project. No numbers, no metrics, no client names,"
                     " no quotes. Reply with the bullet only."
                 ),
             },
             {
                 "role": "user",
-                "content": f"Role lines: {lines}\nSkill: {skill}",
+                "content": f"Role lines: {lines}\nSkill: {skill}"
+                + (f"\nCandidate said: {told}" if told else ""),
             },
         ],
         temperature=0.3,
@@ -1705,6 +1737,7 @@ def finalize_changes(
     sections = set(document_sections or ())
     existing = {key for key in map(change_key, existing_changes or ()) if key}
     accepted: list[dict[str, Any]] = []
+    suggested_count = 0
     seen: set[tuple[str, str, str]] = set()
     rejected = {item.casefold() for item in (rejected_contents or set())}
     for raw in changes or []:
@@ -1743,13 +1776,16 @@ def finalize_changes(
         if key is not None:
             seen.add(key)
         steps = int(change.pop("_steps", 1) or 1)
+        if not change.get("direct") and suggested_count >= MAX_CHANGES_PER_REPLY:
+            continue
+        if len(accepted) >= MAX_DIRECT_CHANGES_PER_REPLY:
+            break
+        suggested_count += 0 if change.get("direct") else 1
         accepted.append(change)
         # "Move it to the top": one move per place, each its own change.
         accepted.extend(
             {**change, "change_id": str(uuid.uuid4())} for _ in range(steps - 1)
         )
-        if len(accepted) >= MAX_CHANGES_PER_REPLY:
-            break
     return accepted
 
 
@@ -2272,6 +2308,8 @@ def _restore_removed(updated: dict[str, Any], change: dict[str, Any]) -> set[str
 # Eve's recent replies whose unresolved proposals stay open: a follow-up
 # question ("What did you use Docker for there?") must not drop the skill
 # change still waiting for approval.
+# Only Eve's latest suggestion is open (a newer one replaces it); a reply
+# that only asks a question in between leaves it open.
 PENDING_LOOKBACK = 3
 
 
@@ -2290,7 +2328,21 @@ def pending_suggestion(
     open_changes: list[dict[str, Any]] = []
     keys: set[tuple[str, str]] = set()
     for reply in replies[:PENDING_LOOKBACK]:
+        # A newer suggestion replaces the older ones, except a skill its
+        # line is about ("Add Docker", then "this Docker line for Acme").
+        newer = list(open_changes)
         for change in reply.get("document_changes") or []:
+            if newer and not (
+                change.get("action") == "add_skill"
+                and any(
+                    item.get("action") != "add_skill"
+                    and _mentions_skill(
+                        str(item.get("content") or ""), str(change.get("content") or "")
+                    )
+                    for item in newer
+                )
+            ):
+                continue
             if change.get("direct"):
                 # Applied the moment the candidate asked; never a suggestion.
                 continue
@@ -2524,14 +2576,27 @@ def says_no_experience(message: str | None) -> bool:
     return bool(_NO_EXPERIENCE.search(message or ""))
 
 
-def unused_skill_question(skills: list[str]) -> str:
-    """Eve checks once before adding a skill the candidate has not used."""
-    named = skills[0] if len(skills) == 1 else (
-        f"{', '.join(skills[:-1])} and {skills[-1]}"
-    )
+def unused_skill_question(
+    skills: list[str], resume: dict[str, Any] | None = None
+) -> str:
+    """Eve checks once before adding a skill the candidate has not used, and
+    offers a basic line for it in one of their roles (they pick which)."""
+    named = listed(skills)
+    it = "it" if len(skills) == 1 else "them"
+    opening = f"You haven't used {named} yet, no problem."
+    noun, options = _experience_options(resume or {})
+    if not options:
+        return f"{opening} Should I still add {it} to your skills?"
+    a_line = "a basic line" if len(skills) == 1 else "a basic line each"
+    if len(options) == 1:
+        return (
+            f"{opening} Should I still add {it} to your skills, with {a_line}"
+            f" under {options[0][0]}?"
+        )
+    labels = " or ".join(label for label, _ in options[:3])
     return (
-        f"You said you haven't used {named} yet. Should I still add it to your"
-        " skills? I'll keep it out of your roles."
+        f"{opening} Should I still add {it} to your skills, with {a_line} in one"
+        f' of your {noun}s? Tell me which ({labels}), or say "skills only".'
     )
 
 
@@ -2548,18 +2613,407 @@ def asked_unused_skills(last_assistant: str | None) -> list[str]:
 
 
 def unused_skills_from_history(history: Iterable[dict[str, Any]]) -> set[str]:
-    """Skills the candidate said yes to adding without having used them:
-    these stay in the skills list only, so no role line is asked for."""
+    """Skills the candidate wants in the skills list only ("skills only", or
+    no to a line for them): no role line is asked for these again."""
+    keys: set[str] = set()
+    asked: list[str] = []
+    line_asked: list[str] = []
+    kept_out = False
+    for item in history or []:
+        if item.get("role") == "assistant":
+            said = asked_text(item)
+            line_asked = _line_question_skills(said)
+            asked = asked_unused_skills(said) or line_asked
+            # Older sessions: "I'll keep it out of your roles" and a yes.
+            kept_out = "keep it out of your roles" in said
+        elif item.get("role") == "user":
+            answer = str(item.get("content") or "")
+            if asked and (
+                _SKILLS_ONLY.search(answer)
+                or (kept_out and _YES.match(answer))
+                # No to "which role should the line for Kafka go under?"
+                or (line_asked and _NO_WORD.match(answer))
+            ):
+                keys |= {canonical_skill_key(skill) for skill in asked}
+            asked, line_asked, kept_out = [], [], False
+    return keys
+
+
+def declined_skills_from_history(history: Iterable[dict[str, Any]]) -> set[str]:
+    """Skills the candidate said no to adding at all: Eve does not bring
+    them up again."""
     keys: set[str] = set()
     asked: list[str] = []
     for item in history or []:
         if item.get("role") == "assistant":
             asked = asked_unused_skills(asked_text(item))
         elif item.get("role") == "user":
-            if asked and _YES.match(str(item.get("content") or "")):
+            if asked and _NO_WORD.match(str(item.get("content") or "")):
                 keys |= {canonical_skill_key(skill) for skill in asked}
             asked = []
     return keys
+
+
+def basic_skills_from_history(history: Iterable[dict[str, Any]]) -> set[str]:
+    """Skills the candidate said they have not used yet: any line Eve writes
+    for one of these is a basic line, never an experienced user's."""
+    keys: set[str] = set()
+    for item in history or []:
+        if item.get("role") == "assistant":
+            keys |= {
+                canonical_skill_key(skill)
+                for skill in asked_unused_skills(asked_text(item))
+            }
+    return keys
+
+
+# ---------------------------------------------------------------------------
+# Skill coaching: where each missing skill goes, one at a time
+# ---------------------------------------------------------------------------
+
+# "Where have you used Go", "Have you used Docker in a project", "Did you
+# work with Kafka": the skills sit between the verb and the place words.
+_ASKED_USE = re.compile(
+    r"\b(?:have|did|do)\s+you\s+(?:ever\s+|already\s+)?(?:used?|worked\s+with|"
+    r"work\s+with|tried)\s+(?P<skill>[^?:.]{1,120}?)"
+    r"(?=\s+(?:in|at|for|as|anywhere|before|on|while|during|so\s+far|yet)\b|"
+    r"\s*[?:.]|$)",
+    re.IGNORECASE,
+)
+# "Which role should the basic line for Kafka go under: ...?"
+_LINE_ROLE_QUESTION = re.compile(
+    r"\bwhich\s+(?P<noun>role|project)\s+should\s+the\s+(?P<basic>basic\s+)?"
+    r"lines?\s+for\s+(?P<skill>.+?)\s+go\s+under\b",
+    re.IGNORECASE,
+)
+_PLURAL_REF = re.compile(
+    r"\b(?:both|all|them|each|these|those|every|they|rest)\b", re.IGNORECASE
+)
+_SKILLS_ONLY = re.compile(
+    r"\b(?:(?:skills?|skills?\s+section)\s+only|only\s+(?:in\s+|to\s+)?(?:the\s+|my\s+)?"
+    r"skills?|just\s+(?:in\s+|to\s+)?(?:the\s+|my\s+)?skills?|no\s+lines?|"
+    r"without\s+(?:a\s+|any\s+)?lines?|don'?t\s+(?:add|write|need)\s+(?:a\s+|any\s+)?"
+    r"lines?)\b",
+    re.IGNORECASE,
+)
+_NOT_USED = re.compile(
+    r"^\W*(?:no|nope|nah|not\s+(?:yet|really|at\s+all)|never|nowhere|none|"
+    r"haven'?t|have\s+not|didn'?t|did\s+not|i\s+(?:haven'?t|didn'?t|have\s+not|"
+    r"did\s+not|never))\b",
+    re.IGNORECASE,
+)
+_USED_WORDS = re.compile(
+    r"\b(?:used|use|worked|work|built|did|done|yes|yeah|yep|yup|sure|haan)\b",
+    re.IGNORECASE,
+)
+_ADD_LINE = re.compile(
+    r"\b(?:add|write|put|create|make|include|insert)\b.*\b(?:lines?|bullets?|"
+    r"points?)\b",
+    re.IGNORECASE,
+)
+_EDIT_WORDS = re.compile(
+    r"\b(?:change|rename|remove|delete|replace|rewrite|reword|fix|correct|move|"
+    r"undo|drop|edit|update)\b",
+    re.IGNORECASE,
+)
+_EVERY_SKILL = re.compile(
+    r"\b(?:each|every|all|both)\s+(?:the\s+|of\s+the\s+|of\s+these\s+)?"
+    r"(?:missing\s+|new\s+|added\s+)?skills?\b|\b(?:for|of)\s+(?:them|these|those|"
+    r"both|all)\b",
+    re.IGNORECASE,
+)
+
+
+def _line_question_skills(said: str | None) -> list[str]:
+    """The skills a "which role should the line for X go under" names."""
+    asked = _LINE_ROLE_QUESTION.search(said or "")
+    return _split_skills(asked["skill"]) if asked else []
+
+
+def _split_skills(span: str) -> list[str]:
+    """ "Go and JavaScript", "Docker, Kafka or Redis" as separate names."""
+    parts = re.split(r",\s*|\s+(?:and|or|&)\s+|\s*/\s*", str(span or ""))
+    names = []
+    for part in parts:
+        name = part.strip(" \"'“”")
+        if not name or len(name.split()) > 3:
+            return []
+        if words_of(name) <= (_COMMON_WORDS | _ANSWER_FILLER | {"them", "any"}):
+            continue
+        names.append(name)
+    return names
+
+
+def skills_named(text_value: str, candidates: Iterable[str]) -> list[str]:
+    """The candidate skills ``text_value`` names, in the order it names them
+    ("Spring Boot" wins over "Spring" when both are candidates)."""
+    lowered = str(text_value or "").casefold()
+    hits = []
+    for skill in candidates:
+        name = _normalize_space(skill)
+        if not name:
+            continue
+        pattern = rf"(?<![a-z0-9+#]){re.escape(name.casefold())}(?![a-z0-9+#])"
+        for found in re.finditer(pattern, lowered):
+            hits.append((found.start(), -len(name), found.end(), name))
+    hits.sort()
+    names: list[str] = []
+    keys: set[str] = set()
+    covered_to = -1
+    for start, _, end, name in hits:
+        if start < covered_to:
+            continue
+        key = canonical_skill_key(name)
+        if key not in keys:
+            keys.add(key)
+            names.append(name)
+        covered_to = end
+    return names
+
+
+def _asked_about(last_assistant: str, candidates: list[str]) -> tuple[list[str], str]:
+    """The skills Eve's last question asked about, and its kind: "unused"
+    (still add it?), "line" (which role for its line), "use" (where did you
+    use it) or "" when it asked nothing of the sort."""
+    said = last_assistant or ""
+    unused = asked_unused_skills(said)
+    if unused:
+        return skills_named(said, candidates) or unused, "unused"
+    for kind, pattern in (
+        ("line", _LINE_ROLE_QUESTION),
+        ("use", _ROLE_QUESTION),
+        ("use", _DID_YOU_USE),
+        ("use", _ASKED_USE),
+    ):
+        asked = pattern.search(said)
+        if asked:
+            span = asked["skill"]
+            return skills_named(span, candidates) or _split_skills(span), kind
+    return [], ""
+
+
+def _entry_choices(resume: dict[str, Any]) -> list[dict[str, Any]]:
+    """The roles a line can go under (projects when there are no roles)."""
+    for section in ("work_experience", "projects"):
+        found = []
+        for index, entry in enumerate(resume.get(section) or []):
+            if not isinstance(entry, dict):
+                continue
+            title = _text(entry, "title", "role", "name")
+            company = _text(entry, "company", "employer")
+            label = f"{title} at {company}" if title and company else title or company
+            if label:
+                found.append({"section": section, "entry": index, "label": label})
+        if found:
+            return found
+    return []
+
+
+def named_entry(
+    text_value: str | None, resume: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The one role (or project) ``text_value`` names, misspelt or cut short
+    ("pontis" is "AI Engineer at PontisOne"); None when none or several fit."""
+    for noun, section in (("role", "work_experience"), ("project", "projects")):
+        if not resume.get(section):
+            continue
+        found = role_answer(
+            text_value, f"Which {noun} did you use it in", resume, "it", within=True
+        )
+        if found:
+            return {"section": found["section"], "entry": found["entry"],
+                    "label": found["label"]}
+    return None
+
+
+def _role_list(choices: list[dict[str, Any]]) -> str:
+    return " or ".join(choice["label"] for choice in choices[:3])
+
+
+def plan_skill_turn(
+    message: str | None,
+    last_assistant: str | None,
+    history: list[dict[str, Any]],
+    resume: dict[str, Any],
+    candidates: list[str],
+    pending: list[str],
+) -> dict[str, Any] | None:
+    """What a resume editor does next with the candidate's answer about a
+    skill, decided from the conversation itself (no model needed).
+
+    Returns ``{"kind": "lines", "skills", "target", "basic"}`` to add each
+    skill (if missing) with a line Eve writes under ``target``;
+    ``{"kind": "skills", "skills", "question", "skills_only"}`` to add the
+    skills only, then ask ``question``; ``{"kind": "ask", "message"}`` to
+    ask before changing anything; None when the model should answer.
+    """
+    text_value = _normalize_space(message)
+    if not text_value or is_plain_question(text_value):
+        return None
+    choices = _entry_choices(resume)
+    basic_keys = basic_skills_from_history(history)
+    asked, kind = _asked_about(last_assistant or "", candidates)
+    target = named_entry(text_value, resume)
+    single = choices[0] if len(choices) == 1 else None
+    skills_only = bool(_SKILLS_ONLY.search(text_value))
+    said_no = bool(_NOT_USED.match(text_value)) or says_no_experience(text_value)
+    said_yes = bool(_YES.match(text_value))
+
+    def narrowed(skills: list[str]) -> list[str]:
+        # "Only Go": the skills they named, out of the ones Eve asked about.
+        named = skills_named(text_value, skills)
+        return named if named and not _PLURAL_REF.search(text_value) else skills
+
+    def basic(skills: list[str]) -> set[str]:
+        return {
+            canonical_skill_key(skill)
+            for skill in skills
+            if kind == "unused" or canonical_skill_key(skill) in basic_keys
+        }
+
+    if asked and kind == "unused":
+        skills = narrowed(asked)
+        if skills_only:
+            return {"kind": "skills", "skills": skills, "question": None,
+                    "skills_only": True}
+        if _NO_WORD.match(text_value):
+            return None  # left off the resume (confirmed_unused_skills)
+        if not (said_yes or target):
+            return None
+        place = target or single
+        if place:
+            return {"kind": "lines", "skills": skills, "target": place,
+                    "basic": basic(skills)}
+        if not choices:
+            return {"kind": "skills", "skills": skills, "question": None,
+                    "skills_only": True}
+        lines = "line" if len(skills) == 1 else "lines"
+        return {
+            "kind": "skills",
+            "skills": skills,
+            "skills_only": False,
+            "question": (
+                f"Which {'project' if choices[0]['section'] == 'projects' else 'role'}"
+                f" should the basic {lines} for {listed(skills)} go under:"
+                f" {_role_list(choices)}?"
+            ),
+        }
+    if asked and kind == "line":
+        skills = narrowed(asked)
+        if skills_only or _NO_WORD.match(text_value):
+            return {"kind": "skills", "skills": skills, "question": None,
+                    "skills_only": True}
+        place = target or (single if said_yes else None)
+        if not place:
+            return None
+        keys = basic(skills)
+        asked_line = _LINE_ROLE_QUESTION.search(last_assistant or "")
+        if asked_line and asked_line["basic"]:
+            keys |= {canonical_skill_key(skill) for skill in skills}
+        return {"kind": "lines", "skills": skills, "target": place, "basic": keys}
+    if asked and kind == "use":
+        skills = narrowed(asked)
+        if skills_only:
+            return {"kind": "skills", "skills": skills, "question": None,
+                    "skills_only": True}
+        if said_no and not target:
+            return {"kind": "ask", "message": unused_skill_question(skills, resume)}
+        if target and not said_no:
+            return {"kind": "lines", "skills": skills, "target": target,
+                    "basic": basic(skills)}
+        if said_yes or (_USED_WORDS.search(text_value) and not said_no):
+            # "Did you use Docker at Acme?" "Yes": the role it named.
+            did_you = _DID_YOU_USE.search(last_assistant or "")
+            place = (
+                named_entry((last_assistant or "")[did_you.end():], resume)
+                if did_you
+                else None
+            ) or single
+            if place:
+                return {"kind": "lines", "skills": skills, "target": place,
+                        "basic": basic(skills)}
+            if choices:
+                noun = "project" if choices[0]["section"] == "projects" else "role"
+                return {
+                    "kind": "ask",
+                    "message": (
+                        f"Nice! Which {noun} did you use {listed(skills)} in:"
+                        f" {_role_list(choices)}?"
+                    ),
+                }
+        return None
+    # No question about a skill just now: "add a line for each skill",
+    # "I used Go and JavaScript at Pontis".
+    named = skills_named(text_value, candidates)
+    wants_line = bool(_ADD_LINE.search(text_value))
+    if wants_line:
+        skills = list(named)
+        if _EVERY_SKILL.search(text_value) or not skills:
+            skills += [s for s in pending if canonical_skill_key(s) not in
+                       {canonical_skill_key(n) for n in skills}]
+        if not skills:
+            return None
+        place = target
+        if place is None:
+            # The role they named a moment ago ("used both at Pontis").
+            for item in reversed(history[-8:]):
+                if item.get("role") == "user":
+                    place = named_entry(str(item.get("content") or ""), resume)
+                    if place:
+                        break
+        place = place or single
+        if place:
+            return {"kind": "lines", "skills": skills, "target": place,
+                    "basic": basic(skills)}
+        if choices:
+            noun = "project" if choices[0]["section"] == "projects" else "role"
+            lines = "line" if len(skills) == 1 else "lines"
+            return {
+                "kind": "ask",
+                "message": (
+                    f"Which {noun} should the {lines} for {listed(skills)} go under:"
+                    f" {_role_list(choices)}?"
+                ),
+            }
+        return None
+    if named and target and _USED_WORDS.search(text_value) and not said_no:
+        if _EDIT_WORDS.search(text_value):
+            return None  # "rename the Python line at Acme": an edit, not a skill
+        entries = resume.get(target["section"]) or []
+        shown = _entry_text(entries[target["entry"]]) if entries else ""
+        fresh = [skill for skill in named if not _mentions_skill(shown, skill)]
+        if fresh:
+            return {"kind": "lines", "skills": fresh, "target": target,
+                    "basic": basic(fresh)}
+    return None
+
+
+def next_skill_question(
+    resume: dict[str, Any],
+    gaps: list[str],
+    pending: list[str],
+    left_off: set[str],
+) -> str | None:
+    """Eve's next step, one skill at a time: the line for a skill already
+    added, else where the candidate used the next missing job skill."""
+    if pending:
+        return experience_line_question(pending[0], resume, lead=False)
+    listed_keys = {canonical_skill_key(str(s)) for s in resume.get("skills") or []}
+    for skill in gaps:
+        key = canonical_skill_key(skill)
+        if key in listed_keys or key in left_off:
+            continue
+        choices = _entry_choices(resume)
+        if not choices:
+            return f"Next up: {skill}. Have you used it anywhere yet?"
+        noun = "project" if choices[0]["section"] == "projects" else "role"
+        if len(choices) == 1:
+            return f"Next up: {skill}. Have you used it in {choices[0]['label']}?"
+        return (
+            f"Next up: {skill}. Have you used {skill} in a {noun}:"
+            f" {_role_list(choices)}? Or not yet?"
+        )
+    return None
 
 
 def confirmed_unused_skills(
@@ -2633,7 +3087,7 @@ def hold_unused_skills(
             and any(_mentions_skill(str(change.get("content") or ""), s) for s in held)
         )
     ]
-    return kept, unused_skill_question(held)
+    return kept, unused_skill_question(held, resume)
 
 
 _FOLLOW_UPS = (
@@ -3115,9 +3569,10 @@ def suggestion_message(changes: list[dict[str, Any]], message: str) -> str:
     if not deciding and not _CLAIMS_DONE.search(message or ""):
         return message
     if len(changes) > 1:
+        items = "\n".join(f"• {_suggestion_item(change)}" for change in changes)
         return (
-            f"Here are {len(changes)} changes I'd make for this job. Approve the"
-            " ones you like below, or tell me what to change."
+            f"Here's what I'd change for this job:\n{items}\nApprove the ones you"
+            " like below, or tell me what to change."
         )
     change = changes[0]
     content = _normalize_space(change.get("content")).lstrip("•-* ")
@@ -3148,6 +3603,24 @@ def suggestion_message(changes: list[dict[str, Any]], message: str) -> str:
         f'How about this line{place}: "{content}"? Approve it below if it looks'
         " right, or tell me how you'd put it."
     )
+
+
+def _suggestion_item(change: dict[str, Any]) -> str:
+    """One proposed change in a few words, the way Eve lists it."""
+    content = _normalize_space(change.get("content")).lstrip("•-* ")
+    original = _normalize_space(change.get("original_text"))
+    action = change.get("action")
+    if action == "add_skill":
+        return f"Add {content} to your skills"
+    if action == "add_detail":
+        where = _normalize_space(change.get("target_entry_identifier"))
+        return f'Add under {where}: "{content}"' if where else f'Add "{content}"'
+    if action == "replace_text":
+        return f'Change "{original}" to "{content}"'
+    if action == "remove_text":
+        return f'Remove "{original}"'
+    described = describe_change(change)
+    return described[:1].upper() + described[1:]
 
 
 def undo_message(undone: list[dict[str, Any]]) -> str:

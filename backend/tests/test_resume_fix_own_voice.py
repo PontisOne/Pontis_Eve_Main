@@ -192,7 +192,7 @@ async def test_a_reworded_role_question_still_reads_the_answer(
         }
     )
 
-    async def write(_client, _model, skill, entry, telemetry=None):
+    async def write(_client, _model, skill, entry, telemetry=None, **_options):
         return "Deployed n8n workflows on Kubernetes for client automations."
 
     monkeypatch.setattr(router, "resume_fix_write_skill_line", write)

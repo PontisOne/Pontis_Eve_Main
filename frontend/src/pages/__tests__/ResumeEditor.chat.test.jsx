@@ -102,6 +102,7 @@ describe("ResumeEditor Fix My Resume chat", () => {
     expect(byTestId(container, "eve-suggestion-before").textContent).toBe(rewrite.original_text);
 
     axios.post
+      .mockResolvedValueOnce({ data: { message: "Done, your summary now says platform services. What next?", document_changes: [] } })
       .mockResolvedValueOnce({ data: { match_score: 58, profile: { candidate_id: "candidate-1" }, recommendation_resume: { applied_document_change_ids: [rewrite.change_id], applied_document_changes: [rewrite], parsed_resume: { ...resume, bio: rewrite.content } } } })
       .mockResolvedValueOnce({ data: { claim_id: "claim-next" } });
     await act(async () => { button(container, "Apply to Resume").click(); });
@@ -116,6 +117,11 @@ describe("ResumeEditor Fix My Resume chat", () => {
 
     expect(byTestId(container, "match-score-delta").textContent).toBe("+8 points since you started");
     expect(byTestId(container, "match-score-impact").textContent).toContain("Rewrote your summary");
+    // Eve answers the approval and moves on, in the chat.
+    const approval = axios.post.mock.calls.find(([url, body]) => url.endsWith("/resume-chat") && body.approved_change_ids);
+    expect(approval[1].approved_change_ids).toEqual([rewrite.change_id]);
+    expect(approval[1].message).toMatch(/^Approved: /);
+    expect(byTestId(container, "eve-chat-history").textContent).toContain("Done, your summary now says platform services.");
     await unmount();
   });
 
@@ -159,6 +165,7 @@ describe("ResumeEditor Fix My Resume chat", () => {
   it("explains when the edited resume no longer qualifies for the job", async () => {
     chatPayload = { ...chatPayload, pending_suggestion: { document_changes: [rewrite], resume_changes: { bio: rewrite.content } } };
     axios.post
+      .mockResolvedValueOnce({ data: { message: "Done, your summary now says platform services. What next?", document_changes: [] } })
       .mockResolvedValueOnce({ data: { match_score: 50, score_delta: 0, eligibility_warning: "The experience on this resume is outside the range this job asks for.", profile: { candidate_id: "candidate-1" } } })
       .mockResolvedValueOnce({ data: { claim_id: "claim-next" } });
     const { container, unmount } = await renderEditor();
@@ -235,6 +242,7 @@ describe("ResumeEditor Fix My Resume chat", () => {
   it("applies the latest approved change when the candidate answers yes", async () => {
     chatPayload = { ...chatPayload, pending_suggestion: { document_changes: [rewrite], resume_changes: { bio: rewrite.content } } };
     axios.post
+      .mockResolvedValueOnce({ data: { message: "Done, your summary is updated. Next up: Kubernetes. Have you used it?", document_changes: [] } })
       .mockResolvedValueOnce({ data: { match_score: 57, profile: { candidate_id: "candidate-1" } } })
       .mockResolvedValueOnce({ data: { claim_id: "claim-next" } });
     const { container, unmount } = await renderEditor();
@@ -244,7 +252,10 @@ describe("ResumeEditor Fix My Resume chat", () => {
 
     expect(matchSaves()).toHaveLength(1);
     expect(matchSaves()[0][1].profile_updates.document_changes).toEqual([rewrite]);
-    expect(byTestId(container, "eve-chat-history").textContent).toContain("updating your match score");
+    // The yes goes to Eve with what it approved; she moves on to the next gap.
+    const [, body] = axios.post.mock.calls.find(([url]) => url.endsWith("/resume-chat"));
+    expect(body.approved_change_ids).toEqual([rewrite.change_id]);
+    expect(byTestId(container, "eve-chat-history").textContent).toContain("Next up: Kubernetes");
     await unmount();
   });
 
@@ -374,6 +385,7 @@ describe("ResumeEditor Fix My Resume chat", () => {
     const skill = { ...rewrite, change_id: "22222222-2222-4222-8222-222222222222", section: "skills", action: "add_skill", original_text: null, content: "Docker" };
     chatPayload = { ...chatPayload, pending_suggestion: { document_changes: [skill], resume_changes: { skills: ["Python", "Docker"] } } };
     axios.post
+      .mockResolvedValueOnce({ data: { message: "Done, Docker is in.", document_changes: [] } })
       .mockResolvedValueOnce({ data: {
         match_score: 50,
         unplaced_change_ids: [skill.change_id],
