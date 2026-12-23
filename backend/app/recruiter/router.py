@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import jwt
 from fastapi import APIRouter, Cookie, Form, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, HttpUrl, field_validator
 from sqlalchemy import text
 
 from app.db.infrastructure import SessionLocal
@@ -46,7 +46,25 @@ class JobIn(BaseModel):
     employment_type: str | None = None
     remote_policy: str = "unknown"
     salary_range: str | None = None
-    job_url: str | None = None
+    job_url: HttpUrl
+
+    @field_validator("job_url")
+    @classmethod
+    def require_http_application_url(cls, value: HttpUrl) -> HttpUrl:
+        if value.scheme not in {"http", "https"}:
+            raise ValueError("Application URL must use http or https.")
+        return value
+
+
+class JobUrlUpdate(BaseModel):
+    job_url: HttpUrl
+
+    @field_validator("job_url")
+    @classmethod
+    def require_http_application_url(cls, value: HttpUrl) -> HttpUrl:
+        if value.scheme not in {"http", "https"}:
+            raise ValueError("Application URL must use http or https.")
+        return value
 
 @router.post("/sign-in")
 async def sign_in(email: str = Form(...)):
@@ -75,7 +93,7 @@ async def logout():
 async def jobs(eve_recruiter_session: str | None = Cookie(default=None)):
     _claims(eve_recruiter_session)
     async with SessionLocal() as db:
-        rows = (await db.execute(text("""SELECT id, title, location, created_at, status, job_status FROM job_descriptions WHERE LOWER(created_by_source) = 'recruiter_portal' ORDER BY created_at DESC"""))).mappings().all()
+        rows = (await db.execute(text("""SELECT id, title, location, job_url, created_at, status, job_status FROM job_descriptions WHERE LOWER(created_by_source) = 'recruiter_portal' ORDER BY created_at DESC"""))).mappings().all()
     return {"jobs": [dict(row) for row in rows]}
 
 @router.post("/jobs")
@@ -101,3 +119,25 @@ async def create_job(payload: JobIn, eve_recruiter_session: str | None = Cookie(
         await enqueue_indexing_work(db, job_id, operation="upsert", lock_held=True)
         await db.commit()
     return {"id": job_id, "indexing_status": "pending", "duplicate": False}
+
+
+@router.patch("/jobs/{job_id}")
+async def update_job_url(job_id: str, payload: JobUrlUpdate, eve_recruiter_session: str | None = Cookie(default=None)):
+    _claims(eve_recruiter_session)
+    try:
+        canonical_job_id = str(uuid.UUID(job_id))
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid job ID.") from exc
+    async with SessionLocal() as db:
+        result = await db.execute(text("""
+            UPDATE job_descriptions
+            SET job_url = :job_url, updated_at = NOW()
+            WHERE id = CAST(:job_id AS UUID)
+              AND LOWER(created_by_source) = 'recruiter_portal'
+            RETURNING id, job_url
+        """), {"job_id": canonical_job_id, "job_url": str(payload.job_url)})
+        row = result.mappings().first()
+        if not row:
+            raise HTTPException(404, "Recruiter job was not found.")
+        await db.commit()
+    return {"id": str(row["id"]), "job_url": row["job_url"]}
