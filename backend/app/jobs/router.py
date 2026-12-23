@@ -1147,6 +1147,17 @@ async def get_candidate_jobs(
             },
         )
 
+    # Explicit application context is allowed to proceed even when there is no
+    # committed recommendation batch. The selected job still goes through the
+    # existing public-visibility and opportunity-type checks below.
+    apply_context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
+    apply_job_id = None
+    if isinstance(apply_context, dict) and apply_context.get("source") in {"linkedin", "recruiter_link"}:
+        candidate_job_id = apply_context.get("job_id")
+        if isinstance(candidate_job_id, str) and candidate_job_id.strip():
+            apply_job_id = candidate_job_id.strip()
+    has_explicit_application_context = apply_job_id is not None
+
     from candidate_job_matching_service import (
         stored_recommendation_experience_eligibility,
     )
@@ -1191,7 +1202,11 @@ async def get_candidate_jobs(
             batch_state = {**batch_state, "state": "stale_refresh_pending"}
     if serving_previous_batch and response is not None:
         response.headers["X-Recommendation-Freshness"] = batch_state["state"]
-    if batch_state["state"] != "fresh" and not serving_previous_batch:
+    if (
+        batch_state["state"] != "fresh"
+        and not serving_previous_batch
+        and not has_explicit_application_context
+    ):
         get_diagnostics["get_success"] = True
         get_diagnostics["stale_recommendation_rows"] = batch_state["legacy_row_count"]
         if response is not None:
@@ -1368,8 +1383,6 @@ async def get_candidate_jobs(
     # current ranked batch, so include that row after the same visibility and
     # eligibility checks.  This does not create jobs or expose the context to
     # any other candidate.
-    apply_context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
-    apply_job_id = apply_context.get("job_id") if isinstance(apply_context, dict) and apply_context.get("source") in {"linkedin", "recruiter_link"} else None
     if apply_job_id:
         async with SessionLocal() as db:
             target_result = await db.execute(text(f"""
