@@ -168,9 +168,9 @@ async def test_app_words_are_said_in_eves_voice_and_kept_for_checks(
     said = "Kafka's in your skills now. Did you use it at Acme Pay?"
     assert result["message"] == said
     # No stock closing line in the facts Eve retells.
-    assert seen == [
-        "Done, I added Kafka to your skills. Did you use Kafka at Acme Pay?"
-    ]
+    assert len(seen) == 1
+    assert seen[0].startswith("Done, I added Kafka to your skills; added")
+    assert seen[0].endswith("Have you used it in Backend Engineer at Acme Pay?")
     stored = store[-1]
     assert stored["content"] == result["message"]
     assert stored["facts"] == seen[0]

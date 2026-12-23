@@ -707,7 +707,7 @@ def test_only_a_past_claim_without_a_question_counts_as_done():
     assert not chat.claims_done("I added it before. Which role was it?")
 
 
-def test_eve_cannot_invent_what_the_candidate_did():
+def test_a_skill_line_eve_wrote_waits_for_approval_without_asking_what_they_did():
     detail = {
         "section": "work_experience",
         "action": "add_detail",
@@ -721,14 +721,12 @@ def test_eve_cannot_invent_what_the_candidate_did():
     questions: list[str] = []
     said = "add a line regarding kubernetes in freelance"
 
-    assert (
-        chat.finalize_changes(
-            [detail], ROLES, said, latest_message=said, questions=questions
-        )
-        == []
+    # Eve writes skill lines herself: she never asks them to describe it.
+    [kept] = chat.finalize_changes(
+        [detail], ROLES, said, latest_message=said, questions=questions
     )
-    assert len(questions) == 1
-    assert questions[0].startswith("What did you do with Kubernetes in ")
+    assert kept["direct"] is False  # her own wording: the candidate approves it
+    assert questions == []
 
     told = "I deployed client n8n workflows on kubernetes clusters"
     [line] = chat.finalize_changes(

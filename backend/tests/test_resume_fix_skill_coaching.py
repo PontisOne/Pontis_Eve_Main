@@ -331,3 +331,116 @@ def test_only_the_newest_suggestion_stays_open():
     pending = chat.pending_suggestion(history, RESUME, set(), set())
     # Rust is replaced; Go stays, since the new line is about it.
     assert [c["change_id"] for c in pending["document_changes"]] == ["n", "s"]
+
+
+# --- "add it": the skill and its line at once, used or not --------------------
+
+OPENING = (
+    "Hi Vaibhav, your match score is 67%. Gaps: Kubernetes, Docker, Kafka."
+    " Have you used Docker in a project or at work?"
+)
+
+
+@pytest.fixture
+def docker_gaps(monkeypatch):
+    monkeypatch.setattr(
+        router,
+        "_resume_chat_gap_skills",
+        lambda _context: ["Kubernetes", "Docker", "Kafka"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_yes_add_it_adds_the_skill_and_a_line_without_more_questions(
+    chat_env,  # noqa: F811
+    docker_gaps,
+    lines,
+):
+    store, calls, _replies = chat_env
+    _eve(store, OPENING)
+
+    result = await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(
+            message="yes i have used it add it to my skills", resume=RESUME
+        ),
+    )
+
+    assert calls == []
+    assert lines == [("Docker", "PontisOne", False)]
+    made = [(c["action"], c["direct"]) for c in result["document_changes"]]
+    assert made == [("add_skill", True), ("add_detail", True)]
+    # Eve chose the latest role herself, so she says where it went.
+    assert "under PontisOne" in result["message"]
+    assert "another role fits better" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_add_it_to_my_pontis_experience_uses_the_skill_asked_before(
+    chat_env,  # noqa: F811
+    docker_gaps,
+    lines,
+):
+    store, calls, _replies = chat_env
+    _eve(store, OPENING)
+    store.append(
+        {
+            "id": "u",
+            "role": "user",
+            "content": "yes i have used it",
+            "document_changes": [],
+        }
+    )
+    _eve(store, "Where did you use it, and in which section should it go?")
+
+    result = await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(
+            message="add it to my pontis experience and in skills", resume=RESUME
+        ),
+    )
+
+    assert calls == []
+    assert lines == [("Docker", "PontisOne", False)]
+    assert [c["action"] for c in result["document_changes"]] == [
+        "add_skill",
+        "add_detail",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_add_it_for_me_without_having_used_it_writes_a_basic_line(
+    chat_env,  # noqa: F811
+    docker_gaps,
+    lines,
+):
+    store, calls, _replies = chat_env
+    _eve(
+        store,
+        "Got it. What did you do with Docker in your PontisOne role? Tell me in a"
+        " few words and I'll write the line from that.",
+    )
+
+    result = await router.resume_chat(
+        "cand",
+        "rec",
+        router.ResumeChatRequest(
+            message="i have not done anything but i know it. add it for me",
+            resume=RESUME,
+        ),
+    )
+
+    # No refusal, no "describe it": the skill and a basic line go in.
+    assert calls == []
+    assert lines == [("Docker", "PontisOne", True)]
+    assert all(c["direct"] for c in result["document_changes"])
+
+
+def test_the_opening_says_the_score_as_a_percent():
+    context = {"matching": {"match_score": 0.67}}
+    assert (
+        router._score_as_percent("your match score is 0.67. Gaps", context)
+        == "your match score is 67%. Gaps"
+    )
