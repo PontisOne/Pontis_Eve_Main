@@ -125,6 +125,12 @@ def chat_env(monkeypatch):
         return None
 
     monkeypatch.setattr(router, "_say_like_eve", keep_the_app_words)
+
+    async def no_written_line(*_args, **_kwargs):
+        # No model call for a skill line here: the plain line stands in.
+        return None
+
+    monkeypatch.setattr(router, "resume_fix_write_skill_line", no_written_line)
     return store, eve_calls, replies
 
 
@@ -684,7 +690,9 @@ async def test_reply_does_not_promise_a_change_that_was_dropped(chat_env):
     )
 
     result = await router.resume_chat(
-        "cand", "rec", router.ResumeChatRequest(message="Add Kubernetes", resume=RESUME)
+        "cand",
+        "rec",
+        router.ResumeChatRequest(message="I know Kubernetes well", resume=RESUME),
     )
 
     assert result["document_changes"] == []

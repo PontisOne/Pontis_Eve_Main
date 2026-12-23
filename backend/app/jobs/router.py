@@ -1940,6 +1940,21 @@ async def _write_skill_line(
     }
 
 
+def _score_as_percent(message: str, context: dict[str, Any]) -> str:
+    """ "Your match score is 0.67" said the way people read it: "67%"."""
+    raw = (context.get("matching") or {}).get("match_score")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return message
+    if not 0 < value <= 1:
+        return message
+    percent = f"{round(value * 100)}%"
+    # 0.67, 0.670 or .67, as a whole number (not part of a longer one).
+    pattern = rf"(?<![\d.])0?\.{round(value * 100):02d}0*(?![\d.]*\d)"
+    return re.sub(pattern, percent, message)
+
+
 def _resume_chat_gap_skills(context: dict[str, Any]) -> list[str]:
     """The job's skills the resume does not show yet, required ones first."""
     matching = context.get("matching") or {}
@@ -2105,7 +2120,7 @@ async def get_resume_chat(
     if not history:
         try:
             reply = await _ask_eve(candidate_id, rec_id, context, [], None)
-            opening = reply["message"]
+            opening = _score_as_percent(reply["message"], context)
         except Exception as exc:
             logger.warning(
                 "Resume chat opening fell back for candidate %s: %s",
@@ -2527,6 +2542,7 @@ async def resume_chat(
     )
     asked_message: str | None = None
     plan_question: str | None = None
+    plan_note: str | None = None
     written = None
     if plan and plan["kind"] == "ask":
         asked_message = plan["message"]
@@ -2561,6 +2577,7 @@ async def resume_chat(
                 f" {next_question([]) or 'What should we work on next?'}"
             )
     elif plan and plan["kind"] == "lines":
+        plan_note = plan.get("note")
         written = await _skill_lines_reply(
             candidate_id, rec_id, plan, current_resume, added_skills, request.message
         )
@@ -2939,6 +2956,9 @@ async def resume_chat(
             or own
             or (next_question(changes) if plan is not None else None)
         )
+        if plan_note:
+            # Eve picked the role herself: she says where, and moves on.
+            follow_up = f"{plan_note} {follow_up or ''}".strip()
         message = resume_fix_direct_edit_message(done, follow_up, turn)
         # Without the stock closing line: Eve adds her own next step.
         plain_facts = resume_fix_direct_edit_message(

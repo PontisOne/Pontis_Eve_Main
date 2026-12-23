@@ -424,12 +424,16 @@ async def test_a_skill_the_candidate_names_is_added_and_eve_asks_the_role(
 
     result = await router.resume_chat("cand", "rec", request)
 
-    [edit] = result["document_changes"]
-    assert result["direct_change_ids"] == [edit["change_id"]]
+    # Asked to add it: the skill and a line for it under the role, at once.
+    skill, line = result["document_changes"]
+    assert (skill["action"], line["action"], line["target_entry"]) == (
+        "add_skill",
+        "add_detail",
+        0,
+    )
+    assert result["direct_change_ids"] == [skill["change_id"], line["change_id"]]
     assert result["approval_required"] is False
-    # Eve's own words name the edit, so they stand; the question where the
-    # skill was used is still asked.
-    assert result["message"] == "Added Kafka. Did you use Kafka at Acme Pay?"
+    assert "Did you use Kafka" not in result["message"]
 
 
 @pytest.mark.asyncio
@@ -448,7 +452,9 @@ async def test_a_reply_that_does_not_name_the_edit_gets_the_app_words(
     result = await router.resume_chat("cand", "rec", request)
 
     assert result["message"] == (
-        "Done, I added Kafka to your skills. Did you use Kafka at Acme Pay?"
+        "Done, I added Kafka to your skills; added"
+        f' "{chat.skill_line_fallback("Kafka")}" under Acme Pay. Next up: Kubernetes.'
+        " Have you used it in Backend Engineer at Acme Pay?"
     )
 
 

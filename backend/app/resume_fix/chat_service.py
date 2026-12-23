@@ -1642,7 +1642,15 @@ def _validate_change(
             )
         if _find_once(_entry_text(entry), content):
             raise ValueError("line is already in that entry")
-        if not direct and not _line_supported(
+        about_skill = any(
+            _mentions_skill(content, str(name))
+            for name in [
+                *(current_resume.get("skills") or []),
+                *([asked_role["skill"].strip(" \"'")] if asked_role else []),
+            ]
+            if str(name).strip()
+        ) or bool(_WHAT_DID.search(last_assistant or ""))
+        if not direct and not about_skill and not _line_supported(
             content,
             # The route passes what the candidate said; without it, the
             # trusted record stands in.
@@ -2486,6 +2494,9 @@ def describe_change(change: dict[str, Any]) -> str:
         return f'changed "{original}" to "{content}"{where}'
     if action == "add_skill":
         return f"added {content} to your skills"
+    where = _normalize_space(change.get("target_entry_identifier"))
+    if action == "add_detail" and where and change.get("section") in ENTRY_SECTIONS:
+        return f'added "{content.lstrip("•·*- ")}" under {where}'
     return f'added "{content.lstrip("•·*- ")}"'
 
 
@@ -2711,6 +2722,27 @@ _ADD_LINE = re.compile(
     r"points?)\b",
     re.IGNORECASE,
 )
+# "Add it", "put Docker in my Pontis role", "add it for me".
+_ADD_REQUEST = re.compile(r"\b(?:add|put|include|insert|mention|show)\b", re.IGNORECASE)
+# Other parts of the resume: the model handles those.
+_OTHER_PART = re.compile(
+    r"\b(?:summary|headline|education|certifications?|header|title|name|email|"
+    r"phone)\b",
+    re.IGNORECASE,
+)
+_REFERS = re.compile(r"\b(?:it|this|that|them|these|those|both)\b", re.IGNORECASE)
+# "I have not done anything but I know it": knows it, has not used it.
+_ONLY_KNOWS = re.compile(
+    r"\b(?:(?:not|never|haven'?t|didn'?t)\s+(?:done|built|worked|used|made)\s+"
+    r"(?:anything|it|on\s+it|with\s+it)|(?:only|just)\s+know|i\s+know\s+(?:it|"
+    r"about\s+it|the\s+basics)|(?:still\s+)?learning\s+it|learnt\s+it|"
+    r"learned\s+it)\b",
+    re.IGNORECASE,
+)
+_WHAT_DID = re.compile(
+    r"\bwhat\s+did\s+you\s+do\s+with\s+(?P<skill>.+?)\s+(?:in|at|there|for)\b",
+    re.IGNORECASE,
+)
 _EDIT_WORDS = re.compile(
     r"\b(?:change|rename|remove|delete|replace|rewrite|reword|fix|correct|move|"
     r"undo|drop|edit|update)\b",
@@ -2784,6 +2816,7 @@ def _asked_about(last_assistant: str, candidates: list[str]) -> tuple[list[str],
         ("use", _ROLE_QUESTION),
         ("use", _DID_YOU_USE),
         ("use", _ASKED_USE),
+        ("use", _WHAT_DID),
     ):
         asked = pattern.search(said)
         if asked:
@@ -2869,6 +2902,32 @@ def plan_skill_turn(
             canonical_skill_key(skill)
             for skill in skills
             if kind == "unused" or canonical_skill_key(skill) in basic_keys
+        }
+
+    added = _explicit_add(
+        text_value, last_assistant or "", history, resume, candidates, asked, choices
+    )
+    if added is not None:
+        skills, place, defaulted = added
+        if skills_only:
+            return {"kind": "skills", "skills": skills, "question": None,
+                    "skills_only": True}
+        if place is None:
+            return None
+        keys = basic(skills)
+        if said_no or _ONLY_KNOWS.search(text_value):
+            keys |= {canonical_skill_key(skill) for skill in skills}
+        return {
+            "kind": "lines",
+            "skills": skills,
+            "target": place,
+            "basic": keys,
+            "note": (
+                f"I put the line under {place['label']}; tell me if another role"
+                " fits better."
+                if defaulted and len(choices) > 1
+                else None
+            ),
         }
 
     if asked and kind == "unused":
@@ -2986,6 +3045,91 @@ def plan_skill_turn(
             return {"kind": "lines", "skills": fresh, "target": target,
                     "basic": basic(fresh)}
     return None
+
+
+_SKILL_AFTER = re.compile(
+    r"\b(?:add|put|include|insert|mention|know|knew|used|use|using|learn(?:ing|t|"
+    r"ed)?|with|about)\s+(?P<skill>[A-Za-z][\w+#/-]*(?:\.[\w+#]+)*"
+    r"(?:\s(?-i:[A-Z])[\w.+#/-]*)?)",
+    re.IGNORECASE,
+)
+_NOT_A_SKILL = {
+    "skill", "skills", "me", "anything", "something", "nothing", "them", "line",
+    "lines", "experience", "role", "job", "work", "project", "resume", "here",
+    "please", "pls", "also", "too", "now", "just", "only", "much", "basics",
+}
+
+
+def _skill_word(text_value: str, resume: dict[str, Any]) -> list[str]:
+    """The skill a message names when it is not one Eve knows of yet."""
+    for found in _SKILL_AFTER.finditer(text_value):
+        word = found["skill"].strip(" ,.")
+        if not word or words_of(word) & (
+            _COMMON_WORDS | _ANSWER_FILLER | _NOT_A_SKILL
+        ) or named_entry(word, resume):
+            continue
+        return [word if not word.isalpha() or not word.islower() else word.title()]
+    return []
+
+
+def _explicit_add(
+    text_value: str,
+    last_assistant: str,
+    history: list[dict[str, Any]],
+    resume: dict[str, Any],
+    candidates: list[str],
+    asked: list[str],
+    choices: list[dict[str, Any]],
+) -> tuple[list[str], dict[str, Any] | None, bool] | None:
+    """ "Add it", "add Docker to my Pontis experience and skills", "add it for
+    me": the candidate asked for the skill, so it goes in with its line, used
+    or not. Returns (skills, role, whether Eve picked the role herself), or
+    None when this is not a request to add a skill."""
+    if (
+        not _ADD_REQUEST.search(text_value)
+        or _EDIT_WORDS.search(text_value)
+        or _OTHER_PART.search(text_value)
+        or _EVERY_SKILL.search(text_value)
+        # "Add to Acme Pay: Mentored two interns": their own words.
+        or re.search(r"[:\"“]", text_value)
+    ):
+        return None
+    listed_keys = {canonical_skill_key(str(s)) for s in resume.get("skills") or []}
+    skills = skills_named(text_value, candidates)
+    if not skills and _REFERS.search(text_value):
+        # "It": the skill Eve was just asking about, a turn or two back.
+        said = [last_assistant] + [
+            asked_text(item)
+            for item in reversed(history[-6:])
+            if item.get("role") == "assistant"
+        ]
+        for text_said in said:
+            found, _ = _asked_about(text_said, candidates)
+            skills = found or [
+                skill
+                for skill in skills_named(text_said, candidates)
+                if canonical_skill_key(skill) not in listed_keys
+            ][:1]
+            if skills:
+                break
+        skills = list(asked) or skills
+    if not skills:
+        # A skill the job does not list: "add Terraform", "I know kafka".
+        skills = _skill_word(text_value, resume)
+        if not skills:
+            return None
+    place = named_entry(text_value, resume) or named_entry(last_assistant, resume)
+    if place is None:
+        # The role they named a moment ago.
+        for item in reversed(history[-6:]):
+            if item.get("role") == "user":
+                place = named_entry(str(item.get("content") or ""), resume)
+                if place:
+                    break
+    if place is not None or not choices:
+        return skills, place, False
+    # Not named: the latest role, as an editor would; Eve says where it went.
+    return skills, choices[0], True
 
 
 def next_skill_question(
