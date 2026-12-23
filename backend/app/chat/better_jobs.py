@@ -192,8 +192,27 @@ NONE_TEXT = "There aren't any new matches for your current preferences right now
 DECLINE_TEXT = "No problem, your preferences stay as they are."
 PENDING_TEXT = (
     "I'm pulling a fresh set of matches for you, leaving out the ones you've "
-    "already seen. They'll appear in your New jobs tab in a minute or two. "
-    "Is there anything else you'd like me to look out for?"
+    "already seen. It takes a minute or two, and I'll tell you here as soon "
+    "as it's done. Is there anything else you'd like me to look out for?"
+)
+# A search that finished after Eve's reply: what it found, said in the chat.
+LATE_FOUND_TEXT = (
+    "Your fresh search is done: I found {count}, and {they_are} in your New "
+    "jobs tab now. The ones you'd already seen moved to Earlier matches. "
+    "Want me to walk you through {them}?"
+)
+LATE_NONE_TEXT = (
+    "Your fresh search is done, but there aren't any new matches for your "
+    "current preferences right now, so your current matches stay in New jobs. "
+    "I'll keep looking and tell you here when stronger ones arrive. Would you "
+    "like to widen anything, like another city or remote roles?"
+)
+LATE_FAILED_TEXT = (
+    "Your fresh search didn't finish this time, so your current matches stay "
+    "in New jobs. Ask me again in a few minutes and I'll run it again."
+)
+ALREADY_SET_TEXT = (
+    "{items} {is_are} already in your preferences, so nothing to change there. "
 )
 BUSY_TEXT = (
     "I'm already updating your matches right now, so give it a minute and "
@@ -725,12 +744,14 @@ async def widen_options(
     return options[:2]
 
 
-async def fresh_search(candidate_id: str) -> tuple[str, int]:
+async def fresh_search(
+    candidate_id: str, session_id: str | None = None
+) -> tuple[str, int]:
     """Search for unseen strict matches: (found|none|pending|busy|failed, count).
 
     On success the matches the candidate had seen are replaced. Past the
     timeout the search keeps running in the background and still replaces
-    them when it finishes.
+    them when it finishes; Eve then says in the chat what it found.
     """
     import candidate_job_matching_service as matcher
 
@@ -765,7 +786,53 @@ async def fresh_search(candidate_id: str) -> tuple[str, int]:
     try:
         return await asyncio.wait_for(asyncio.shield(task), SEARCH_TIMEOUT_SECONDS)
     except TimeoutError:
+        if session_id:
+            # The reply went out first: Eve reports the result once it lands.
+            report = asyncio.ensure_future(
+                _report_late_result(task, candidate_id, session_id)
+            )
+            _running.add(report)
+            report.add_done_callback(_running.discard)
         return "pending", 0
+
+
+def late_result_message(status: str, count: int) -> dict[str, Any]:
+    """Eve's chat message for a search that finished after her reply."""
+    if status == "found":
+        return {
+            "role": "assistant",
+            "content": LATE_FOUND_TEXT.format(**count_words(count)),
+            "kind": NEW_MATCHES_KIND,
+        }
+    if status == "none":
+        # She promised to keep looking: the follow-up says when matches arrive.
+        return {"role": "assistant", "content": LATE_NONE_TEXT, **_wait_fields()}
+    return {"role": "assistant", "content": LATE_FAILED_TEXT}
+
+
+async def _report_late_result(
+    task: asyncio.Future[tuple[str, int]], candidate_id: str, session_id: str
+) -> None:
+    """Add Eve's message about a late search to the chat, best effort."""
+    try:
+        status, count = await task
+        message = late_result_message(status, count)
+        if status == "busy":
+            return  # another refresh is running; its own results show up
+        session_factory = eve_v3._service().SessionLocal
+        async with session_factory() as db:
+            async with db.begin():
+                # The chat turn's lock: a reply and this note never overwrite
+                # each other.
+                await db.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                    {"key": f"eve-chat:{candidate_id}:{session_id}"},
+                )
+                await eve_v3._append_assistant_message(
+                    db, candidate_id, session_id, message
+                )
+    except Exception:
+        logger.warning("[better-jobs] late search result not reported", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -832,16 +899,19 @@ async def _search_reply(
     *,
     done: str = "",
     profile_edits: Any = None,
+    session_id: str | None = None,
+    note: str = "",
 ) -> TurnResult:
-    """Search for unseen matches; ``done`` says what Eve changed first."""
-    lead = f"Done, I've {done}. " if done else ""
-    status, count = await fresh_search(candidate_id)
+    """Search for unseen matches; ``done`` says what Eve changed first,
+    ``note`` anything else she says before the result."""
+    lead = (f"Done, I've {done}. " if done else "") + note
+    status, count = await fresh_search(candidate_id, session_id)
     if status == "found":
         words = count_words(count)
         reply = (
             CHANGED_FOUND_TEXT.format(done=done, **words)
             if done
-            else eve_v3._choose_wording(FOUND_TEMPLATES).format(**words)
+            else note + eve_v3._choose_wording(FOUND_TEMPLATES).format(**words)
         )
         return TurnResult(reply, jobs_refresh="done", profile_edits=profile_edits)
     if status == "pending":
@@ -875,6 +945,7 @@ async def _apply(
     raw: dict[str, Any],
     preferences: dict[str, Any],
     run_profile_commands: Callable[[str], Awaitable[Any]],
+    session_id: str | None = None,
 ) -> TurnResult:
     """The candidate said yes: make the changes, then search."""
     edits = None
@@ -899,8 +970,41 @@ async def _apply(
                 NOTES_SAVE_FAILED_TEXT, _confirm_fields(remaining), profile_edits=edits
             )
     return await _search_reply(
-        context, candidate_id, preferences, done=plan.done(), profile_edits=edits
+        context,
+        candidate_id,
+        preferences,
+        done=plan.done(),
+        profile_edits=edits,
+        session_id=session_id,
     )
+
+
+# Short forms people type for cities they already chose.
+_PLACE_ALIASES = {
+    "hyd": "hyderabad", "blr": "bengaluru", "bangalore": "bengaluru",
+    "bombay": "mumbai", "gurgaon": "gurugram", "madras": "chennai",
+    "calcutta": "kolkata", "poona": "pune", "ncr": "delhi",
+}  # fmt: skip
+
+
+def already_set(message: str, preferences: dict[str, Any]) -> list[str]:
+    """What the candidate asks for that their preferences already have
+    ("roles in hyd" when Hyderabad is a preferred location)."""
+    words = {
+        _PLACE_ALIASES.get(word, word)
+        for word in re.findall(r"[a-z][a-z.+#-]*", (message or "").casefold())
+    }
+    lowered = f" {' '.join(sorted(words))} {(message or '').casefold()} "
+    found: list[str] = []
+    for key in ("preferred_locations", "preferred_roles", "preferred_industries"):
+        value = preferences.get(key)
+        for item in value if isinstance(value, list) else [value] if value else []:
+            name = " ".join(str(item or "").split())
+            alias = _PLACE_ALIASES.get(name.casefold(), name.casefold())
+            pattern = rf"(?<![a-z]){re.escape(name.casefold())}(?![a-z])"
+            if name and (alias in words or re.search(pattern, lowered)):
+                found.append(name)
+    return list(dict.fromkeys(found))
 
 
 async def handle_turn(
@@ -950,7 +1054,12 @@ async def handle_turn(
 
     if choice is not None:
         return await _widen(
-            choice, context, candidate_id, preferences, run_profile_commands
+            choice,
+            context,
+            candidate_id,
+            preferences,
+            run_profile_commands,
+            session_id=session_id,
         )
 
     attempt = int(step.get("attempt") or 1) if step else 0
@@ -958,7 +1067,13 @@ async def handle_turn(
         proposed = Plan.from_fields(step.get("plan"))
         if _short(message) and _ACCEPT.match(message):
             return await _apply(
-                proposed, context, candidate_id, raw, preferences, run_profile_commands
+                proposed,
+                context,
+                candidate_id,
+                raw,
+                preferences,
+                run_profile_commands,
+                session_id=session_id,
             )
         if _short(message) and _DECLINE.match(message):
             return TurnResult(CONFIRM_DECLINED_TEXT, _ask_fields(MAX_ASKS))
@@ -988,6 +1103,18 @@ async def handle_turn(
             )
             if plan.changes:
                 return _proposal(plan)
+            known = already_set(message, preferences)
+            if known:
+                return await _search_reply(
+                    context,
+                    candidate_id,
+                    preferences,
+                    session_id=session_id,
+                    note=ALREADY_SET_TEXT.format(
+                        items=and_join(known),
+                        is_are="is" if len(known) == 1 else "are",
+                    ),
+                )
         return TurnResult(eve_v3._choose_wording(ASK_TEMPLATES), _ask_fields(1))
 
     # Their answer to "what's not working with the current ones?"
@@ -1001,8 +1128,23 @@ async def handle_turn(
     )
     if plan.changes:
         return _proposal(plan)
+    known = already_set(message, preferences)
+    if known:
+        # "Roles in Hyderabad" and Hyderabad is already a preference: nothing
+        # to change, so search now instead of asking again.
+        return await _search_reply(
+            context,
+            candidate_id,
+            preferences,
+            session_id=session_id,
+            note=ALREADY_SET_TEXT.format(
+                items=and_join(known), is_are="is" if len(known) == 1 else "are"
+            ),
+        )
     if plan.just_search or attempt >= MAX_ASKS:
-        return await _search_reply(context, candidate_id, preferences)
+        return await _search_reply(
+            context, candidate_id, preferences, session_id=session_id
+        )
     return TurnResult(CLARIFY_TEXT, _ask_fields(attempt + 1))
 
 
@@ -1012,6 +1154,7 @@ async def _widen(
     candidate_id: str,
     preferences: dict[str, Any],
     run_profile_commands: Callable[[str], Awaitable[Any]],
+    session_id: str | None = None,
 ) -> TurnResult:
     """Their yes or no to Eve's offer to widen the search."""
     if not choice:
@@ -1021,7 +1164,7 @@ async def _widen(
     if not getattr(outcome, "applied", False):
         return TurnResult(EDIT_FAILED_TEXT.format(options=_options_phrase(choice)))
     edits = outcome.public() if hasattr(outcome, "public") else None
-    status, count = await fresh_search(candidate_id)
+    status, count = await fresh_search(candidate_id, session_id)
     if status == "found":
         return TurnResult(
             WIDENED_FOUND_TEXT.format(options=phrase, **count_words(count)),

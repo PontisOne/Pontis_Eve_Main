@@ -359,11 +359,24 @@ def test_no_missing_detail_when_everything_is_covered() -> None:
     assert "Missing detail" not in notes
 
 
-def test_returning_after_break_uses_seven_days() -> None:
+def test_returning_after_break_uses_one_hour() -> None:
     now = datetime(2026, 12, 10, tzinfo=UTC)
-    assert eve_context.is_returning_after_break(now - timedelta(days=8), now)
-    assert not eve_context.is_returning_after_break(now - timedelta(days=2), now)
+    # Back the next morning: a welcome back, then where they left off.
+    assert eve_context.is_returning_after_break(now - timedelta(hours=12), now)
+    assert eve_context.is_returning_after_break(now - timedelta(hours=1), now)
+    assert not eve_context.is_returning_after_break(now - timedelta(minutes=40), now)
     assert not eve_context.is_returning_after_break(None, now)
+
+
+def test_away_time_is_said_in_plain_words() -> None:
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    assert eve_context.away_for(now - timedelta(hours=12), now) == "about 12 hours"
+    assert eve_context.away_for(now - timedelta(days=3), now) == "about 3 days"
+    assert eve_context.away_for(now - timedelta(minutes=20), now) == ""
+    notes = eve_context.build_system_notes(
+        writer=None, analyst=None, returning_after_break=True, away="about 12 hours"
+    )
+    assert "Returning after a break: yes (away about 12 hours)" in notes
 
 
 # ---------------------------------------------------------------------------

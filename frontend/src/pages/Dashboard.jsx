@@ -712,6 +712,29 @@ function Dashboard() {
     return true;
   }, []);
 
+  // Eve's messages written after her reply (a search that finished later):
+  // the ones not shown yet are added at the end of the chat.
+  const showLateEveMessages = React.useCallback(() => {
+    if (!candidateId) return;
+    axios
+      .get(`${API}/candidate/${candidateId}/chat`, {
+        params: { session_id: getChatSessionId() },
+        __eveSilentError: true,
+      })
+      .then((res) => {
+        const msgs = Array.isArray(res.data?.messages) ? res.data.messages : [];
+        setChats((prev) => {
+          const shown = new Set(prev.map((chat) => repairMojibake(chat.content)));
+          const lastUser = msgs.map((m) => m.role).lastIndexOf("user");
+          const late = msgs.slice(lastUser + 1)
+            .filter((m) => m.role === "assistant" && !shown.has(repairMojibake(m.content)));
+          if (!late.length) return prev;
+          return [...prev, ...late.map((m, i) => ({ id: `late-${Date.now()}-${i}`, sender: "eve", content: repairMojibake(m.content), reveal: true }))];
+        });
+      })
+      .catch(() => undefined);
+  }, [candidateId, getChatSessionId]);
+
   // Restore persisted chat history from backend on mount
   React.useEffect(() => {
     if (!candidateId) return;
@@ -1298,7 +1321,10 @@ function Dashboard() {
       } else if (jobsRefresh === "pending") {
         for (const delay of JOBS_RELOAD_AFTER_SEARCH_MS) {
           window.setTimeout(() => {
-            if (mountedRef.current) fetchJobs();
+            if (!mountedRef.current) return;
+            fetchJobs();
+            // Eve says in the chat what the search found once it is done.
+            showLateEveMessages();
           }, delay);
         }
       }
@@ -1357,7 +1383,7 @@ function Dashboard() {
         setSending(false);
       }
     }
-  }, [candidateId, fetchJobs, getChatSessionId, refreshProfile, showProfileEdit, startChatProgressPolling]);
+  }, [candidateId, fetchJobs, getChatSessionId, refreshProfile, showLateEveMessages, showProfileEdit, startChatProgressPolling]);
 
   React.useEffect(() => {
     const discussApplicationFeedback = (event) => {

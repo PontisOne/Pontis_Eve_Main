@@ -23,7 +23,9 @@ VOICE_TRANSCRIPT_BUDGET = 40_000
 CHAT_TRANSCRIPT_BUDGET = 40_000
 RESUME_BUDGET = 30_000
 CHAT_HISTORY_MESSAGES = 80
-RETURNING_AFTER_DAYS = 7
+# Away this long since the last chat message: Eve welcomes them back, then
+# picks up where they left off.
+RETURNING_AFTER = timedelta(hours=1)
 
 # The chat setup document's order for the "Missing detail" hint.
 MISSING_DETAIL_ORDER = (
@@ -459,7 +461,24 @@ def is_returning_after_break(
     now = now or datetime.now(UTC)
     if last_chat_at.tzinfo is None:
         last_chat_at = last_chat_at.replace(tzinfo=UTC)
-    return now - last_chat_at >= timedelta(days=RETURNING_AFTER_DAYS)
+    return now - last_chat_at >= RETURNING_AFTER
+
+
+def away_for(last_chat_at: datetime | None, now: datetime | None = None) -> str:
+    """How long since the last chat message, in plain words ("about 12 hours")."""
+    if last_chat_at is None:
+        return ""
+    now = now or datetime.now(UTC)
+    if last_chat_at.tzinfo is None:
+        last_chat_at = last_chat_at.replace(tzinfo=UTC)
+    hours = (now - last_chat_at).total_seconds() / 3600
+    if hours < 1:
+        return ""
+    if hours < 36:
+        count = round(hours)
+        return f"about {count} hour{'s' if count != 1 else ''}"
+    days = round(hours / 24)
+    return f"about {days} days"
 
 
 def build_system_notes(
@@ -469,6 +488,7 @@ def build_system_notes(
     preferences: dict[str, Any] | None = None,
     not_suitable_in_a_row: int = 0,
     returning_after_break: bool = False,
+    away: str = "",
     meter: dict[str, Any] | None = None,
     already_covered: Callable[[str], bool] | None = None,
     prepared: str = "",
@@ -514,7 +534,11 @@ def build_system_notes(
     if not_suitable_in_a_row >= 3:
         lines.append(f"Roles marked not suitable in a row: {not_suitable_in_a_row}")
     if returning_after_break:
-        lines.append("Returning after a break: yes")
+        lines.append(
+            f"Returning after a break: yes (away {away})"
+            if away
+            else "Returning after a break: yes"
+        )
     known = build_already_known(writer, analyst, preferences)
     if known:
         lines.append(known)
