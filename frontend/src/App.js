@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { Toaster } from "sonner";
 import RouteErrorBoundary from "./components/RouteErrorBoundary";
 import { API } from "./lib/apiConfig";
+import { loadOnboardingState } from "./lib/onboardingStorage";
 
 function tooltipText(element) {
   const explicit = element.getAttribute("aria-label") || element.getAttribute("data-tooltip");
