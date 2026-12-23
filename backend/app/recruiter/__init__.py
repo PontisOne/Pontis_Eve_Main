@@ -1,0 +1,1 @@
+"""Recruiter portal endpoints."""

@@ -13,6 +13,8 @@ export default function GoogleAuth() {
   ));
   const [error, setError] = React.useState(null);
   const [localEmail, setLocalEmail] = React.useState("");
+  const [recruiterMode, setRecruiterMode] = React.useState(false);
+  const [recruiterEmail, setRecruiterEmail] = React.useState("");
   const localAuthEnabled = import.meta.env.VITE_ENABLE_LOCAL_AUTH === "true";
 
   React.useEffect(() => {
@@ -44,6 +46,7 @@ export default function GoogleAuth() {
           isFirstTime: session.is_first_time === true,
           voiceIntakeCompleted: session.needs_onboarding !== true && Boolean(session.candidate_id),
           profile: session.profile || session.linkedin_profile || null };
+        state.applicationContext = session.application_context || state.applicationContext || null;
         state.jobSearchStatus = state.profile?.job_search_status || null;
         if (session.needs_onboarding || !session.candidate_id) {
           clearOnboardingState(); saveOnboardingState(state); navigate("/onboarding", { replace: true });
@@ -70,8 +73,9 @@ export default function GoogleAuth() {
     else setResolvingSession(false);
   }, [navigate, searchParams]);
 
-  const handleGoogle = () => { setLoading(true); setError(null); window.location.assign(`${API}/auth/google/init?redirect=true`); };
-  const handleLinkedIn = () => { setLoading(true); setError(null); window.location.assign(`${API}/auth/linkedin/login`); };
+  const applicationQuery = () => { const source = searchParams.get("source"); const jobId = searchParams.get("job_id"); return source === "linkedin" && jobId ? `&source=linkedin&job_id=${encodeURIComponent(jobId)}` : ""; };
+  const handleGoogle = () => { setLoading(true); setError(null); window.location.assign(`${API}/auth/google/init?redirect=true${applicationQuery()}`); };
+  const handleLinkedIn = () => { setLoading(true); setError(null); window.location.assign(`${API}/auth/linkedin/login${applicationQuery() ? `?${applicationQuery().slice(1)}` : ""}`); };
   const handleLocalDevelopment = async (event) => {
     event.preventDefault();
     setLoading(true);
@@ -105,6 +109,10 @@ export default function GoogleAuth() {
       setLoading(false);
     }
   };
+  const handleRecruiter = async (event) => {
+    event.preventDefault(); setLoading(true); setError(null);
+    try { const response = await fetch(`${API}/recruiter/sign-in`, { method: "POST", credentials: "include", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ email: recruiterEmail }) }); const data = await response.json(); if (!response.ok) throw new Error(data.detail); navigate("/recruiter", { replace: true }); } catch (requestError) { setError(requestError.message || "You are not authorized to access the recruiter portal."); } finally { setLoading(false); }
+  };
 
   if (resolvingSession || loading) {
     return (
@@ -132,6 +140,7 @@ export default function GoogleAuth() {
             <LinkedInIcon />
             Continue with LinkedIn
           </button>
+          {!recruiterMode ? <button type="button" onClick={() => { setRecruiterMode(true); setError(null); }} className="mt-4 w-full text-sm text-[#5F5F5F] underline">I’m a Recruiter</button> : <form onSubmit={handleRecruiter} className="mt-4 border-t border-black/[0.08] pt-5"><label htmlFor="recruiter-email" className="block text-[12px] text-[#5F5F5F] mb-2">Recruiter email</label><input id="recruiter-email" type="email" required value={recruiterEmail} onChange={(e) => setRecruiterEmail(e.target.value)} className="w-full rounded-full border border-black/[0.14] px-4 py-3 text-sm" /><div className="mt-3 flex gap-3"><button type="submit" disabled={loading} className="rounded-full bg-[#1F1F1F] px-5 py-3 text-sm text-white">Sign In</button><button type="button" onClick={() => setRecruiterMode(false)} className="rounded-full border px-5 py-3 text-sm">Back</button></div></form>}
           {localAuthEnabled && (
             <form onSubmit={handleLocalDevelopment} className="mt-6 border-t border-black/[0.08] pt-5">
               <label htmlFor="local-development-email" className="block text-[12px] text-[#5F5F5F] mb-2">

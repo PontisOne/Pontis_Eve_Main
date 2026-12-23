@@ -27,6 +27,7 @@ const DEFAULT_STATE = {
   isOpenToMatches: true,
   authenticated: false,
   profile: null, // { name, email, picture, google_id }
+  applicationContext: null,
 };
 
 export function loadOnboardingState() {
@@ -67,6 +68,7 @@ export function saveOnboardingState(state) {
       isOpenToMatches: state.isOpenToMatches ?? true,
       authenticated: state.authenticated ?? false,
       profile: state.profile ?? null,
+      applicationContext: state.applicationContext ?? null,
       activeTab: state.activeTab ?? null,
     };
     localStorage.setItem(KEY, JSON.stringify(slim));

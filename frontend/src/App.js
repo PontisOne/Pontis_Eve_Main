@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { Toaster } from "sonner";
 import RouteErrorBoundary from "./components/RouteErrorBoundary";
 import { loadOnboardingState } from "./lib/onboardingStorage";
+import { API } from "./lib/apiConfig";
 
 function tooltipText(element) {
   const explicit = element.getAttribute("aria-label") || element.getAttribute("data-tooltip");
@@ -44,13 +45,25 @@ const GoogleAuth = React.lazy(() => import("./pages/GoogleAuth"));
 const Onboarding = React.lazy(() => import("./pages/Onboarding"));
 const Dashboard = React.lazy(() => import("./pages/Dashboard"));
 const ResumeEditor = React.lazy(() => import("./pages/ResumeEditor"));
+const Recruiter = React.lazy(() => import("./pages/Recruiter"));
 
 function DashboardRoute() {
   const state = loadOnboardingState();
-  if (!state.authenticated) return <Navigate to="/" replace />;
-  if (!state.voiceIntakeCompleted) {
-    return <Navigate to="/onboarding" replace />;
-  }
+  const [decision, setDecision] = React.useState("checking");
+  React.useEffect(() => {
+    if (!state.authenticated || !state.candidateId) { setDecision("unauthorized"); return; }
+    fetch(`${API}/candidate/${state.candidateId}/linkedin-apply-access`, {
+      credentials: "include",
+      headers: state.candidateToken ? { Authorization: `Bearer ${state.candidateToken}` } : {},
+    }).then((response) => response.ok ? response.json() : { authorized: false })
+      .then((access) => {
+        const allowed = state.voiceIntakeCompleted || access.authorized === true;
+        setDecision(allowed ? "allowed" : "onboarding");
+      }).catch(() => setDecision(state.voiceIntakeCompleted ? "allowed" : "onboarding"));
+  }, [state.authenticated, state.candidateId, state.candidateToken, state.voiceIntakeCompleted]);
+  if (decision === "checking") return <RouteLoadingFallback />;
+  if (decision === "unauthorized") return <Navigate to="/" replace />;
+  if (decision === "onboarding") return <Navigate to="/onboarding" replace />;
   return <Dashboard />;
 }
 
@@ -79,6 +92,7 @@ export default function App() {
             <Route path="/onboarding" element={<Onboarding />} />
             <Route path="/dashboard" element={<DashboardRoute />} />
             <Route path="/resume-editor" element={<ResumeEditor />} />
+            <Route path="/recruiter" element={<Recruiter />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </React.Suspense>

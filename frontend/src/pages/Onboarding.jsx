@@ -977,6 +977,14 @@ export default function Onboarding() {
 
   // useMemo runs synchronously during render — save to storage before effects fire.
   const persisted = React.useMemo(() => {
+    const source = searchParams.get("source");
+    const jobId = searchParams.get("job_id");
+    if (source === "linkedin" && jobId) {
+      const current = loadOnboardingState();
+      const next = { ...current, applicationContext: current.applicationContext || { source: "linkedin", job_id: jobId } };
+      saveOnboardingState(next);
+      return next;
+    }
     if (profileParam) {
       try {
         const profile = JSON.parse(decodeURIComponent(profileParam));
@@ -1012,7 +1020,7 @@ export default function Onboarding() {
     () => persisted.isFirstTime === true && persisted.welcomeSeen !== true
   );
   const [showJobSearchStatus, setShowJobSearchStatus] = React.useState(
-    () => Boolean(persisted.jobSearchStatusPending) && !persisted.jobSearchStatus
+    () => !persisted.applicationContext && Boolean(persisted.jobSearchStatusPending) && !persisted.jobSearchStatus
   );
   const [jobSearchStatus, setJobSearchStatus] = React.useState(
     persisted.jobSearchStatus || persisted.parsedProfile?.job_search_status || null
@@ -1391,6 +1399,16 @@ export default function Onboarding() {
     return () => { stopped = true; if (timer) window.clearTimeout(timer); };
   }, [step, candidateId, resumeProcessingStatus]);
 
+  // LinkedIn Apply candidates have already supplied job intent. Once the
+  // required resume parse is persisted, enter the shared dashboard directly;
+  // normal candidates continue through Voice Intake and the summary.
+  React.useEffect(() => {
+    if (!persisted.applicationContext || !candidateId || resumeProcessingStatus !== "completed") return;
+    const current = loadOnboardingState();
+    saveOnboardingState({ ...current, voiceIntakeCompleted: true, newlyOnboarded: true });
+    navigate("/dashboard", { replace: true });
+  }, [candidateId, resumeProcessingStatus, navigate, persisted.applicationContext]);
+
   const retryResumeProcessing = React.useCallback(async () => {
     const token = loadOnboardingState().candidateToken;
     setParsingError(null);
@@ -1437,7 +1455,7 @@ export default function Onboarding() {
           onClick={async () => {
             const saved = await saveCandidatePhone();
             if (!saved) return;
-            if (jobSearchStatus) {
+            if (persisted.applicationContext || jobSearchStatus) {
               setStep(2);
               return;
             }

@@ -796,6 +796,52 @@ async def get_opportunities(
             {"cid": candidate_id},
         )
         results = rows.mappings().fetchall()
+
+    # A LinkedIn Apply job is a candidate-specific inclusion, not a
+    # recommendation.  Fetch it directly from the canonical job table so it
+    # remains visible even when the matcher never produced a recommendation.
+    # Fundamental public-job visibility still applies; recommendation ranking
+    # and result limits do not.
+    apply_context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
+    apply_job_id = (
+        apply_context.get("job_id")
+        if isinstance(apply_context, dict) and apply_context.get("source") == "linkedin"
+        else None
+    )
+    if (apply_job_id and not apply_context.get("dismissed")
+            and not any(str(row.get("job_id")) == str(apply_job_id) for row in results)):
+        async with SessionLocal() as db:
+            selected_result = await db.execute(text(f"""
+                SELECT
+                    jd.id AS job_id, jd.title, jd.company_name, jd.location,
+                    jd.salary_range, jd.employment_type, jd.remote_policy,
+                    jd.experience_level, jd.experience_required, jd.created_at,
+                    jd.skills_required, jd.description, jd.requirements, jd.skills,
+                    jd.company_logo_url, jd.job_url, jd.opportunity_type
+                FROM job_descriptions jd
+                WHERE jd.id = CAST(:job_id AS uuid)
+                  AND {candidate_visible_where('jd')}
+                LIMIT 1
+            """), {"job_id": apply_job_id})
+            selected_job = selected_result.mappings().first()
+        if selected_job:
+            selected = dict(selected_job)
+            # Use the canonical serializer shape with deliberately null
+            # recommendation-only fields. No artificial recommendation row or
+            # invented score/rank is created.
+            selected.update({
+                "rec_id": selected["job_id"], "match_score": None,
+                "recommendation_rank": None, "match_reason": None,
+                "tracked_at": (True if apply_context.get("tracked") else None),
+                "applied_at": None, "viewed_at": None,
+                "application_status": None, "application_agency_id": None,
+                "application_job_role": None,
+            })
+            # The LinkedIn choice is explicit candidate intent. It bypasses
+            # matching eligibility, while candidate_visible_where above still
+            # enforces active/public job visibility. Keep it first and retain
+            # the existing recommendation order beneath it.
+            results = [selected, *results]
     # Defense in depth: recommendations are revalidated against the current
     # candidate location so stale rows cannot bypass the country boundary.
     results = [r for r in results if country_eligible(candidate, dict(r))]
@@ -1289,6 +1335,33 @@ async def get_candidate_jobs(
 
     async with SessionLocal() as db:
         eligible_ids = await eligible_recommendation_ids(db)
+
+    # LinkedIn Apply uses the normal recommendation row and serializer.  A
+    # candidate-specific context may nominate a job that is outside the
+    # current ranked batch, so include that row after the same visibility and
+    # eligibility checks.  This does not create jobs or expose the context to
+    # any other candidate.
+    apply_context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
+    apply_job_id = apply_context.get("job_id") if isinstance(apply_context, dict) and apply_context.get("source") == "linkedin" else None
+    if apply_job_id:
+        async with SessionLocal() as db:
+            selected = await db.execute(text(f"""
+                SELECT cjr.id AS recommendation_id, jd.*
+                FROM candidate_job_recommendations cjr
+                JOIN job_descriptions jd ON jd.id = cjr.job_id
+                WHERE cjr.candidate_id = :cid AND cjr.job_id = CAST(:job_id AS uuid)
+                  AND cjr.hidden_at IS NULL AND cjr.tracked_at IS NULL
+                  AND {candidate_visible_where('jd')}
+                LIMIT 1
+            """), {"cid": candidate_id, "job_id": apply_job_id, "opportunity_type": opportunity_type})
+            selected_row = selected.mappings().first()
+        if selected_row:
+            selected_job = dict(selected_row)
+            if (stored_recommendation_experience_eligibility(candidate, selected_job)["eligible"]
+                    and country_eligible(candidate, selected_job)):
+                selected_rec_id = str(selected_job["recommendation_id"])
+                if selected_rec_id not in eligible_ids:
+                    eligible_ids.append(selected_rec_id)
     eligible_clause = "cjr.id = ANY(CAST(:eligible_ids AS uuid[]))"
     eligible_params = {"eligible_ids": eligible_ids}
 
@@ -1492,8 +1565,6 @@ async def get_candidate_jobs(
             refresh_enqueued,
             len(results),
         )
-    if response is not None:
-        response.headers["X-Total-Matching-Jobs"] = str(total_matching_jobs)
     logger.info(
         "[jobs-recommendation-diagnostics] eligible_ids_count=%d "
         "stored_recommendation_count=%d final_returned_recommendation_count=%d",
@@ -1581,7 +1652,45 @@ async def get_candidate_jobs(
             "locked": False,
         }
 
+    selected_job_included = False
+    apply_context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
+    apply_job_id = (
+        apply_context.get("job_id")
+        if isinstance(apply_context, dict) and apply_context.get("source") == "linkedin"
+        else None
+    )
+    if (apply_job_id and not apply_context.get("dismissed")
+            and not any(str(row.get("job_id")) == str(apply_job_id) for row in results)):
+        async with SessionLocal() as db:
+            selected_result = await db.execute(text(f"""
+                SELECT jd.id AS job_id, jd.title, jd.company_name, jd.location,
+                       jd.salary_range, jd.employment_type, jd.remote_policy,
+                       jd.experience_level, jd.experience_required, jd.created_at,
+                       jd.skills_required, jd.description, jd.requirements, jd.skills,
+                       jd.company_logo_url, jd.job_url, jd.opportunity_type
+                FROM job_descriptions jd
+                WHERE jd.id = CAST(:job_id AS uuid)
+                  AND {candidate_visible_where('jd')}
+                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+                LIMIT 1
+            """), {"job_id": apply_job_id})
+            selected_job = selected_result.mappings().first()
+        if selected_job:
+            selected = dict(selected_job)
+            selected.update({
+                "rec_id": selected["job_id"], "match_score": None,
+                "recommendation_rank": None, "match_reason": None,
+                "tracked_at": (True if apply_context.get("tracked") else None),
+                "applied_at": None, "viewed_at": None,
+                "application_status": None, "application_agency_id": None,
+                "application_job_role": None,
+            })
+            results = [selected, *results]
+            selected_job_included = True
+
     serialized_results = [serialize_job(r) for r in results]
+    if response is not None:
+        response.headers["X-Total-Matching-Jobs"] = str(total_matching_jobs + (1 if selected_job_included else 0))
     get_diagnostics["final_returned_recommendations_count"] = len(serialized_results)
     get_diagnostics["response_recommendation_count"] = len(serialized_results)
     get_diagnostics["get_success"] = True
@@ -3527,7 +3636,20 @@ async def track_job(
             {"rid": rec_id, "cid": candidate_id},
         )
         if not row.fetchone():
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
+            candidate = await _get_candidate_row(candidate_id)
+            context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
+            if not (isinstance(context, dict) and str(context.get("job_id")) == str(rec_id)):
+                raise HTTPException(status_code=404, detail="Recommendation not found.")
+            async with SessionLocal() as context_db:
+                await context_db.execute(text("""
+                    UPDATE candidates SET raw_data = jsonb_set(
+                        COALESCE(raw_data, '{}'::jsonb), '{linkedin_apply_context}',
+                        (COALESCE(raw_data->'linkedin_apply_context', '{}'::jsonb)
+                         || jsonb_build_object('tracked', true)), true), updated_at = now()
+                    WHERE id = :cid
+                """), {"cid": candidate_id})
+                await context_db.commit()
+            return {"status": "tracked"}
         await db.execute(
             text(
                 "UPDATE candidate_job_recommendations SET tracked_at = now() WHERE id "
@@ -3555,7 +3677,20 @@ async def untrack_job(
             {"rid": rec_id, "cid": candidate_id},
         )
         if not row.fetchone():
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
+            candidate = await _get_candidate_row(candidate_id)
+            context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
+            if not (isinstance(context, dict) and str(context.get("job_id")) == str(rec_id)):
+                raise HTTPException(status_code=404, detail="Recommendation not found.")
+            async with SessionLocal() as context_db:
+                await context_db.execute(text("""
+                    UPDATE candidates SET raw_data = jsonb_set(
+                        COALESCE(raw_data, '{}'::jsonb), '{linkedin_apply_context}',
+                        (COALESCE(raw_data->'linkedin_apply_context', '{}'::jsonb)
+                         || jsonb_build_object('tracked', false)), true), updated_at = now()
+                    WHERE id = :cid
+                """), {"cid": candidate_id})
+                await context_db.commit()
+            return {"status": "untracked"}
         await db.execute(
             text(
                 "UPDATE candidate_job_recommendations SET tracked_at = NULL WHERE id "
@@ -3615,7 +3750,20 @@ async def dismiss_job(
             {"rid": rec_id, "cid": candidate_id},
         )
         if not row.fetchone():
-            raise HTTPException(status_code=404, detail="Recommendation not found.")
+            candidate = await _get_candidate_row(candidate_id)
+            context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
+            if not (isinstance(context, dict) and str(context.get("job_id")) == str(rec_id)):
+                raise HTTPException(status_code=404, detail="Recommendation not found.")
+            async with SessionLocal() as context_db:
+                await context_db.execute(text("""
+                    UPDATE candidates SET raw_data = jsonb_set(
+                        COALESCE(raw_data, '{}'::jsonb), '{linkedin_apply_context}',
+                        (COALESCE(raw_data->'linkedin_apply_context', '{}'::jsonb)
+                         || jsonb_build_object('dismissed', true)), true), updated_at = now()
+                    WHERE id = :cid
+                """), {"cid": candidate_id})
+                await context_db.commit()
+            return {"status": "dismissed"}
         await db.execute(
             text("""
                 UPDATE candidate_job_recommendations

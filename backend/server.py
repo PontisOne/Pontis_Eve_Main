@@ -68,6 +68,7 @@ from app.auth.router import (
     configure_dependencies as configure_auth_route_dependencies,
     router as auth_router,
 )
+from app.recruiter.router import router as recruiter_router
 from app.auth.service import CandidateAuthPayload
 from app.billing import service as _billing_service
 from app.billing import service as _billing_service
@@ -3830,6 +3831,37 @@ async def get_candidate_profile(
         candidate_id, _profile_persistence_dependencies()
     )
 
+@api_router.get("/candidate/{candidate_id}/linkedin-apply-access")
+async def get_linkedin_apply_access(
+    candidate_id: str, authorization: str | None = Header(default=None)
+):
+    _authorize_candidate(candidate_id, authorization)
+    candidate = await _get_candidate_row(candidate_id)
+    raw = _parse_raw_data(candidate.get("raw_data"))
+    context = raw.get("linkedin_apply_context")
+    if not isinstance(context, dict) or context.get("source") != "linkedin":
+        return {"authorized": False}
+    job_id = str(context.get("job_id") or "")
+    if not job_id:
+        return {"authorized": False}
+    expires_at = context.get("expires_at")
+    if expires_at:
+        try:
+            if datetime.fromisoformat(str(expires_at).replace("Z", "+00:00")) <= datetime.now(UTC):
+                return {"authorized": False}
+        except ValueError:
+            return {"authorized": False}
+    async with SessionLocal() as db:
+        row = await db.execute(text(f"""
+            SELECT id FROM job_descriptions
+            WHERE id = CAST(:job_id AS uuid)
+              AND {candidate_visible_where("jd")}
+            LIMIT 1
+        """), {"job_id": job_id})
+        if not row.first():
+            return {"authorized": False}
+    return {"authorized": True, "job_id": job_id}
+
 
 
 
@@ -6387,6 +6419,7 @@ app.middleware("http")(_lifecycle_middleware.attach_candidate_session_header)
 app.middleware("http")(_lifecycle_middleware.add_security_headers)
 api_router.include_router(resume_router)
 api_router.include_router(auth_router)
+api_router.include_router(recruiter_router)
 api_router.include_router(billing_router)
 api_router.include_router(chat_router)
 api_router.include_router(jobs_router)

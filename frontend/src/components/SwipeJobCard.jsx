@@ -693,7 +693,12 @@ export default function SwipeJobDeck({ jobs, candidateId, onJobsChange, onDismis
     if (!job.job_url) { toast.error("Application link is not available for this job."); return; }
     setImprovementJob(job); setImprovementData(null);
     try { const response = await axios.get(`${API}/candidate/${candidateId}/jobs/${job.id}/match-improvement`); setImprovementData(response.data); }
-    catch { toast.error("Couldn't load match details. Please try again."); }
+    catch (error) {
+      // A LinkedIn-selected job may have no recommendation row. Its canonical
+      // job URL remains a supported application path even without match data.
+      if (error?.response?.status === 404) { openJobUrl(job); return; }
+      toast.error("Couldn't load match details. Please try again.");
+    }
   }, [detailJob, applying, candidateId]);
   const openResumeEditor = React.useCallback(async (options = {}) => {
     if (!improvementJob) return;

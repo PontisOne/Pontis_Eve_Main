@@ -13,6 +13,7 @@ from typing import Any
 
 from fastapi import APIRouter, Cookie, Form, HTTPException
 from fastapi.responses import JSONResponse, RedirectResponse
+from sqlalchemy import text
 from . import service as _service
 
 logger = logging.getLogger(__name__)
@@ -75,14 +76,41 @@ async def local_development_login(email: str = Form(...)):
     _set_candidate_session_cookie(response, candidate_token)
     return response
 
+async def _application_context(source: str | None, job_id: str | None) -> dict[str, str] | None:
+    if source != "linkedin" or not job_id:
+        return None
+    try:
+        async with SessionLocal() as db:
+            result = await db.execute(text("SELECT id FROM job_descriptions WHERE id = CAST(:job_id AS uuid) LIMIT 1"), {"job_id": job_id})
+            if not result.first():
+                raise HTTPException(status_code=400, detail="This job is no longer available.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid job application context.") from exc
+    return {"source": "linkedin", "job_id": job_id, "expires_at": None}
+
+async def _persist_application_context(candidate_id: str | None, context: dict | None) -> None:
+    if not candidate_id or not context:
+        return
+    async with SessionLocal() as db:
+        await db.execute(text("""
+            UPDATE candidates
+            SET raw_data = jsonb_set(COALESCE(raw_data, '{}'::jsonb),
+                '{linkedin_apply_context}', CAST(:context AS jsonb) || jsonb_build_object('expires_at', to_char(now() + interval '30 days', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')), true),
+                updated_at = now()
+            WHERE id = :candidate_id
+        """), {"candidate_id": candidate_id, "context": json.dumps(context)})
+        await db.commit()
+
 @router.get("/auth/linkedin/login")
-async def linkedin_init():
+async def linkedin_init(source: str | None = None, job_id: str | None = None):
     _validate_linkedin_configuration()
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
     # This is a confidential web-client flow. Native LinkedIn PKCE uses a
     # separate authorization endpoint and is not mixed into this request.
-    transaction_secret = json.dumps({"nonce": nonce})
+    transaction_secret = json.dumps({"nonce": nonce, "application_context": await _application_context(source, job_id)})
     await _create_oauth_transaction("linkedin", state, transaction_secret)
     params = urllib.parse.urlencode(
         {
@@ -192,6 +220,7 @@ async def linkedin_callback(
             is_first_time,
         )
         profile = _linkedin_profile_from_claims(claims)
+        await _persist_application_context(candidate_id, transaction_data.get("application_context"))
 
         stage = "session_creation"
         candidate_token = (
@@ -206,6 +235,7 @@ async def linkedin_callback(
                 "profile": profile,
                 "needs_onboarding": needs_onboarding,
                 "is_first_time": is_first_time,
+                "application_context": transaction_data.get("application_context"),
             },
         )
         redirect_url = (
@@ -237,7 +267,7 @@ async def linkedin_callback(
         ) from exc
 
 @router.get("/auth/google/init")
-async def google_init(redirect: bool = True):
+async def google_init(redirect: bool = True, source: str | None = None, job_id: str | None = None):
     _validate_google_configuration(
         GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI
     )
@@ -248,7 +278,8 @@ async def google_init(redirect: bool = True):
         .rstrip(b"=")
         .decode()
     )
-    await _create_oauth_transaction("google", state, code_verifier)
+    application_context = await _application_context(source, job_id)
+    await _create_oauth_transaction("google", state, json.dumps({"verifier": code_verifier, "application_context": application_context}))
     params = urllib.parse.urlencode(
         {
             "response_type": "code",
@@ -300,9 +331,14 @@ async def google_callback(
             GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI
         )
         stage = "state_consumption"
-        transaction_id, code_verifier = await _consume_oauth_transaction(
+        transaction_id, transaction_secret = await _consume_oauth_transaction(
             "google", state, google_oauth_state
         )
+        try:
+            transaction_data = json.loads(transaction_secret)
+            code_verifier = transaction_data["verifier"]
+        except (TypeError, ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid OAuth exchange.") from exc
         if error:
             logger.info(
                 "Google authorization declined request_id=%s category=%s",
@@ -372,6 +408,7 @@ async def google_callback(
             and not profile.get("email")
         )
         needs_onboarding = candidate_needs_onboarding and not registration_blocked
+        await _persist_application_context(candidate_id, transaction_data.get("application_context"))
         account_linking_required = False
 
         test_email = os.environ.get("TEST_CANDIDATE_EMAIL", "").strip()
@@ -397,6 +434,7 @@ async def google_callback(
                 "google_registration_token": google_registration_token,
                 "account_linking_required": account_linking_required,
                 "google_registration_blocked": registration_blocked,
+                "application_context": transaction_data.get("application_context"),
             },
         )
         response = RedirectResponse(
