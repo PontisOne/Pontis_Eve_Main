@@ -12,4 +12,12 @@ describe("recruiter Eve URL contract", () => {
     expect(source).toContain("Copy Link");
     expect(source).not.toContain("window.location.origin");
   });
+
+  it("captures the native form before awaiting creation and resets only after success", () => {
+    expect(source).toContain("const formElement = event.currentTarget");
+    expect(source).toContain("const form = new FormData(formElement)");
+    expect(source).toContain("formElement.reset()");
+    expect(source).not.toContain("event.currentTarget.reset()");
+    expect(source).toContain("if (saving) return");
+  });
 });
