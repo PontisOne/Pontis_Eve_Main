@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request as StarletteRequest
+from app.jobs.score_semantics import public_match_score
 
 logger = logging.getLogger(__name__)
 
@@ -9787,8 +9788,8 @@ async def _chat_impl(
                     "location": r["location"] or "",
                     "salary": r["salary_range"] or "",
                     "description": r["description"] or "",
-                    "match_score": float(r["match_score"])
-                    if r["match_score"] is not None
+                    "match_score": float(public_match_score(r["match_score"], r.get("match_reason")))
+                    if public_match_score(r["match_score"], r.get("match_reason")) is not None
                     else None,
                 }
                 for r in job_rows

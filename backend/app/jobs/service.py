@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from sqlalchemy import text
 
 from app.job_ingestion.lifecycle import candidate_visible_where
+from app.jobs.score_semantics import public_match_score
 from app.job_ingestion.normalize import normalize_opportunity_type as _normalize_opportunity_type
 from skill_normalization import canonical_skill_key
 
@@ -828,7 +829,7 @@ def build_resume_chat_context(
         "employment_type": job.get("employment_type"),
         "remote_policy": job.get("remote_policy"),
     }
-    raw_score = job.get("match_score")
+    raw_score = public_match_score(job.get("match_score"), match_reason)
     try:
         score_value = float(raw_score) if raw_score is not None else None
     except (TypeError, ValueError):

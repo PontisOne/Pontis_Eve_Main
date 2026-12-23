@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 from app.job_ingestion.embedding_service import build_job_text
 from app.job_ingestion.lifecycle import candidate_visible_where
+from app.jobs.score_semantics import is_explicit_application_reason
 from candidate_profile_normalization import (
     normalize_candidate_for_matching,
     normalize_experience_value,
@@ -5062,6 +5063,8 @@ async def refresh_candidate_job_match(
     if not selected:
         return
     reason = selected["match_reason"] or {}
+    if is_explicit_application_reason(reason):
+        return {"status": "unscored", "reason": "explicit_application_context"}
     previous_match_score = (
         selected.get("match_score") if hasattr(selected, "get") else None
     )

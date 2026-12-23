@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
 
 from app.job_ingestion.lifecycle import candidate_visible_where
+from app.jobs.score_semantics import public_match_score
 from app.job_ingestion.normalize import (
     normalize_opportunity_type as _normalize_opportunity_type,
 )
@@ -863,6 +864,7 @@ async def get_opportunities(
                 "applied_at": None, "viewed_at": None,
                 "application_status": None, "application_agency_id": None,
                 "application_job_role": None,
+                "request_status": None,
             })
             # The LinkedIn choice is explicit candidate intent. It bypasses
             # matching eligibility, while candidate_visible_where above still
@@ -1409,7 +1411,7 @@ async def get_candidate_jobs(
                         INSERT INTO candidate_job_recommendations
                             (id, candidate_id, job_id, match_score, recommendation_rank,
                              match_reason, created_at, generated_at)
-                        VALUES (:rid, :cid, CAST(:job_id AS uuid), NULL, NULL,
+                        VALUES (:rid, :cid, CAST(:job_id AS uuid), 0, NULL,
                                 CAST(:reason AS jsonb), now(), now())
                     """), {
                         "rid": str(uuid.uuid4()), "cid": candidate_id,
@@ -1681,8 +1683,8 @@ async def get_candidate_jobs(
                 "requirements": r["requirements"] or "",
                 "skills": r["skills"] or [],
                 "locked": True,
-                "match_score": float(r["match_score"])
-                if r["match_score"] is not None
+                "match_score": float(public_match_score(r["match_score"], r.get("match_reason")))
+                if public_match_score(r["match_score"], r.get("match_reason")) is not None
                 else None,
                 "recommendation_rank": r["recommendation_rank"],
             }
@@ -1710,8 +1712,8 @@ async def get_candidate_jobs(
             "requirements": r["requirements"] or "",
             "skills": r["skills"] or [],
             "logo": r["company_logo_url"] or None,
-            "match_score": float(r["match_score"])
-            if r["match_score"] is not None
+            "match_score": float(public_match_score(r["match_score"], r.get("match_reason")))
+            if public_match_score(r["match_score"], r.get("match_reason")) is not None
             else None,
             "recommendation_rank": r["recommendation_rank"],
             "match_reason": r["match_reason"],
