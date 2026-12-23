@@ -853,6 +853,10 @@ async def get_opportunities(
             # recommendation-only fields. No artificial recommendation row or
             # invented score/rank is created.
             selected.update({
+                # Explicit application context is not a recruiter-interest
+                # request, so use the canonical job UUID as the stable
+                # opportunity identifier required by the response contract.
+                "id": selected["job_id"],
                 "rec_id": selected["job_id"], "match_score": None,
                 "recommendation_rank": None, "match_reason": None,
                 "tracked_at": (True if apply_context.get("tracked") else None),
