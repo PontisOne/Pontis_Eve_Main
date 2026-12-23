@@ -46,6 +46,12 @@ const Onboarding = React.lazy(() => import("./pages/Onboarding"));
 const Dashboard = React.lazy(() => import("./pages/Dashboard"));
 const ResumeEditor = React.lazy(() => import("./pages/ResumeEditor"));
 const Recruiter = React.lazy(() => import("./pages/Recruiter"));
+const JobLink = React.lazy(() => import("./pages/JobLink"));
+
+function HomeRoute() {
+  const params = new URLSearchParams(window.location.search);
+  return params.has("job_id") && !params.has("source") ? <JobLink /> : <GoogleAuth />;
+}
 
 function DashboardRoute() {
   const state = loadOnboardingState();
@@ -88,7 +94,7 @@ export default function App() {
       <RouteErrorBoundary>
         <React.Suspense fallback={<RouteLoadingFallback />}>
           <Routes>
-            <Route path="/" element={<GoogleAuth />} />
+            <Route path="/" element={<HomeRoute />} />
             <Route path="/onboarding" element={<Onboarding />} />
             <Route path="/dashboard" element={<DashboardRoute />} />
             <Route path="/resume-editor" element={<ResumeEditor />} />

@@ -77,7 +77,7 @@ async def local_development_login(email: str = Form(...)):
     return response
 
 async def _application_context(source: str | None, job_id: str | None) -> dict[str, str] | None:
-    if source != "linkedin" or not job_id:
+    if source not in {"linkedin", "recruiter_link"} or not job_id:
         return None
     try:
         async with SessionLocal() as db:
@@ -88,7 +88,7 @@ async def _application_context(source: str | None, job_id: str | None) -> dict[s
         raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Invalid job application context.") from exc
-    return {"source": "linkedin", "job_id": job_id, "expires_at": None}
+    return {"source": source, "job_id": job_id, "expires_at": None}
 
 async def _persist_application_context(candidate_id: str | None, context: dict | None) -> None:
     if not candidate_id or not context:

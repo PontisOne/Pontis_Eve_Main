@@ -121,6 +121,29 @@ from app.resume_fix.chat_service import (
 
 router = APIRouter()
 
+@router.get("/public/jobs/{job_id}")
+async def get_public_job(job_id: str):
+    try:
+        uuid.UUID(job_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=400, detail="Invalid job ID.")
+    async with SessionLocal() as db:
+        result = await db.execute(text("""
+            SELECT id, title, company_name, location, country, description,
+                   requirements, skills_required, skills, experience_required,
+                   experience_level, employment_type, remote_policy, salary_range,
+                   job_url, status, job_status, is_active
+            FROM job_descriptions
+            WHERE id = CAST(:job_id AS UUID) AND is_active = TRUE
+              AND LOWER(COALESCE(status, '')) IN ('active', 'open', 'published')
+              AND LOWER(COALESCE(job_status, '')) IN ('active', 'open', 'published')
+            LIMIT 1
+        """), {"job_id": job_id})
+        row = result.mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="This job is no longer available.")
+    return {**dict(row), "id": str(row["id"])}
+
 SessionLocal = None
 _authorize_candidate = None
 _get_candidate_row = None
@@ -805,7 +828,7 @@ async def get_opportunities(
     apply_context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
     apply_job_id = (
         apply_context.get("job_id")
-        if isinstance(apply_context, dict) and apply_context.get("source") == "linkedin"
+        if isinstance(apply_context, dict) and apply_context.get("source") in {"linkedin", "recruiter_link"}
         else None
     )
     if (apply_job_id and not apply_context.get("dismissed")
@@ -1342,7 +1365,7 @@ async def get_candidate_jobs(
     # eligibility checks.  This does not create jobs or expose the context to
     # any other candidate.
     apply_context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
-    apply_job_id = apply_context.get("job_id") if isinstance(apply_context, dict) and apply_context.get("source") == "linkedin" else None
+    apply_job_id = apply_context.get("job_id") if isinstance(apply_context, dict) and apply_context.get("source") in {"linkedin", "recruiter_link"} else None
     if apply_job_id:
         async with SessionLocal() as db:
             selected = await db.execute(text(f"""
@@ -1656,7 +1679,7 @@ async def get_candidate_jobs(
     apply_context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
     apply_job_id = (
         apply_context.get("job_id")
-        if isinstance(apply_context, dict) and apply_context.get("source") == "linkedin"
+        if isinstance(apply_context, dict) and apply_context.get("source") in {"linkedin", "recruiter_link"}
         else None
     )
     if (apply_job_id and not apply_context.get("dismissed")
@@ -3797,8 +3820,47 @@ async def apply_job(
         )
         rec = row.mappings().fetchone()
         if not rec:
+            # Recruiter links carry the canonical job UUID, while this legacy
+            # endpoint accepts a candidate recommendation UUID. Resolve the
+            # mapping under a transaction-scoped advisory lock so concurrent
+            # link clicks cannot create duplicate recommendation rows.
+            try:
+                uuid.UUID(rec_id)
+            except (ValueError, AttributeError):
+                raise HTTPException(status_code=404, detail="Recommendation not found.")
+            await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": f"recruiter-link:{candidate_id}:{rec_id}"})
+            job_row = await db.execute(text("""
+                SELECT id, agency_id, title
+                FROM job_descriptions
+                WHERE id = CAST(:jid AS UUID) AND is_active = TRUE
+                  AND LOWER(COALESCE(status, '')) IN ('active', 'open', 'published')
+                  AND LOWER(COALESCE(job_status, '')) IN ('active', 'open', 'published')
+                LIMIT 1
+            """), {"jid": rec_id})
+            job = job_row.mappings().first()
+            if not job:
+                raise HTTPException(status_code=404, detail="This job is no longer available.")
+            existing_job_rec = await db.execute(text("""
+                SELECT id, job_id FROM candidate_job_recommendations
+                WHERE candidate_id = :cid AND job_id = CAST(:jid AS UUID)
+                ORDER BY created_at ASC LIMIT 1
+            """), {"cid": candidate_id, "jid": rec_id})
+            rec = existing_job_rec.mappings().first()
+            if not rec:
+                new_rec_id = str(uuid.uuid4())
+                await db.execute(text("""
+                    INSERT INTO candidate_job_recommendations
+                        (id, candidate_id, job_id, match_score, recommendation_rank,
+                         match_reason, created_at, generated_at)
+                    VALUES (:rid, :cid, CAST(:jid AS UUID), NULL, NULL,
+                            CAST(:reason AS jsonb), now(), now())
+                """), {"rid": new_rec_id, "cid": candidate_id, "jid": rec_id,
+                       "reason": json.dumps({"type": "recruiter_link"})})
+                rec = {"id": new_rec_id, "job_id": rec_id}
+        if not rec:
             raise HTTPException(status_code=404, detail="Recommendation not found.")
 
+        rec_id = str(rec["id"])
         # Fetch agency_id and title from the job — never from the candidate row
         job_agency_id = None
         job_role = None

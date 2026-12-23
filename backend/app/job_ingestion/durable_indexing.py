@@ -335,14 +335,55 @@ async def _claim(db) -> dict[str, Any] | None:
     return {**dict(row), "claim_token": token}
 
 
-async def process_one_work(SessionLocal) -> bool:
-    async with SessionLocal() as claim_db:
-        work = await _claim(claim_db)
-    if not work:
-        return False
+async def _record_claim_failure(SessionLocal, work: dict[str, Any], exc: Exception) -> None:
+    """Release a committed claim when setup fails before normal processing."""
+    job_id = str(work["target_job_id"])
+    token = str(work["claim_token"])
+    try:
+        async with SessionLocal() as db:
+            await db.execute(text("""
+                UPDATE job_indexing_work
+                SET status=CASE WHEN attempt_count >= :max_attempts
+                                THEN 'dead_letter' ELSE 'failed' END,
+                    last_error=:error, last_error_at=NOW(),
+                    next_retry_at=NOW() + (:delay * INTERVAL '1 second'),
+                    claim_token=NULL, claimed_at=NULL, claim_expires_at=NULL,
+                    updated_at=NOW()
+                WHERE target_job_id=CAST(:job_id AS UUID)
+                  AND claim_token=CAST(:token AS UUID)
+            """), {
+                "job_id": job_id,
+                "token": token,
+                "max_attempts": MAX_ATTEMPTS,
+                "delay": _retry_delay(int(work.get("attempt_count") or 0) + 1),
+                "error": str(exc)[:1000],
+            })
+            await db.commit()
+    except Exception:
+        logger.exception(
+            "[job-indexing] failed to persist pre-attempt failure job_id=%s",
+            job_id,
+        )
+
+
+async def _process_claimed_work(SessionLocal, work: dict[str, Any]) -> bool:
     job_id = str(work["target_job_id"])
     token = work["claim_token"]
-    async with engine.connect() as lock_connection:
+    logger.info("[job-indexing] claimed job_id=%s token=%s", job_id, token)
+    try:
+        async with engine.connect() as lock_connection:
+            logger.info("[job-indexing] acquiring lock job_id=%s", job_id)
+            return await _process_claimed_work_with_lock(SessionLocal, work, lock_connection)
+    except Exception as exc:
+        logger.exception("[job-indexing] pre-attempt failure job_id=%s", job_id)
+        await _record_claim_failure(SessionLocal, work, exc)
+        raise
+
+
+async def _process_claimed_work_with_lock(SessionLocal, work, lock_connection) -> bool:
+    job_id = str(work["target_job_id"])
+    token = work["claim_token"]
+    try:
         if not await _acquire_lock(lock_connection, job_id):
             async with SessionLocal() as db:
                 await db.execute(
@@ -378,6 +419,7 @@ async def process_one_work(SessionLocal) -> bool:
                     return True
                 if current["operation"] == "upsert":
                     try:
+                        logger.info("[job-indexing] loading job job_id=%s", job_id)
                         job = await load_persisted_job_for_embedding(db, job_id)
                     except RuntimeError:
                         await enqueue_indexing_work(
@@ -427,6 +469,7 @@ async def process_one_work(SessionLocal) -> bool:
                     )
                     if ownership_lost.is_set():
                         return True
+                    logger.info("[job-indexing] generating embedding job_id=%s", job_id)
                     from app.job_ingestion.embedding_service import (
                         generate_job_embedding,
                     )
@@ -448,6 +491,7 @@ async def process_one_work(SessionLocal) -> bool:
                         SessionLocal, job_id, token
                     ):
                         return True
+                    logger.info("[job-indexing] qdrant upsert job_id=%s", job_id)
                     await _run_sync_safely(
                         upsert_job_embedding,
                         job_id,
@@ -525,6 +569,8 @@ async def process_one_work(SessionLocal) -> bool:
                 await db.commit()
                 if result.rowcount != 1:
                     logger.warning("[job-indexing] finalization lost job_id=%s", job_id)
+                else:
+                    logger.info("[job-indexing] completed job_id=%s", job_id)
         except Exception as exc:
             logger.exception("[job-indexing] failed job_id=%s", job_id)
             try:
@@ -576,7 +622,17 @@ async def process_one_work(SessionLocal) -> bool:
                 logger.exception(
                     "[job-indexing] failed to release lock job_id=%s", job_id
                 )
-    return True
+        return True
+    except Exception:
+        raise
+
+
+async def process_one_work(SessionLocal) -> bool:
+    async with SessionLocal() as claim_db:
+        work = await _claim(claim_db)
+    if not work:
+        return False
+    return await _process_claimed_work(SessionLocal, work)
 
 
 async def run_worker_once(SessionLocal=None) -> int:
