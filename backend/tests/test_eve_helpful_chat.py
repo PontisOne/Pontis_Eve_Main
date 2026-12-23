@@ -336,8 +336,9 @@ async def test_no_welcome_back_without_a_break(monkeypatch) -> None:
         raise AssertionError("no message should be generated")
 
     monkeypatch.setattr(eve_v3, "build_context", fail)
+    # Away under an hour: they are still in the same conversation.
     result = await eve_v3.welcome_back_message(
-        "c", "s", datetime.now(UTC) - timedelta(days=2)
+        "c", "s", datetime.now(UTC) - timedelta(minutes=20)
     )
     assert result == {"reply": None, "created": False}
 
@@ -476,21 +477,21 @@ async def test_welcome_back_written_by_another_tab_is_not_duplicated(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("days_away", "messages", "expected"),
+    ("away", "messages", "expected"),
     [
-        (9, [{"role": "user", "content": "Hi"}], True),
-        (2, [{"role": "user", "content": "Hi"}], False),
-        (9, [], False),
+        (timedelta(hours=12), [{"role": "user", "content": "Hi"}], True),
+        (timedelta(minutes=20), [{"role": "user", "content": "Hi"}], False),
+        (timedelta(hours=12), [], False),
     ],
 )
 async def test_chat_history_tells_the_client_when_to_welcome_back(
-    monkeypatch, days_away: int, messages: list[dict[str, str]], expected: bool
+    monkeypatch, away: timedelta, messages: list[dict[str, str]], expected: bool
 ) -> None:
     from app.chat import service
     from app.profile import eve_context
 
     async def fake_history(_factory, _candidate_id):
-        return messages, datetime.now(UTC) - timedelta(days=days_away)
+        return messages, datetime.now(UTC) - away
 
     async def fake_row(_candidate_id):
         return {}

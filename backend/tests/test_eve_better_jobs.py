@@ -159,7 +159,8 @@ def turn_env(monkeypatch):
         async def _get_candidate_row(_cid):
             return {}
 
-    async def fake_search(candidate_id):
+    async def fake_search(candidate_id, session_id=None):
+        state.setdefault("search_sessions", []).append(session_id)
         return state["searches"].pop(0)
 
     async def fake_options(*_args):
@@ -700,6 +701,89 @@ async def test_a_slow_search_finishes_in_the_background(search_env, monkeypatch)
     await asyncio.sleep(0.1)
     assert search_env["replaced"] == [{"job-1", "job-2"}]
     assert not better_jobs._running
+
+
+class _LockedSession:
+    """A session that takes the chat lock and records what was added."""
+
+    def __init__(self, store):
+        self.store = store
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    def begin(self):
+        return self
+
+    async def execute(self, *_args, **_kwargs):
+        self.store.setdefault("sql", []).append(_args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("result", "kind", "words"),
+    [
+        (_Result("completed", 2), better_jobs.NEW_MATCHES_KIND, "I found 2"),
+        (_Result("completed", 0), better_jobs.WAIT_KIND, "aren't any new matches"),
+    ],
+)
+async def test_a_slow_search_says_in_the_chat_what_it_found(
+    search_env, monkeypatch, result, kind, words
+):
+    monkeypatch.setattr(better_jobs, "SEARCH_TIMEOUT_SECONDS", 0.01)
+    search_env["result"] = result
+    search_env["delay"] = 0.05
+    added: list[tuple[str, dict]] = []
+
+    async def append(_db, _cid, session_id, message):
+        added.append((session_id, message))
+
+    service = eve_v3._service()
+    monkeypatch.setattr(service, "SessionLocal", lambda: _LockedSession(search_env))
+    monkeypatch.setattr(eve_v3, "_append_assistant_message", append)
+
+    assert await better_jobs.fresh_search("c", "s") == ("pending", 0)
+    await asyncio.sleep(0.15)
+
+    [(session_id, message)] = added
+    assert session_id == "s"
+    assert message["kind"] == kind
+    assert words in message["content"]
+    assert not better_jobs._running
+
+
+def test_pending_reply_does_not_promise_jobs_will_appear() -> None:
+    # The search may find nothing new: Eve says she will report back.
+    assert "minute or two" in better_jobs.PENDING_TEXT
+    assert "They'll appear" not in better_jobs.PENDING_TEXT
+    assert "tell you here" in better_jobs.PENDING_TEXT
+
+
+@pytest.mark.asyncio
+async def test_asking_for_a_city_they_already_chose_searches_now(
+    turn_env, monkeypatch
+) -> None:
+    async def preferences(_cid):
+        return {"preferred_locations": ["Hyderabad", "Bengaluru"]}
+
+    monkeypatch.setattr(eve_v3, "_load_preferences", preferences)
+    turn_env["searches"] = [("found", 3)]
+
+    result = await _turn(
+        turn_env, "i want roles that are in hyderabad", [_ask_message()]
+    )
+
+    # No "could you tell me more?": Hyderabad is set, so Eve searches.
+    assert turn_env["searches"] == []
+    assert turn_env["search_sessions"] == ["s"]
+    assert result.jobs_refresh == "done"
+    assert result.reply.startswith("Hyderabad is already in your preferences")
+    assert better_jobs.already_set("jobs for hyd location", {
+        "preferred_locations": ["Hyderabad"]
+    }) == ["Hyderabad"]
 
 
 # ---------------------------------------------------------------------------

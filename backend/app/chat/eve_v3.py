@@ -68,7 +68,9 @@ MAX_CANDIDATE_MESSAGE_CHARS = 4000
 COMMAND_PLANNER_MAX_TOKENS = 1500
 WELCOME_BACK_INSTRUCTION = (
     "The candidate has come back to the chat on their dashboard after a break "
-    "and has not written anything yet. Write your welcome-back message."
+    "and has not written anything yet. Write your welcome-back message: "
+    "welcome them back in a few words, then pick up where you left off, from "
+    "the last thing you were talking about."
 )
 
 SEARCH_PLAN = (
@@ -1653,6 +1655,7 @@ async def build_context(candidate_id: str) -> ChatContext:
         preferences=preferences,
         not_suitable_in_a_row=not_suitable,
         returning_after_break=eve_context.is_returning_after_break(last_chat_at),
+        away=eve_context.away_for(last_chat_at),
         already_covered=lambda detail: detail_already_covered(
             detail, known=known, asked_before=asked_before
         ),
