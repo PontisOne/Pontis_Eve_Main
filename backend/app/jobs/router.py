@@ -865,6 +865,7 @@ async def get_opportunities(
                 "application_status": None, "application_agency_id": None,
                 "application_job_role": None,
                 "request_status": None,
+                "recruiter_message": None,
             })
             # The LinkedIn choice is explicit candidate intent. It bypasses
             # matching eligibility, while candidate_visible_where above still
@@ -1411,7 +1412,7 @@ async def get_candidate_jobs(
                         INSERT INTO candidate_job_recommendations
                             (id, candidate_id, job_id, match_score, recommendation_rank,
                              match_reason, created_at, generated_at)
-                        VALUES (:rid, :cid, CAST(:job_id AS uuid), 0, NULL,
+                        VALUES (:rid, :cid, CAST(:job_id AS uuid), 0, 1,
                                 CAST(:reason AS jsonb), now(), now())
                     """), {
                         "rid": str(uuid.uuid4()), "cid": candidate_id,
