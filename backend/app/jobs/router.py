@@ -1368,23 +1368,56 @@ async def get_candidate_jobs(
     apply_job_id = apply_context.get("job_id") if isinstance(apply_context, dict) and apply_context.get("source") in {"linkedin", "recruiter_link"} else None
     if apply_job_id:
         async with SessionLocal() as db:
-            selected = await db.execute(text(f"""
-                SELECT cjr.id AS recommendation_id, jd.*
-                FROM candidate_job_recommendations cjr
-                JOIN job_descriptions jd ON jd.id = cjr.job_id
-                WHERE cjr.candidate_id = :cid AND cjr.job_id = CAST(:job_id AS uuid)
-                  AND cjr.hidden_at IS NULL AND cjr.tracked_at IS NULL
+            target_result = await db.execute(text(f"""
+                SELECT jd.* FROM job_descriptions jd
+                WHERE jd.id = CAST(:job_id AS uuid)
                   AND {candidate_visible_where('jd')}
+                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
                 LIMIT 1
-            """), {"cid": candidate_id, "job_id": apply_job_id, "opportunity_type": opportunity_type})
-            selected_row = selected.mappings().first()
+            """), {"job_id": apply_job_id, "opportunity_type": opportunity_type})
+            target_job = target_result.mappings().first()
+        # An explicitly selected LinkedIn/recruiter job is application context,
+        # not an AI recommendation. Public visibility still applies, but normal
+        # experience/country recommendation gates must not hide the selected job.
+        if target_job:
+            async with SessionLocal() as db:
+                await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": f"recruiter-link:{candidate_id}:{apply_job_id}"})
+                existing_selected = await db.execute(text("""
+                    SELECT id FROM candidate_job_recommendations
+                    WHERE candidate_id = :cid AND job_id = CAST(:job_id AS uuid)
+                    LIMIT 1
+                """), {"cid": candidate_id, "job_id": apply_job_id})
+                if not existing_selected.mappings().first():
+                    await db.execute(text("""
+                        INSERT INTO candidate_job_recommendations
+                            (id, candidate_id, job_id, match_score, recommendation_rank,
+                             match_reason, created_at, generated_at)
+                        VALUES (:rid, :cid, CAST(:job_id AS uuid), NULL, NULL,
+                                CAST(:reason AS jsonb), now(), now())
+                    """), {
+                        "rid": str(uuid.uuid4()), "cid": candidate_id,
+                        "job_id": apply_job_id,
+                        "reason": json.dumps({"type": "explicit_application_context"}),
+                    })
+                    await db.commit()
+                selected = await db.execute(text(f"""
+                    SELECT cjr.id AS recommendation_id, jd.*
+                    FROM candidate_job_recommendations cjr
+                    JOIN job_descriptions jd ON jd.id = cjr.job_id
+                    WHERE cjr.candidate_id = :cid AND cjr.job_id = CAST(:job_id AS uuid)
+                      AND cjr.hidden_at IS NULL AND cjr.tracked_at IS NULL
+                      AND cjr.applied_at IS NULL
+                      AND {candidate_visible_where('jd')}
+                      AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+                    LIMIT 1
+                """), {"cid": candidate_id, "job_id": apply_job_id, "opportunity_type": opportunity_type})
+                selected_row = selected.mappings().first()
+        else:
+            selected_row = None
         if selected_row:
-            selected_job = dict(selected_row)
-            if (stored_recommendation_experience_eligibility(candidate, selected_job)["eligible"]
-                    and country_eligible(candidate, selected_job)):
-                selected_rec_id = str(selected_job["recommendation_id"])
-                if selected_rec_id not in eligible_ids:
-                    eligible_ids.append(selected_rec_id)
+            selected_rec_id = str(selected_row["recommendation_id"])
+            if selected_rec_id not in eligible_ids:
+                eligible_ids.append(selected_rec_id)
     eligible_clause = "cjr.id = ANY(CAST(:eligible_ids AS uuid[]))"
     eligible_params = {"eligible_ids": eligible_ids}
 
@@ -1686,22 +1719,26 @@ async def get_candidate_jobs(
             and not any(str(row.get("job_id")) == str(apply_job_id) for row in results)):
         async with SessionLocal() as db:
             selected_result = await db.execute(text(f"""
-                SELECT jd.id AS job_id, jd.title, jd.company_name, jd.location,
+                SELECT cjr.id AS rec_id, jd.id AS job_id, jd.title, jd.company_name, jd.location,
                        jd.salary_range, jd.employment_type, jd.remote_policy,
                        jd.experience_level, jd.experience_required, jd.created_at,
                        jd.skills_required, jd.description, jd.requirements, jd.skills,
                        jd.company_logo_url, jd.job_url, jd.opportunity_type
                 FROM job_descriptions jd
+                JOIN candidate_job_recommendations cjr ON cjr.job_id = jd.id
                 WHERE jd.id = CAST(:job_id AS uuid)
+                  AND cjr.candidate_id = :candidate_id
+                  AND cjr.hidden_at IS NULL AND cjr.tracked_at IS NULL
+                  AND cjr.applied_at IS NULL
                   AND {candidate_visible_where('jd')}
                   AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
                 LIMIT 1
-            """), {"job_id": apply_job_id})
+            """), {"job_id": apply_job_id, "candidate_id": candidate_id, "opportunity_type": opportunity_type})
             selected_job = selected_result.mappings().first()
         if selected_job:
             selected = dict(selected_job)
             selected.update({
-                "rec_id": selected["job_id"], "match_score": None,
+                "rec_id": selected["rec_id"], "match_score": None,
                 "recommendation_rank": None, "match_reason": None,
                 "tracked_at": (True if apply_context.get("tracked") else None),
                 "applied_at": None, "viewed_at": None,

@@ -6,6 +6,7 @@ independent of a running PostgreSQL instance.
 """
 
 import pytest
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from fastapi.testclient import TestClient
 
@@ -20,6 +21,8 @@ from tests.test_recommendation_route_relevance import (
 
 def _selected_job(job_id="job-selected", *, opportunity_type="intern"):
     return {
+        "recommendation_id": "rec-selected",
+        "rec_id": "rec-selected",
         "job_id": job_id,
         "title": "Selected LinkedIn role",
         "company_name": "LinkedIn Company",
@@ -50,6 +53,10 @@ class _LinkedInSession:
 
     async def __aexit__(self, *_args):
         return False
+
+    @asynccontextmanager
+    async def begin(self):
+        yield self
 
     async def execute(self, statement, params=None):
         sql = str(statement)

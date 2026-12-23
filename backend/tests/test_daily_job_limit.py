@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import os
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -128,8 +129,15 @@ class _JobsEndpointSession:
     async def __aexit__(self, exc_type, exc, tb):
         return False
 
+    @asynccontextmanager
+    async def begin(self):
+        """Mirror the async transaction context used by the production unlock path."""
+        yield self
+
     async def execute(self, statement, params=None):
         query, params = str(statement), params or {}
+        if "UPDATE candidates" in query and "jobs_unlocked_at" in query:
+            return _EndpointResult()
         if "FROM candidate_preferences" in query:
             return _EndpointResult()
         if "FROM candidates" in query and "last_full_recommendation_refresh_at" in query:
@@ -158,7 +166,7 @@ class _JobsEndpointSession:
             available = [
                 rec_id
                 for rec_id, hidden in self.state["recommendations"]
-                if not hidden
+                if not hidden and rec_id not in historical
             ]
             return _EndpointResult(scalar_value=len(available))
         if "pg_advisory_xact_lock" in query:
@@ -539,6 +547,11 @@ def _get_jobs(monkeypatch, state, day, refresh, candidate=None, response=None):
     monkeypatch.setattr(server, "_product_current_date", lambda: day)
     monkeypatch.setattr(server, "SessionLocal", _JobsEndpointSessionFactory(state))
     monkeypatch.setattr(server, "_trigger_matching", refresh)
+    async def force_refresh(*_args):
+        await refresh(*_args)
+        return True
+
+    monkeypatch.setattr(server, "_force_recommendation_refresh", force_refresh)
     import candidate_job_matching_service as matcher
 
     async def refresh_stale_scores(*_args, **_kwargs):
