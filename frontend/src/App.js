@@ -50,7 +50,12 @@ const JobLink = React.lazy(() => import("./pages/JobLink"));
 
 function HomeRoute() {
   const params = new URLSearchParams(window.location.search);
-  return params.has("job_id") && !params.has("source") ? <JobLink /> : <GoogleAuth />;
+  const state = loadOnboardingState();
+  const recruiterJobLink = params.has("job_id") && !params.has("source");
+  // Recruiter links enter the same sign-in surface as LinkedIn Apply. Keep
+  // rendering JobLink for an existing candidate so the authenticated flow is
+  // unchanged.
+  return recruiterJobLink && !(state.authenticated && state.candidateId) ? <GoogleAuth /> : (recruiterJobLink ? <JobLink /> : <GoogleAuth />);
 }
 
 function DashboardRoute() {

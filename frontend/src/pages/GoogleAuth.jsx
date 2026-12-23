@@ -16,6 +16,14 @@ export default function GoogleAuth() {
   const [recruiterMode, setRecruiterMode] = React.useState(false);
   const [recruiterEmail, setRecruiterEmail] = React.useState("");
   const localAuthEnabled = import.meta.env.VITE_ENABLE_LOCAL_AUTH === "true";
+  const applicationContextFromUrl = () => {
+    const jobId = searchParams.get("job_id");
+    const requestedSource = searchParams.get("source");
+    const source = requestedSource || (jobId ? "recruiter_link" : null);
+    return jobId && (source === "linkedin" || source === "recruiter_link")
+      ? { source, job_id: jobId }
+      : null;
+  };
 
   React.useEffect(() => {
     const exchangeCode = searchParams.get("exchange_code");
@@ -67,10 +75,9 @@ export default function GoogleAuth() {
     }
     const stored = loadOnboardingState();
     if (stored.authenticated && stored.candidateId) {
-      const linkedJobId = searchParams.get("job_id");
-      const linkedSource = searchParams.get("source");
-      if (linkedJobId && (linkedSource === "linkedin" || linkedSource === "recruiter_link")) {
-        saveOnboardingState({ ...stored, applicationContext: { source: linkedSource, job_id: linkedJobId } });
+      const applicationContext = applicationContextFromUrl();
+      if (applicationContext) {
+        saveOnboardingState({ ...stored, applicationContext });
       }
       navigate(stored.voiceIntakeCompleted ? "/dashboard" : "/onboarding", { replace: true });
     }
@@ -78,7 +85,7 @@ export default function GoogleAuth() {
     else setResolvingSession(false);
   }, [navigate, searchParams]);
 
-  const applicationQuery = () => { const source = searchParams.get("source"); const jobId = searchParams.get("job_id"); return jobId && (source === "linkedin" || source === "recruiter_link") ? `&source=${encodeURIComponent(source)}&job_id=${encodeURIComponent(jobId)}` : ""; };
+  const applicationQuery = () => { const context = applicationContextFromUrl(); return context ? `&source=${encodeURIComponent(context.source)}&job_id=${encodeURIComponent(context.job_id)}` : ""; };
   const handleGoogle = () => { setLoading(true); setError(null); window.location.assign(`${API}/auth/google/init?redirect=true${applicationQuery()}`); };
   const handleLinkedIn = () => { setLoading(true); setError(null); window.location.assign(`${API}/auth/linkedin/login${applicationQuery() ? `?${applicationQuery().slice(1)}` : ""}`); };
   const handleLocalDevelopment = async (event) => {
@@ -105,6 +112,7 @@ export default function GoogleAuth() {
         voiceIntakeCompleted: session.needs_onboarding !== true && Boolean(session.candidate_id),
         profile: session.profile || null,
       };
+      state.applicationContext = applicationContextFromUrl() || state.applicationContext || null;
       state.jobSearchStatus = state.profile?.job_search_status || null;
       saveOnboardingState(state);
       navigate(session.needs_onboarding ? "/onboarding" : "/dashboard", { replace: true });
