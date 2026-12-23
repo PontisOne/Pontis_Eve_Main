@@ -452,6 +452,10 @@ function Dashboard() {
   const voiceLaunchInFlightRef = React.useRef(false);
   const [opportunitiesCount, setOpportunitiesCount] = React.useState(0);
   const hasJobsAccess = profileRolesOpen(userProfile);
+  // A validated external application context may show its selected job even
+  // while ordinary recommendation eligibility is still closed. The backend
+  // continues to enforce authentication and candidate-visible job predicates.
+  const canShowSelectedJob = hasJobsAccess || hasSelectedApplicationJob;
 
   React.useEffect(() => {
     if (!JOBS_VISIBILITY_DEBUG) return;
@@ -467,11 +471,11 @@ function Dashboard() {
       available_jobs_length: availableJobs.length,
       rendered_panel: centerView === "voice"
         ? "VoiceIntake"
-        : hasJobsAccess && centerView === "swipe"
+        : canShowSelectedJob && centerView === "swipe"
           ? "JobsTab"
           : "ChatHub",
     });
-  }, [availableJobs.length, centerView, hasJobsAccess, userProfile, voiceIntakeCenterView, voiceIntakeResume?.status]);
+  }, [availableJobs.length, centerView, canShowSelectedJob, userProfile, voiceIntakeCenterView, voiceIntakeResume?.status]);
   const handleSidebarTabChange = React.useCallback((tab) => {
     setActiveTabPersisted(tab);
     setRightPanelTab(tab);
@@ -597,7 +601,7 @@ function Dashboard() {
     // Backend is the single source of truth for the initial view.
     // Skip if the user has already made an explicit navigation choice.
     if (
-      hasJobsAccess &&
+      canShowSelectedJob &&
       voiceIntakeCenterView !== null &&
       !userChoseCenterViewRef.current
     ) {
@@ -606,14 +610,14 @@ function Dashboard() {
       // both use the candidate Profile as their supporting context.
       setRightPanelTab("profile");
     }
-  }, [hasJobsAccess, voiceIntakeCenterView]);
+  }, [canShowSelectedJob, voiceIntakeCenterView]);
 
   React.useEffect(() => {
-    if (!hasJobsAccess && centerView === "swipe") {
+    if (!canShowSelectedJob && centerView === "swipe") {
       setCenterView("chat");
       setRightPanelTab("profile");
     }
-  }, [centerView, hasJobsAccess]);
+  }, [centerView, canShowSelectedJob]);
 
   const refreshProfile = React.useCallback(async () => {
     if (!candidateId) return null;
