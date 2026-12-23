@@ -2,7 +2,6 @@ import React from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { Toaster } from "sonner";
 import RouteErrorBoundary from "./components/RouteErrorBoundary";
-import { loadOnboardingState } from "./lib/onboardingStorage";
 import { API } from "./lib/apiConfig";
 
 function tooltipText(element) {
@@ -46,16 +45,12 @@ const Onboarding = React.lazy(() => import("./pages/Onboarding"));
 const Dashboard = React.lazy(() => import("./pages/Dashboard"));
 const ResumeEditor = React.lazy(() => import("./pages/ResumeEditor"));
 const Recruiter = React.lazy(() => import("./pages/Recruiter"));
-const JobLink = React.lazy(() => import("./pages/JobLink"));
 
 function HomeRoute() {
-  const params = new URLSearchParams(window.location.search);
-  const state = loadOnboardingState();
-  const recruiterJobLink = params.has("job_id") && !params.has("source");
-  // Recruiter links enter the same sign-in surface as LinkedIn Apply. Keep
-  // rendering JobLink for an existing candidate so the authenticated flow is
-  // unchanged.
-  return recruiterJobLink && !(state.authenticated && state.candidateId) ? <GoogleAuth /> : (recruiterJobLink ? <JobLink /> : <GoogleAuth />);
+  // Recruiter links must enter the same sign-in-first flow as LinkedIn Apply.
+  // Local storage is client-controlled and may be stale, so it must never turn
+  // a bare recruiter URL into a public job-detail view.
+  return <GoogleAuth />;
 }
 
 function DashboardRoute() {

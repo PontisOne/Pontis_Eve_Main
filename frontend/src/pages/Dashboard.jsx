@@ -434,6 +434,13 @@ function Dashboard() {
   const [jobsResponseTick, setJobsResponseTick] = React.useState(0);
   const userProfileRef = React.useRef(userProfile);
   userProfileRef.current = userProfile;
+  const applicationContext = stored.applicationContext;
+  const hasSelectedApplicationJob = Boolean(
+    applicationContext &&
+    (applicationContext.source === "linkedin" || applicationContext.source === "recruiter_link") &&
+    typeof applicationContext.job_id === "string" &&
+    applicationContext.job_id.length > 0,
+  );
 
   const [centerView, setCenterView] = React.useState("swipe"); // "swipe" | "chat" | "voice"
   // Tracks whether the user has explicitly chosen a center view (popup, toggle, mic).
@@ -925,7 +932,7 @@ function Dashboard() {
     setJobsLoading(true);
     const profileForRequest = profileOverride || userProfileRef.current;
     const canAccessJobs = profileRolesOpen(profileForRequest);
-    if (!candidateId || !canAccessJobs) {
+    if (!candidateId || (!canAccessJobs && !hasSelectedApplicationJob)) {
       if (JOBS_VISIBILITY_DEBUG) {
         console.debug("[jobs-visibility] fetchJobs returned early", {
           fetch_jobs_returned_early: true,
@@ -985,7 +992,7 @@ function Dashboard() {
         setJobsError(true);
         setJobsLoading(false);
       });
-  }, [candidateId]);
+  }, [candidateId, hasSelectedApplicationJob]);
 
   React.useEffect(() => {
     const onProfileUpdated = (event) => {

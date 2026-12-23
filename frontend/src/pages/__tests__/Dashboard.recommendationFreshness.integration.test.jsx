@@ -114,4 +114,53 @@ describe("Dashboard recommendation freshness integration", () => {
       dashboard.unmount();
     }
   });
+
+  it("fetches and renders a recruiter-selected job when profile roles are not open", async () => {
+    const recruiterJobId = "3f0ca5c6-e7ae-4d92-8be5-d0c734f21830";
+    saveOnboardingState({
+      candidateId: "candidate-1",
+      isOpenToMatches: true,
+      activeTab: "jobs",
+      applicationContext: { source: "recruiter_link", job_id: recruiterJobId },
+    });
+    const jobsRequest = vi.fn(() => Promise.resolve({
+      data: [{ id: recruiterJobId, title: "Recruiter Role" }],
+      headers: { "X-Recommendation-Freshness": "fresh" },
+    }));
+    axios.get.mockImplementation((url) => {
+      if (url.includes("/profile")) {
+        return Promise.resolve({ data: { ...profile, profile_strength_percent: 10, eve_ai: { roles_open: false } } });
+      }
+      if (url.includes("/jobs")) return jobsRequest(url);
+      if (url.includes("/chat")) return Promise.resolve({ data: { messages: [] } });
+      if (url.includes("/documents")) return Promise.resolve({ data: { resume: null, certificates: [] } });
+      return Promise.resolve({ data: [] });
+    });
+
+    dashboard = render(<Dashboard />);
+    await waitFor(() => dashboard.container.querySelector(`[data-testid="job-${recruiterJobId}"]`));
+
+    expect(jobsRequest).toHaveBeenCalledTimes(1);
+    expect(dashboard.container.querySelector(`[data-testid="job-${recruiterJobId}"]`).textContent).toBe("Recruiter Role");
+    expect(JSON.parse(localStorage.getItem("eve_onboarding_v1")).applicationContext).toEqual({
+      source: "recruiter_link",
+      job_id: recruiterJobId,
+    });
+  });
+
+  it("keeps normal dashboard loading gated when there is no application context", async () => {
+    saveOnboardingState({ candidateId: "candidate-1", isOpenToMatches: true, activeTab: "jobs" });
+    const jobsRequest = vi.fn(() => Promise.resolve({ data: [] }));
+    axios.get.mockImplementation((url) => {
+      if (url.includes("/profile")) return Promise.resolve({ data: { ...profile, profile_strength_percent: 10, eve_ai: { roles_open: false } } });
+      if (url.includes("/jobs")) return jobsRequest(url);
+      if (url.includes("/chat")) return Promise.resolve({ data: { messages: [] } });
+      if (url.includes("/documents")) return Promise.resolve({ data: { resume: null, certificates: [] } });
+      return Promise.resolve({ data: [] });
+    });
+
+    dashboard = render(<Dashboard />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(jobsRequest).not.toHaveBeenCalled();
+  });
 });
