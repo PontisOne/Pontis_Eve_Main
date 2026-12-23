@@ -130,6 +130,10 @@ async def retry_resume_processing(candidate_id: str, background_tasks: Backgroun
     deps = _deps().processing
     deps.verify_candidate_session(deps.get_bearer_token(authorization), candidate_id)
     candidate = await deps.get_candidate_row(candidate_id)
+    raw_data = candidate.get("raw_data") if isinstance(candidate, dict) else None
+    persisted_context = raw_data.get("linkedin_apply_context") if isinstance(raw_data, dict) else None
+    if not isinstance(persisted_context, dict):
+        persisted_context = None
     stored_name = candidate.get("resume_file_path")
     if not stored_name:
         raise HTTPException(status_code=404, detail="No stored resume is available to retry.")
@@ -146,7 +150,16 @@ async def retry_resume_processing(candidate_id: str, background_tasks: Backgroun
             {"cid": candidate_id},
         )
         await db.commit()
-    background_tasks.add_task(run_resume_parse_in_background, candidate_id, file_bytes, stored_name, dependencies=deps, active_candidates=_deps().active_candidates, parse_resume=_deps().parse_resume_with_llm)
+    background_tasks.add_task(
+        run_resume_parse_in_background,
+        candidate_id,
+        file_bytes,
+        stored_name,
+        dependencies=deps,
+        active_candidates=_deps().active_candidates,
+        parse_resume=_deps().parse_resume_with_llm,
+        application_context=persisted_context,
+    )
     return {"success": True, "candidate_id": candidate_id, "parsing_status": "pending"}
 
 

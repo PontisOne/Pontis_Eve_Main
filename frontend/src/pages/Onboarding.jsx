@@ -979,9 +979,12 @@ export default function Onboarding() {
   const persisted = React.useMemo(() => {
     const source = searchParams.get("source");
     const jobId = searchParams.get("job_id");
-    if (source === "linkedin" && jobId) {
+    if ((source === "linkedin" || source === "recruiter_link") && jobId) {
       const current = loadOnboardingState();
-      const next = { ...current, applicationContext: current.applicationContext || { source: "linkedin", job_id: jobId } };
+      const next = {
+        ...current,
+        applicationContext: current.applicationContext || { source, job_id: jobId },
+      };
       saveOnboardingState(next);
       return next;
     }
@@ -1224,6 +1227,7 @@ export default function Onboarding() {
       candidateId,
       candidateToken: current.candidateToken ?? null,
       googleRegistrationToken: current.googleRegistrationToken ?? null,
+      applicationContext: current.applicationContext ?? null,
       transcription,
       muted,
       voiceElapsedMs,
