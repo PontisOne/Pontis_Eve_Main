@@ -1259,6 +1259,10 @@ export default function Onboarding() {
     try {
       const fd = new FormData();
       fd.append("file", resumeFile);
+      const applicationContext = loadOnboardingState().applicationContext;
+      if (applicationContext?.source && applicationContext?.job_id) {
+        fd.append("application_context", JSON.stringify(applicationContext));
+      }
       // If we already have a candidateId (e.g. test candidate re-onboarding),
       // pass it so the backend updates the existing record instead of creating a duplicate.
       const existingId = candidateId || loadOnboardingState().candidateId;

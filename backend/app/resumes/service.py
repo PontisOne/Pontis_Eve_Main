@@ -362,6 +362,7 @@ async def run_resume_parse_in_background(
     dependencies: ResumeProcessingDependencies,
     active_candidates: set[str],
     parse_resume: Callable[..., Awaitable[dict]],
+    application_context: dict[str, str] | None = None,
 ) -> None:
     if candidate_id in active_candidates:
         return
@@ -444,6 +445,7 @@ async def run_resume_parse_in_background(
             filename,
             resume_text=resume_text,
             existing_id=candidate_id,
+            application_context=application_context,
         )
         if dependencies.run_profile_ai:
             logger.info(

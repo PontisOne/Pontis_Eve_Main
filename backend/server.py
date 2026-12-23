@@ -5836,7 +5836,7 @@ async def _parse_resume_with_llm(
 
 
 async def _run_resume_parse_in_background(
-    candidate_id: str, file_bytes: bytes, filename: str
+    candidate_id: str, file_bytes: bytes, filename: str, application_context: dict[str, str] | None = None
 ) -> None:
     _configure_resume_route_dependencies()
     await _resume_run_resume_parse_in_background(
@@ -5848,6 +5848,7 @@ async def _run_resume_parse_in_background(
         ),
         active_candidates=_active_resume_background_candidates,
         parse_resume=_parse_resume_with_llm,
+        application_context=application_context,
     )
 
 

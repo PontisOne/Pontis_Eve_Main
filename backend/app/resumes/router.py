@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from fastapi import APIRouter, BackgroundTasks, Cookie, File, Header, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Cookie, File, Form, Header, HTTPException, UploadFile
 from sqlalchemy import text
 
 from app.profile import change_log
@@ -50,15 +52,42 @@ async def parse_resume(
     authorization: str | None = Header(default=None),
     google_registration: str | None = Header(default=None, alias="X-Google-Registration"),
     google_registration_cookie: str | None = Cookie(default=None, alias="eve_google_registration"),
+    application_context: str | None = Form(default=None),
 ):
     deps = _deps()
     processing = deps.processing
+    # Allocate the first-time candidate identity before scheduling background
+    # work. The profile upsert preserves this ID for a new insert and existing
+    # candidates continue to use their authoritative existing_id.
+    processing_candidate_id = existing_id or str(uuid.uuid4())
     if existing_id:
         processing.verify_candidate_session(processing.get_bearer_token(authorization), existing_id)
     elif google_registration or google_registration_cookie:
         processing.verify_google_registration(google_registration or google_registration_cookie)
     else:
         raise HTTPException(status_code=401, detail="A candidate session is required before uploading a resume.")
+    validated_application_context = None
+    if isinstance(application_context, str) and application_context.strip():
+        try:
+            parsed_context = json.loads(application_context)
+            source = parsed_context.get("source") if isinstance(parsed_context, dict) else None
+            job_id = parsed_context.get("job_id") if isinstance(parsed_context, dict) else None
+            if source not in {"linkedin", "recruiter_link"} or not isinstance(job_id, str):
+                raise ValueError
+            job_id = str(uuid.UUID(job_id))
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid application context.") from exc
+        async with processing.session_local() as db:
+            job = await db.execute(text("""
+                SELECT id FROM job_descriptions
+                WHERE id = CAST(:job_id AS UUID) AND is_active = TRUE
+                  AND LOWER(COALESCE(status, '')) IN ('active', 'open', 'published')
+                  AND LOWER(COALESCE(job_status, '')) IN ('active', 'open', 'published')
+                LIMIT 1
+            """), {"job_id": job_id})
+            if not job.first():
+                raise HTTPException(status_code=400, detail="This job is no longer available.")
+        validated_application_context = {"source": source, "job_id": job_id}
     filename = file.filename or "resume.pdf"
     extension = Path(filename).suffix.lower()
     if extension not in {".pdf", ".doc", ".docx"}:
@@ -66,30 +95,32 @@ async def parse_resume(
     file_bytes = await processing.read_upload_limited(file, processing.max_resume_bytes)
     if extension == ".pdf" and not file_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
-    async with processing.session_local() as db:
-        candidate = await db.execute(text("SELECT id FROM candidates WHERE id = :cid LIMIT 1"), {"cid": existing_id})
-        if not candidate.fetchone():
-            raise HTTPException(status_code=404, detail="Candidate was not found.")
-        await db.execute(
-            text(
-                "UPDATE candidates SET parsing_status = 'pending', last_error = NULL,"
-                " parsing_started_at = now(), updated_at = now() WHERE id = :cid"
-            ),
-            {"cid": existing_id},
-        )
-        await db.commit()
+    if existing_id:
+        async with processing.session_local() as db:
+            candidate = await db.execute(text("SELECT id FROM candidates WHERE id = :cid LIMIT 1"), {"cid": existing_id})
+            if not candidate.fetchone():
+                raise HTTPException(status_code=404, detail="Candidate was not found.")
+            await db.execute(
+                text(
+                    "UPDATE candidates SET parsing_status = 'pending', last_error = NULL,"
+                    " parsing_started_at = now(), updated_at = now() WHERE id = :cid"
+                ),
+                {"cid": existing_id},
+            )
+            await db.commit()
     background_tasks.add_task(
         run_resume_parse_in_background,
-        existing_id,
+        processing_candidate_id,
         file_bytes,
         filename,
         dependencies=processing,
         active_candidates=deps.active_candidates,
         parse_resume=deps.parse_resume_with_llm,
+        application_context=validated_application_context,
     )
     return {
         "success": True,
-        "candidate_id": existing_id,
+        "candidate_id": processing_candidate_id,
         "parsing_status": "pending",
     }
 

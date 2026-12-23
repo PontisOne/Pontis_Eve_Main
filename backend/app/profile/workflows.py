@@ -166,6 +166,7 @@ async def _upsert_candidate(
     force_new: bool = False,
     telemetry_request_id: str | None = None,
     google_identity: tuple[str, str] | None = None,
+    application_context: dict[str, str] | None = None,
 ) -> str:
     """
     Create or update a candidate record.
@@ -326,6 +327,8 @@ async def _upsert_candidate(
             existing_raw_data = _append_demonstrated_skill_evidence(
                 existing_raw_data, normalized_skills, resume_evidence_text, "resume"
             )
+            if application_context:
+                existing_raw_data["linkedin_apply_context"] = application_context
 
             # UPDATE existing candidate — merge resume into existing profile.
             # Identity (name, email, phone) is always preserved from the DB.
@@ -399,6 +402,38 @@ async def _upsert_candidate(
             # replacement and contaminate either the profile projection or
             # matching input.
             existing_raw_data.pop("profile_writer", None)
+            new_raw_data = _append_demonstrated_skill_evidence(
+                {
+                    "original_resume_filename": original_filename,
+                    "original_resume_storage_key": stored_name,
+                    "original_resume_mime_type": (
+                        "application/pdf" if suffix == ".pdf" else
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                        if suffix == ".docx" else "application/msword"
+                    ),
+                    "original_resume_fingerprint": fingerprint,
+                    "certifications": _candidate_certification_sources(
+                        {"parsed_resume_json": parsed}
+                    ),
+                    "projects": _merge_projects(
+                        parsed.get("projects"),
+                        _projects_explicitly_named_in_work_experience(
+                            parsed.get("work_experience")
+                        ),
+                    ),
+                },
+                normalized_skills,
+                "\n".join(
+                    _normalize_profile_text(
+                        item.get("description") or item.get("summary")
+                    )
+                    for item in (parsed.get("work_experience") or [])
+                    if isinstance(item, dict)
+                ),
+                "resume",
+            )
+            if application_context:
+                new_raw_data["linkedin_apply_context"] = application_context
             await db.execute(
                 text(
                     "\n                    UPDATE candidates SET\n                   "
@@ -489,38 +524,7 @@ async def _upsert_candidate(
                     "exp_years": parsed.get("experience_years"),
                     "resume_file_path": stored_name,
                     "resume_text": resume_text,
-                    "raw_data": json.dumps(
-                        _append_demonstrated_skill_evidence(
-                            {
-                                "original_resume_filename": original_filename,
-                                "original_resume_storage_key": stored_name,
-                                "original_resume_mime_type": (
-                                    "application/pdf" if suffix == ".pdf" else
-                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                                    if suffix == ".docx" else "application/msword"
-                                ),
-                                "original_resume_fingerprint": fingerprint,
-                                "certifications": _candidate_certification_sources(
-                                    {"parsed_resume_json": parsed}
-                                ),
-                                "projects": _merge_projects(
-                                    parsed.get("projects"),
-                                    _projects_explicitly_named_in_work_experience(
-                                        parsed.get("work_experience")
-                                    ),
-                                ),
-                            },
-                            normalized_skills,
-                            "\n".join(
-                                _normalize_profile_text(
-                                    item.get("description") or item.get("summary")
-                                )
-                                for item in (parsed.get("work_experience") or [])
-                                if isinstance(item, dict)
-                            ),
-                            "resume",
-                        )
-                    ),
+                    "raw_data": json.dumps(new_raw_data),
                     "parsed_resume_json": json.dumps(parsed),
                     "parsed_resume_text": resume_text,
                     "opportunity_type": parsed["opportunity_type"],
