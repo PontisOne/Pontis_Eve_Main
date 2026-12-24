@@ -24,7 +24,6 @@ function CallSummaryPill({ label, time }) {
     </div>
   );
 }
-
 function DayDivider({ label }) {
   return (
     <div className="flex items-center justify-center py-1">
@@ -32,7 +31,6 @@ function DayDivider({ label }) {
     </div>
   );
 }
-
 function ActionSummary({ label }) {
   return (
     <div className="flex items-center justify-center py-2">

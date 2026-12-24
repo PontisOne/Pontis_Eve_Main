@@ -4,12 +4,10 @@ import { resolve } from "node:path";
 describe("recruiter Eve URL contract", () => {
   const source = readFileSync(resolve(process.cwd(), "src/pages/Recruiter.jsx"), "utf8");
 
-  it("uses persisted backend URLs as authoritative and repairs missing URLs", () => {
-    expect(source).toContain("job.job_url");
-    expect(source).toContain("This job has no persisted Eve URL. Repair it first.");
-    expect(source).toContain('method: "PATCH"');
-    expect(source).toContain("/recruiter/jobs/${job.id}");
-    expect(source).toContain("Copy Link");
+  it("copies the backend's Eve URL and never builds one in the browser", () => {
+    expect(source).toContain("writeText(job.eve_url)");
+    expect(source).toContain("Copy job link");
+    expect(source).not.toContain("Generate Link");
     expect(source).not.toContain("window.location.origin");
   });
 
