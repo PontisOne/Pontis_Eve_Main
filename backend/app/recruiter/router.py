@@ -61,7 +61,8 @@ class JobIn(BaseModel):
     employment_type: str | None = None
     remote_policy: str = "unknown"
     salary_range: str | None = None
-    job_url: str | None = None
+    # Where candidates apply: the company's own page for this job.
+    job_url: str = Field(max_length=2000)
     # Existing database/API contract uses {"opportunity_type": "jobs"} for
     # ordinary jobs.
     opportunity_type: str = Field(default="jobs", pattern="^(jobs|intern)$")
@@ -77,6 +78,32 @@ def _frontend_url() -> str:
 
 def _eve_job_url(job_id: str) -> str:
     return f"{_frontend_url()}/?job_id={job_id}"
+
+
+def _apply_url(value: str) -> str:
+    """The page candidates apply on, checked: Apply opens it in a new tab.
+
+    An Eve link is refused, because Apply would only open Eve again.
+    """
+    url = value.strip()
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        parsed, host = None, None
+    if (
+        not host
+        or parsed.scheme.lower() not in {"http", "https"}
+        or any(char.isspace() for char in url)
+    ):
+        raise HTTPException(
+            400, "Enter the full job URL, starting with https:// or http://."
+        )
+    if host == urlparse(_frontend_url()).hostname:
+        raise HTTPException(
+            400, "Enter the company's own application page, not an Eve link."
+        )
+    return url
 
 
 def _pontis_agency_id() -> str:
@@ -166,19 +193,6 @@ async def jobs(
     after = _decode_cursor(cursor) if cursor else {}
     async with SessionLocal() as db:
         agency_id = _pontis_agency_id()
-        base_url = _frontend_url()
-        backfill = await db.execute(
-            text("""
-            UPDATE job_descriptions
-            SET job_url = :base_url || '/?job_id=' || id::text, updated_at = NOW()
-            WHERE LOWER(created_by_source) = 'recruiter_portal'
-              AND agency_id = CAST(:agency_id AS UUID)
-              AND NULLIF(BTRIM(job_url), '') IS NULL
-        """),
-            {"base_url": base_url, "agency_id": agency_id},
-        )
-        if backfill.rowcount:
-            await db.commit()
         total = (
             await db.execute(
                 text(f"SELECT COUNT(*) FROM job_descriptions jd WHERE {_LISTED_JOB}"),
@@ -222,6 +236,10 @@ async def jobs(
         # An imported job's job_url is the company's own apply page, so the
         # link to share is always built here instead of read from job_url.
         job["eve_url"] = _eve_job_url(str(job["id"]))
+        # Portal jobs used to store their own Eve link here. Those still need
+        # a real job URL, so they are listed without one.
+        if job["is_own"] and (job["job_url"] or "").endswith(f"/?job_id={job['id']}"):
+            job["job_url"] = None
     return {"jobs": page, "total": total, "next_cursor": next_cursor}
 
 
@@ -234,6 +252,7 @@ async def create_job(
     _claims(eve_recruiter_session)
     if not idempotency_key or not idempotency_key.strip():
         raise HTTPException(400, "Idempotency-Key header is required.")
+    job_url = _apply_url(payload.job_url)
     async with SessionLocal() as db:
         agency_id = _pontis_agency_id()
         agency = (
@@ -266,7 +285,6 @@ async def create_job(
                 "duplicate": True,
             }
         job_id = str(uuid.uuid4())
-        job_url = _eve_job_url(job_id)
         skills = [skill.strip() for skill in payload.skills_required if skill.strip()]
         await db.execute(
             text(
@@ -323,7 +341,7 @@ async def create_job(
 @router.patch("/jobs/{job_id}")
 async def update_job(
     job_id: str,
-    payload: JobIn | None = None,
+    payload: JobIn,
     eve_recruiter_session: str | None = Cookie(default=None),
 ):
     _claims(eve_recruiter_session)
@@ -331,29 +349,9 @@ async def update_job(
         canonical_job_id = str(uuid.UUID(job_id))
     except ValueError as exc:
         raise HTTPException(400, "Invalid job ID.") from exc
+    job_url = _apply_url(payload.job_url)
     agency_id = _pontis_agency_id()
     async with SessionLocal() as db:
-        if payload is None:
-            result = await db.execute(
-                text("""
-                UPDATE job_descriptions
-                SET job_url = :job_url, updated_at = NOW()
-                WHERE id = CAST(:job_id AS UUID)
-                  AND LOWER(created_by_source) = 'recruiter_portal'
-                  AND agency_id = CAST(:agency_id AS UUID)
-                RETURNING id, job_url
-            """),
-                {
-                    "job_id": canonical_job_id,
-                    "job_url": _eve_job_url(canonical_job_id),
-                    "agency_id": agency_id,
-                },
-            )
-            row = result.mappings().first()
-            if not row:
-                raise HTTPException(404, "Recruiter job was not found.")
-            await db.commit()
-            return {"id": str(row["id"]), "job_url": row["job_url"]}
         skills = [skill.strip() for skill in payload.skills_required if skill.strip()]
         result = await db.execute(
             text("""
@@ -375,9 +373,9 @@ async def update_job(
             {
                 **payload.model_dump(exclude={"skills_required", "job_url"}),
                 "job_id": canonical_job_id,
-                "job_url": _eve_job_url(canonical_job_id),
+                "job_url": job_url,
                 "skills": json.dumps(skills),
-                "agency_id": _pontis_agency_id(),
+                "agency_id": agency_id,
             },
         )
         row = result.mappings().first()

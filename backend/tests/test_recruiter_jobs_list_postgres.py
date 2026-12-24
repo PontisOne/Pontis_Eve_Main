@@ -173,6 +173,21 @@ def test_imported_jobs_get_an_eve_link_and_keep_their_apply_url(monkeypatch):
     _run(monkeypatch, "timestamptz", scenario)
 
 
+def test_own_jobs_that_still_hold_their_eve_link_are_listed_without_a_url(monkeypatch):
+    async def scenario(sessions):
+        real = await _add(sessions, "real", own=True)
+        old_id = str(uuid.uuid4())
+        old = f"https://old-eve.example/?job_id={old_id}"
+        await _add(sessions, "old", own=True, id=old_id, url=old)
+
+        jobs = {str(job["id"]): job for job in (await _page())["jobs"]}
+
+        assert jobs[real]["job_url"] == "https://ats.example/real"
+        assert jobs[old_id]["job_url"] is None
+
+    _run(monkeypatch, "timestamptz", scenario)
+
+
 @pytest.mark.parametrize("cursor", ["nonsense", "2|2026-12-01|x", "1|bad|bad"])
 def test_a_broken_cursor_is_rejected(monkeypatch, cursor):
     monkeypatch.setenv("CANDIDATE_SESSION_SECRET", SECRET)
