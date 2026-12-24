@@ -894,11 +894,18 @@ PAYLOAD_REPLACE_KEYS = (
 )
 
 
+def yes_no(value: Any) -> bool:
+    """A yes or no from the model, which may send it as the word "false"."""
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "yes", "y", "1"}
+    return bool(value)
+
+
 def scalar_display(field_name: str, value: Any) -> Any:
     if field_name == "remote_preference":
         return work_mode_label(value)
     if field_name == "willing_to_relocate":
-        return bool(value)
+        return yes_no(value)
     return value
 
 
@@ -972,7 +979,7 @@ def apply_to_writer(writer: dict[str, Any], op: dict[str, Any]) -> None:
         elif name == "remote_preference":
             filters["work_modes"] = _WORK_MODES.get(key(value).replace("_", " "), [])
         elif name == "willing_to_relocate":
-            filters["willing_to_relocate"] = bool(value)
+            filters["willing_to_relocate"] = yes_no(value)
         return
     if op_type in {"add_item", "remove_item"}:
         name, value = op["field"], op["value"]
@@ -1394,7 +1401,7 @@ def resolve(planned: dict[str, Any], view: dict[str, Any]) -> ResolvedCommand:
             raise CommandError("That part of the profile can't be edited from chat.")
         raw_value = planned.get("value")
         value: Any = (
-            bool(raw_value)
+            yes_no(raw_value)
             if name == "willing_to_relocate"
             else text_value(raw_value, 5000)
         )

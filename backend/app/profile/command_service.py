@@ -25,6 +25,7 @@ from app.profile import (
     edit_limits,
     edit_requests,
     salary,
+    story_review,
 )
 
 logger = logging.getLogger(__name__)
@@ -608,7 +609,7 @@ async def execute_chat_commands(
         if pay_question and not planned["operations"]:
             return CommandOutcome(status="clarify", clarification=pay_question)
     if planned["intent"] == "offer":
-        return experience_offer(planned, view)
+        return experience_offer(planned, view, message)
     vague_question = edit_requests.vague_edit_request(message)
     if planned["intent"] != "edit":
         # "Add something to my hobbies" is an edit without a value: ask for
@@ -680,7 +681,7 @@ async def execute_chat_commands(
             problems=problems,
         )
 
-    if planned.get("check"):
+    if planned.get("check") and not _plainly_removes(message, planned["operations"]):
         # It may be a slip or a misreading: Eve says it back and saves it only
         # when the candidate says yes.
         return CommandOutcome(
@@ -811,12 +812,33 @@ async def _save_resolved(
 # ---------------------------------------------------------------------------
 
 
-def experience_offer(planned: dict[str, Any], view: dict[str, Any]) -> CommandOutcome:
+def _plainly_removes(message: str, operations: list[dict[str, Any]]) -> bool:
+    """Whether they named each item to take off ("delete Java")."""
+    said = f" {commands.key(message)} "
+    return (
+        bool(operations)
+        and edit_requests.asks_removal(message)
+        and all(
+            item.get("op") == "remove_item"
+            and f" {commands.key(item.get('value'))} " in said
+            for item in operations
+        )
+    )
+
+
+def experience_offer(
+    planned: dict[str, Any], view: dict[str, Any], message: str = ""
+) -> CommandOutcome:
     """Turn a fact the candidate told about a job into a line Eve offers to add.
 
     Nothing is saved here: Eve asks first and ``apply_experience_offer`` adds
-    the line only after the candidate says yes.
+    the line only after the candidate says yes. Something private, such as an
+    illness in the family, is never offered.
     """
+    if story_review.PRIVATE_MATTER.search(
+        f"{message} {json.dumps(planned['operations'], ensure_ascii=False)}"
+    ):
+        return CommandOutcome(status="none")
     lines = [item for item in planned["operations"] if item.get("op") == "add_line"]
     if not lines:
         if planned["clarification"]:

@@ -401,7 +401,8 @@ def missing_detail(analyst: dict[str, Any] | None) -> str:
 # What a resume cannot give (the roles they want, where and how they want
 # to work, pay, notice, why they are looking, a result number) stays open.
 _WORK_DESCRIPTION_DETAIL = re.compile(
-    r"\b(skills?|tools?|technolog\w*|stack|how deep|depth|duties|"
+    r"\b(level and years|industry or domain|"
+    r"skills?|tools?|technolog\w*|stack|how deep|depth|duties|"
     r"responsibilit\w*|day[- ]to[- ]day|what they (?:did|own|owned|built|ran|"
     r"handled|worked on)|things they did|ownership|scope of (?:their|the) "
     r"(?:work|role)|summary of their background|most recent role, with title)\b",

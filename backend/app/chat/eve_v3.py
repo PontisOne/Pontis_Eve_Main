@@ -20,17 +20,19 @@ is dropped, and no canned question is added to them.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import random
 import re
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException
+from pydantic import BaseModel
 from sqlalchemy import text
 
 from app.chat import edit_check, experience_offer
@@ -40,7 +42,9 @@ from app.profile import (
     change_log,
     command_service,
     edit_limits,
+    edit_requests,
     eve_context,
+    eve_memory,
     eve_prompts,
     eve_runner,
     resume_update,
@@ -51,6 +55,7 @@ from app.profile.role_evaluation import (
     resolve_primary_role,
     validate_snapshot,
 )
+from sarvam_client import SarvamRateLimitError
 
 logger = logging.getLogger(__name__)
 
@@ -675,25 +680,45 @@ def clean_reply(content: str) -> str:
     return value.strip()
 
 
+# A normal reply takes two to eight seconds. One that hangs is asked for again
+# instead of keeping them waiting for the provider's own timeout.
+CHAT_CALL_SECONDS = 25
+RATE_LIMIT_PAUSE_SECONDS = 3
+
+
+async def _live_call(create: Callable[[], Awaitable[Any]]) -> Any:
+    """One model call someone is waiting for, tried twice."""
+    try:
+        return await asyncio.wait_for(create(), CHAT_CALL_SECONDS)
+    except TimeoutError:
+        logger.warning("[eve-chat] slow model call, asking again")
+    except SarvamRateLimitError:
+        # Sarvam's limit is short-lived; a small wait beats a lost reply.
+        await asyncio.sleep(RATE_LIMIT_PAUSE_SECONDS)
+    return await asyncio.wait_for(create(), CHAT_CALL_SECONDS)
+
+
 async def _complete_json(
     messages: list[dict[str, str]], *, candidate_id: str, session_id: str
 ) -> str:
     """One deterministic JSON completion (temperature 0) for the edit planner."""
     service = _service()
-    response = await service.openai_client.chat.completions.create(
-        model=service.SARVAM_MODEL,
-        messages=messages,
-        temperature=0,
-        max_tokens=COMMAND_PLANNER_MAX_TOKENS,
-        reasoning_effort=None,
-        response_format={"type": "json_object"},
-        _telemetry={
-            "workflow": "chat_profile_commands",
-            "function_name": "eve_v3_profile_commands",
-            "candidate_id": candidate_id,
-            "session_id": session_id,
-            "endpoint": "/api/chat",
-        },
+    response = await _live_call(
+        lambda: service.openai_client.chat.completions.create(
+            model=service.SARVAM_MODEL,
+            messages=messages,
+            temperature=0,
+            max_tokens=COMMAND_PLANNER_MAX_TOKENS,
+            reasoning_effort=None,
+            response_format={"type": "json_object"},
+            _telemetry={
+                "workflow": "chat_profile_commands",
+                "function_name": "eve_v3_profile_commands",
+                "candidate_id": candidate_id,
+                "session_id": session_id,
+                "endpoint": "/api/chat",
+            },
+        )
     )
     return response.choices[0].message.content or ""
 
@@ -958,19 +983,21 @@ async def _complete_once(
 ) -> str:
     service = _service()
     try:
-        response = await service.openai_client.chat.completions.create(
-            model=service.SARVAM_MODEL,
-            messages=messages,
-            temperature=CHAT_TEMPERATURE,
-            max_tokens=CHAT_MAX_TOKENS,
-            reasoning_effort=reasoning_effort,
-            _telemetry={
-                "workflow": "chat_generation",
-                "function_name": "eve_v3_chat_turn",
-                "candidate_id": candidate_id,
-                "session_id": session_id,
-                "endpoint": "/api/chat",
-            },
+        response = await _live_call(
+            lambda: service.openai_client.chat.completions.create(
+                model=service.SARVAM_MODEL,
+                messages=messages,
+                temperature=CHAT_TEMPERATURE,
+                max_tokens=CHAT_MAX_TOKENS,
+                reasoning_effort=reasoning_effort,
+                _telemetry={
+                    "workflow": "chat_generation",
+                    "function_name": "eve_v3_chat_turn",
+                    "candidate_id": candidate_id,
+                    "session_id": session_id,
+                    "endpoint": "/api/chat",
+                },
+            )
         )
         content = response.choices[0].message.content or ""
     except Exception as error:
@@ -1014,6 +1041,16 @@ class ChatContext:
     strength: int = 0
     profile_gaps: list[dict[str, Any]] = field(default_factory=list)
     next_question: NextQuestion | None = None
+    # Eve's private memory with her question sheet (app.profile.eve_memory).
+    # When set it alone decides what is asked and what is already answered;
+    # the word patterns below are only for a candidate she has not read yet.
+    memory: eve_memory.Memory | None = None
+    # False while a new resume or call has not been read into the memory.
+    memory_fresh: bool = True
+    # They just shared something private (set per turn by chat_turn).
+    private_turn: bool = False
+    # Brings a stored memory in line with the profile as this turn saw it.
+    memory_sync: Callable[[eve_memory.Memory], None] | None = None
 
 
 async def _load_preferences(candidate_id: str) -> dict[str, Any]:
@@ -1595,7 +1632,29 @@ def chat_system_prompt(rendered_prompt: str) -> str:
     )
 
 
-async def build_context(candidate_id: str) -> ChatContext:
+def sheet_questions(memory: eve_memory.Memory) -> list[dict[str, Any]]:
+    """The questions still open on Eve's sheet, in the shape of the plan."""
+    return [
+        {
+            "id": item["id"],
+            "kind": item["kind"],
+            "topic": item["topic"],
+            "observation": item["about"],
+            "ask": item["ask"],
+            "priority": item["priority"],
+        }
+        for item in eve_memory.still_open(memory, datetime.now(UTC))
+    ]
+
+
+async def build_context(
+    candidate_id: str, memory: eve_memory.Memory | None = None
+) -> ChatContext:
+    """Everything Eve knows for one reply.
+
+    With ``memory`` her question sheet decides what is open; it is brought in
+    line with the profile here, so an edit saved a moment ago counts.
+    """
     service = _service()
     candidate = await service._get_candidate_row(candidate_id)
     raw = service._parse_raw_data(candidate.get("raw_data"))
@@ -1634,7 +1693,9 @@ async def build_context(candidate_id: str) -> ChatContext:
     meter = _meter(scoring_candidate, raw, preferences)
     percent, label = _strength(candidate, raw, preferences, meter)
     known = KnownFacts.build(writer, preferences, candidate)
-    asked_before = previous_questions(history, voice)
+    # With her memory, a question is covered when it was answered there, not
+    # because it was asked.
+    asked_before = previous_questions(history, voice) if memory is None else []
     job_rows, passed_rows = await load_job_rows(candidate_id, candidate)
     job_matches = format_job_context(job_rows, passed_rows)
     review = eve_context._as_dict(eve_ai_state.get("story_review"))
@@ -1647,6 +1708,32 @@ async def build_context(candidate_id: str) -> ChatContext:
         asked_before=asked_before,
         said=_said(history, voice),
     )
+    gaps = profile_gaps(
+        meter,
+        writer,
+        percent=int(percent or 0),
+        plan_active=plan_active or memory is not None,
+        covered=lambda detail: detail_already_covered(
+            detail, known=known, asked_before=asked_before
+        ),
+    )
+    memory_sync: Callable[[eve_memory.Memory], None] | None = None
+    if memory is not None:
+        timeline = story_review.candidate_timeline(candidate, writer)
+
+        def memory_sync(stored: eve_memory.Memory) -> None:
+            eve_memory.sync(
+                stored,
+                facts=timeline,
+                known=known.facts,
+                foreign=bool(known.foreign_countries),
+                gaps=gaps,
+            )
+
+        memory_sync(memory)
+        plan_active = True
+        prepared = sheet_questions(memory)
+        gaps = []  # on the sheet now, with everything else
     notes = eve_context.build_system_notes(
         prepared=story_review.format_prepared_notes(prepared, plan=plan_active),
         plan=plan_active,
@@ -1714,9 +1801,13 @@ async def build_context(candidate_id: str) -> ChatContext:
         + "\nThese are saved facts, not a checklist. An absent field may still "
         "be answered "
         "in the resume, voice call, or conversation. Read those before asking. "
-        "A refusal, uncertainty, or change of subject is a reason to move on, "
-        "not to repeat the question.\n# Questions already discussed\n"
-        + (answered_evidence(history, voice) or "None yet.")
+        + (
+            eve_memory.note(memory)
+            if memory is not None
+            else "A refusal, uncertainty, or change of subject is a reason to move "
+            "on, not to repeat the question.\n# Questions already discussed\n"
+            + (answered_evidence(history, voice) or "None yet.")
+        )
     )
     billing = await _load_billing_snapshot(candidate_id)
     application_feedback = await _load_application_feedback(candidate_id)
@@ -1764,16 +1855,64 @@ async def build_context(candidate_id: str) -> ChatContext:
         prepared=prepared,
         plan_active=plan_active,
         strength=int(percent or 0),
-        profile_gaps=profile_gaps(
-            meter,
-            writer,
-            percent=int(percent or 0),
-            plan_active=plan_active,
-            covered=lambda detail: detail_already_covered(
-                detail, known=known, asked_before=asked_before
-            ),
-        ),
+        profile_gaps=gaps,
+        memory=memory,
+        memory_sync=memory_sync,
     )
+
+
+async def load_memory(
+    candidate_id: str, *, wait_seconds: float
+) -> tuple[eve_memory.Memory | None, bool]:
+    """Eve's memory once she has read the resume and every call; best-effort.
+
+    Without it the chat falls back to its own word patterns.
+    """
+    try:
+        return await eve_runner.ensure_memory(candidate_id, wait_seconds=wait_seconds)
+    except Exception:
+        logger.warning("[eve-chat] memory unavailable", exc_info=True)
+        return None, False
+
+
+async def context_with_memory(candidate_id: str, *, wait_seconds: float) -> ChatContext:
+    memory, fresh = await load_memory(candidate_id, wait_seconds=wait_seconds)
+    if memory is None:
+        return await build_context(candidate_id)
+    context = await build_context(candidate_id, memory=memory)
+    context.memory_fresh = fresh
+    return context
+
+
+async def save_memory(
+    context: ChatContext,
+    candidate_id: str,
+    *,
+    asked: str = "",
+    first: Callable[[eve_memory.Memory], None] | None = None,
+) -> None:
+    """Store what this turn learned and asked; best-effort.
+
+    The changes are replayed on the stored memory, never written over it, so a
+    planner run that finished meanwhile is kept.
+    """
+    if context.memory is None:
+        return
+
+    def change(stored: eve_memory.Memory) -> None:
+        if first is not None:
+            first(stored)
+        if context.memory_sync is not None:
+            context.memory_sync(stored)
+        if asked:
+            eve_memory.mark_asked(stored, asked)
+
+    try:
+        await eve_memory.update(_service().SessionLocal, candidate_id, change)
+    except Exception:
+        logger.warning(
+            "[eve-chat] memory not saved candidate=%s", candidate_id, exc_info=True
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1999,7 +2138,13 @@ def ensure_next_step(reply: str, context: ChatContext, latest_message: str) -> s
 
 def missing_details_note(context: ChatContext, latest_message: str) -> str:
     """The search details still unknown, for Eve to raise in her own words."""
-    if context.plan_active:
+    if context.memory is not None:
+        missing = [
+            str(item["topic"])
+            for item in context.prepared
+            if item["kind"] == "search" and item["topic"]
+        ]
+    elif context.plan_active:
         missing = [
             str(item.get("topic"))
             for item in context.prepared
@@ -2061,6 +2206,94 @@ class NextQuestion:
     ask: str
     about: str = ""
     story_id: str = ""
+    # From the question sheet: "" for a first ask, "again" when they asked for
+    # something else instead, "ignored" when they passed over it, "follow_up"
+    # for the missing part of an answer, "later" on a later visit, "confirm"
+    # for something heard unclearly on the call.
+    sheet: bool = False
+    mode: str = ""
+
+
+# How long to wait for Eve to finish reading a new resume or call: before a
+# message she sends first, and before a reply they are waiting for.
+READ_WAIT_FIRST_MESSAGE = 45.0
+READ_WAIT_REPLY = 12.0
+# How long the two small checks inside a reply may take before Eve goes on
+# without them: reading the message, and checking her own question.
+READING_SECONDS = 25.0
+QUESTION_CHECK_SECONDS = 12.0
+
+
+def sheet_question(
+    context: ChatContext, reading: eve_memory.Reading | None = None
+) -> NextQuestion | None:
+    """The next question on Eve's sheet; None when nothing is left to ask."""
+    memory = context.memory
+    if memory is None:
+        return None
+    questions = eve_memory.still_open(memory, datetime.now(UTC))
+    if not questions:
+        return None
+    if eve_memory.shared_private(reading) and questions[0]["status"] != "waiting":
+        # Not another question about their past right after that.
+        questions.sort(key=lambda item: item["kind"] not in {"search", "profile"})
+    question = questions[0]
+    ask, mode = question["ask"], ""
+    if question["status"] == "parked" or question.get("last_try"):
+        mode = "later"
+    elif question.get("follow_up"):
+        ask, mode = question["follow_up"], "follow_up"
+    elif question["status"] == "waiting":
+        ignored = reading is not None and reading.open_question == "ignored"
+        mode = "ignored" if ignored else "again"
+    elif question.get("confirm"):
+        mode = "confirm"
+    kind = {"search": "detail", "profile": "profile"}.get(question["kind"], "story")
+    return NextQuestion(
+        kind, ask, question["about"], question["id"], sheet=True, mode=mode
+    )
+
+
+def unprompted_question(
+    context: ChatContext, messages: list[dict[str, Any]], *, returning: bool = False
+) -> NextQuestion | None:
+    """The question for a message Eve sends first.
+
+    One they have not answered yet is the only one she may ask, and she stops
+    repeating it while they stay silent, until they are back (``returning``).
+    """
+    if (
+        context.memory is not None
+        and not returning
+        and not eve_memory.may_repeat_unprompted(context.memory)
+    ):
+        return None
+    question = pick_next_question(context, "", messages)
+    if question is not None and question.mode == "again":
+        return replace(question, mode="reminder")
+    return question
+
+
+UNREAD_NOTE = (
+    "\n\n# No question this time\nThis message may already answer your last "
+    "question. Respond to what they wrote and ask nothing about them."
+)
+PRIVATE_NOTE = (
+    "\n\n# They just shared something private\nFirst say one or two warm, human "
+    "sentences to them as a person. Do not name the illness or the matter back, "
+    "do not mention their profile, resume, dates, recruiters or how it looks, "
+    "and never ask more about it. Only then, gently, move on."
+)
+DECLINED_NOTE = (
+    "\n\n# They would rather not answer\nAccept it in a few easy words. The "
+    "question is closed: never say you will come back to it or leave it for "
+    "later. Then move on."
+)
+NO_QUESTION_NOTE = (
+    "\n\n# No question this time\nThey still have your last question to answer "
+    "and you already reminded them. Do not ask it again and do not ask anything "
+    "else in this message."
+)
 
 
 def is_sign_off(message: str) -> bool:
@@ -2117,11 +2350,22 @@ def pick_next_question(
     context: ChatContext,
     latest_message: str,
     session_messages: list[dict[str, Any]],
+    reading: eve_memory.Reading | None = None,
 ) -> NextQuestion | None:
     """What Eve asks next: her story questions, then the missing details,
-    then, once, whether they want help with their search."""
+    then, once, whether they want help with their search.
+
+    With a question sheet, the one still waiting for an answer comes first.
+    """
     if context.turn == CONFUSED_TURN or is_sign_off(latest_message):
         return None
+    if context.memory is not None:
+        from_sheet = sheet_question(context, reading)
+        if from_sheet is not None:
+            return from_sheet
+        if not job_help_offered(session_messages):
+            return NextQuestion("job_help", JOB_HELP_QUESTION)
+        return NextQuestion("next_step", closing_offer(context))
     asked = asked_story_ids(session_messages)
     for item in context.prepared:
         story_id = str(item.get("id") or "")
@@ -2193,15 +2437,66 @@ def progress_note(context: ChatContext | None) -> str:
     )
 
 
+# How Eve comes back to a question on her sheet, by NextQuestion.mode.
+_ASK_AGAIN = {
+    "reminder": (
+        "You already asked them this and they have not answered yet: "
+        '"{ask}". End with it again, lightly and in fresh words, making clear '
+        "there is no rush"
+    ),
+    "again": (
+        "You already asked them this and they have not answered it: "
+        '"{ask}". First deal with what they just wrote, completely: if they '
+        "asked for a change and the note above says it is saved, tell them it "
+        "is done; if they asked something, answer it. Then come back to your "
+        "question in a few friendly words of your own and end with it, the way "
+        "a person says: Done, that's off your profile. And coming back to my "
+        "question, how soon could you join? Use new, shorter words, never the "
+        "same sentence as before."
+    ),
+    "ignored": (
+        "You asked them this and their message passed over it: "
+        '"{ask}". Respond to what they wrote, then ask it once more, lighter '
+        "and shorter, in new words, never the same sentence as before, saying in "
+        "a few words how it helps you find better jobs."
+    ),
+    "follow_up": (
+        "They answered your question only in part. Take what they said, then "
+        'ask just for the missing part, in your own words: "{ask}"'
+    ),
+    "later": (
+        "On an earlier visit they did not answer this. Respond to what they "
+        "wrote, if anything, then ask it one last time, lightly, making clear "
+        'it is fine to skip it: "{ask}"'
+    ),
+    "confirm": (
+        "They told you this on the call, but the recording was unclear. Do not "
+        "ask it as if they never said it. Respond to what they wrote, if "
+        'anything, then check what you heard, in your own words: "{ask}"'
+    ),
+}
+
+
 def next_question_note(
     question: NextQuestion | None, context: ChatContext | None = None
 ) -> str:
     """Tell Eve the question this reply ends with, to ask in her own words."""
     if question is None:
         return progress_note(context)
+    if question.mode:
+        return (
+            "\n\n# Your next question\n"
+            + _ASK_AGAIN[question.mode].format(ask=question.ask)
+            + " Ask nothing else in this message."
+        ) + progress_note(context)
     if question.kind == "story":
+        about = question.about
+        kind = question.story_id.partition(":")[0]
+        if question.sheet and kind not in eve_memory.INVENTED_KINDS:
+            about = "there is something in their dates to ask about."
         what = (
-            f"From your read of their story: {question.about} Ask about it "
+            f"From your read of their story (your own note, never quote it): "
+            f"{about} Ask about it "
             "openly, with curiosity, and accept any answer"
         )
     elif question.kind == "detail":
@@ -2280,6 +2575,17 @@ NO_QUESTION_CORRECTION = (
 )
 
 
+def ending_on(reply: str, ask: str) -> str:
+    """The reply with the question at its end, no part of it said twice.
+
+    "On the call I heard X. What was it?" is two sentences, and the reply may
+    hold the first one already.
+    """
+    for sentence in _sentences(ask):
+        reply = reply.replace(sentence, "")
+    return f"{' '.join(reply.split())} {ask}".strip()
+
+
 async def with_next_question(
     reply: str,
     context: ChatContext,
@@ -2328,7 +2634,7 @@ async def with_next_question(
         return rewritten
     if text_value[-1] not in ".!":
         text_value += "."
-    return f"{text_value} {question.ask}"
+    return ending_on(text_value, question.ask)
 
 
 def next_question_fields(reply: str, question: NextQuestion | None) -> dict[str, Any]:
@@ -2344,6 +2650,243 @@ def next_question_fields(reply: str, question: NextQuestion | None) -> dict[str,
     if question.kind == "job_help":
         return {JOB_HELP_FIELD: True}
     return {}
+
+
+# What a question in Eve's draft does, next to the one her sheet planned.
+ASKS_PLANNED = "PLANNED"
+ASKS_ON_SHEET = "ON_SHEET"  # another question that is still open on the sheet
+ASKS_CLARIFY = "CLARIFY"
+ASKS_REPEAT = "REPEAT"
+ASKS_OTHER = "OTHER"
+SAME_WORDING = 0.5
+
+QUESTION_CHECK_PROMPT = eve_prompts.QUESTION_CHECK_PROMPT
+
+
+class QuestionCheck(BaseModel):
+    same_as: str = ""
+    already_known: bool = False
+    clarifies: bool = False
+
+
+async def _judge_question(
+    asked: str,
+    context: ChatContext,
+    latest_message: str,
+    *,
+    candidate_id: str,
+    session_id: str,
+) -> tuple[str, str]:
+    """What the draft's question does, judged by meaning, not by its words.
+
+    Returns the verdict and the id of the sheet question it asks, if any.
+    """
+    question = context.next_question
+    memory = context.memory or eve_memory.empty()
+    planned_id = question.story_id if question is not None and question.sheet else ""
+    if question is not None and _similarity(asked, question.ask) >= SAME_WORDING:
+        return ASKS_PLANNED, planned_id
+    sheet = {
+        item["id"]: item for item in memory["questions"] if item.get("active", True)
+    }
+    payload = {
+        "question": asked,
+        "sheet": [
+            {
+                "id": item["id"],
+                "ask": question.ask
+                if question is not None and item["id"] == planned_id
+                else item["ask"],
+                **(
+                    {"answer": item.get("answer") or "answered"}
+                    if item["status"] in eve_memory.CLOSED
+                    else {}
+                ),
+            }
+            for item in sheet.values()
+        ],
+        "known": [item["text"] for item in memory["facts"]],
+        "latest_message": latest_message,
+    }
+    try:
+        content = await asyncio.wait_for(
+            _complete_json(
+                [
+                    {"role": "system", "content": QUESTION_CHECK_PROMPT},
+                    {
+                        "role": "user",
+                        "content": json.dumps(payload, ensure_ascii=False),
+                    },
+                ],
+                candidate_id=candidate_id,
+                session_id=session_id,
+            ),
+            QUESTION_CHECK_SECONDS,
+        )
+        start, end = content.find("{"), content.rfind("}")
+        check = QuestionCheck.model_validate_json(content[start : end + 1])
+    except Exception as error:  # provider and validation failures alike
+        logger.warning("[eve-chat] question check failed %s", type(error).__name__)
+        # Eve was told to ask it, so she most likely did.
+        return ASKS_PLANNED, planned_id
+    same = sheet.get(check.same_as)
+    if same is not None:
+        if same["id"] == planned_id:
+            return ASKS_PLANNED, planned_id
+        if same["status"] in eve_memory.CLOSED or same["status"] == "parked":
+            return ASKS_REPEAT, ""
+        if question is not None and question.kind == "detail":
+            if context.private_turn and same["kind"] not in {"search", "profile"}:
+                return ASKS_OTHER, ""  # not about their past right after that
+        return ASKS_ON_SHEET, same["id"]
+    if check.clarifies:
+        return ASKS_CLARIFY, ""
+    return (ASKS_REPEAT if check.already_known else ASKS_OTHER), ""
+
+
+WRONG_QUESTION_CORRECTION = (
+    "Your draft asks something you should not ask now: {asked} It is already "
+    "answered, or it is not your next question. Keep the rest of what you wrote "
+    "and end with this question instead, in your own words: {ask}"
+)
+
+
+NEW_WORDS_CORRECTION = (
+    "Your draft asks its question in nearly the same sentence as your last "
+    "message, which sounds like a machine: {asked} Write the message again with "
+    "that question in clearly different, shorter words, the way a person comes "
+    "back to something. Keep everything else."
+)
+SAME_SENTENCE = 0.7
+
+
+async def _in_new_words(
+    reply: str,
+    context: ChatContext,
+    conversation: list[dict[str, str]],
+    *,
+    candidate_id: str,
+    session_id: str,
+) -> str:
+    """Reword a question Eve is asking again in the words she used last time."""
+    last = next(
+        (m["content"] for m in reversed(conversation) if m["role"] == "assistant"), ""
+    )
+    before = _questions(last)
+
+    def repeated(value: str) -> bool:
+        asked = _questions(value)
+        return bool(
+            before and asked and _similarity(asked[-1], before[-1]) >= SAME_SENTENCE
+        )
+
+    if not repeated(reply):
+        return reply
+    try:
+        rewritten = await _complete(
+            [
+                {"role": "system", "content": context.system_prompt},
+                *conversation,
+                {"role": "assistant", "content": reply},
+                {
+                    "role": "system",
+                    "content": NEW_WORDS_CORRECTION.format(asked=_questions(reply)[-1]),
+                },
+            ],
+            candidate_id=candidate_id,
+            session_id=session_id,
+        )
+    except HTTPException:
+        return reply
+    usable = (
+        len(_questions(rewritten)) == 1
+        and not repeated(rewritten)
+        and not is_too_long(rewritten)
+        and not promises_unsaved_edit(rewritten)
+    )
+    return rewritten if usable else reply
+
+
+async def keep_to_sheet(
+    reply: str,
+    context: ChatContext,
+    conversation: list[dict[str, str]],
+    *,
+    latest_message: str,
+    candidate_id: str,
+    session_id: str,
+    request_done: bool = False,
+) -> tuple[str, str]:
+    """Make sure the reply asks the sheet's question and nothing answered.
+
+    Returns the reply and the id of the sheet question it asks, "" when it
+    asks none. A question about what they just wrote is left as it is; the
+    sheet's question then simply stays open. ``request_done``: what they asked
+    for is saved, so there is nothing left to ask about it.
+    """
+    question = context.next_question
+    asked = _questions(reply)
+    if context.memory is None or question is None or not asked:
+        return reply, ""
+    planned_id = question.story_id if question.sheet else ""
+
+    async def judge(text_value: str) -> tuple[str, str]:
+        return await _judge_question(
+            _questions(text_value)[-1],
+            context,
+            latest_message,
+            candidate_id=candidate_id,
+            session_id=session_id,
+        )
+
+    verdict, asked_id = await judge(reply)
+    if verdict == ASKS_PLANNED:
+        if question.mode in {"again", "ignored", "follow_up"}:
+            reply = await _in_new_words(
+                reply,
+                context,
+                conversation,
+                candidate_id=candidate_id,
+                session_id=session_id,
+            )
+        return reply, planned_id
+    if verdict == ASKS_ON_SHEET and eve_memory.waiting(context.memory) is None:
+        return reply, asked_id  # hers to ask too, just not the next in line
+    may_clarify = not (request_done and question.sheet)
+    if (verdict == ASKS_CLARIFY and may_clarify) or (
+        verdict == ASKS_OTHER and not question.sheet
+    ):
+        return reply, ""
+    logger.info(
+        "[eve-chat] sheet_check fired candidate=%s verdict=%s", candidate_id, verdict
+    )
+    try:
+        rewritten = await _complete(
+            [
+                {"role": "system", "content": context.system_prompt},
+                *conversation,
+                {"role": "assistant", "content": reply},
+                {
+                    "role": "system",
+                    "content": WRONG_QUESTION_CORRECTION.format(
+                        asked=asked[-1], ask=question.ask
+                    ),
+                },
+            ],
+            candidate_id=candidate_id,
+            session_id=session_id,
+        )
+    except HTTPException:
+        rewritten = ""
+    if (
+        rewritten
+        and _questions(rewritten)
+        and not is_too_long(rewritten)
+        and not promises_unsaved_edit(rewritten)
+        and (await judge(rewritten))[0] == ASKS_PLANNED
+    ):
+        return rewritten, planned_id
+    return ending_on(remove_questions(reply, asked), question.ask), planned_id
 
 
 def _sentences(reply: str) -> list[str]:
@@ -2472,8 +3015,11 @@ def without_planned(
 
 
 def _repeats(reply: str, context: ChatContext, latest_message: str) -> bool:
-    """True when ``reply`` asks again about something already answered."""
-    if context.turn == CONFUSED_TURN:
+    """True when ``reply`` asks again about something already answered.
+
+    With a question sheet, ``keep_to_sheet`` judges this by meaning instead.
+    """
+    if context.turn == CONFUSED_TURN or context.memory is not None:
         return False
     asked = previous_questions(
         [*context.history, {"role": "user", "content": latest_message}],
@@ -2502,9 +3048,10 @@ async def _generate_checked(
 ) -> str:
     messages = [{"role": "system", "content": context.system_prompt}, *conversation]
     reply = await _complete(messages, candidate_id=candidate_id, session_id=session_id)
-    if context.turn == CONFUSED_TURN:
+    if context.turn == CONFUSED_TURN or context.memory is not None:
         # They did not understand the last question, so asking it again in
-        # simpler words is the right reply, not a repeat.
+        # simpler words is the right reply, not a repeat. With a question
+        # sheet, repeats are judged by meaning in ``keep_to_sheet``.
         return reply
     # The latest message answers Eve's previous question, but history was
     # loaded before it was saved; add it so that question counts as answered.
@@ -2609,6 +3156,8 @@ _EDIT_VERB = (
 _FALSE_PROMISE = re.compile(
     r"\b(?:i'?ll|i\s+will|i\s+am\s+going\s+to|i'?m\s+going\s+to|we'?ll|we\s+will"
     rf"|i'?ll\s+go\s+ahead\s+and)\s+(?:\w+\s+){{0,3}}?{_EDIT_VERB}\b"
+    r"|\b(?:i'?ll|i\s+will|let\s+me)\s+(?:make\s+sure|ensure)\b[^.!?]*"
+    r"\b(?:profile|resume|story|reflected|noted|saved|added|updated|recorded)\b"
     r"|\b(?:will|would|is\s+going\s+to)\s+be\s+(?:added|updated|saved|noted|changed"
     r"|reflected|recorded|included)\b"
     r"|\bwhile\s+we(?:'re|\s+are)\s+updating\b"
@@ -2663,6 +3212,43 @@ def remove_false_promises(reply: str) -> str:
     """Drop the sentences that promise an edit; keep the rest of the reply."""
     kept = [part for part in _sentences(reply) if not promises_unsaved_edit(part)]
     return " ".join(kept)
+
+
+_CLAIMS_SAVED = re.compile(
+    r"\b(?:noted|added|updated|saved|recorded|put|changed|included|reflected)\b"
+    r"[^.!?]*\b(?:profile|resume|story)\b",
+    re.I,
+)
+_ABOUT_THE_RECORD = re.compile(r"\b(?:profile|resume|noted|recorded|on file)\b", re.I)
+
+
+def without_untrue_claims(
+    reply: str,
+    message: str,
+    outcome: command_service.CommandOutcome,
+    *,
+    private: bool,
+) -> str:
+    """Drop "I've noted that on your profile" when nothing was saved this turn.
+
+    After something private nothing about the record belongs in the reply at
+    all. A question of theirs may be about an earlier edit, so it is left.
+    """
+
+    def untrue(sentence: str) -> bool:
+        if sentence.rstrip().endswith("?"):
+            return False
+        if private and _ABOUT_THE_RECORD.search(sentence):
+            return True
+        if outcome.applied:
+            return False
+        return promises_unsaved_edit(sentence) or bool(
+            "?" not in message and _CLAIMS_SAVED.search(sentence)
+        )
+
+    sentences = _sentences(reply)
+    kept = [sentence for sentence in sentences if not untrue(sentence)]
+    return " ".join(kept) if kept and len(kept) < len(sentences) else reply
 
 
 async def without_false_promises(
@@ -2741,6 +3327,8 @@ async def _dashboard_change_turn(
     message: str,
     session_messages: list[dict[str, Any]],
     outcome: command_service.CommandOutcome,
+    *,
+    may_ask: bool = True,
 ) -> dict[str, Any] | None:
     """Save the reason for a change Eve asked about, or pick one to ask about.
 
@@ -2754,7 +3342,12 @@ async def _dashboard_change_turn(
         await change_log.save_reason(session_factory, candidate_id, answered, message)
         context.system_prompt += change_log.REASON_NOTE.format(change=change)
         return None
-    if "?" in message or context.turn or outcome.status in _BUSY_OUTCOMES:
+    if (
+        "?" in message
+        or context.turn
+        or outcome.status in _BUSY_OUTCOMES
+        or not may_ask
+    ):
         # They asked something: answer it, never stack a question on top.
         return None
     pending = await change_log.next_to_ask(session_factory, candidate_id)
@@ -2765,8 +3358,113 @@ async def _dashboard_change_turn(
     return pending
 
 
+async def _within(
+    task: asyncio.Task[eve_memory.Reading | None], seconds: float
+) -> eve_memory.Reading | None:
+    """The reading, if it comes in time: they are waiting for Eve's reply."""
+    try:
+        return await asyncio.wait_for(task, seconds)
+    except TimeoutError:
+        logger.warning("[eve-chat] message reading took too long")
+        return None
+
+
+async def _read_message(
+    memory: eve_memory.Memory,
+    message: str,
+    candidate_id: str,
+    request: Any,
+    session_messages: list[dict[str, Any]],
+) -> eve_memory.Reading | None:
+    async def complete_json(messages: list[dict[str, str]]) -> str:
+        return await _complete_json(
+            messages, candidate_id=candidate_id, session_id=request.session_id
+        )
+
+    return await eve_memory.read_message(
+        memory, message, _before(session_messages, message), complete_json
+    )
+
+
+# A number or a date may need one more word before it is saved.
+_NEEDS_EXACT = frozenset({"pay expectation", "availability"})
+
+
+def _needs_no_clarifying(
+    memory: eve_memory.Memory | None,
+    reading: eve_memory.Reading | None,
+    message: str,
+) -> bool:
+    """Whether "what should I change?" would be asked about a plain answer.
+
+    "No certifications" answers Eve and leaves nothing to put on the profile.
+    """
+    if memory is None or reading is None or edit_requests.asks_for_edit(message):
+        return False
+    question = eve_memory.waiting(memory)
+    answered = {
+        str((eve_memory.find(memory, item.id) or {}).get("topic") or "")
+        for item in reading.also_answered
+    }
+    if question is not None and reading.open_question == "answered":
+        answered.add(str(question.get("topic") or ""))
+    return bool(answered) and not answered & _NEEDS_EXACT
+
+
+def _before(messages: list[dict[str, Any]], message: str) -> list[dict[str, Any]]:
+    """The chat before ``message``, which may already be stored."""
+    if (
+        messages
+        and messages[-1].get("role") == "user"
+        and str(messages[-1].get("content") or "").strip() == message
+    ):
+        return messages[:-1]
+    return messages
+
+
+def _last_asked_id(messages: list[dict[str, Any]], message: str) -> str:
+    """The sheet question Eve's last message asked, "" when it asked none."""
+    before = _before(messages, message)
+    if not before or before[-1].get("role") != "assistant":
+        return ""
+    return str(before[-1].get(STORY_ITEM_FIELD) or "")
+
+
+def sheet_fields(
+    reply: str, question: NextQuestion | None, asked_id: str
+) -> dict[str, Any]:
+    """Markers for Eve's stored message, with a question sheet."""
+    if asked_id:
+        return {STORY_ITEM_FIELD: asked_id}
+    if question is not None and question.kind == "job_help" and _questions(reply):
+        return {JOB_HELP_FIELD: True}
+    return {}
+
+
 async def chat_turn(request: Any) -> Any:
-    """Answer one candidate message; the caller owns request idempotency."""
+    """Answer one candidate message; the caller owns request idempotency.
+
+    When the reply cannot be written, what the message told is still kept, so
+    Eve never asks for it again.
+    """
+    learned: list[Callable[[eve_memory.Memory], None]] = []
+    try:
+        return await _answer(request, learned)
+    except Exception:
+        for change in learned:
+            try:
+                await eve_memory.update(
+                    _service().SessionLocal, str(request.candidate_id), change
+                )
+            except Exception:
+                logger.warning("[eve-chat] answer not kept", exc_info=True)
+        raise
+
+
+async def _answer(
+    request: Any, learned: list[Callable[[eve_memory.Memory], None]]
+) -> Any:
+    """The turn itself. ``learned`` is what to keep should the reply fail."""
     service = _service()
     candidate_id = str(request.candidate_id)
     latest = next((m for m in reversed(request.messages) if m.role == "user"), None)
@@ -2804,6 +3502,19 @@ async def chat_turn(request: Any) -> Any:
     # held edit; "no, I meant 2023" goes to the planner as a fresh request.
     held_check = edit_check.pending_check(session_messages)
     check_choice = edit_check.choice(message) if held_check else None
+    # While the edit runs, the model reads the same message for the question
+    # sheet: does it answer the open question, and what else does it tell?
+    # A plain yes or no to one of Eve's own offers answers only that offer.
+    turn_at = datetime.now(UTC)
+    memory, memory_fresh = await load_memory(candidate_id, wait_seconds=READ_WAIT_REPLY)
+    decides_offer = line_choice is not None or check_choice is not None
+    reading_task = (
+        asyncio.create_task(
+            _read_message(memory, message, candidate_id, request, session_messages)
+        )
+        if memory is not None and not decides_offer
+        else None
+    )
     if jobs_flow:
         outcome = command_service.CommandOutcome(status="none")
     elif held_check is not None and check_choice is True:
@@ -2851,21 +3562,80 @@ async def chat_turn(request: Any) -> Any:
         except Exception:
             logger.debug("[eve-chat] progress report failed", exc_info=True)
 
-    context = await build_context(candidate_id)
-    drop_raised_story_questions(context, session_messages)
+    reading = await _within(reading_task, READING_SECONDS) if reading_task else None
+    if outcome.status == "offer" and eve_memory.shared_private(reading):
+        # Something private is never offered as a line for their profile.
+        outcome = command_service.CommandOutcome(status="none")
+    if outcome.status == "clarify" and _needs_no_clarifying(memory, reading, message):
+        outcome = command_service.CommandOutcome(status="none")
+    if (
+        reading is not None
+        and reading.open_question == "ignored"
+        and outcome.status not in {"none", "offer"}
+    ):
+        # "Delete Java" is a request, whatever the reader made of it.
+        reading.open_question = "request"
+    was_asked = False
+
+    def apply_reading(stored: eve_memory.Memory) -> None:
+        eve_memory.apply_reading(
+            stored, reading, was_asked=was_asked, now=turn_at, message=message
+        )
+        if reading_task is not None and reading is None:
+            # The planner, which reads the whole chat, picks up what it said.
+            stored["unread"] = True
+
+    if memory is not None:
+        open_question = eve_memory.waiting(memory)
+        was_asked = bool(
+            open_question
+            and _last_asked_id(session_messages, message) == open_question["id"]
+        )
+        apply_reading(memory)
+        if eve_memory.closes_something(reading):
+            learned.append(apply_reading)
+        context = await build_context(candidate_id, memory=memory)
+        context.memory_fresh = memory_fresh
+    else:
+        context = await build_context(candidate_id)
+        drop_raised_story_questions(context, session_messages)
+    # The model could not read the message: they may well have answered, so
+    # Eve does not repeat the open question on this turn.
+    unread = reading_task is not None and reading is None and was_asked
     context.system_prompt += profile_command_note(outcome)
     context.system_prompt += focused_job_note(focused_job(context.jobs, message))
     context.system_prompt += better_jobs.context_note(before_raw)
     context.turn = turn_type(message)
     context.system_prompt += missing_details_note(context, message)
     ask_change = await _dashboard_change_turn(
-        context, candidate_id, message, session_messages, outcome
+        context,
+        candidate_id,
+        message,
+        session_messages,
+        outcome,
+        # Never a second question while one is waiting for an answer.
+        may_ask=memory is None or eve_memory.waiting(memory) is None,
     )
-    if ask_change is None and outcome.status not in _OWN_QUESTION_OUTCOMES:
+    asked_id = ""
+    if (
+        ask_change is None
+        and outcome.status not in _OWN_QUESTION_OUTCOMES
+        and not unread
+    ):
         # Eve leads the chat: after responding, she asks the next story
         # question or missing detail, then offers help with the search.
-        context.next_question = pick_next_question(context, message, session_messages)
+        context.next_question = pick_next_question(
+            context, message, session_messages, reading
+        )
         context.system_prompt += next_question_note(context.next_question, context)
+    shared_private = eve_memory.shared_private(reading)
+    context.private_turn = shared_private
+    if shared_private:
+        context.system_prompt += PRIVATE_NOTE
+    elif reading is not None and reading.open_question == "declined":
+        context.system_prompt += DECLINED_NOTE
+    if unread:
+        context.system_prompt += UNREAD_NOTE
     context.system_prompt += REPLY_NOTE
     asked_fields: dict[str, Any] = {}
     next_fields: dict[str, Any] = {}
@@ -2930,6 +3700,7 @@ async def chat_turn(request: Any) -> Any:
             session_id=request.session_id,
         )
         next_fields = next_question_fields(reply, context.next_question)
+        asked_id = str(next_fields.get(STORY_ITEM_FIELD) or "")
     else:
         reply = await _generate(
             context,
@@ -2962,7 +3733,26 @@ async def chat_turn(request: Any) -> Any:
             candidate_id=candidate_id,
             session_id=request.session_id,
         )
-        next_fields = next_question_fields(reply, context.next_question)
+        if context.memory is not None:
+            reply, asked_id = await keep_to_sheet(
+                reply,
+                context,
+                conversation,
+                latest_message=message,
+                candidate_id=candidate_id,
+                session_id=request.session_id,
+                request_done=outcome.status == "applied",
+            )
+            reply = without_untrue_claims(
+                reply, message, outcome, private=shared_private
+            )
+            open_question = eve_memory.waiting(context.memory)
+            if context.turn == CONFUSED_TURN and open_question and _questions(reply):
+                # Asked again in simpler words, because they did not follow.
+                asked_id = open_question["id"]
+            next_fields = sheet_fields(reply, context.next_question, asked_id)
+        else:
+            next_fields = next_question_fields(reply, context.next_question)
         if ask_change is not None:
             await change_log.mark_asked(
                 service.SessionLocal, candidate_id, ask_change["id"]
@@ -2992,6 +3782,8 @@ async def chat_turn(request: Any) -> Any:
         }
     )
     await service._save_chat_window(candidate_id, request.session_id, updated)
+    learned.clear()  # kept with the rest of the turn from here on
+    await save_memory(context, candidate_id, asked=asked_id, first=apply_reading)
     # The canonical profile update has already been committed above. Queue the
     # richer resume/voice/chat projection without making the chat response wait
     # for another model call; the client uses this sequence to refresh later.
@@ -3120,19 +3912,40 @@ async def welcome_back_message(
     async with service.SessionLocal() as db:
         if await _latest_message_kind(db, candidate_id) == WELCOME_BACK_KIND:
             return {"reply": None, "created": False}
-    context = await build_context(candidate_id)
+    context = await context_with_memory(
+        candidate_id, wait_seconds=READ_WAIT_FIRST_MESSAGE
+    )
+    if context.memory is not None:
+        context.next_question = unprompted_question(
+            context, context.history, returning=True
+        )
+        context.system_prompt += next_question_note(context.next_question, context)
     context.system_prompt += REPLY_NOTE
+    conversation = [
+        *context.history[-eve_context.CHAT_HISTORY_MESSAGES :],
+        {"role": "user", "content": WELCOME_BACK_INSTRUCTION},
+    ]
     reply = await _generate(
         context,
-        [
-            *context.history[-eve_context.CHAT_HISTORY_MESSAGES :],
-            {"role": "user", "content": WELCOME_BACK_INSTRUCTION},
-        ],
+        conversation,
         latest_message="",
         candidate_id=candidate_id,
         session_id=session_id,
     )
-    message = {"role": "assistant", "content": reply, "kind": WELCOME_BACK_KIND}
+    reply, asked_id = await keep_to_sheet(
+        reply,
+        context,
+        conversation,
+        latest_message="",
+        candidate_id=candidate_id,
+        session_id=session_id,
+    )
+    message = {
+        "role": "assistant",
+        "content": reply,
+        "kind": WELCOME_BACK_KIND,
+        **({STORY_ITEM_FIELD: asked_id} if asked_id else {}),
+    }
     async with service.SessionLocal() as db:
         async with db.begin():
             # Same lock order as the first message, then the session lock the
@@ -3177,6 +3990,7 @@ async def welcome_back_message(
                     """),
                     {"cid": candidate_id, "sid": session_id, "message": payload},
                 )
+    await save_memory(context, candidate_id, asked=asked_id)
     return {"reply": reply, "created": True, "kind": WELCOME_BACK_KIND}
 
 
@@ -3258,6 +4072,60 @@ def opening_kind(context: ChatContext, covered: set[str]) -> str:
     return OPENING_SHORT_CALL
 
 
+async def _sheet_opening_question(
+    context: ChatContext, *, candidate_id: str, session_id: str
+) -> tuple[str, set[str]]:
+    """The sheet's question for a first message, and the search topics covered.
+
+    Sets ``context.next_question`` so the caller can mark it as asked. If the
+    newest call is not on the sheet yet, each pick is checked against it.
+    """
+    memory = context.memory or eve_memory.empty()
+    covered = {
+        item["topic"]
+        for item in memory["questions"]
+        if item["kind"] == "search" and item["status"] == "answered"
+    }
+    evidence = answered_evidence(context.history, context.voice_transcript)
+    checks = 0
+    while (question := sheet_question(context)) is not None:
+        if (
+            context.memory_fresh
+            or checks >= OPENING_MAX_CHECKS
+            or not await _revisits_answered_topic(
+                question.ask,
+                evidence,
+                "",
+                candidate_id=candidate_id,
+                session_id=session_id,
+            )
+        ):
+            context.next_question = question
+            return question.ask, covered
+        checks += 1
+        passed = eve_memory.find(memory, question.story_id)
+        if passed is None:
+            break
+        # Only skipped here; the reading decides how the call answered it.
+        passed["active"] = False
+    return "", covered
+
+
+def opening_fields(context: ChatContext) -> dict[str, Any]:
+    """The marker for a first message that asks a question from the sheet."""
+    question = context.next_question
+    return {STORY_ITEM_FIELD: question.story_id} if question and question.sheet else {}
+
+
+async def save_opening_question(context: ChatContext, candidate_id: str) -> None:
+    question = context.next_question
+    await save_memory(
+        context,
+        candidate_id,
+        asked=question.story_id if question and question.sheet else "",
+    )
+
+
 async def opening_question(
     context: ChatContext, *, candidate_id: str, session_id: str
 ) -> tuple[str, set[str]]:
@@ -3266,7 +4134,13 @@ async def opening_question(
     The code filter knows what is on file, said or asked. The call can answer
     a topic in words the filter misses ("I want backend work" to "What are
     you looking for?"), so a model check confirms each pick before it is used.
+    With a question sheet the model has read the whole call already, and the
+    question is the sheet's.
     """
+    if context.memory is not None:
+        return await _sheet_opening_question(
+            context, candidate_id=candidate_id, session_id=session_id
+        )
     topics = [topic for topic, _ in _NEXT_STEP_QUESTIONS]
     missing = missing_questions(context)
     covered = set(topics) - {topic for topic, _ in missing}
@@ -3533,6 +4407,13 @@ async def jobs_ready_message(candidate_id: str, session_id: str) -> dict[str, An
         return none
     last = history[-1]
     question_pending = last["role"] == "assistant" and bool(_questions(last["content"]))
+    try:
+        memory = await eve_memory.load(service.SessionLocal, candidate_id)
+        question_pending = question_pending or bool(
+            memory and eve_memory.waiting(memory)
+        )
+    except Exception:
+        logger.warning("[eve-chat] memory unavailable", exc_info=True)
     async with service.SessionLocal() as db:
         async with db.begin():
             await db.execute(
@@ -3656,7 +4537,9 @@ async def after_call_message(
     in New jobs too, unless Eve already told them.
     """
     service = _service()
-    context = await build_context(candidate_id)
+    context = await context_with_memory(
+        candidate_id, wait_seconds=READ_WAIT_FIRST_MESSAGE
+    )
     jobs_ready, sites = await jobs_ready_state(candidate_id)
     if jobs_ready:
         async with service.SessionLocal() as db:
@@ -3674,6 +4557,7 @@ async def after_call_message(
         "content": reply,
         "kind": JOBS_READY_KIND if jobs_ready else AFTER_CALL_KIND,
         "call_at": marker,
+        **opening_fields(context),
     }
     async with service.SessionLocal() as db:
         async with db.begin():
@@ -3689,6 +4573,7 @@ async def after_call_message(
             if await _has_message(db, candidate_id, {"call_at": marker}):
                 return {"reply": None, "created": False}
             await _append_assistant_message(db, candidate_id, session_id, message)
+    await save_opening_question(context, candidate_id)
     return {"reply": reply, "created": True, "kind": message["kind"]}
 
 
@@ -3727,19 +4612,44 @@ async def after_resume_due(candidate_id: str) -> bool:
 async def after_resume_message(candidate_id: str, session_id: str) -> dict[str, Any]:
     """Tell the candidate what is new in their resume and ask about it, once."""
     service = _service()
-    context = await build_context(candidate_id)
+    context = await context_with_memory(
+        candidate_id, wait_seconds=READ_WAIT_FIRST_MESSAGE
+    )
+    instruction = resume_update.OPENING_INSTRUCTION
+    if context.memory is not None and eve_memory.waiting(context.memory):
+        # Never a second question while one is waiting: say what is new and
+        # come back to it. The resume's own questions follow in later replies.
+        context.next_question = unprompted_question(
+            context, context.history, returning=True
+        )
+        context.system_prompt += next_question_note(context.next_question, context)
+        instruction = resume_update.OPENING_INSTRUCTION_NO_QUESTION
     context.system_prompt += REPLY_NOTE
+    conversation = [
+        *context.history[-eve_context.CHAT_HISTORY_MESSAGES :],
+        {"role": "user", "content": instruction},
+    ]
     reply = await _generate(
         context,
-        [
-            *context.history[-eve_context.CHAT_HISTORY_MESSAGES :],
-            {"role": "user", "content": resume_update.OPENING_INSTRUCTION},
-        ],
+        conversation,
         latest_message="",
         candidate_id=candidate_id,
         session_id=session_id,
     )
-    message = {"role": "assistant", "content": reply, "kind": AFTER_RESUME_KIND}
+    reply, asked_id = await keep_to_sheet(
+        reply,
+        context,
+        conversation,
+        latest_message="",
+        candidate_id=candidate_id,
+        session_id=session_id,
+    )
+    message = {
+        "role": "assistant",
+        "content": reply,
+        "kind": AFTER_RESUME_KIND,
+        **({STORY_ITEM_FIELD: asked_id} if asked_id else {}),
+    }
     async with service.SessionLocal() as db:
         async with db.begin():
             await db.execute(
@@ -3754,6 +4664,7 @@ async def after_resume_message(candidate_id: str, session_id: str) -> dict[str, 
                 return {"reply": None, "created": False}
             await _append_assistant_message(db, candidate_id, session_id, message)
     await _mark_resume_update(candidate_id, introduced=True)
+    await save_memory(context, candidate_id, asked=asked_id)
     return {"reply": reply, "created": True, "kind": AFTER_RESUME_KIND}
 
 
@@ -3825,12 +4736,17 @@ async def check_in_message(candidate_id: str, session_id: str) -> dict[str, Any]
     )
     if not check_in_due(messages, last_activity):
         return {"reply": None, "created": False}
-    context = await build_context(candidate_id)
-    drop_raised_story_questions(context, messages)
-    context.next_question = pick_next_question(context, "", messages)
-    context.system_prompt += (
-        next_question_note(context.next_question, context) + REPLY_NOTE
+    context = await context_with_memory(
+        candidate_id, wait_seconds=READ_WAIT_FIRST_MESSAGE
     )
+    if context.memory is None:
+        drop_raised_story_questions(context, messages)
+    context.next_question = unprompted_question(context, messages)
+    context.system_prompt += (
+        next_question_note(context.next_question, context)
+        if context.next_question
+        else NO_QUESTION_NOTE
+    ) + REPLY_NOTE
     conversation = [
         *context.history[-eve_context.CHAT_HISTORY_MESSAGES :],
         {"role": "user", "content": CHECK_IN_INSTRUCTION},
@@ -3860,11 +4776,28 @@ async def check_in_message(candidate_id: str, session_id: str) -> dict[str, Any]
         candidate_id=candidate_id,
         session_id=session_id,
     )
+    asked_id = ""
+    if context.memory is not None:
+        reply, asked_id = await keep_to_sheet(
+            reply,
+            context,
+            conversation,
+            latest_message="",
+            candidate_id=candidate_id,
+            session_id=session_id,
+        )
+        if context.next_question is None:
+            # Already reminded: a note on their progress, with no question.
+            reply = remove_questions(reply, _questions(reply)) or reply
     message = {
         "role": "assistant",
         "content": reply,
         "kind": CHECK_IN_KIND,
-        **next_question_fields(reply, context.next_question),
+        **(
+            sheet_fields(reply, context.next_question, asked_id)
+            if context.memory is not None
+            else next_question_fields(reply, context.next_question)
+        ),
     }
     async with service.SessionLocal() as db:
         async with db.begin():
@@ -3887,6 +4820,7 @@ async def check_in_message(candidate_id: str, session_id: str) -> dict[str, Any]
             if not _quiet_for(latest.scalar()):
                 return {"reply": None, "created": False}
             await _append_assistant_message(db, candidate_id, session_id, message)
+    await save_memory(context, candidate_id, asked=asked_id)
     logger.info(
         "[eve-chat] check_in sent candidate=%s next=%s",
         candidate_id,
@@ -3927,9 +4861,8 @@ async def job_link_greeting_due(candidate_id: str) -> str | None:
         choice = job_link.choice_for(candidate, job_id) or (
             await job_link.stored_choice(service.SessionLocal, candidate_id, job_id)
         )
-        if (
-            choice != job_link.CHOICE_YES
-            or await job_link.greeted(service.SessionLocal, candidate_id, job_id)
+        if choice != job_link.CHOICE_YES or await job_link.greeted(
+            service.SessionLocal, candidate_id, job_id
         ):
             return None
         return job_id
@@ -3943,7 +4876,9 @@ async def job_link_message(
 ) -> dict[str, Any]:
     """Greet them about the job they came for and ask the first missing detail."""
     service = _service()
-    context = await build_context(candidate_id)
+    context = await context_with_memory(
+        candidate_id, wait_seconds=READ_WAIT_FIRST_MESSAGE
+    )
     question, _covered = await opening_question(
         context, candidate_id=candidate_id, session_id=session_id
     )
@@ -3967,6 +4902,7 @@ async def job_link_message(
         "kind": job_link.GREETING_KIND,
         "job_id": job_id,
         "call_at": covered_until.isoformat(),
+        **opening_fields(context),
     }
     async with service.SessionLocal() as db:
         async with db.begin():
@@ -3984,6 +4920,7 @@ async def job_link_message(
             ):
                 return {"reply": None, "created": False}
             await _append_assistant_message(db, candidate_id, session_id, message)
+    await save_opening_question(context, candidate_id)
     return {"reply": reply, "created": True, "kind": job_link.GREETING_KIND}
 
 
@@ -4013,7 +4950,9 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
         if await after_resume_due(candidate_id):
             return await after_resume_message(candidate_id, session_id)
         return await welcome_back_message(candidate_id, session_id, last_chat_at)
-    context = await build_context(candidate_id)
+    context = await context_with_memory(
+        candidate_id, wait_seconds=READ_WAIT_FIRST_MESSAGE
+    )
     jobs_ready, sites = await jobs_ready_state(candidate_id)
     reply = await build_opening(
         context,
@@ -4031,6 +4970,7 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
     # when there was none (resume only), so a later call is followed up.
     covered_until = await latest_call_at(candidate_id) or datetime.now(UTC)
     message["call_at"] = covered_until.isoformat()
+    message.update(opening_fields(context))
     async with service.SessionLocal() as db:
         async with db.begin():
             await db.execute(
@@ -4065,4 +5005,5 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
                     """),
                     {"cid": candidate_id, "sid": session_id, "messages": payload},
                 )
+    await save_opening_question(context, candidate_id)
     return {"reply": reply, "created": True, "jobs_ready": jobs_ready}

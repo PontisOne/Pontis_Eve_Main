@@ -402,9 +402,30 @@ def format_analyst_message(inputs: dict[str, Any]) -> str:
     )
 
 
+def _in_schema_order(value: Any, schema: dict[str, Any]) -> Any:
+    """The saved profile with its keys in the order the writer returns them.
+
+    Postgres reorders the keys of stored JSON. The writer copies the profile
+    it is shown, and with "type" last it left that key out of its documents,
+    which cost the whole run.
+    """
+    if isinstance(value, dict):
+        properties = schema.get("properties") or {}
+        known = [key for key in properties if key in value]
+        other = [key for key in value if key not in properties]
+        return {
+            key: _in_schema_order(value[key], properties.get(key) or {})
+            for key in [*known, *other]
+        }
+    if isinstance(value, list):
+        return [_in_schema_order(item, schema.get("items") or {}) for item in value]
+    return value
+
+
 def format_writer_message(inputs: dict[str, Any]) -> str:
     """Build the profile-writer user message from the documented template."""
     previous = inputs.get("PREVIOUS_PROFILE")
+    previous = _in_schema_order(previous, WRITER_SCHEMA["json_schema"]["schema"])
     previous_text = (
         json.dumps(previous, ensure_ascii=False, default=str) if previous else ""
     )
@@ -760,8 +781,13 @@ def _validate_writer_shape(payload: dict[str, Any]) -> dict[str, Any]:
     """
 
     def required(mapping: Any, keys: tuple[str, ...], label: str) -> dict[str, Any]:
-        if not isinstance(mapping, dict) or any(key not in mapping for key in keys):
-            raise ValueError(f"profile writer missing {label} fields")
+        missing = [
+            key for key in keys if not isinstance(mapping, dict) or key not in mapping
+        ]
+        if missing:
+            raise ValueError(
+                f"profile writer missing {label} fields: {', '.join(missing)}"
+            )
         return mapping
 
     def string(value: Any, label: str) -> str:
@@ -872,6 +898,10 @@ def _validate_writer_shape(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload["semantic_documents"], list):
         raise ValueError("profile writer semantic documents must be a list")
     for document in payload["semantic_documents"]:
+        if isinstance(document, dict):
+            document.setdefault("ref", None)
+            if document["ref"]:
+                document.setdefault("type", "role")  # only roles have a ref
         document = required(document, ("type", "ref", "text"), "semantic document")
         if document["type"] not in _DOCUMENT_TYPES:
             raise ValueError("profile writer semantic document type is invalid")
@@ -1120,11 +1150,28 @@ async def run_analyst(
     raise ValueError("analyst returned no valid result") from last_error
 
 
-# Sarvam pads strict-schema JSON with a lot of whitespace, so a full profile
-# can pass 4500 tokens; only the tokens actually generated are billed.
-# Production profiles regularly hit 8000 (finish_reason=length at ~19k chars)
-# and only succeeded on the retry, so the first attempt starts at 12000.
-WRITER_MAX_TOKENS = (12000, 16000)
+# In strict mode Sarvam pads its JSON with whitespace, and on a full profile it
+# often writes blank lines until it runs out of room (finish_reason=length at
+# 19k-65k chars, 25-60 seconds lost). Plain JSON mode with the shape in the
+# prompt is compact and right about five times in six, so it goes first and
+# second; strict mode is the last resort. Our own validation checks them all.
+WRITER_MAX_TOKENS = (12000, 16000, 16000)
+
+
+def shape_in_words(schema: dict[str, Any]) -> str:
+    """The exact JSON shape, for a call without the provider's strict mode.
+
+    Plain JSON mode only knows the shape it is told: without this it wraps the
+    profile in keys of its own.
+    """
+    return (
+        "\n\n# Exact output shape\nReturn one JSON object that matches this JSON "
+        "Schema: the same keys at the same level, every required key present, no "
+        "other keys, and no wrapper around it. Use null or an empty list where "
+        "you have nothing.\n"
+        + json.dumps(schema["json_schema"]["schema"], separators=(",", ":"))
+    )
+
 
 ROLE_EVALUATION_SCHEMA = {
     "type": "json_schema",
@@ -1228,27 +1275,38 @@ async def run_writer(client: Any, model: str, inputs: dict[str, Any]) -> dict[st
     message = format_writer_message(inputs)
     logger.info("[eve-ai] writer_start model=%s chars=%d", model, len(message))
     last_error: Exception | None = None
-    response_format: dict[str, Any] = WRITER_SCHEMA
-    for attempt in range(2):
+    feedback = ""
+    for attempt, max_tokens in enumerate(WRITER_MAX_TOKENS):
+        strict = attempt == len(WRITER_MAX_TOKENS) - 1
         response = None
         payload: dict[str, Any] | None = None
         try:
             response = await client.chat.completions.create(
                 model=model,
                 messages=[
-                    {"role": "system", "content": WRITER_PROMPT},
-                    {"role": "user", "content": message},
+                    {
+                        "role": "system",
+                        "content": WRITER_PROMPT
+                        if strict
+                        else WRITER_PROMPT + shape_in_words(WRITER_SCHEMA),
+                    },
+                    {"role": "user", "content": message + feedback},
                 ],
                 temperature=0.2,
-                max_tokens=WRITER_MAX_TOKENS[attempt],
+                max_tokens=max_tokens,
                 reasoning_effort=None,
-                response_format=response_format,
+                response_format=WRITER_SCHEMA if strict else {"type": "json_object"},
             )
             payload = _json_content(response)
             payload = _validate_writer_shape(payload)
             result = ProfileWriterResult.model_validate(payload).model_dump(mode="json")
         except Exception as error:  # provider, parse and validation failures alike
             last_error = error
+            if type(error) is ValueError:  # our own check, which names no content
+                feedback = (
+                    "\n\nYour last answer could not be used: "
+                    f"{error}. Return the whole object again with that fixed."
+                )
             raw, finish_reason = (
                 _response_meta(response) if response is not None else ("", None)
             )
@@ -1265,12 +1323,6 @@ async def run_writer(client: Any, model: str, inputs: dict[str, Any]) -> dict[st
                 if isinstance(payload, dict)
                 else {},
             )
-            # Sarvam pads strict-schema output with whitespace, so a cut-off
-            # strict answer often runs out of room again even with more tokens
-            # (seen at 35-45k chars). The retry uses plain JSON mode, which is
-            # compact, plus our own validation; any other failure may be the
-            # provider refusing the strict schema, which needs the same switch.
-            response_format = {"type": "json_object"}
             continue
         logger.info(
             "[eve-ai] writer_success experience=%d skills=%d documents=%d confirmations=%d changes=%d",
