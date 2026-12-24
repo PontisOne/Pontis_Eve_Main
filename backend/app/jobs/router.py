@@ -822,57 +822,8 @@ async def get_opportunities(
         )
         results = rows.mappings().fetchall()
 
-    # A LinkedIn Apply job is a candidate-specific inclusion, not a
-    # recommendation.  Fetch it directly from the canonical job table so it
-    # remains visible even when the matcher never produced a recommendation.
-    # Fundamental public-job visibility still applies; recommendation ranking
-    # and result limits do not.
-    apply_context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
-    apply_job_id = (
-        apply_context.get("job_id")
-        if isinstance(apply_context, dict) and apply_context.get("source") in {"linkedin", "recruiter_link"}
-        else None
-    )
-    if (apply_job_id and not apply_context.get("dismissed")
-            and not any(str(row.get("job_id")) == str(apply_job_id) for row in results)):
-        async with SessionLocal() as db:
-            selected_result = await db.execute(text(f"""
-                SELECT
-                    jd.id AS job_id, jd.title, jd.company_name, jd.location,
-                    jd.salary_range, jd.employment_type, jd.remote_policy,
-                    jd.experience_level, jd.experience_required, jd.created_at,
-                    jd.skills_required, jd.description, jd.requirements, jd.skills,
-                    jd.company_logo_url, jd.job_url, jd.opportunity_type
-                FROM job_descriptions jd
-                WHERE jd.id = CAST(:job_id AS uuid)
-                  AND {candidate_visible_where('jd')}
-                LIMIT 1
-            """), {"job_id": apply_job_id})
-            selected_job = selected_result.mappings().first()
-        if selected_job:
-            selected = dict(selected_job)
-            # Use the canonical serializer shape with deliberately null
-            # recommendation-only fields. No artificial recommendation row or
-            # invented score/rank is created.
-            selected.update({
-                # Explicit application context is not a recruiter-interest
-                # request, so use the canonical job UUID as the stable
-                # opportunity identifier required by the response contract.
-                "id": selected["job_id"],
-                "rec_id": selected["job_id"], "match_score": None,
-                "recommendation_rank": None, "match_reason": None,
-                "tracked_at": (True if apply_context.get("tracked") else None),
-                "applied_at": None, "viewed_at": None,
-                "application_status": None, "application_agency_id": None,
-                "application_job_role": None,
-                "request_status": None,
-                "recruiter_message": None,
-            })
-            # The LinkedIn choice is explicit candidate intent. It bypasses
-            # matching eligibility, while candidate_visible_where above still
-            # enforces active/public job visibility. Keep it first and retain
-            # the existing recommendation order beneath it.
-            results = [selected, *results]
+    # Recruiter interest only. A job the candidate opened from an apply link has
+    # no recruiter request to respond to; it is served by New Jobs instead.
     # Defense in depth: recommendations are revalidated against the current
     # candidate location so stale rows cannot bypass the country boundary.
     results = [r for r in results if country_eligible(candidate, dict(r))]
