@@ -83,3 +83,17 @@ def test_prompts_ask_only_what_is_missing() -> None:
     assert "Ask only what is missing" in eve_prompts.CHAT_PROMPT
     assert "not already in the resume" in eve_prompts.ANALYST_PROMPT
     assert "never check them against their resume dates" in eve_v3.SEARCH_PLAN
+
+
+def test_never_asking_again_is_the_first_rule_and_the_past_is_not_judged() -> None:
+    chat = eve_prompts.CHAT_PROMPT
+    first = chat.index("# The first rule: never ask what you already know")
+    assert first < chat.index("# Personality") < chat.index("## Questions")
+    assert "take their word" in chat
+    assert "the call recording left unclear" in chat
+    assert "While they are upset, ask no question at all" in chat
+    assert "Never ask them to justify it." in chat
+    assert "cannot share it is also an answer" in eve_prompts.STORY_REVIEW_PROMPT
+    # What her memory needs from the planner must stay in its prompt.
+    for needed in ("quote:", "personal:", "facts:", "unclear", "EVE_MEMORY"):
+        assert needed in eve_prompts.STORY_REVIEW_PROMPT

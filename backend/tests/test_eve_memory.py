@@ -496,6 +496,46 @@ def test_an_unclear_call_detail_is_checked_not_asked_afresh() -> None:
     assert question["confirm"] and 'I heard "7 or 17 lakhs"' in question["ask"]
 
 
+GAP_ASK = "What were you up to between A and B?"
+
+
+@pytest.mark.parametrize(
+    ("quote", "personal", "status"),
+    [
+        ("", True, "pending"),  # they never said anything about it
+        ("something else entirely", False, "pending"),  # not their words
+        ("my mother was [inaudible] ill", True, "answered"),  # never dug into
+        ("I did some [inaudible] work", False, "unclear"),
+    ],
+)
+def test_only_their_own_words_are_said_back_and_never_a_private_matter(
+    quote: str, personal: bool, status: str
+) -> None:
+    item = story_review.StoryItem.model_validate(
+        {
+            **_item("gap_between_roles:1:2", GAP_ASK, status="unclear"),
+            "answer": "Personal reason" if personal else "Some work",
+            "quote": quote,
+            "personal": personal,
+        }
+    )
+    voice = "Caller: my mother was [inaudible] ill. I did some [inaudible] work."
+    story_review.ground_answers([item], {"VOICE_TRANSCRIPT": voice})
+    assert item.status == status
+
+
+def test_a_private_label_never_ends_up_in_a_question() -> None:
+    memory = eve_memory.empty()
+    gap = _item("gap_between_roles:1:2", GAP_ASK, status="unclear")
+    eve_memory.merge_plan(memory, {"items": [{**gap, "answer": "Personal reason"}]})
+    question = memory["questions"][0]
+    assert question["ask"] == GAP_ASK and not question.get("confirm")
+    # One saved like that before is put right by the next planner run.
+    question.update(confirm=True, heard="Personal reason", ask='I heard "Personal..."')
+    eve_memory.merge_plan(memory, {"items": [{**gap, "status": "pending"}]})
+    assert question["ask"] == GAP_ASK and not question.get("confirm")
+
+
 def test_code_corrects_what_the_model_must_not_get_wrong() -> None:
     asks = Reading(open_question="ignored", wants_something=True)
     assert eve_memory.checked(asks, "my city is wrong").open_question == "request"
@@ -750,6 +790,79 @@ async def test_delete_java_is_done_then_eve_returns_to_her_question(
     assert eve_memory.waiting(chat.memory)["id"] == AVOID
     # The second fact quotes nothing they said, so it is not remembered.
     assert [fact["text"] for fact in chat.memory["facts"]] == ["Can join in 15 days."]
+
+
+@pytest.mark.asyncio
+async def test_no_question_while_they_are_upset_then_eve_returns_to_it(
+    monkeypatch,
+) -> None:
+    chat = _asked_join(monkeypatch)
+    calm = "That's on me, sorry. I'll keep it to what helps you."
+    reply = await chat.say(
+        "this is useless, 40 applications and nothing",
+        calm,
+        answers="no",
+        upset=True,
+    )
+    assert reply == calm  # the planned question is not added to it
+    assert eve_v3.UPSET_NOTE in chat.prompt
+    assert "# Your next question" not in chat.prompt
+    open_question = eve_memory.waiting(chat.memory)
+    assert open_question["id"] == JOIN and not open_question.get("ignored")
+
+    reply = await chat.say(
+        "ok", "No worries. So how soon could you join?", answers="no"
+    )
+    assert reply.endswith("how soon could you join?")
+    assert eve_v3.UPSET_NOTE not in chat.prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "reading"),
+    [
+        ("this is useless, im so tired", {"answers": "no", "upset": True}),
+        ("ok thanks, bye", {"answers": "no", "leaving_or_lost": True}),
+    ],
+)
+async def test_a_question_eve_adds_to_a_quiet_reply_never_goes_out(
+    monkeypatch, message: str, reading: dict[str, Any]
+) -> None:
+    chat = _asked_join(monkeypatch)
+    reply = await chat.say(
+        message, "I hear you, that's hard. How soon could you join?", **reading
+    )
+    assert reply == "I hear you, that's hard."
+    assert eve_v3.STORY_ITEM_FIELD not in chat.stored[-1]
+    assert eve_memory.waiting(chat.memory)["id"] == JOIN
+
+    # "I already told you" a message later still means that question.
+    chat.verdicts = [{"same_as": AVOID}]
+    reply = await chat.say(
+        "i already told you that",
+        "You did, sorry. Anything you'd never want in a job?",
+        answers="no",
+    )
+    assert eve_memory.find(chat.memory, JOIN)["status"] == "parked"
+    assert reply.endswith("Anything you'd never want in a job?")
+
+
+@pytest.mark.asyncio
+async def test_an_edit_waiting_for_a_yes_is_checked_even_when_upset(
+    monkeypatch,
+) -> None:
+    chat = _asked_join(monkeypatch)
+    chat.outcome = command_service.CommandOutcome(
+        status="clarify", clarification="Which role should I change?"
+    )
+    await chat.say(
+        "ugh, I told you, fix my title",
+        "Sorry about that. Which role should I change?",
+        wants_something=True,
+        answers="no",
+        upset=True,
+    )
+    assert eve_v3.UPSET_NOTE not in chat.prompt
 
 
 @pytest.mark.asyncio

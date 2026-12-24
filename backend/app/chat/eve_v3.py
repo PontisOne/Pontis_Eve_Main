@@ -108,7 +108,8 @@ SEARCH_PLAN = (
     "question about the app), help fully, then bring them back to the next "
     "missing detail in a few friendly words. Never leave them guessing what "
     "comes next: every message ends with the next question or a clear next "
-    "step. Once everything is known, ask whether they would like your help "
+    "step, unless they are upset or a note says to ask nothing. Once "
+    "everything is known, ask whether they would like your help "
     "with their search. Write only what you would send them."
 )
 
@@ -2278,6 +2279,15 @@ UNREAD_NOTE = (
     "\n\n# No question this time\nThis message may already answer your last "
     "question. Respond to what they wrote and ask nothing about them."
 )
+UPSET_NOTE = (
+    "\n\n# They are upset: no question this time\nThis comes before every other "
+    "note about questions. Respond only to what upset them, like a friend: name "
+    "the actual cause (never a private matter), say sorry in a few words if "
+    "you got something wrong, fix "
+    "or answer what you can, and make no excuses. Ask nothing at all in this "
+    "message and do not mention what is still missing; you can carry on once "
+    "they are calm."
+)
 PRIVATE_NOTE = (
     "\n\n# They just shared something private\nFirst say one or two warm, human "
     "sentences to them as a person. Do not name the illness or the matter back, "
@@ -2887,6 +2897,49 @@ async def keep_to_sheet(
     ):
         return rewritten, planned_id
     return ending_on(remove_questions(reply, asked), question.ask), planned_id
+
+
+QUIET_CORRECTION = (
+    "Your draft asks a question, but this is not the moment: they are upset or "
+    "saying goodbye. Write the message again: keep the kind part and answer "
+    "what they raised, with no question at all and no mention of anything you "
+    "still want to know, check or make clear."
+)
+
+
+async def without_question(
+    reply: str,
+    context: ChatContext,
+    conversation: list[dict[str, str]],
+    *,
+    candidate_id: str,
+    session_id: str,
+) -> str:
+    """A reply for someone upset or leaving: it asks nothing."""
+    asked = _questions(reply)
+    if not asked:
+        return reply
+    try:
+        rewritten = await _complete(
+            [
+                {"role": "system", "content": context.system_prompt},
+                *conversation,
+                {"role": "assistant", "content": reply},
+                {"role": "system", "content": QUIET_CORRECTION},
+            ],
+            candidate_id=candidate_id,
+            session_id=session_id,
+        )
+    except HTTPException:
+        rewritten = ""
+    if (
+        rewritten
+        and not _questions(rewritten)
+        and not is_too_long(rewritten)
+        and not promises_unsaved_edit(rewritten)
+    ):
+        return rewritten
+    return remove_questions(reply, asked) or reply
 
 
 def _sentences(reply: str) -> list[str]:
@@ -3575,11 +3628,16 @@ async def _answer(
     ):
         # "Delete Java" is a request, whatever the reader made of it.
         reading.open_question = "request"
-    was_asked = False
+    was_asked = asked_nothing_since = False
 
     def apply_reading(stored: eve_memory.Memory) -> None:
         eve_memory.apply_reading(
-            stored, reading, was_asked=was_asked, now=turn_at, message=message
+            stored,
+            reading,
+            was_asked=was_asked,
+            asked_nothing_since=asked_nothing_since,
+            now=turn_at,
+            message=message,
         )
         if reading_task is not None and reading is None:
             # The planner, which reads the whole chat, picks up what it said.
@@ -3590,6 +3648,16 @@ async def _answer(
         was_asked = bool(
             open_question
             and _last_asked_id(session_messages, message) == open_question["id"]
+        )
+        asked_nothing_since = not _questions(
+            next(
+                (
+                    str(item.get("content") or "")
+                    for item in reversed(session_messages)
+                    if item.get("role") == "assistant"
+                ),
+                "",
+            )
         )
         apply_reading(memory)
         if eve_memory.closes_something(reading):
@@ -3607,6 +3675,13 @@ async def _answer(
     context.system_prompt += better_jobs.context_note(before_raw)
     context.turn = turn_type(message)
     context.system_prompt += missing_details_note(context, message)
+    # Nobody wants the next question while they are upset; it stays open.
+    # An edit that is waiting for their yes still needs its own question.
+    upset = (
+        reading is not None
+        and reading.upset
+        and outcome.status not in _OWN_QUESTION_OUTCOMES
+    )
     ask_change = await _dashboard_change_turn(
         context,
         candidate_id,
@@ -3614,13 +3689,14 @@ async def _answer(
         session_messages,
         outcome,
         # Never a second question while one is waiting for an answer.
-        may_ask=memory is None or eve_memory.waiting(memory) is None,
+        may_ask=not upset and (memory is None or eve_memory.waiting(memory) is None),
     )
     asked_id = ""
     if (
         ask_change is None
         and outcome.status not in _OWN_QUESTION_OUTCOMES
         and not unread
+        and not upset
     ):
         # Eve leads the chat: after responding, she asks the next story
         # question or missing detail, then offers help with the search.
@@ -3634,6 +3710,8 @@ async def _answer(
         context.system_prompt += PRIVATE_NOTE
     elif reading is not None and reading.open_question == "declined":
         context.system_prompt += DECLINED_NOTE
+    if upset:
+        context.system_prompt += UPSET_NOTE
     if unread:
         context.system_prompt += UNREAD_NOTE
     context.system_prompt += REPLY_NOTE
@@ -3733,6 +3811,19 @@ async def _answer(
             candidate_id=candidate_id,
             session_id=request.session_id,
         )
+        if (
+            context.next_question is None
+            and ask_change is None
+            and outcome.status not in _OWN_QUESTION_OUTCOMES
+            and (upset or is_sign_off(message))
+        ):
+            reply = await without_question(
+                reply,
+                context,
+                conversation,
+                candidate_id=candidate_id,
+                session_id=request.session_id,
+            )
         if context.memory is not None:
             reply, asked_id = await keep_to_sheet(
                 reply,

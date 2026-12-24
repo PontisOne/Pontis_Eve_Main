@@ -269,14 +269,19 @@ def merge_plan(
             continue
         if question["status"] == "open":
             fresh = _new_question(question["id"], {**item, "kind": question["kind"]})
+            heard = _clean(item.get("answer"), 120)
+            if status == "unclear" and heard == PERSONAL_ANSWER:
+                status = "pending"  # a private matter is never said back
+            if question.get("heard") == PERSONAL_ANSWER:
+                question.pop("confirm", None)
             confirming = question.get("confirm") and status != "unclear"
             for key in ("about", "ask", "priority", "order"):
                 if key != "ask" or not confirming:  # still to be checked
                     question[key] = fresh[key]
             if status == "unclear":
                 question["confirm"] = True
-                question["heard"] = _clean(item.get("answer"), 120)
-                question["ask"] = _confirming(question["ask"], item.get("answer"))
+                question["heard"] = heard
+                question["ask"] = _confirming(question["ask"], heard)
 
 
 def add_facts(memory: Memory, facts: Any, *, source: str, now: datetime) -> None:
@@ -465,6 +470,7 @@ class Reading(BaseModel):
     # ``open_question``, the verdict the sheet works with.
     wants_something: bool = False
     leaving_or_lost: bool = False
+    upset: bool = False
     answers: Literal["fully", "vaguely", "no"] | None = None
     refuses: bool = False
     open_question: Verdict = "none"
@@ -564,6 +570,8 @@ def checked(reading: Reading, message: str, *, kind: str = "") -> Reading:
         and any(fact.personal for fact in reading.facts)
     ):
         reading.open_question = "answered"  # "personal stuff" is an answer
+    if reading.open_question == "ignored" and reading.upset:
+        reading.open_question = "request"  # venting is not ignoring the question
     if reading.open_question in {"answered", "partial"} and (
         reading.personal
         or PRIVATE_MATTER.search(reading.answer)
@@ -772,12 +780,15 @@ def apply_reading(
     was_asked: bool,
     now: datetime,
     message: str = "",
+    asked_nothing_since: bool = False,
 ) -> None:
     """Update the sheet with what their message did.
 
     ``was_asked`` is true when Eve's last message asked the waiting question.
     Only then can the message have ignored it. "I already told you" ends the
     question for this visit, and has the whole chat read again for the answer.
+    It is about the waiting question too when Eve's last message asked nothing
+    (``asked_nothing_since``), as after they were upset.
     """
     memory["visit"] = current_visit(memory, now)
     memory["last_message_at"] = now.isoformat()
@@ -799,7 +810,7 @@ def apply_reading(
             else:
                 question["follow_up"] = _clean(reading.follow_up)
                 question["answer"] = _clean(reading.answer)
-        elif was_asked and says_already_told(message):
+        elif (was_asked or asked_nothing_since) and says_already_told(message):
             memory["unread"] = True
             question["status"] = "parked"
             question["parked_visit"] = memory["visit"]
