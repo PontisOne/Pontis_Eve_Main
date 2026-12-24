@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from app.db.infrastructure import SessionLocal
-from app.job_ingestion.durable_indexing import enqueue_indexing_work
+from app.job_ingestion.durable_indexing import enqueue_indexing_work, job_advisory_lock
 from app.job_ingestion.job_ingestion_service import load_persisted_job_for_embedding
 
 router = APIRouter(prefix="/recruiter", tags=["recruiter"])
@@ -48,6 +48,8 @@ class JobIn(BaseModel):
     remote_policy: str = "unknown"
     salary_range: str | None = None
     job_url: str | None = None
+    # Existing database/API contract uses {"opportunity_type": "jobs"} for ordinary jobs.
+    opportunity_type: str = Field(default="jobs", pattern="^(jobs|intern)$")
 
 
 def _frontend_url() -> str:
@@ -60,6 +62,16 @@ def _frontend_url() -> str:
 
 def _eve_job_url(job_id: str) -> str:
     return f"{_frontend_url()}/?job_id={job_id}"
+
+
+def _pontis_agency_id() -> str:
+    agency_id = os.environ.get("PONTIS_RECRUITER_AGENCY_ID", "").strip()
+    if not agency_id:
+        raise HTTPException(500, "Pontis recruiter agency is not configured.")
+    try:
+        return str(uuid.UUID(agency_id))
+    except ValueError as exc:
+        raise HTTPException(500, "Pontis recruiter agency is invalid.") from exc
 
 @router.post("/sign-in")
 async def sign_in(email: str = Form(...)):
@@ -88,16 +100,18 @@ async def logout():
 async def jobs(eve_recruiter_session: str | None = Cookie(default=None)):
     _claims(eve_recruiter_session)
     async with SessionLocal() as db:
+        agency_id = _pontis_agency_id()
         base_url = _frontend_url()
         backfill = await db.execute(text("""
             UPDATE job_descriptions
             SET job_url = :base_url || '/?job_id=' || id::text, updated_at = NOW()
             WHERE LOWER(created_by_source) = 'recruiter_portal'
+              AND agency_id = CAST(:agency_id AS UUID)
               AND NULLIF(BTRIM(job_url), '') IS NULL
-        """), {"base_url": base_url})
+        """), {"base_url": base_url, "agency_id": agency_id})
         if backfill.rowcount:
             await db.commit()
-        rows = (await db.execute(text("""SELECT id, title, location, job_url, created_at, status, job_status FROM job_descriptions WHERE LOWER(created_by_source) = 'recruiter_portal' ORDER BY created_at DESC"""))).mappings().all()
+        rows = (await db.execute(text("""SELECT id, title, company_name, opportunity_type, skills_required, experience_required, salary_range, location, remote_policy, employment_type, description, requirements, job_url, created_at, status, job_status FROM job_descriptions WHERE LOWER(created_by_source) = 'recruiter_portal' AND agency_id = CAST(:agency_id AS UUID) ORDER BY created_at DESC"""), {"agency_id": agency_id})).mappings().all()
     return {"jobs": [dict(row) for row in rows]}
 
 @router.post("/jobs")
@@ -106,9 +120,7 @@ async def create_job(payload: JobIn, eve_recruiter_session: str | None = Cookie(
     if not idempotency_key or not idempotency_key.strip():
         raise HTTPException(400, "Idempotency-Key header is required.")
     async with SessionLocal() as db:
-        agency_id = os.environ.get("PONTIS_RECRUITER_AGENCY_ID", "").strip()
-        if not agency_id:
-            raise HTTPException(500, "Pontis recruiter agency is not configured.")
+        agency_id = _pontis_agency_id()
         agency = (await db.execute(text("SELECT id FROM agencies WHERE id = CAST(:id AS UUID) AND is_active = TRUE"), {"id": agency_id})).first()
         if not agency:
             raise HTTPException(500, "Pontis agency configuration is unavailable.")
@@ -123,7 +135,7 @@ async def create_job(payload: JobIn, eve_recruiter_session: str | None = Cookie(
         job_id = str(uuid.uuid4())
         job_url = _eve_job_url(job_id)
         skills = [skill.strip() for skill in payload.skills_required if skill.strip()]
-        await db.execute(text("""INSERT INTO job_descriptions (id,title,company_name,description,requirements,skills_required,skills,experience_required,experience_level,location,country,employment_type,remote_policy,salary_range,job_url,structured_data,opportunity_type,is_active,status,job_status,created_by_source,updated_by_source,source_app,created_at,updated_at,agency_id) VALUES (CAST(:id AS UUID),:title,:company_name,:description,:requirements,CAST(:skills AS json),CAST(:skills AS json),:experience_required,COALESCE(:experience_required,'unknown'),:location,:country,:employment_type,:remote_policy,:salary_range,:job_url,CAST(:structured_data AS json),:opportunity_type,TRUE,'active','active','recruiter_portal','recruiter_portal','ui',NOW(),NOW(),:agency_id)"""), {**payload.model_dump(exclude={"skills_required", "job_url"}), "id": job_id, "job_url": job_url, "skills": json.dumps(skills), "structured_data": json.dumps({"source": "recruiter_portal", "skills": skills}), "opportunity_type": "jobs", "agency_id": agency[0]})
+        await db.execute(text("""INSERT INTO job_descriptions (id,title,company_name,description,requirements,skills_required,skills,experience_required,experience_level,location,country,employment_type,remote_policy,salary_range,job_url,structured_data,opportunity_type,is_active,status,job_status,created_by_source,updated_by_source,source_app,created_at,updated_at,agency_id) VALUES (CAST(:id AS UUID),:title,:company_name,:description,:requirements,CAST(:skills AS json),CAST(:skills AS json),:experience_required,COALESCE(:experience_required,'unknown'),:location,:country,:employment_type,:remote_policy,:salary_range,:job_url,CAST(:structured_data AS json),:opportunity_type,TRUE,'active','active','recruiter_portal','recruiter_portal','ui',NOW(),NOW(),:agency_id)"""), {**payload.model_dump(exclude={"skills_required", "job_url"}), "id": job_id, "job_url": job_url, "skills": json.dumps(skills), "structured_data": json.dumps({"source": "recruiter_portal", "skills": skills}), "opportunity_type": payload.opportunity_type, "agency_id": agency[0]})
         await db.execute(text("INSERT INTO recruiter_job_idempotency (idempotency_key, job_id) VALUES (:key, CAST(:job_id AS UUID))"), {"key": idempotency_key.strip(), "job_id": job_id})
         await load_persisted_job_for_embedding(db, job_id)
         await enqueue_indexing_work(db, job_id, operation="upsert", lock_held=True)
@@ -132,22 +144,66 @@ async def create_job(payload: JobIn, eve_recruiter_session: str | None = Cookie(
 
 
 @router.patch("/jobs/{job_id}")
-async def update_job_url(job_id: str, eve_recruiter_session: str | None = Cookie(default=None)):
+async def update_job(job_id: str, payload: JobIn | None = None, eve_recruiter_session: str | None = Cookie(default=None)):
     _claims(eve_recruiter_session)
     try:
         canonical_job_id = str(uuid.UUID(job_id))
     except ValueError as exc:
         raise HTTPException(400, "Invalid job ID.") from exc
+    agency_id = _pontis_agency_id()
     async with SessionLocal() as db:
+        if payload is None:
+            result = await db.execute(text("""
+                UPDATE job_descriptions
+                SET job_url = :job_url, updated_at = NOW()
+                WHERE id = CAST(:job_id AS UUID)
+                  AND LOWER(created_by_source) = 'recruiter_portal'
+                  AND agency_id = CAST(:agency_id AS UUID)
+                RETURNING id, job_url
+            """), {"job_id": canonical_job_id, "job_url": _eve_job_url(canonical_job_id), "agency_id": agency_id})
+            row = result.mappings().first()
+            if not row:
+                raise HTTPException(404, "Recruiter job was not found.")
+            await db.commit()
+            return {"id": str(row["id"]), "job_url": row["job_url"]}
+        skills = [skill.strip() for skill in payload.skills_required if skill.strip()]
         result = await db.execute(text("""
             UPDATE job_descriptions
-            SET job_url = :job_url, updated_at = NOW()
+            SET title=:title, company_name=:company_name, description=:description,
+                requirements=:requirements, skills_required=CAST(:skills AS json),
+                skills=CAST(:skills AS json), experience_required=:experience_required,
+                experience_level=COALESCE(:experience_required, 'unknown'), location=:location,
+                country=:country, employment_type=:employment_type, remote_policy=:remote_policy,
+                salary_range=:salary_range, opportunity_type=:opportunity_type,
+                job_url=:job_url, updated_by_source='recruiter_portal', updated_at=NOW()
             WHERE id = CAST(:job_id AS UUID)
               AND LOWER(created_by_source) = 'recruiter_portal'
+              AND agency_id = CAST(:agency_id AS UUID)
             RETURNING id, job_url
-        """), {"job_id": canonical_job_id, "job_url": _eve_job_url(canonical_job_id)})
+        """), {**payload.model_dump(exclude={"skills_required", "job_url"}), "job_id": canonical_job_id, "job_url": _eve_job_url(canonical_job_id), "skills": json.dumps(skills), "agency_id": _pontis_agency_id()})
         row = result.mappings().first()
         if not row:
             raise HTTPException(404, "Recruiter job was not found.")
+        await load_persisted_job_for_embedding(db, canonical_job_id)
+        await enqueue_indexing_work(db, canonical_job_id, operation="upsert", lock_held=True)
         await db.commit()
-    return {"id": str(row["id"]), "job_url": row["job_url"]}
+    return {"id": str(row["id"]), "job_url": row["job_url"], "indexing_status": "pending"}
+
+
+@router.delete("/jobs/{job_id}")
+async def delete_job(job_id: str, eve_recruiter_session: str | None = Cookie(default=None)):
+    _claims(eve_recruiter_session)
+    try:
+        canonical_job_id = str(uuid.UUID(job_id))
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid job ID.") from exc
+    agency_id = _pontis_agency_id()
+    async with job_advisory_lock(canonical_job_id):
+        async with SessionLocal() as db:
+            await db.execute(text("DELETE FROM recruiter_job_idempotency WHERE job_id = CAST(:job_id AS UUID)"), {"job_id": canonical_job_id})
+            await db.execute(text("DELETE FROM job_indexing_work WHERE target_job_id = CAST(:job_id AS UUID)"), {"job_id": canonical_job_id})
+            result = await db.execute(text("""DELETE FROM job_descriptions WHERE id=CAST(:job_id AS UUID) AND LOWER(created_by_source)='recruiter_portal' AND agency_id=CAST(:agency_id AS UUID) RETURNING id"""), {"job_id": canonical_job_id, "agency_id": agency_id})
+            if not result.first():
+                raise HTTPException(404, "Recruiter job was not found.")
+            await db.commit()
+    return {"id": canonical_job_id, "deleted": True, "indexing_status": "not_requested"}
