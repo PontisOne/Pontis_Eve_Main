@@ -12,6 +12,10 @@ from app.job_ingestion.connectors.fantastic import (
     FantasticClient,
     FantasticConfig,
     _is_indian_job,
+    approved_job_title_category,
+    is_approved_job_title,
+    APPROVED_ROLE_CATEGORIES,
+    APPROVED_ROLE_COVERAGE,
     IT_TITLE_SEARCH,
 )
 from app.job_ingestion.job_ingestion_service import _metadata_params, upsert_ats_job
@@ -156,16 +160,16 @@ def test_client_makes_one_request_per_country_and_ignores_page_overrides():
                     limit=2,
                     max_pages=3,
                     max_jobs_per_run=3,
-                    max_requests_per_run=8,
+                    max_requests_per_run=2,
                 ),
                 client,
             ).fetch_active_ats()
 
-    assert len(asyncio.run(run())) == 4 and len(calls) == 4
-    assert [int(call.url.params["offset"]) for call in calls] == [0, 0, 0, 0]
-    assert [call.url.params["limit"] for call in calls] == ["1000"] * 4
+    assert len(asyncio.run(run())) == 1 and len(calls) == 1
+    assert [int(call.url.params["offset"]) for call in calls] == [0]
+    assert [call.url.params["limit"] for call in calls] == ["1000"]
     assert [call.url.params["location"] for call in calls] == [
-        "India", "United States", "Canada", "Australia"
+        "India OR United States OR Canada OR Australia"
     ]
     assert all(call.url.params["ai_experience_level"] == "0-2,2-5,5-10" for call in calls)
     assert all(call.url.params["title_advanced"] == IT_TITLE_SEARCH for call in calls)
@@ -179,7 +183,7 @@ def test_environment_cannot_change_request_or_page_budget(monkeypatch):
 
     config = FantasticConfig.from_env()
 
-    assert config.max_requests_per_run == 8
+    assert config.max_requests_per_run == 2
     assert config.max_pages == 1
     assert config.limit == 1000
 
@@ -205,15 +209,15 @@ def test_active_job_boards_uses_one_request_per_country_and_filters():
                     limit=1,
                     max_pages=2,
                     max_jobs_per_run=2,
-                    max_requests_per_run=8,
+                    max_requests_per_run=2,
                 ),
                 client,
             ).fetch_active_job_boards()
 
-    assert len(asyncio.run(run())) == 4
+    assert len(asyncio.run(run())) == 1
     assert all(call.url.path.endswith("/v1/active-jb") for call in calls)
     assert [call.url.params["location"] for call in calls] == [
-        "India", "United States", "Canada", "Australia"
+        "India OR United States OR Canada OR Australia"
     ]
     assert all(call.url.params["limit"] == "1000" for call in calls)
     assert all(call.url.params["offset"] == "0" for call in calls)
@@ -221,11 +225,74 @@ def test_active_job_boards_uses_one_request_per_country_and_filters():
     assert all(call.url.params["title_advanced"] == IT_TITLE_SEARCH for call in calls)
 
 
-def test_fantastic_title_query_contains_it_roles_and_exclusions():
-    assert "python" in IT_TITLE_SEARCH
-    assert "'machine learning'" in IT_TITLE_SEARCH
-    assert "'rag engineer'" in IT_TITLE_SEARCH
-    assert "!" in IT_TITLE_SEARCH and "sales" in IT_TITLE_SEARCH and "manager" in IT_TITLE_SEARCH
+def test_fantastic_title_query_contains_all_role_families():
+    assert "'machine learning engineer'" in IT_TITLE_SEARCH
+    assert "'talent acquisition specialist'" in IT_TITLE_SEARCH
+    assert "'healthcare professional'" in IT_TITLE_SEARCH
+    assert "'civil engineer'" in IT_TITLE_SEARCH
+
+
+@pytest.mark.parametrize("title", [
+    "Senior Machine Learning Engineer", "BI Developer", "React and Python Full Stack Developer",
+    "SAP Functional Consultant", "Talent Acquisition Partner", "Registered Nurse",
+    "Civil Site Engineer", "Heavy Diesel Mechanic", "Restaurant Manager",
+    "Junior MLOps Engineer", "ECE Educational Assistant", "CHRO",
+])
+def test_approved_title_variations_are_accepted(title):
+    assert is_approved_job_title(title)
+    assert approved_job_title_category(title)
+
+
+@pytest.mark.parametrize("title", [
+    "General Accountant", "Graphic Designer", "Marketing Intern", "Random Recruiter",
+    "Salesforce Administrator", "Chef", "Project Coordinator",
+])
+def test_unrelated_titles_are_rejected(title):
+    assert not is_approved_job_title(title)
+
+
+def test_description_terms_do_not_make_title_eligible():
+    assert not is_approved_job_title("Operations Coordinator")
+
+
+@pytest.mark.parametrize("title", [
+    "Senior AI Engineer", "Junior Data Scientist", "Lead BI Specialist", "Staff Full-Stack Software Developer",
+    "Principal Cloud Architect", "Senior MLOps Engineer", "Cybersecurity Analyst", "ERP Consultant",
+    "RPA Developer", "Service Desk Technician", "QA Automation Test Engineer", "Data Center Commissioning Manager",
+    "Prompt Engineer", "AI Strategist", "Semiconductor Design Engineer", "Product Manager",
+    "Financial Risk Manager", "Sales Executive", "Performance Marketing Specialist", "Commercial Real Estate Specialist",
+    "Talent Acquisition Partner", "HR Operations Specialist", "HR Generalist", "HR Executive", "CHRO",
+    "Customer Support Specialist", "Supply Chain Operations Manager", "Delivery Operations Executive", "Retail Supervisor",
+    "Clinical Research Associate", "Medical Coder", "Healthcare Professional", "Nursing Professional",
+    "Disability Support Worker", "Pharmacy Technician", "Nurse Practitioner", "Behavioral Therapist",
+    "EdTech Academic Counselor", "Secondary School Teacher", "ECE Educational Assistant", "Renewable Energy Technician",
+    "Mining Technician", "Civil Site Engineer", "Electrician", "Construction Millwright", "Long-Haul Truck Driver",
+])
+def test_every_approved_role_category_has_a_positive_title(title):
+    assert is_approved_job_title(title)
+
+
+def test_approved_role_catalog_has_all_45_categories():
+    assert len(APPROVED_ROLE_CATEGORIES) == 45
+    assert len(set(APPROVED_ROLE_CATEGORIES)) == 45
+    assert tuple(APPROVED_ROLE_COVERAGE) == APPROVED_ROLE_CATEGORIES
+
+
+@pytest.mark.parametrize("category", APPROVED_ROLE_CATEGORIES)
+def test_each_approved_category_has_api_backend_and_positive_coverage(category):
+    api_term, positive_title = APPROVED_ROLE_COVERAGE[category]
+    assert api_term in IT_TITLE_SEARCH
+    assert is_approved_job_title(positive_title)
+    assert approved_job_title_category(positive_title)
+
+
+@pytest.mark.parametrize("title", [
+    "QA Manager", "SAP Analyst", "Automation Specialist", "Teacher Assistant",
+    "Real Estate Accountant", "Marketing Intern", "Salesforce Administrator",
+    "Restaurant Chef", "Generic Operations Manager", "Healthcare Software Sales",
+])
+def test_borderline_unrelated_titles_are_rejected(title):
+    assert not is_approved_job_title(title)
 
 
 def test_fantastic_location_filter_is_conservative():
@@ -258,8 +325,8 @@ def test_client_relies_on_api_title_filter_without_mutating_records():
             return await FantasticClient(FantasticConfig("key"), client).fetch_active_ats()
 
     result = asyncio.run(run())
-    assert result == [accepted] * 4
-    assert len(calls) == 4
+    assert result == [accepted]
+    assert len(calls) == 1
 
 
 def test_fantastic_country_is_normalized_from_structured_country():

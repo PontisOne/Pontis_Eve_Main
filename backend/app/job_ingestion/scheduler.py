@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import logging
 import os
 import sys
@@ -18,11 +17,11 @@ logger = logging.getLogger(__name__)
 
 PROGRESS_INTERVAL = 25
 MAX_LOGGED_JOB_FAILURES = 3
-FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN = 25
+FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN = 1000
 IST = ZoneInfo("Asia/Kolkata")
 # Run at 00:00, 06:00, 12:00, and 18:00 IST.
 SYNC_HOURS_IST = "0,6,12,18"
-FANTASTIC_SYNC_HOUR_IST = 18
+FANTASTIC_SYNC_HOUR_IST = 6
 
 
 def _scheduler_enabled() -> bool:
@@ -874,15 +873,10 @@ async def sync_fantastic_jobs() -> dict:
         "countries",
         ("India", "United States", "Canada", "Australia"),
     )
-    feeds = []
-    for feed_name, fetch in (
+    feeds = (
         ("active-ats", client.fetch_active_ats),
         ("active-jb", client.fetch_active_job_boards),
-    ):
-        # The production client accepts a country argument. Legacy doubles or
-        # callers without it are invoked once, preserving their old contract.
-        feed_countries = countries if "country" in inspect.signature(fetch).parameters else (countries[0],)
-        feeds.extend((feed_name, country, fetch) for country in feed_countries)
+    )
     from app.job_ingestion.normalize import normalize_fantastic
     from location_matching import country_code
 
@@ -890,28 +884,26 @@ async def sync_fantastic_jobs() -> dict:
     accepted = []
     seen_ids, seen_urls, seen_fingerprints = set(), set(), set()
     budget_exhausted = False
-    for feed_name, country, fetch in feeds:
+    combined_location = " OR ".join(countries)
+    for feed_name, fetch in feeds:
         if len(accepted) >= FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN:
             budget_exhausted = True
             break
-        feed_key = f"{feed_name}:{country}"
+        feed_key = feed_name
         feed_stats = {
             "fetched": 0,
             "accepted_india": 0,
             "accepted_total": 0,
             "rejected_country": 0,
             "rejected_expired": 0,
+            "rejected_title": 0,
+            "accepted_by_category": {},
             "duplicates": 0,
             "pages_requested": 0,
             "requests_made": 0,
         }
         try:
-            if "country" in inspect.signature(fetch).parameters:
-                raw_jobs = await fetch(country)
-            else:
-                # Preserve compatibility with legacy test doubles/callers; the
-                # production Fantastic client accepts the country parameter.
-                raw_jobs = await fetch()
+            raw_jobs = await fetch()
             feed_stats.update(
                 {
                     key: value
@@ -925,6 +917,10 @@ async def sync_fantastic_jobs() -> dict:
             per_feed[feed_key] = feed_stats
             continue
         for raw in raw_jobs:
+            title_category = approved_job_title_category(raw.get("title"))
+            if title_category is None:
+                feed_stats["rejected_title"] += 1
+                continue
             job = normalize_fantastic(raw)
             job.setdefault("structured_data", {})["fantastic_feed"] = feed_name
             if country_code(job.get("country")) not in {"IN", "US", "CA", "AU"}:
@@ -957,6 +953,8 @@ async def sync_fantastic_jobs() -> dict:
             if all(fingerprint):
                 seen_fingerprints.add(fingerprint)
             feed_stats["accepted_total"] += 1
+            categories = feed_stats["accepted_by_category"]
+            categories[title_category] = categories.get(title_category, 0) + 1
             if country_code(job.get("country")) == "IN":
                 feed_stats["accepted_india"] += 1
             accepted.append((feed_name, job))
@@ -965,20 +963,7 @@ async def sync_fantastic_jobs() -> dict:
                 break
         per_feed[feed_key] = feed_stats
 
-    country_stats = per_feed
-    per_feed = {}
-    for feed_name in ("active-ats", "active-jb"):
-        feed_rows = [
-            row for key, row in country_stats.items() if key.startswith(f"{feed_name}:")
-        ]
-        per_feed[feed_name] = {
-            key: sum(row.get(key, 0) for row in feed_rows)
-            for key in (
-                "fetched", "accepted_india", "accepted_total", "rejected_country",
-                "rejected_expired", "duplicates", "pages_requested", "requests_made",
-            )
-        }
-        per_feed[feed_name]["rejected"] = per_feed[feed_name]["rejected_country"]
+    country_stats = {}
 
     stats: dict[str, Any] = {
         "fetched": sum(s["fetched"] for s in per_feed.values()),
@@ -986,6 +971,7 @@ async def sync_fantastic_jobs() -> dict:
         "accepted_india": sum(s["accepted_india"] for s in per_feed.values()),
         "accepted_total": sum(s["accepted_total"] for s in per_feed.values()),
         "rejected": sum(s["rejected_country"] for s in per_feed.values()),
+        "rejected_title": sum(s["rejected_title"] for s in per_feed.values()),
         "duplicates": sum(s["duplicates"] for s in per_feed.values()),
         "inserted": 0,
         "updated": 0,
@@ -995,7 +981,7 @@ async def sync_fantastic_jobs() -> dict:
         "requests_made": sum(s["requests_made"] for s in per_feed.values()),
         "accepted_budget": FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN,
         "accepted_budget_exhausted": budget_exhausted,
-        "country_stats": country_stats,
+        "location_filter": combined_location,
     }
     SessionLocal = _get_session_local()
     async with SessionLocal() as db:
