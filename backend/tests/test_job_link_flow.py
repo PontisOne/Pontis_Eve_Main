@@ -258,6 +258,12 @@ async def test_no_greeting_before_a_yes_or_twice(monkeypatch, raw, answers):
     assert await eve_v3.job_link_greeting_due("c") is None
 
 
+@pytest.mark.asyncio
+async def test_greeting_is_due_when_the_cached_candidate_misses_the_yes(monkeypatch):
+    _use_chat(monkeypatch, _candidate(), [("->'job_link_choices'->>", [("yes",)])])
+    assert await eve_v3.job_link_greeting_due("c") == JOB
+
+
 # --- Existing candidates ---------------------------------------------------
 
 

@@ -280,6 +280,7 @@ export default function ChatHub({
   setInputValue,
   onSend,
   sending,
+  eveStarting = false,
   chatReady = true,
   onPause,
   onResume,
@@ -322,7 +323,7 @@ export default function ChatHub({
 
   React.useEffect(() => {
     scrollToBottom();
-  }, [chats, sending, progressLabel, scrollToBottom]);
+  }, [chats, sending, eveStarting, progressLabel, scrollToBottom]);
 
   React.useEffect(() => {
     resizeInput();
@@ -410,7 +411,7 @@ export default function ChatHub({
           );
         })}
 
-        {sending && (
+        {(sending || eveStarting) && (
           <div
             data-testid="typing-indicator"
             role="status"
@@ -427,7 +428,7 @@ export default function ChatHub({
               style={{ animationDelay: "240ms" }}
             />
             <span className="ml-1" data-testid="chat-progress-label">
-              {repairMojibake(progressLabel || "Eve is working on it…")}
+              {repairMojibake(progressLabel || (sending ? "Eve is working on it…" : "Eve is typing…"))}
             </span>
           </div>
         )}

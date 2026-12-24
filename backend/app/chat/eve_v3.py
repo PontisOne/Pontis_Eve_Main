@@ -3920,9 +3920,15 @@ async def job_link_greeting_due(candidate_id: str) -> str | None:
     try:
         candidate = await service._get_candidate_row(candidate_id)
         job_id = job_link.linked_job_id(candidate)
+        if job_id is None:
+            return None
+        # Asked for right after the answer is saved: a request that was already
+        # running can put the older candidate back in the cache.
+        choice = job_link.choice_for(candidate, job_id) or (
+            await job_link.stored_choice(service.SessionLocal, candidate_id, job_id)
+        )
         if (
-            job_id is None
-            or job_link.choice_for(candidate, job_id) != job_link.CHOICE_YES
+            choice != job_link.CHOICE_YES
             or await job_link.greeted(service.SessionLocal, candidate_id, job_id)
         ):
             return None
