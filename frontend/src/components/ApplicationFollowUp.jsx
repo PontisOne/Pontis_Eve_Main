@@ -50,8 +50,16 @@ function markEveLeft(candidateId) {
  * `linkedJobId` is the job a candidate came for through a job link, while they
  * still have to be asked about other jobs: coming back from that one is
  * answered by JobLinkPrompt instead of the question here.
+ *
+ * `onReturn` runs when they come back from any application, just as either
+ * question appears, so the job they applied from can be closed underneath it.
  */
-export function useApplicationFollowUp(candidateId, onApplied, linkedJobId = null) {
+export function useApplicationFollowUp(
+  candidateId,
+  onApplied,
+  linkedJobId = null,
+  onReturn = null,
+) {
   const [pendingJob, setPendingJob] = React.useState(null);
   const [feedbackJob, setFeedbackJob] = React.useState(null);
   const [feedbackReason, setFeedbackReason] = React.useState("");
@@ -60,8 +68,10 @@ export function useApplicationFollowUp(candidateId, onApplied, linkedJobId = nul
 
   const revealPending = React.useCallback(() => {
     const pending = readPendingApplication(candidateId);
-    if (pending?.id && pending.leftEve && !pending.jobLink) setPendingJob(pending);
-  }, [candidateId]);
+    if (!pending?.id || !pending.leftEve) return;
+    onReturn?.();
+    if (!pending.jobLink) setPendingJob(pending);
+  }, [candidateId, onReturn]);
 
   React.useEffect(() => {
     const handleVisibilityChange = () => {

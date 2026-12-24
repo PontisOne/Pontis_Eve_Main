@@ -636,7 +636,17 @@ export default function SwipeJobDeck({ jobs, candidateId, onJobsChange, onDismis
   // actioned: ids removed from deck this session (dismissed or tracked)
   const [actioned, setActioned] = React.useState(new Set());
   const exhaustionRequestedRef = React.useRef(false);
-  const { openApplication, applicationFollowUpModal } = useApplicationFollowUp(candidateId, onJobsChange);
+  // The match popup is still open too when a job had no match details to show.
+  const closeJobModals = React.useCallback(() => {
+    setDetailJob(null);
+    setImprovementJob(null);
+  }, []);
+  const { openApplication, applicationFollowUpModal } = useApplicationFollowUp(
+    candidateId,
+    onJobsChange,
+    null,
+    closeJobModals,
+  );
 
   // Only show jobs that haven't been actioned this session AND aren't already tracked
   // Locked recommendation placeholders belong in the horizontal Jobs list;
