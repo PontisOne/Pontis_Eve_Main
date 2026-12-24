@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 import os
 import sys
@@ -17,9 +18,11 @@ logger = logging.getLogger(__name__)
 
 PROGRESS_INTERVAL = 25
 MAX_LOGGED_JOB_FAILURES = 3
+FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN = 1000
 IST = ZoneInfo("Asia/Kolkata")
 # Run at 00:00, 06:00, 12:00, and 18:00 IST.
 SYNC_HOURS_IST = "0,6,12,18"
+FANTASTIC_SYNC_HOUR_IST = 6
 
 
 def _scheduler_enabled() -> bool:
@@ -866,20 +869,36 @@ async def sync_fantastic_jobs() -> dict:
         return {"fetched": 0, "inserted": 0, "updated": 0, "skipped": 0, "failed": 0}
     logger.info("[fantastic] starting sync")
     client = FantasticClient()
-    feeds = (
+    countries = getattr(
+        getattr(client, "config", None),
+        "countries",
+        ("India", "United States", "Canada", "Australia"),
+    )
+    feeds = []
+    for feed_name, fetch in (
         ("active-ats", client.fetch_active_ats),
         ("active-jb", client.fetch_active_job_boards),
-    )
+    ):
+        # The production client accepts a country argument. Legacy doubles or
+        # callers without it are invoked once, preserving their old contract.
+        feed_countries = countries if "country" in inspect.signature(fetch).parameters else (countries[0],)
+        feeds.extend((feed_name, country, fetch) for country in feed_countries)
     from app.job_ingestion.normalize import normalize_fantastic
     from location_matching import country_code
 
     per_feed = {}
     accepted = []
     seen_ids, seen_urls, seen_fingerprints = set(), set(), set()
-    for feed_name, fetch in feeds:
+    budget_exhausted = False
+    for feed_name, country, fetch in feeds:
+        if len(accepted) >= FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN:
+            budget_exhausted = True
+            break
+        feed_key = f"{feed_name}:{country}"
         feed_stats = {
             "fetched": 0,
             "accepted_india": 0,
+            "accepted_total": 0,
             "rejected_country": 0,
             "rejected_expired": 0,
             "duplicates": 0,
@@ -887,7 +906,12 @@ async def sync_fantastic_jobs() -> dict:
             "requests_made": 0,
         }
         try:
-            raw_jobs = await fetch()
+            if "country" in inspect.signature(fetch).parameters:
+                raw_jobs = await fetch(country)
+            else:
+                # Preserve compatibility with legacy test doubles/callers; the
+                # production Fantastic client accepts the country parameter.
+                raw_jobs = await fetch()
             feed_stats.update(
                 {
                     key: value
@@ -898,12 +922,12 @@ async def sync_fantastic_jobs() -> dict:
         except Exception as exc:
             logger.error("[fantastic] %s fetch failed: %s", feed_name, exc)
             feed_stats["failed"] = 1
-            per_feed[feed_name] = feed_stats
+            per_feed[feed_key] = feed_stats
             continue
         for raw in raw_jobs:
             job = normalize_fantastic(raw)
             job.setdefault("structured_data", {})["fantastic_feed"] = feed_name
-            if country_code(job.get("country")) != "IN":
+            if country_code(job.get("country")) not in {"IN", "US", "CA", "AU"}:
                 feed_stats["rejected_country"] += 1
                 continue
             valid_through = job.get("valid_through")
@@ -932,13 +956,35 @@ async def sync_fantastic_jobs() -> dict:
                 seen_urls.add(url)
             if all(fingerprint):
                 seen_fingerprints.add(fingerprint)
-            feed_stats["accepted_india"] += 1
+            feed_stats["accepted_total"] += 1
+            if country_code(job.get("country")) == "IN":
+                feed_stats["accepted_india"] += 1
             accepted.append((feed_name, job))
-        per_feed[feed_name] = feed_stats
+            if len(accepted) >= FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN:
+                budget_exhausted = True
+                break
+        per_feed[feed_key] = feed_stats
+
+    country_stats = per_feed
+    per_feed = {}
+    for feed_name in ("active-ats", "active-jb"):
+        feed_rows = [
+            row for key, row in country_stats.items() if key.startswith(f"{feed_name}:")
+        ]
+        per_feed[feed_name] = {
+            key: sum(row.get(key, 0) for row in feed_rows)
+            for key in (
+                "fetched", "accepted_india", "accepted_total", "rejected_country",
+                "rejected_expired", "duplicates", "pages_requested", "requests_made",
+            )
+        }
+        per_feed[feed_name]["rejected"] = per_feed[feed_name]["rejected_country"]
 
     stats: dict[str, Any] = {
         "fetched": sum(s["fetched"] for s in per_feed.values()),
         "accepted": sum(s["accepted_india"] for s in per_feed.values()),
+        "accepted_india": sum(s["accepted_india"] for s in per_feed.values()),
+        "accepted_total": sum(s["accepted_total"] for s in per_feed.values()),
         "rejected": sum(s["rejected_country"] for s in per_feed.values()),
         "duplicates": sum(s["duplicates"] for s in per_feed.values()),
         "inserted": 0,
@@ -947,6 +993,9 @@ async def sync_fantastic_jobs() -> dict:
         "failed": sum(s.get("failed", 0) for s in per_feed.values()),
         "pages_requested": sum(s["pages_requested"] for s in per_feed.values()),
         "requests_made": sum(s["requests_made"] for s in per_feed.values()),
+        "accepted_budget": FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN,
+        "accepted_budget_exhausted": budget_exhausted,
+        "country_stats": country_stats,
     }
     SessionLocal = _get_session_local()
     async with SessionLocal() as db:
@@ -1188,8 +1237,8 @@ def _ats_sync_trigger() -> CronTrigger:
 
 
 def _fantastic_sync_trigger() -> CronTrigger:
-    """Return the Fantastic sync schedule aligned with the ATS schedule in IST."""
-    return CronTrigger(hour=SYNC_HOURS_IST, minute=0, second=0, timezone=IST)
+    """Return the daily Fantastic sync schedule at 06:00 IST."""
+    return CronTrigger(hour=FANTASTIC_SYNC_HOUR_IST, minute=0, second=0, timezone=IST)
 
 
 async def _durable_indexing_worker_tick() -> None:

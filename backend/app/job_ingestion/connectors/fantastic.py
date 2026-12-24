@@ -34,12 +34,13 @@ class FantasticAPIError(RuntimeError):
 class FantasticConfig:
     api_key: str
     time_frame: str = "24h"
-    limit: int = 25
+    limit: int = 1000
     max_pages: int = 1
-    max_jobs_per_run: int = 25
-    max_requests_per_run: int = 2
+    max_jobs_per_run: int = 1000
+    max_requests_per_run: int = 8
     timeout: float = 20.0
-    allowed_country: str = "India"
+    countries: tuple[str, ...] = ("India", "United States", "Canada", "Australia")
+    experience_levels: tuple[str, ...] = ("0-2", "2-5", "5-10")
 
     @classmethod
     def from_env(cls) -> "FantasticConfig":
@@ -56,12 +57,17 @@ class FantasticConfig:
         return cls(
             api_key=os.getenv("FANTASTIC_JOBS_API_KEY", "").strip(),
             time_frame=os.getenv("FANTASTIC_TIME_FRAME", "24h").strip() or "24h",
-            limit=integer("FANTASTIC_LIMIT", 25),
-            max_pages=integer("FANTASTIC_MAX_PAGES", 1),
-            max_jobs_per_run=integer("FANTASTIC_MAX_JOBS_PER_RUN", 25),
-            max_requests_per_run=integer("FANTASTIC_MAX_REQUESTS_PER_RUN", 2),
+            limit=1000,
+            # Retained for configuration compatibility; ingestion is always one page.
+            max_pages=1,
+            # Retained for configuration compatibility; the scheduler owns the
+            # shared accepted-job budget and fixes it at 1,000 per run.
+            max_jobs_per_run=1000,
+            # Retained for compatibility; the approved daily budget is fixed.
+            max_requests_per_run=8,
             timeout=timeout,
-            allowed_country=os.getenv("FANTASTIC_ALLOWED_COUNTRY", "India").strip() or "India",
+            countries=("India", "United States", "Canada", "Australia"),
+            experience_levels=("0-2", "2-5", "5-10"),
         )
 
 
@@ -141,7 +147,9 @@ class FantasticClient:
         self.client = client
         self._requests_used = 0
 
-    async def _fetch_feed(self, endpoint: str) -> list[dict[str, Any]]:
+    async def _fetch_feed(
+        self, endpoint: str, country: str | None = None
+    ) -> list[dict[str, Any]]:
         if not self.config.api_key:
             raise FantasticAPIError("FANTASTIC_JOBS_API_KEY is not configured")
         owned_client = self.client is None
@@ -153,16 +161,19 @@ class FantasticClient:
             available_requests = max(
                 0, self.config.max_requests_per_run - self._requests_used
             )
-            for page in range(min(self.config.max_pages, available_requests)):
+            # Exactly one initial request per feed-country combination. A bounded
+            # 429 retry below may repeat this same request, but is not pagination.
+            for page in range(min(1, available_requests)):
                 remaining = self.config.max_jobs_per_run - len(jobs)
                 if remaining <= 0:
                     break
                 params = {
                     "time_frame": self.config.time_frame,
-                    "limit": min(self.config.limit, remaining),
-                    "offset": page * self.config.limit,
+                    "limit": 1000,
+                    "offset": 0,
                     "description_format": "text",
-                    "location": self.config.allowed_country,
+                    "location": country or " OR ".join(self.config.countries),
+                    "ai_experience_level": ",".join(self.config.experience_levels),
                     "title_advanced": IT_TITLE_SEARCH,
                 }
                 logger.info(
@@ -233,7 +244,10 @@ class FantasticClient:
                     raise FantasticAPIError(
                         "Fantastic returned a malformed response"
                     ) from exc
-                jobs.extend(_eligible_jobs(batch, self.config.allowed_country))
+                if country:
+                    jobs.extend(_eligible_jobs(batch, country))
+                else:
+                    jobs.extend(batch)
                 logger.info(
                     "[fantastic] fetched %d jobs (total=%d)", len(batch), len(jobs)
                 )
@@ -251,11 +265,23 @@ class FantasticClient:
             if owned_client:
                 await client.aclose()
 
-    async def fetch_active_ats(self) -> list[dict[str, Any]]:
-        return await self._fetch_feed("active-ats")
+    async def fetch_active_ats(self, country: str | None = None) -> list[dict[str, Any]]:
+        if country:
+            return await self._fetch_feed("active-ats", country)
+        jobs = []
+        for requested_country in self.config.countries:
+            jobs.extend(await self._fetch_feed("active-ats", requested_country))
+        return jobs
 
-    async def fetch_active_job_boards(self) -> list[dict[str, Any]]:
-        return await self._fetch_feed("active-jb")
+    async def fetch_active_job_boards(
+        self, country: str | None = None
+    ) -> list[dict[str, Any]]:
+        if country:
+            return await self._fetch_feed("active-jb", country)
+        jobs = []
+        for requested_country in self.config.countries:
+            jobs.extend(await self._fetch_feed("active-jb", requested_country))
+        return jobs
 
     async def fetch_expired_ats_ids(self, time_frame: str = "1d") -> list[str]:
         """Return Fantastic-confirmed expired ATS IDs for the requested window."""

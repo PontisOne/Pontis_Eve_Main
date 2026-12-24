@@ -138,14 +138,14 @@ def test_normalization_uses_source_date_posted_not_fantastic_record_created_at()
     assert job["created_at"] == datetime(2020, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
-def test_client_paginates_with_caps():
+def test_client_makes_one_request_per_country_and_ignores_page_overrides():
     calls = []
 
     def handler(request):
         calls.append(request)
         offset = int(request.url.params["offset"])
         return httpx.Response(
-            200, json={"jobs": [_record(id=str(offset)), _record(id=str(offset + 1))]}
+            200, json={"jobs": [_record(id=str(len(calls)))]}
         )
 
     async def run():
@@ -156,19 +156,41 @@ def test_client_paginates_with_caps():
                     limit=2,
                     max_pages=3,
                     max_jobs_per_run=3,
-                    max_requests_per_run=2,
+                    max_requests_per_run=8,
                 ),
                 client,
             ).fetch_active_ats()
 
-    assert len(asyncio.run(run())) == 3 and len(calls) == 2
-    assert [int(call.url.params["offset"]) for call in calls] == [0, 2]
-    assert all(call.url.params["location"] == "India" for call in calls)
+    assert len(asyncio.run(run())) == 4 and len(calls) == 4
+    assert [int(call.url.params["offset"]) for call in calls] == [0, 0, 0, 0]
+    assert [call.url.params["limit"] for call in calls] == ["1000"] * 4
+    assert [call.url.params["location"] for call in calls] == [
+        "India", "United States", "Canada", "Australia"
+    ]
+    assert all(call.url.params["ai_experience_level"] == "0-2,2-5,5-10" for call in calls)
     assert all(call.url.params["title_advanced"] == IT_TITLE_SEARCH for call in calls)
     assert all("Bengaluru" not in call.url.params["location"] for call in calls)
 
 
-def test_active_job_boards_uses_india_filter_and_shared_pagination():
+def test_environment_cannot_change_request_or_page_budget(monkeypatch):
+    monkeypatch.setenv("FANTASTIC_MAX_REQUESTS_PER_RUN", "1")
+    monkeypatch.setenv("FANTASTIC_MAX_PAGES", "99")
+    monkeypatch.setenv("FANTASTIC_LIMIT", "1")
+
+    config = FantasticConfig.from_env()
+
+    assert config.max_requests_per_run == 8
+    assert config.max_pages == 1
+    assert config.limit == 1000
+
+
+def test_environment_cannot_change_shared_job_budget(monkeypatch):
+    monkeypatch.setenv("FANTASTIC_MAX_JOBS_PER_RUN", "1")
+
+    assert FantasticConfig.from_env().max_jobs_per_run == 1000
+
+
+def test_active_job_boards_uses_one_request_per_country_and_filters():
     calls = []
 
     def handler(request):
@@ -183,16 +205,20 @@ def test_active_job_boards_uses_india_filter_and_shared_pagination():
                     limit=1,
                     max_pages=2,
                     max_jobs_per_run=2,
-                    max_requests_per_run=2,
+                    max_requests_per_run=8,
                 ),
                 client,
             ).fetch_active_job_boards()
 
-    assert len(asyncio.run(run())) == 2
+    assert len(asyncio.run(run())) == 4
     assert all(call.url.path.endswith("/v1/active-jb") for call in calls)
-    assert all(call.url.params["location"] == "India" for call in calls)
+    assert [call.url.params["location"] for call in calls] == [
+        "India", "United States", "Canada", "Australia"
+    ]
+    assert all(call.url.params["limit"] == "1000" for call in calls)
+    assert all(call.url.params["offset"] == "0" for call in calls)
+    assert all(call.url.params["ai_experience_level"] == "0-2,2-5,5-10" for call in calls)
     assert all(call.url.params["title_advanced"] == IT_TITLE_SEARCH for call in calls)
-    assert [int(call.url.params["offset"]) for call in calls] == [0, 1]
 
 
 def test_fantastic_title_query_contains_it_roles_and_exclusions():
@@ -232,8 +258,8 @@ def test_client_relies_on_api_title_filter_without_mutating_records():
             return await FantasticClient(FantasticConfig("key"), client).fetch_active_ats()
 
     result = asyncio.run(run())
-    assert result == [accepted]
-    assert len(calls) == 1
+    assert result == [accepted] * 4
+    assert len(calls) == 4
 
 
 def test_fantastic_country_is_normalized_from_structured_country():

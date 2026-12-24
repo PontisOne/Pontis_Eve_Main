@@ -62,7 +62,7 @@ def test_ats_sync_slots_are_exactly_six_hours_apart_in_ist():
     assert second_run - first_run == timedelta(hours=6)
 
 
-def test_fantastic_sync_schedule_matches_the_six_hour_ats_slots_in_ist():
+def test_fantastic_sync_schedule_runs_daily_at_six_in_ist():
     trigger = _fantastic_sync_trigger()
     first_run = trigger.get_next_fire_time(
         None, datetime(2026, 9, 24, 0, 1, tzinfo=IST)
@@ -70,10 +70,10 @@ def test_fantastic_sync_schedule_matches_the_six_hour_ats_slots_in_ist():
     second_run = trigger.get_next_fire_time(first_run, first_run)
 
     assert trigger.timezone == IST
-    assert trigger.fields[5].__str__() == "0,6,12,18"
+    assert trigger.fields[5].__str__() == "6"
     assert first_run == datetime(2026, 9, 24, 6, 0, tzinfo=IST)
-    assert second_run == datetime(2026, 9, 24, 12, 0, tzinfo=IST)
-    assert second_run - first_run == timedelta(hours=6)
+    assert second_run == datetime(2026, 9, 25, 6, 0, tzinfo=IST)
+    assert second_run - first_run == timedelta(days=1)
 
 
 @pytest.mark.asyncio
@@ -87,19 +87,21 @@ async def test_scheduler_initialization_is_idempotent_and_does_not_sync(monkeypa
     scheduler.stop_scheduler()
     monkeypatch.setenv("JOB_SCHEDULER_ENABLED", "true")
     monkeypatch.setenv("JOB_INDEXING_DURABLE_ENABLED", "false")
+    monkeypatch.setenv("JOB_SKILL_SPLIT_BACKFILL_ENABLED", "false")
     monkeypatch.setattr(scheduler, "sync_jobs", sync_jobs)
 
     try:
         scheduler.start_scheduler()
         first = scheduler._scheduler
         assert first is not None and first.running
-        assert [job.id for job in first.get_jobs()] == ["job_sync"]
+        expected_ids = ["job_change_event_processor", "job_sync"]
+        assert [job.id for job in first.get_jobs()] == expected_ids
         assert first.get_job("job_sync").trigger.timezone == IST
         assert calls == []
 
         scheduler.start_scheduler()
         assert scheduler._scheduler is first
-        assert [job.id for job in first.get_jobs()] == ["job_sync"]
+        assert [job.id for job in first.get_jobs()] == expected_ids
         assert calls == []
     finally:
         scheduler.stop_scheduler()
