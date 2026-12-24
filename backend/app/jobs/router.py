@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
 
 from app.job_ingestion.lifecycle import candidate_visible_where
+from app.jobs import job_link
 from app.jobs.score_semantics import public_match_score
 from app.job_ingestion.normalize import (
     normalize_opportunity_type as _normalize_opportunity_type,
@@ -1072,6 +1073,172 @@ async def respond_to_opportunity(
     return {"status": "ok", "candidate_response": body.response}
 
 
+def _serialize_open_job(r: Any) -> dict[str, Any]:
+    """One New jobs card the candidate may open in full."""
+    return {
+        "id": str(r["rec_id"]),
+        "job_id": str(r["job_id"]) if r["job_id"] else None,
+        "title": r["title"] or "",
+        "company": r["company_name"] or "",
+        "location": r["location"] or "",
+        "salary": r["salary_range"] or "",
+        "salary_range": r["salary_range"] or "",
+        "employment_type": r["employment_type"] or None,
+        "remote_policy": r["remote_policy"] or None,
+        "experience_level": r["experience_level"]
+        or r["experience_required"]
+        or None,
+        "posted_at": r["created_at"].isoformat()
+        if r["created_at"] is not None and hasattr(r["created_at"], "isoformat")
+        else r["created_at"],
+        "created_at": r["created_at"].isoformat()
+        if r["created_at"] is not None and hasattr(r["created_at"], "isoformat")
+        else r["created_at"],
+        "skills_required": r["skills_required"] or r["skills"] or [],
+        "description": r["description"] or "",
+        "requirements": r["requirements"] or "",
+        "skills": r["skills"] or [],
+        "logo": r["company_logo_url"] or None,
+        "match_score": float(public_match_score(r["match_score"], r.get("match_reason")))
+        if public_match_score(r["match_score"], r.get("match_reason")) is not None
+        else None,
+        "recommendation_rank": r["recommendation_rank"],
+        "match_reason": r["match_reason"],
+        "tracked": r["tracked_at"] is not None,
+        "applied": r["applied_at"] is not None,
+        "viewed": r["viewed_at"] is not None,
+        "application_status": r["application_status"],
+        "job_url": r["job_url"] or None,
+        "opportunity_type": _normalize_opportunity_type(r["opportunity_type"])
+        or "jobs",
+        "locked": False,
+    }
+
+
+async def _linked_job_recommendation(
+    candidate_id: str, job_id: str
+) -> dict[str, Any] | None:
+    """The New jobs row for the job their link pointed to, created when missing.
+
+    None once they have applied to, tracked or dismissed it, or it has closed.
+    """
+    async with SessionLocal() as db:
+        visible = await db.execute(
+            text(f"""
+                SELECT jd.id FROM job_descriptions jd
+                WHERE jd.id = CAST(:job_id AS uuid)
+                  AND {candidate_visible_where("jd")}
+                LIMIT 1
+            """),
+            {"job_id": job_id},
+        )
+        if visible.first() is None:
+            return None
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"recruiter-link:{candidate_id}:{job_id}"},
+        )
+        existing = await db.execute(
+            text(
+                "SELECT id FROM candidate_job_recommendations "
+                "WHERE candidate_id = :cid AND job_id = CAST(:job_id AS uuid) LIMIT 1"
+            ),
+            {"cid": candidate_id, "job_id": job_id},
+        )
+        if existing.first() is None:
+            await db.execute(
+                text("""
+                    INSERT INTO candidate_job_recommendations
+                        (id, candidate_id, job_id, match_score, recommendation_rank,
+                         match_reason, created_at, generated_at)
+                    VALUES (:rid, :cid, CAST(:job_id AS uuid), 0, 1,
+                            CAST(:reason AS jsonb), now(), now())
+                """),
+                {
+                    "rid": str(uuid.uuid4()),
+                    "cid": candidate_id,
+                    "job_id": job_id,
+                    "reason": json.dumps({"type": "explicit_application_context"}),
+                },
+            )
+            await db.commit()
+        rows = await db.execute(
+            text("""
+                SELECT cjr.id AS rec_id, cjr.job_id, cjr.match_score,
+                       cjr.recommendation_rank, cjr.match_reason, cjr.tracked_at,
+                       cjr.applied_at, cjr.viewed_at,
+                       cjr.status AS application_status,
+                       jd.title, jd.company_name, jd.location, jd.salary_range,
+                       jd.employment_type, jd.remote_policy, jd.experience_level,
+                       jd.experience_required, jd.created_at, jd.skills_required,
+                       jd.description, jd.requirements, jd.skills,
+                       jd.company_logo_url, jd.job_url, jd.opportunity_type
+                FROM candidate_job_recommendations cjr
+                JOIN job_descriptions jd ON jd.id = cjr.job_id
+                WHERE cjr.candidate_id = :cid AND cjr.job_id = CAST(:job_id AS uuid)
+                  AND cjr.hidden_at IS NULL AND cjr.tracked_at IS NULL
+                  AND cjr.applied_at IS NULL
+                LIMIT 1
+            """),
+            {"cid": candidate_id, "job_id": job_id},
+        )
+        row = rows.mappings().first()
+    return dict(row) if row else None
+
+
+class JobLinkRequest(BaseModel):
+    job_id: uuid.UUID
+    source: Literal["linkedin", "recruiter_link"] = "recruiter_link"
+
+
+class JobLinkChoiceRequest(BaseModel):
+    job_id: uuid.UUID
+    choice: Literal["yes", "cancel"]
+
+
+@router.get("/candidate/{candidate_id}/job-link")
+async def get_job_link(
+    candidate_id: str, authorization: str | None = Header(default=None)
+):
+    """Whether they came through a job link and still have to be asked about others."""
+    _authorize_candidate(candidate_id, authorization)
+    candidate = await _get_candidate_row(candidate_id)
+    return await job_link.state(SessionLocal, candidate_id, candidate)
+
+
+@router.post("/candidate/{candidate_id}/job-link")
+async def open_job_link(
+    candidate_id: str,
+    body: JobLinkRequest,
+    authorization: str | None = Header(default=None),
+):
+    """Store the job link a signed-in candidate opened, as signing in would."""
+    _authorize_candidate(candidate_id, authorization)
+    await _get_candidate_row(candidate_id)
+    from app.auth import router as auth_router
+
+    context = await auth_router._application_context(body.source, str(body.job_id))
+    await auth_router._persist_application_context(candidate_id, context)
+    return {"job_id": str(body.job_id)}
+
+
+@router.post("/candidate/{candidate_id}/job-link/choice")
+async def save_job_link_choice(
+    candidate_id: str,
+    body: JobLinkChoiceRequest,
+    authorization: str | None = Header(default=None),
+):
+    """Store their answer to "Would you like other jobs?", once per linked job."""
+    _authorize_candidate(candidate_id, authorization)
+    candidate = await _get_candidate_row(candidate_id)
+    job_id = str(body.job_id)
+    if job_link.linked_job_id(candidate) != job_id:
+        raise HTTPException(status_code=404, detail="Job link not found.")
+    await job_link.save_choice(SessionLocal, candidate_id, job_id, body.choice)
+    await profile_cache.invalidate(candidate_id)
+    return {"job_id": job_id, "choice": body.choice}
+
+
 @router.get("/candidate/{candidate_id}/jobs")
 async def get_candidate_jobs(
     candidate_id: str,
@@ -1131,6 +1298,25 @@ async def get_candidate_jobs(
 
         if not candidate_unlocked(candidate):
             await remember_unlock(SessionLocal, candidate_id)
+    if not roles_open and job_link.linked_job_id(candidate):
+        # The job a candidate came for is shown whatever their profile
+        # strength; every other job stays behind the gate below.
+        linked = (
+            None
+            if job_link.linked_job_dismissed(candidate)
+            else await _linked_job_recommendation(
+                candidate_id, job_link.linked_job_id(candidate)
+            )
+        )
+        linked_jobs = [_serialize_open_job(linked)] if linked else []
+        if response is not None:
+            response.headers["X-Total-Matching-Jobs"] = str(len(linked_jobs))
+            response.headers["X-Recommendation-Freshness"] = "fresh"
+        get_diagnostics["get_success"] = True
+        get_diagnostics["final_returned_recommendations_count"] = len(linked_jobs)
+        get_diagnostics["response_recommendation_count"] = len(linked_jobs)
+        _emit_get_diagnostics(candidate_id, request_correlation_id, get_diagnostics)
+        return linked_jobs
     if not roles_open:
         get_diagnostics["get_success"] = False
         get_diagnostics["error_category"] = "profile_strength_required"
@@ -1392,9 +1578,8 @@ async def get_candidate_jobs(
                 SELECT jd.* FROM job_descriptions jd
                 WHERE jd.id = CAST(:job_id AS uuid)
                   AND {candidate_visible_where('jd')}
-                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
                 LIMIT 1
-            """), {"job_id": apply_job_id, "opportunity_type": opportunity_type})
+            """), {"job_id": apply_job_id})
             target_job = target_result.mappings().first()
         # An explicitly selected LinkedIn/recruiter job is application context,
         # not an AI recommendation. Public visibility still applies, but normal
@@ -1428,9 +1613,8 @@ async def get_candidate_jobs(
                       AND cjr.hidden_at IS NULL AND cjr.tracked_at IS NULL
                       AND cjr.applied_at IS NULL
                       AND {candidate_visible_where('jd')}
-                      AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
                     LIMIT 1
-                """), {"cid": candidate_id, "job_id": apply_job_id, "opportunity_type": opportunity_type})
+                """), {"cid": candidate_id, "job_id": apply_job_id})
                 selected_row = selected.mappings().first()
         else:
             selected_row = None
@@ -1662,7 +1846,12 @@ async def get_candidate_jobs(
             accessible_ids = {str(row[0]) for row in access_rows.fetchall()}
 
     def serialize_job(r):
-        accessible = not limited or str(r["rec_id"]) in accessible_ids
+        accessible = (
+            not limited
+            or str(r["rec_id"]) in accessible_ids
+            # The job they came for never sits behind the daily allowance.
+            or (apply_job_id is not None and str(r["job_id"]) == str(apply_job_id))
+        )
         if not accessible:
             # Keep the access boundary intact: locked rows may expose useful
             # role details, but never company identity or a direct application
@@ -1689,44 +1878,7 @@ async def get_candidate_jobs(
                 else None,
                 "recommendation_rank": r["recommendation_rank"],
             }
-        return {
-            "id": str(r["rec_id"]),
-            "job_id": str(r["job_id"]) if r["job_id"] else None,
-            "title": r["title"] or "",
-            "company": r["company_name"] or "",
-            "location": r["location"] or "",
-            "salary": r["salary_range"] or "",
-            "salary_range": r["salary_range"] or "",
-            "employment_type": r["employment_type"] or None,
-            "remote_policy": r["remote_policy"] or None,
-            "experience_level": r["experience_level"]
-            or r["experience_required"]
-            or None,
-            "posted_at": r["created_at"].isoformat()
-            if r["created_at"] is not None and hasattr(r["created_at"], "isoformat")
-            else r["created_at"],
-            "created_at": r["created_at"].isoformat()
-            if r["created_at"] is not None and hasattr(r["created_at"], "isoformat")
-            else r["created_at"],
-            "skills_required": r["skills_required"] or r["skills"] or [],
-            "description": r["description"] or "",
-            "requirements": r["requirements"] or "",
-            "skills": r["skills"] or [],
-            "logo": r["company_logo_url"] or None,
-            "match_score": float(public_match_score(r["match_score"], r.get("match_reason")))
-            if public_match_score(r["match_score"], r.get("match_reason")) is not None
-            else None,
-            "recommendation_rank": r["recommendation_rank"],
-            "match_reason": r["match_reason"],
-            "tracked": r["tracked_at"] is not None,
-            "applied": r["applied_at"] is not None,
-            "viewed": r["viewed_at"] is not None,
-            "application_status": r["application_status"],
-            "job_url": r["job_url"] or None,
-            "opportunity_type": _normalize_opportunity_type(r["opportunity_type"])
-            or "jobs",
-            "locked": False,
-        }
+        return _serialize_open_job(r)
 
     selected_job_included = False
     apply_context = _parse_raw_data(candidate.get("raw_data")).get("linkedin_apply_context")
@@ -1751,9 +1903,8 @@ async def get_candidate_jobs(
                   AND cjr.hidden_at IS NULL AND cjr.tracked_at IS NULL
                   AND cjr.applied_at IS NULL
                   AND {candidate_visible_where('jd')}
-                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
                 LIMIT 1
-            """), {"job_id": apply_job_id, "candidate_id": candidate_id, "opportunity_type": opportunity_type})
+            """), {"job_id": apply_job_id, "candidate_id": candidate_id})
             selected_job = selected_result.mappings().first()
         if selected_job:
             selected = dict(selected_job)

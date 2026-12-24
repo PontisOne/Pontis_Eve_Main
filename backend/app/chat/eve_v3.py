@@ -35,6 +35,7 @@ from sqlalchemy import text
 
 from app.chat import edit_check, experience_offer
 from app.chat.app_guide import APP_GUIDE
+from app.jobs import job_link
 from app.profile import (
     change_log,
     command_service,
@@ -3894,6 +3895,92 @@ async def check_in_message(candidate_id: str, session_id: str) -> dict[str, Any]
     return {"reply": reply, "created": True, "kind": CHECK_IN_KIND}
 
 
+# ---------------------------------------------------------------------------
+# Came through a job link and wants other jobs too: one greeting about it
+# ---------------------------------------------------------------------------
+
+JOB_LINK_TEMPLATE = (
+    "{hi}, I saw you came here for {job}. To find you better opportunities, I "
+    "need a few more details from you. You can answer me right here, or use "
+    "the voice button below. {question}"
+)
+JOB_LINK_COMPLETE_TEMPLATE = (
+    "{hi}, I saw you came here for {job}. Your profile already tells me what I "
+    "need to look for similar roles. You can keep chatting with me here, or use "
+    "the voice button below. {question}"
+)
+
+
+async def job_link_greeting_due(candidate_id: str) -> str | None:
+    """The linked job Eve should greet them about, or None.
+
+    Due once they said yes to other jobs, until the greeting is in the chat.
+    """
+    service = _service()
+    try:
+        candidate = await service._get_candidate_row(candidate_id)
+        job_id = job_link.linked_job_id(candidate)
+        if (
+            job_id is None
+            or job_link.choice_for(candidate, job_id) != job_link.CHOICE_YES
+            or await job_link.greeted(service.SessionLocal, candidate_id, job_id)
+        ):
+            return None
+        return job_id
+    except Exception:
+        logger.warning("[eve-chat] job link state unavailable", exc_info=True)
+        return None
+
+
+async def job_link_message(
+    candidate_id: str, session_id: str, job_id: str
+) -> dict[str, Any]:
+    """Greet them about the job they came for and ask the first missing detail."""
+    service = _service()
+    context = await build_context(candidate_id)
+    question, _covered = await opening_question(
+        context, candidate_id=candidate_id, session_id=session_id
+    )
+    title, company = await job_link.job_title(service.SessionLocal, job_id)
+    job = f"the {title} role" if title else "a job"
+    if company:
+        job += f" at {company}"
+    name = first_name(context.candidate_name)
+    template = JOB_LINK_TEMPLATE if question else JOB_LINK_COMPLETE_TEMPLATE
+    reply = template.format(
+        hi=f"Hi {name}" if name else "Hi",
+        job=job,
+        question=question or closing_offer(context),
+    )
+    # Like the first message, it covers any call up to now, so a later call
+    # is still followed up.
+    covered_until = await latest_call_at(candidate_id) or datetime.now(UTC)
+    message = {
+        "role": "assistant",
+        "content": reply,
+        "kind": job_link.GREETING_KIND,
+        "job_id": job_id,
+        "call_at": covered_until.isoformat(),
+    }
+    async with service.SessionLocal() as db:
+        async with db.begin():
+            # Same lock order as the first message and the welcome back.
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"eve-chat-opening:{candidate_id}"},
+            )
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"eve-chat:{candidate_id}:{session_id}"},
+            )
+            if await _has_message(
+                db, candidate_id, {"kind": job_link.GREETING_KIND, "job_id": job_id}
+            ):
+                return {"reply": None, "created": False}
+            await _append_assistant_message(db, candidate_id, session_id, message)
+    return {"reply": reply, "created": True, "kind": job_link.GREETING_KIND}
+
+
 async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
     """Return Eve's first message, an after-call message, or a welcome back.
 
@@ -3903,8 +3990,13 @@ async def opening_message(candidate_id: str, session_id: str) -> dict[str, Any]:
     separate jobs-ready message is not needed. A candidate who already chatted
     and has since talked to Eve on a call gets the same kind of message for
     that call. Otherwise, one returning after a break gets a welcome back.
+    One who came through a job link and wants other jobs is greeted about that
+    job first.
     """
     service = _service()
+    job_id = await job_link_greeting_due(candidate_id)
+    if job_id is not None:
+        return await job_link_message(candidate_id, session_id, job_id)
     history, last_chat_at = await eve_context.load_chat_history(
         service.SessionLocal, candidate_id
     )
