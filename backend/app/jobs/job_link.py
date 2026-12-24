@@ -57,6 +57,22 @@ def choice_for(candidate: dict[str, Any] | None, job_id: str) -> str | None:
     return choice if choice in {CHOICE_YES, CHOICE_CANCEL} else None
 
 
+async def stored_choice(
+    session_factory: Callable[[], Any], candidate_id: str, job_id: str
+) -> str | None:
+    """Their answer straight from the database, past any cached candidate."""
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                "SELECT raw_data->'job_link_choices'->>CAST(:job_id AS text) "
+                "FROM candidates WHERE id = :cid"
+            ),
+            {"cid": candidate_id, "job_id": job_id},
+        )
+        row = result.first()
+    return row[0] if row and row[0] in {CHOICE_YES, CHOICE_CANCEL} else None
+
+
 async def save_choice(
     session_factory: Callable[[], Any], candidate_id: str, job_id: str, choice: str
 ) -> None:

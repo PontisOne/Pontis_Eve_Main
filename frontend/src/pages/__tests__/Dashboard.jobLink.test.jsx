@@ -28,8 +28,8 @@ vi.mock("../../components/Sidebar", () => ({
   ),
 }));
 vi.mock("../../components/ChatHub", () => ({
-  default: ({ chats, chatReady }) => (
-    <div data-testid="chat" data-ready={String(chatReady)}>
+  default: ({ chats, chatReady, eveStarting }) => (
+    <div data-testid="chat" data-ready={String(chatReady)} data-typing={String(eveStarting)}>
       {chats.map((chat) => (
         <p key={chat.id}>{chat.content}</p>
       ))}
@@ -88,6 +88,8 @@ function visibility(value) {
 }
 
 async function applyAndReturn(title) {
+  // New jobs opens once the job-link state has loaded.
+  await waitFor(() => expect(screen.getByTestId("active-tab").textContent).toBe("jobs"));
   fireEvent.click(await screen.findByText(`Apply ${title}`));
   visibility("hidden");
   visibility("visible");
@@ -197,12 +199,55 @@ describe("Dashboard job-link flow", () => {
     expect(posts("/chat/")).toHaveLength(0);
   });
 
-  it("keeps the modal open when the answer could not be saved", async () => {
+  it("closes at once on a yes and shows Eve typing until her greeting", async () => {
+    start();
+    await applyAndReturn("Data Analyst");
+    const respond = axios.post.getMockImplementation();
+    const waiting = {};
+    axios.post.mockImplementation((url) => {
+      const step = ["/track", "/choice", "/chat/opening"].find((part) => url.endsWith(part));
+      if (!step) return respond(url);
+      return new Promise((resolve) => {
+        waiting[step] = () => resolve(respond(url));
+      });
+    });
+    const typing = () => screen.getByTestId("chat").dataset.typing;
+    expect(typing()).toBe("false");
+    fireEvent.click(screen.getByTestId("job-link-yes"));
+    expect(screen.queryByTestId("job-link-prompt")).toBeNull();
+    for (const step of ["/track", "/choice", "/chat/opening"]) {
+      await waitFor(() => expect(waiting[step]).toBeTruthy());
+      expect(typing()).toBe("true");
+      await act(async () => waiting[step]());
+    }
+    await screen.findByText(opening);
+    expect(typing()).toBe("false");
+  });
+
+  it("tries Eve's greeting once more when the first request fails", async () => {
+    start();
+    await applyAndReturn("Data Analyst");
+    const respond = axios.post.getMockImplementation();
+    let failed = false;
+    axios.post.mockImplementation((url) => {
+      if (url.endsWith("/chat/opening") && !failed) {
+        failed = true;
+        return Promise.reject(new Error("network"));
+      }
+      return respond(url);
+    });
+    fireEvent.click(screen.getByTestId("job-link-yes"));
+    await screen.findByText(opening);
+    expect(posts("/chat/opening")).toHaveLength(2);
+  });
+
+  it("brings the modal back when the answer could not be saved", async () => {
     start();
     await applyAndReturn("Data Analyst");
     axios.post.mockRejectedValueOnce(new Error("network"));
     fireEvent.click(screen.getByTestId("job-link-yes"));
     await waitFor(() => expect(screen.getByTestId("job-link-yes").disabled).toBe(false));
+    expect(screen.getByTestId("chat").dataset.typing).toBe("false");
     expect(posts("/chat/opening")).toHaveLength(0);
   });
 

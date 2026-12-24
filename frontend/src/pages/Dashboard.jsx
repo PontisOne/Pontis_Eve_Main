@@ -469,11 +469,13 @@ function Dashboard() {
     userChoseCenterViewRef.current = true;
     setCenterView("chat");
     setComposerFocusToken((token) => token + 1);
-  });
+  }, { closeAtOnce: true });
   const jobLinkPending = jobLink.pending;
   const jobLinkCancelled = jobLink.choice === "cancel";
   const linkedJobId = jobLinkPending ? jobLink.jobId : null;
   const [eveQuiet, setEveQuiet] = React.useState(jobLink.loading);
+  // Eve's greeting is being written: the chat shows that she is typing.
+  const [eveGreeting, setEveGreeting] = React.useState(false);
   // The profile popup waits for their next visit, and only after a yes.
   const holdWeakProfilePopupRef = React.useRef(false);
   if (jobLinkPending || jobLink.greetingDue || jobLinkCancelled) holdWeakProfilePopupRef.current = true;
@@ -771,6 +773,7 @@ function Dashboard() {
   React.useEffect(() => {
     if (!candidateId || jobLink.loading) return;
     const chatSessionId = getChatSessionId();
+    if (jobLink.greetingDue) setEveGreeting(true);
     axios
       .get(`${API}/candidate/${candidateId}/chat`, {
         params: { session_id: chatSessionId },
@@ -826,7 +829,10 @@ function Dashboard() {
           })
           .catch(() => setOpeningFailed(true));
       })
-      .catch(() => setOpeningFailed(true));
+      .catch(() => setOpeningFailed(true))
+      .finally(() => {
+        if (jobLink.greetingDue) setEveGreeting(false);
+      });
     axios
       .get(`${API}/candidate/${candidateId}/chat/confirmation`, {
         params: { session_id: chatSessionId },
@@ -838,9 +844,10 @@ function Dashboard() {
 
   // After a call from the Voice tab, Eve thanks them in the chat and asks one
   // detail still missing; after a replaced resume she says what is new and
-  // asks about it. The backend writes each once; best-effort.
+  // asks about it. The backend writes each once; best-effort. Resolves to
+  // false when the request failed.
   const askEveAboutCall = React.useCallback(() => {
-    if (!candidateId) return Promise.resolve();
+    if (!candidateId) return Promise.resolve(true);
     return axios
       .post(`${API}/candidate/${candidateId}/chat/opening`, null, {
         params: { session_id: getChatSessionId() },
@@ -848,7 +855,7 @@ function Dashboard() {
       })
       .then((res) => {
         const reply = res.data?.reply;
-        if (!res.data?.created || !reply) return;
+        if (!res.data?.created || !reply) return true;
         setChats((prev) => [
           ...prev,
           {
@@ -859,8 +866,9 @@ function Dashboard() {
           },
         ]);
         setChatRestored(true);
+        return true;
       })
-      .catch(() => undefined);
+      .catch(() => false);
   }, [candidateId, getChatSessionId]);
 
   // The job-link question was answered with a yes (Eve greets them about that
@@ -879,7 +887,15 @@ function Dashboard() {
       return;
     }
     wasJobLinkPendingRef.current = false;
-    askEveAboutCall().finally(() => setEveQuiet(false));
+    setEveGreeting(true);
+    // One more try, so a failed request does not leave the chat silent until
+    // a refresh. Eve writes the message only once either way.
+    askEveAboutCall()
+      .then((ok) => ok || askEveAboutCall())
+      .finally(() => {
+        setEveGreeting(false);
+        setEveQuiet(false);
+      });
   }, [jobLink.loading, jobLinkPending, jobLinkCancelled, askEveAboutCall, setActiveTabPersisted]);
 
   // The first time matches are in New jobs, Eve says so in the chat. The
@@ -1992,6 +2008,7 @@ function Dashboard() {
                 onSend={handleSendMessage}
                 onAddExperience={() => setShowExperienceForm(true)}
                 sending={sending}
+                eveStarting={jobLink.savingYes || eveGreeting}
                 chatReady={chatRestored}
                 onPause={pauseChat}
                 onResume={resumeChat}

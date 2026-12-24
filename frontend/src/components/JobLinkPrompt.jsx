@@ -21,15 +21,19 @@ function linkedJobIdFromSession() {
  * A yes also moves that job to Tracked Jobs, then runs `onYes` with it. Cancel
  * only stores the answer.
  *
+ * With `closeAtOnce` the question closes on the click and only comes back when
+ * the answer could not be saved. `savingYes` is true while a yes is saved.
+ *
  * `pending` is true until that question is answered. For everyone who did not
  * use a job link this hook makes no request and stays idle.
  */
-export function useJobLinkPrompt(candidateId, onYes) {
+export function useJobLinkPrompt(candidateId, onYes, { closeAtOnce = false } = {}) {
   const [sessionJobId] = React.useState(linkedJobIdFromSession);
   const enabled = Boolean(candidateId && sessionJobId);
   const [state, setState] = React.useState(() => (enabled ? { ...IDLE, loading: true } : IDLE));
   const [returnedJob, setReturnedJob] = React.useState(null);
-  const [saving, setSaving] = React.useState(false);
+  // The choice being saved, or null.
+  const [saving, setSaving] = React.useState(null);
 
   const refresh = React.useCallback(async () => {
     if (!enabled) return;
@@ -76,7 +80,7 @@ export function useJobLinkPrompt(candidateId, onYes) {
 
   const answer = async (choice) => {
     if (saving) return;
-    setSaving(true);
+    setSaving(choice);
     try {
       // Tracked first: a retry after a failure repeats both calls safely, and
       // the answer is only stored once the job has moved.
@@ -94,12 +98,12 @@ export function useJobLinkPrompt(candidateId, onYes) {
     } catch {
       // The shared Axios error handler shows a safe retry message.
     } finally {
-      setSaving(false);
+      setSaving(null);
     }
   };
 
   const modal =
-    state.pending && returnedJob ? (
+    state.pending && returnedJob && !(saving && closeAtOnce) ? (
       <div
         role="dialog"
         aria-modal="true"
@@ -121,7 +125,7 @@ export function useJobLinkPrompt(candidateId, onYes) {
           <div className="mt-7 grid grid-cols-2 gap-3">
             <button
               type="button"
-              disabled={saving}
+              disabled={Boolean(saving)}
               onClick={() => answer("cancel")}
               data-testid="job-link-cancel"
               className="rounded-2xl border border-black/[0.10] bg-white px-5 py-3 text-[15px] font-semibold text-[#30302E] transition-colors hover:bg-black/[0.025] disabled:opacity-50"
@@ -130,17 +134,17 @@ export function useJobLinkPrompt(candidateId, onYes) {
             </button>
             <button
               type="button"
-              disabled={saving}
+              disabled={Boolean(saving)}
               onClick={() => answer("yes")}
               data-testid="job-link-yes"
               className="rounded-2xl bg-[#62578F] px-5 py-3 text-[15px] font-semibold text-white transition-colors hover:bg-[#514875] disabled:opacity-50"
             >
-              Yes
+              {saving === "yes" ? "One moment…" : "Yes"}
             </button>
           </div>
         </div>
       </div>
     ) : null;
 
-  return { ...state, refresh, modal };
+  return { ...state, savingYes: saving === "yes", refresh, modal };
 }
