@@ -76,10 +76,32 @@ export default function GoogleAuth() {
     const stored = loadOnboardingState();
     if (stored.authenticated && stored.candidateId) {
       const applicationContext = applicationContextFromUrl();
-      if (applicationContext) {
-        saveOnboardingState({ ...stored, applicationContext });
+      const enter = () => navigate(stored.voiceIntakeCompleted ? "/dashboard" : "/onboarding", { replace: true });
+      if (!applicationContext) {
+        enter();
+        return;
       }
-      navigate(stored.voiceIntakeCompleted ? "/dashboard" : "/onboarding", { replace: true });
+      saveOnboardingState({ ...stored, applicationContext });
+      // Already signed in, so no sign-in stores this job for them: do it here,
+      // before the dashboard asks for it.
+      fetch(`${API}/candidate/${stored.candidateId}/job-link`, {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(stored.candidateToken ? { Authorization: `Bearer ${stored.candidateToken}` } : {}),
+        },
+        body: JSON.stringify(applicationContext),
+      }).then((response) => {
+        if (response.status === 401) {
+          // The session has expired. Stay here: the link is still in the
+          // address, so signing in keeps the job.
+          clearOnboardingState();
+          setResolvingSession(false);
+          return;
+        }
+        enter();
+      }).catch(enter);
     }
     else if (stored.authenticated) navigate("/onboarding", { replace: true });
     else setResolvingSession(false);

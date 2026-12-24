@@ -1352,6 +1352,7 @@ export function JobsTab({
   onLockedJobClick,
   onApplied,
   trackedView = false,
+  linkedJobId = null,
 }) {
   const [detailJob, setDetailJob] = React.useState(null);
   const [pendingDismissJob, setPendingDismissJob] = React.useState(null);
@@ -1362,6 +1363,7 @@ export function JobsTab({
   const { openApplication, applicationFollowUpModal } = useApplicationFollowUp(
     candidateId,
     onApplied,
+    linkedJobId,
   );
   // Keep backend ranking intact within each access group, while presenting the
   // jobs a candidate can open before the subscription-locked placeholders.

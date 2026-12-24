@@ -3,6 +3,7 @@ import axios from "axios";
 import { useSearchParams } from "react-router-dom";
 import { API } from "../lib/apiConfig";
 import { useApplicationFollowUp } from "../components/ApplicationFollowUp";
+import { useJobLinkPrompt } from "../components/JobLinkPrompt";
 import SkillGapPanel, { gapActionMessage } from "../components/SkillGapPanel";
 import ResumeSuggestionCard, { summarizeChanges } from "../components/ResumeSuggestionCard";
 import ResumeCanvas from "../components/ResumeCanvas";
@@ -196,7 +197,14 @@ export default function ResumeEditor() {
   const [resume, setResume] = React.useState(null);
   const [guidance, setGuidance] = React.useState(null);
   const [loadAttempt, setLoadAttempt] = React.useState(0);
-  const { openApplication, applicationFollowUpModal } = useApplicationFollowUp(candidateId);
+  // The job they came for through a job link: coming back from applying asks
+  // about other jobs, and a yes opens the chat with Eve on the dashboard.
+  const jobLink = useJobLinkPrompt(candidateId, () => window.location.assign("/dashboard"));
+  const { openApplication, applicationFollowUpModal } = useApplicationFollowUp(
+    candidateId,
+    undefined,
+    jobLink.pending ? jobLink.jobId : null,
+  );
   const [saving, setSaving] = React.useState(false);
   const [saveState, setSaveState] = React.useState("idle");
   const savingRef = React.useRef(false);
@@ -878,7 +886,7 @@ export default function ResumeEditor() {
   const tabClass = (tab) => `flex-1 rounded-lg px-3 py-2 text-sm font-medium ${mobileTab === tab ? "bg-white text-slate-900 shadow" : "text-slate-600"}`;
   return <main className="min-h-screen bg-slate-100 p-4 pb-24 text-slate-900 md:p-8" data-testid="resume-editor-page">
     <header className="mx-auto mb-4 flex max-w-[1500px] flex-wrap items-center justify-between gap-3"><div><p className="text-lg font-semibold">Tailor Your Resume for This Job</p><p className="text-xs text-slate-500">Every change you approve is written into your resume, saved and scored automatically.</p>{remainingCredits != null && <p data-testid="resume-fix-credit-balance" className="mt-1 text-xs font-medium text-slate-700">{remainingCredits} {initialCreditPhase === "starter" ? "starter" : "daily"} credits remaining</p>}</div><div className="flex items-center gap-3"><span data-testid="resume-save-status" className={`text-xs font-medium ${saveState === "error" ? "text-red-700" : "text-slate-600"}`}>{saveStatus}</span>{saveState === "error" && <button type="button" onClick={() => saveRef.current()} disabled={saving} className="rounded-lg bg-[#70659A] px-4 py-2 text-sm font-medium text-white disabled:opacity-50">Retry save</button>}<button type="button" data-testid="resume-editor-back" onClick={() => window.history?.back?.()} className="rounded-lg bg-black/[.05] px-5 py-2.5 text-sm font-medium text-slate-700">Back</button></div></header>
-    <MatchScoreBar baseline={baselineScore} previous={scores.previous} current={scores.current} updating={saving || saveState === "pending"} impact={impact} progress={progress} result={result} experienceRequirement={guidance?.experience_requirement} experienceYears={resume.experience_years} canDownload={canDownload} onDownload={download} canApply={Boolean(guidance?.job_url)} onApply={() => openApplication({ ...guidance, id: guidance?.id || recommendationId })} />
+    <MatchScoreBar baseline={baselineScore} previous={scores.previous} current={scores.current} updating={saving || saveState === "pending"} impact={impact} progress={progress} result={result} experienceRequirement={guidance?.experience_requirement} experienceYears={resume.experience_years} canDownload={canDownload} onDownload={download} canApply={Boolean(guidance?.job_url)} onApply={() => openApplication({ ...guidance, id: guidance?.id || recommendationId, job_id: params.get("job_id") })} />
     <div className="mx-auto mb-4 flex max-w-[1500px] gap-1 rounded-xl bg-slate-200 p-1 lg:hidden" role="tablist" data-testid="resume-mobile-tabs">
       <button type="button" role="tab" aria-selected={mobileTab === "resume"} onClick={() => setMobileTab("resume")} className={tabClass("resume")}>Your resume</button>
       <button type="button" role="tab" aria-selected={mobileTab === "eve"} onClick={() => setMobileTab("eve")} className={tabClass("eve")}>Gaps &amp; Eve{openChanges.length ? ` (${openChanges.length})` : ""}</button>
@@ -915,7 +923,7 @@ export default function ResumeEditor() {
           {chatError && <p className="mt-2 text-xs text-red-700">{chatError}</p>}
         </section>
         {result && (result.newly_matched_skills?.length > 0 || result.remaining_missing_skills?.length > 0) && <section className="rounded-xl bg-emerald-50 p-4 text-xs text-slate-700" data-testid="resume-save-result">{result.newly_matched_skills?.length > 0 && <p>Newly matched: {result.newly_matched_skills.join(", ")}</p>}{result.remaining_missing_skills?.length > 0 && <p className="mt-1">Remaining gaps: {result.remaining_missing_skills.join(", ")}</p>}</section>}
-        {applicationFollowUpModal}</aside>
+        {applicationFollowUpModal}{jobLink.modal}</aside>
     </div>{claimWarning && <p className="mx-auto mt-4 max-w-[1180px] text-sm text-amber-700" data-testid="resume-claim-warning">{claimWarning}</p>}{error && <p className="mx-auto mt-4 max-w-[1180px] text-sm text-red-700" data-testid="resume-save-error">{error}</p>}
     <UndoToast key={undoToast?.key} toast={undoToast} onUndo={() => undo(undoToast?.ids)} onDismiss={() => setUndoToast(null)} />
   </main>;

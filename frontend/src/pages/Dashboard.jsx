@@ -10,6 +10,7 @@ import ChatHub from "../components/ChatHub";
 import AddExperienceForm from "../components/AddExperienceForm";
 import LivingProfile, { JobsTab } from "../components/LivingProfile";
 import EarlierMatches from "../components/EarlierMatches";
+import { useJobLinkPrompt } from "../components/JobLinkPrompt";
 import BillingPage from "../components/BillingPage";
 import CandidateSettingsModal from "../components/CandidateSettingsModal";
 import {
@@ -361,7 +362,8 @@ function Dashboard() {
   const [activeSidebarTab, setActiveSidebarTab] = React.useState(() => {
     if (stored.newlyOnboarded) {
       saveOnboardingState({ ...stored, newlyOnboarded: false });
-      return "profile";
+      // Someone who came through a job link lands on that job.
+      return stored.applicationContext?.job_id ? "jobs" : "profile";
     }
     const VALID_TABS = ["jobs", "tracked", "profile", "documents", "opportunities", "billing"];
     const persisted = stored.activeTab;
@@ -456,6 +458,21 @@ function Dashboard() {
   // while ordinary recommendation eligibility is still closed. The backend
   // continues to enforce authentication and candidate-visible job predicates.
   const canShowSelectedJob = hasJobsAccess || hasSelectedApplicationJob;
+
+  // Came through a job link: until they come back from applying and answer
+  // whether they want other jobs, New jobs is open and Eve stays quiet. For
+  // everyone else this is idle from the start.
+  const jobLink = useJobLinkPrompt(candidateId, () => {
+    userChoseCenterViewRef.current = true;
+    setCenterView("chat");
+    setComposerFocusToken((token) => token + 1);
+  });
+  const jobLinkPending = jobLink.pending;
+  const linkedJobId = jobLinkPending ? jobLink.jobId : null;
+  const [eveQuiet, setEveQuiet] = React.useState(jobLink.loading);
+  // The profile popup waits for their next visit, and only after a yes.
+  const holdWeakProfilePopupRef = React.useRef(false);
+  if (jobLinkPending || jobLink.greetingDue || jobLink.choice === "cancel") holdWeakProfilePopupRef.current = true;
 
   React.useEffect(() => {
     if (!JOBS_VISIBILITY_DEBUG) return;
@@ -748,7 +765,7 @@ function Dashboard() {
 
   // Restore persisted chat history from backend on mount
   React.useEffect(() => {
-    if (!candidateId) return;
+    if (!candidateId || jobLink.loading) return;
     const chatSessionId = getChatSessionId();
     axios
       .get(`${API}/candidate/${candidateId}/chat`, {
@@ -756,8 +773,14 @@ function Dashboard() {
       })
       .then((res) => {
         const msgs = res.data?.messages;
+        if (jobLinkPending) {
+          // Eve does not start the chat yet; they can still write to her.
+          applyRestoredChat(msgs);
+          setChatRestored(true);
+          return undefined;
+        }
         if (applyRestoredChat(msgs)) {
-          if (!res.data?.returning_after_break && !res.data?.after_call && !res.data?.after_resume) return undefined;
+          if (!res.data?.returning_after_break && !res.data?.after_call && !res.data?.after_resume && !jobLink.greetingDue) return undefined;
           // Back after a break, or after a voice call made since the chat
           // started: Eve writes first. Best-effort; the restored conversation
           // stays usable if this fails.
@@ -807,14 +830,14 @@ function Dashboard() {
       .then((res) => setPendingConfirmation(res.data || null))
       .catch(() => setPendingConfirmation(null));
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [candidateId, getChatSessionId]);
+  }, [candidateId, getChatSessionId, jobLink.loading]);
 
   // After a call from the Voice tab, Eve thanks them in the chat and asks one
   // detail still missing; after a replaced resume she says what is new and
   // asks about it. The backend writes each once; best-effort.
   const askEveAboutCall = React.useCallback(() => {
-    if (!candidateId) return;
-    axios
+    if (!candidateId) return Promise.resolve();
+    return axios
       .post(`${API}/candidate/${candidateId}/chat/opening`, null, {
         params: { session_id: getChatSessionId() },
         __eveSilentError: true,
@@ -836,12 +859,32 @@ function Dashboard() {
       .catch(() => undefined);
   }, [candidateId, getChatSessionId]);
 
+  // The job-link question was answered (or the job is gone): Eve starts. After
+  // a yes she greets them about that job, otherwise with her usual message.
+  const wasJobLinkPendingRef = React.useRef(false);
+  React.useEffect(() => {
+    if (jobLink.loading) return;
+    if (jobLinkPending) {
+      wasJobLinkPendingRef.current = true;
+      setActiveTabPersisted("jobs");
+      return;
+    }
+    if (!wasJobLinkPendingRef.current) {
+      setEveQuiet(false);
+      return;
+    }
+    wasJobLinkPendingRef.current = false;
+    askEveAboutCall().finally(() => setEveQuiet(false));
+  }, [jobLink.loading, jobLinkPending, askEveAboutCall, setActiveTabPersisted]);
+
   // The first time matches are in New jobs, Eve says so in the chat. The
   // backend decides whether it is due and never sends it twice; this only
   // asks once per visit, after the conversation has loaded.
   const jobsReadyAskedRef = React.useRef(false);
+  // The job they came for is not a match Eve found.
+  const matchesCount = availableJobs.filter((job) => !jobLink.jobId || job.job_id !== jobLink.jobId).length;
   React.useEffect(() => {
-    if (!candidateId || !chatRestored || !availableJobs.length || jobsReadyAskedRef.current) return;
+    if (!candidateId || !chatRestored || eveQuiet || !matchesCount || jobsReadyAskedRef.current) return;
     jobsReadyAskedRef.current = true;
     axios
       .post(`${API}/candidate/${candidateId}/chat/jobs-ready`, null, {
@@ -857,7 +900,7 @@ function Dashboard() {
         ]);
       })
       .catch(() => undefined);
-  }, [candidateId, chatRestored, availableJobs.length, getChatSessionId]);
+  }, [candidateId, chatRestored, eveQuiet, matchesCount, getChatSessionId]);
 
   // After half an hour with no new message, Eve drops a note on their
   // progress and asks her next question. Every new message restarts the
@@ -865,7 +908,7 @@ function Dashboard() {
   // few unanswered ones.
   const [checkInRound, setCheckInRound] = React.useState(0);
   React.useEffect(() => {
-    if (!candidateId || !chatRestored || sending || !chats.length) return undefined;
+    if (!candidateId || !chatRestored || eveQuiet || sending || !chats.length) return undefined;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       axios
@@ -893,7 +936,7 @@ function Dashboard() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [candidateId, chatRestored, sending, chats.length, checkInRound, getChatSessionId]);
+  }, [candidateId, chatRestored, eveQuiet, sending, chats.length, checkInRound, getChatSessionId]);
 
   // Opportunities count
   React.useEffect(() => {
@@ -921,14 +964,14 @@ function Dashboard() {
 
   // Show weak-profile popup once per session if strength < 75 on first load
   React.useEffect(() => {
-    if (popupShownThisSessionRef.current) return;
+    if (popupShownThisSessionRef.current || jobLink.loading || holdWeakProfilePopupRef.current) return;
     if (userProfile.strengthPercent > 0 && userProfile.strengthPercent < 75) {
       popupShownThisSessionRef.current = true;
       const t = setTimeout(() => setShowWeakProfilePopup(true), 800);
       return () => clearTimeout(t);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [userProfile.strengthPercent]);
+  }, [userProfile.strengthPercent, jobLink.loading]);
 
   // Load real job recommendations from backend
   const fetchJobs = React.useCallback((requestMore = false, profileOverride = null) => {
@@ -1704,6 +1747,7 @@ function Dashboard() {
     toast("Removed from feed", { description: "You won't see this again." });
     try {
       await axios.post(`${API}/candidate/${candidateId}/jobs/${jobId}/dismiss`, reason ? { reason } : {});
+      if (linkedJobId && job.job_id === linkedJobId) jobLink.refresh();
     } catch {
       fetchJobs();
     }
@@ -2002,6 +2046,7 @@ function Dashboard() {
                   onJobViewed={(jobId) => setAvailableJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, viewed: true } : j)))}
                   onLockedJobClick={() => setShowSubscriptionPopup(true)}
                   onApplied={handleApplicationApplied}
+                  linkedJobId={linkedJobId}
                 />
               )}
               <EarlierMatches candidateId={candidateId} refreshKey={jobsResponseTick} />
@@ -2049,6 +2094,7 @@ function Dashboard() {
                 onJobViewed={() => {}}
                 onLockedJobClick={() => {}}
                 onApplied={handleApplicationApplied}
+                linkedJobId={linkedJobId}
                 trackedView
               />
             </div>
@@ -2087,6 +2133,7 @@ function Dashboard() {
         </Panel>
         </>}
       </PanelGroup>
+      {jobLink.modal}
       {showExperienceForm && (
         <AddExperienceForm
           onClose={() => setShowExperienceForm(false)}

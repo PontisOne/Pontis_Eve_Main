@@ -11,6 +11,7 @@ import urllib.parse
 import uuid
 from typing import Any
 
+import profile_cache
 from fastapi import APIRouter, Cookie, Form, HTTPException
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import text
@@ -102,6 +103,8 @@ async def _persist_application_context(candidate_id: str | None, context: dict |
             WHERE id = :candidate_id
         """), {"candidate_id": candidate_id, "context": json.dumps(context)})
         await db.commit()
+    # A copy cached before this sign-in would hide the job they came for.
+    await profile_cache.invalidate(candidate_id)
 
 @router.get("/auth/linkedin/login")
 async def linkedin_init(source: str | None = None, job_id: str | None = None):

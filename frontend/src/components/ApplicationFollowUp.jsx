@@ -18,18 +18,18 @@ const feedbackReasons = [
   ["other", "Something else"],
 ];
 
-function readPending(candidateId) {
+export function readPendingApplication(candidateId) {
   if (!candidateId) return null;
   try { return JSON.parse(sessionStorage.getItem(storageKey(candidateId)) || "null"); }
   catch { return null; }
 }
 
-function clearPending(candidateId) {
+export function clearPendingApplication(candidateId) {
   try { sessionStorage.removeItem(storageKey(candidateId)); } catch { /* storage is optional */ }
 }
 
 function markEveLeft(candidateId) {
-  const pending = readPending(candidateId);
+  const pending = readPendingApplication(candidateId);
   // A pending job is only eligible after its external application link was
   // opened. Modal changes, React remounts, and in-app navigation never set
   // this flag, so they cannot trigger the follow-up question.
@@ -46,8 +46,12 @@ function markEveLeft(candidateId) {
 /**
  * Keeps the external application navigation unchanged, then asks for a
  * candidate-confirmed outcome when the Eve tab is visible again.
+ *
+ * `linkedJobId` is the job a candidate came for through a job link, while they
+ * still have to be asked about other jobs: coming back from that one is
+ * answered by JobLinkPrompt instead of the question here.
  */
-export function useApplicationFollowUp(candidateId, onApplied) {
+export function useApplicationFollowUp(candidateId, onApplied, linkedJobId = null) {
   const [pendingJob, setPendingJob] = React.useState(null);
   const [feedbackJob, setFeedbackJob] = React.useState(null);
   const [feedbackReason, setFeedbackReason] = React.useState("");
@@ -55,8 +59,8 @@ export function useApplicationFollowUp(candidateId, onApplied) {
   const [saving, setSaving] = React.useState(false);
 
   const revealPending = React.useCallback(() => {
-    const pending = readPending(candidateId);
-    if (pending?.id && pending.leftEve) setPendingJob(pending);
+    const pending = readPendingApplication(candidateId);
+    if (pending?.id && pending.leftEve && !pending.jobLink) setPendingJob(pending);
   }, [candidateId]);
 
   React.useEffect(() => {
@@ -96,9 +100,10 @@ export function useApplicationFollowUp(candidateId, onApplied) {
         company: job.company,
         externalNavigationStartedAt: Date.now(),
         leftEve: false,
+        ...(linkedJobId && job.job_id === linkedJobId ? { jobLink: true } : {}),
       }));
     } catch { /* The application page should still open if storage is unavailable. */ }
-  }, [candidateId]);
+  }, [candidateId, linkedJobId]);
 
   const answer = React.useCallback(async (applied) => {
     if (!pendingJob || saving) return;
@@ -112,7 +117,7 @@ export function useApplicationFollowUp(candidateId, onApplied) {
       // The endpoint uses COALESCE and a single recommendation row, so a
       // repeated confirmation cannot create duplicate tracked/apply records.
       await axios.post(`${API}/candidate/${candidateId}/jobs/${pendingJob.id}/apply`);
-      clearPending(candidateId);
+      clearPendingApplication(candidateId);
       setPendingJob(null);
       await onApplied?.(pendingJob.id);
       toast.success("Job moved to Tracked Jobs.");
@@ -131,7 +136,7 @@ export function useApplicationFollowUp(candidateId, onApplied) {
       await axios.post(`${API}/candidate/${candidateId}/jobs/${feedbackJob.id}/application-feedback`, {
         reason_code: feedbackReason, note: feedbackNote.trim(),
       });
-      clearPending(candidateId);
+      clearPendingApplication(candidateId);
       const reasonLabel = feedbackReasons.find(([code]) => code === feedbackReason)?.[1] || "Other";
       window.dispatchEvent(new CustomEvent("eve:application-feedback", { detail: {
         job: feedbackJob, reason: reasonLabel, note: feedbackNote.trim(),
