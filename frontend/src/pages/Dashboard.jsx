@@ -460,19 +460,23 @@ function Dashboard() {
   const canShowSelectedJob = hasJobsAccess || hasSelectedApplicationJob;
 
   // Came through a job link: until they come back from applying and answer
-  // whether they want other jobs, New jobs is open and Eve stays quiet. For
-  // everyone else this is idle from the start.
-  const jobLink = useJobLinkPrompt(candidateId, () => {
+  // whether they want other jobs, New jobs is open and Eve stays quiet. A yes
+  // moves the job to Tracked Jobs and Eve greets them; after a cancel she only
+  // answers what they write. For everyone else this is idle from the start.
+  const jobLink = useJobLinkPrompt(candidateId, (job) => {
+    moveJobToTracked(job.id);
+    toast.success("Job moved to Tracked Jobs.");
     userChoseCenterViewRef.current = true;
     setCenterView("chat");
     setComposerFocusToken((token) => token + 1);
   });
   const jobLinkPending = jobLink.pending;
+  const jobLinkCancelled = jobLink.choice === "cancel";
   const linkedJobId = jobLinkPending ? jobLink.jobId : null;
   const [eveQuiet, setEveQuiet] = React.useState(jobLink.loading);
   // The profile popup waits for their next visit, and only after a yes.
   const holdWeakProfilePopupRef = React.useRef(false);
-  if (jobLinkPending || jobLink.greetingDue || jobLink.choice === "cancel") holdWeakProfilePopupRef.current = true;
+  if (jobLinkPending || jobLink.greetingDue || jobLinkCancelled) holdWeakProfilePopupRef.current = true;
 
   React.useEffect(() => {
     if (!JOBS_VISIBILITY_DEBUG) return;
@@ -773,8 +777,8 @@ function Dashboard() {
       })
       .then((res) => {
         const msgs = res.data?.messages;
-        if (jobLinkPending) {
-          // Eve does not start the chat yet; they can still write to her.
+        if (jobLinkPending || jobLinkCancelled) {
+          // Eve does not start the chat; they can still write to her.
           applyRestoredChat(msgs);
           setChatRestored(true);
           return undefined;
@@ -859,8 +863,8 @@ function Dashboard() {
       .catch(() => undefined);
   }, [candidateId, getChatSessionId]);
 
-  // The job-link question was answered (or the job is gone): Eve starts. After
-  // a yes she greets them about that job, otherwise with her usual message.
+  // The job-link question was answered with a yes (Eve greets them about that
+  // job) or the job is gone (her usual message). After a cancel she stays quiet.
   const wasJobLinkPendingRef = React.useRef(false);
   React.useEffect(() => {
     if (jobLink.loading) return;
@@ -869,13 +873,14 @@ function Dashboard() {
       setActiveTabPersisted("jobs");
       return;
     }
+    if (jobLinkCancelled) return;
     if (!wasJobLinkPendingRef.current) {
       setEveQuiet(false);
       return;
     }
     wasJobLinkPendingRef.current = false;
     askEveAboutCall().finally(() => setEveQuiet(false));
-  }, [jobLink.loading, jobLinkPending, askEveAboutCall, setActiveTabPersisted]);
+  }, [jobLink.loading, jobLinkPending, jobLinkCancelled, askEveAboutCall, setActiveTabPersisted]);
 
   // The first time matches are in New jobs, Eve says so in the chat. The
   // backend decides whether it is due and never sends it twice; this only
@@ -1720,22 +1725,27 @@ function Dashboard() {
     }
   };
 
-  const handleApplicationApplied = React.useCallback((jobId) => {
+  const moveJobToTracked = React.useCallback((jobId, changes = {}) => {
     const job = availableJobs.find((candidateJob) => candidateJob.id === jobId)
       || trackedJobs.find((candidateJob) => candidateJob.id === jobId);
-    const trackedJob = job ? { ...job, tracked: true, applied: true } : null;
+    const trackedJob = job ? { ...job, ...changes, tracked: true } : null;
     setAvailableJobs((prev) => prev.filter((candidateJob) => candidateJob.id !== jobId));
     if (trackedJob) {
       setTrackedJobs((prev) => [trackedJob, ...prev.filter((candidateJob) => candidateJob.id !== jobId)]);
     }
     if (job && !job.tracked) setTrackedJobsCount((count) => count + 1);
     setSelectedJob((prev) => (
-      prev?.id === jobId ? { ...prev, tracked: true, applied: true } : prev
+      prev?.id === jobId ? { ...prev, ...changes, tracked: true } : prev
     ));
     // Reconcile server metadata in the background without making the local UI
     // wait for a refresh before moving the job to Tracked Jobs.
     fetchJobs();
   }, [availableJobs, trackedJobs, fetchJobs]);
+
+  const handleApplicationApplied = React.useCallback(
+    (jobId) => moveJobToTracked(jobId, { applied: true }),
+    [moveJobToTracked],
+  );
 
   const handleDismissJob = async (jobId, reason = null) => {
     const job = availableJobs.find((j) => j.id === jobId);

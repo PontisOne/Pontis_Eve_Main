@@ -149,6 +149,18 @@ async def test_closed_or_dismissed_linked_job_is_not_shown(monkeypatch):
     assert await jobs_router.get_candidate_jobs("c") == []
 
 
+@pytest.mark.asyncio
+async def test_linked_job_of_any_type_stays_in_tracked_jobs(monkeypatch):
+    log = []
+    db = _db([("tracked_at IS NOT NULL", [ROW])], log)
+    _use_router(monkeypatch, _candidate(), db)
+    jobs = await jobs_router.get_tracked_jobs("c")
+    assert [job["job_id"] for job in jobs] == [JOB]
+    sql, params = log[-1]
+    assert "OR CAST(cjr.job_id AS text) = CAST(:linked_job_id AS text)" in sql
+    assert params["linked_job_id"] == JOB
+
+
 # --- Asked once ------------------------------------------------------------
 
 

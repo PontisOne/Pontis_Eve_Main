@@ -20,7 +20,12 @@ vi.mock("react-router-dom", () => ({
   useSearchParams: () => [new URLSearchParams(), vi.fn()],
 }));
 vi.mock("../../components/Sidebar", () => ({
-  default: ({ activeTab }) => <div data-testid="active-tab">{activeTab}</div>,
+  default: ({ activeTab, trackedJobsCount }) => (
+    <div>
+      <div data-testid="active-tab">{activeTab}</div>
+      <div data-testid="tracked-count">{trackedJobsCount}</div>
+    </div>
+  ),
 }));
 vi.mock("../../components/ChatHub", () => ({
   default: ({ chats, chatReady }) => (
@@ -73,6 +78,7 @@ vi.mock("../../components/LivingProfile", () => ({
 let jobLink;
 let opening;
 let chat;
+let newJobs;
 
 function visibility(value) {
   Object.defineProperty(document, "visibilityState", { configurable: true, value });
@@ -107,7 +113,7 @@ function start({ context = { source: "recruiter_link", job_id: JOB }, strength =
           eve_ai: { roles_open: true },
         },
       });
-    if (url.endsWith("/jobs")) return Promise.resolve({ data: [linkedJob, otherJob], headers: {} });
+    if (url.endsWith("/jobs")) return Promise.resolve({ data: newJobs, headers: {} });
     if (url.endsWith("/chat")) return Promise.resolve({ data: chat });
     if (url.endsWith("/documents"))
       return Promise.resolve({ data: { resume: null, certificates: [] } });
@@ -129,6 +135,7 @@ describe("Dashboard job-link flow", () => {
     vi.clearAllMocks();
     vi.spyOn(window, "open").mockImplementation(() => null);
     chat = { messages: [] };
+    newJobs = [linkedJob, otherJob];
     opening = "Hi Priya, I saw you came here for the Data Analyst role at Acme.";
     jobLink = { job_id: JOB, pending: true, choice: null, greeting_due: false };
   });
@@ -154,20 +161,40 @@ describe("Dashboard job-link flow", () => {
     expect(posts("/job-link/choice")[0][1]).toEqual({ job_id: JOB, choice: "yes" });
     expect(posts("/chat/opening")).toHaveLength(1);
     expect(screen.queryByTestId("job-link-prompt")).toBeNull();
-
-    // From here on the job behaves like any other.
-    await applyAndReturn("Data Analyst");
-    expect(screen.getByTestId("application-follow-up-modal")).toBeTruthy();
   });
 
-  it("closes on cancel and Eve starts with her usual message", async () => {
-    opening = "Hi Priya, thanks for sharing your resume.";
+  it("moves the job to Tracked Jobs on a yes", async () => {
+    start();
+    await applyAndReturn("Data Analyst");
+    newJobs = [otherJob];
+    fireEvent.click(screen.getByTestId("job-link-yes"));
+    await waitFor(() => expect(screen.getByTestId("tracked-count").textContent).toBe("1"));
+    expect(posts("/jobs/rec-1/track")).toHaveLength(1);
+    await screen.findByText("Apply Engineer");
+    expect(screen.queryByText("Apply Data Analyst")).toBeNull();
+  });
+
+  it("only closes on cancel: no tracking and no message from Eve", async () => {
     start();
     await applyAndReturn("Data Analyst");
     fireEvent.click(screen.getByTestId("job-link-cancel"));
-    await screen.findByText(opening);
+    await waitFor(() => expect(screen.queryByTestId("job-link-prompt")).toBeNull());
+    await act(async () => {});
     expect(posts("/job-link/choice")[0][1]).toEqual({ job_id: JOB, choice: "cancel" });
-    expect(screen.queryByTestId("job-link-prompt")).toBeNull();
+    expect(posts("/chat/")).toHaveLength(0);
+    expect(posts("/track")).toHaveLength(0);
+    expect(screen.getByTestId("tracked-count").textContent).toBe("0");
+    expect(screen.getByText("Apply Data Analyst")).toBeTruthy();
+  });
+
+  it("stays quiet when the page is reloaded after a cancel", async () => {
+    chat = { messages: [], returning_after_break: true };
+    jobLink = { ...jobLink, pending: false, choice: "cancel" };
+    start();
+    await screen.findByText("Apply Data Analyst");
+    await waitFor(() => expect(screen.getByTestId("chat").dataset.ready).toBe("true"));
+    await act(async () => {});
+    expect(posts("/chat/")).toHaveLength(0);
   });
 
   it("keeps the modal open when the answer could not be saved", async () => {

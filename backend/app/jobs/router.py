@@ -3663,7 +3663,7 @@ async def get_tracked_jobs(
 ):
     _authorize_candidate(candidate_id, authorization)
     """Return only jobs the candidate has explicitly tracked."""
-    await _get_candidate_row(candidate_id)
+    candidate = await _get_candidate_row(candidate_id)
     async with SessionLocal() as db:
         rows = await db.execute(
             text(f"""
@@ -3695,10 +3695,16 @@ async def get_tracked_jobs(
                   AND cjr.tracked_at IS NOT NULL
                   AND cjr.hidden_at IS NULL
                   AND {candidate_visible_where("jd")}
-                  AND COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+                  -- The job they came for shows whatever its type, as in New jobs.
+                  AND (COALESCE(jd.opportunity_type, 'jobs') = :opportunity_type
+                       OR CAST(cjr.job_id AS text) = CAST(:linked_job_id AS text))
                 ORDER BY cjr.tracked_at DESC
             """),
-            {"cid": candidate_id, "opportunity_type": "jobs"},
+            {
+                "cid": candidate_id,
+                "opportunity_type": "jobs",
+                "linked_job_id": job_link.linked_job_id(candidate),
+            },
         )
         results = rows.mappings().fetchall()
     return [

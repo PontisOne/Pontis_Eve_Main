@@ -1360,10 +1360,12 @@ export function JobsTab({
   const [dismissing, setDismissing] = React.useState(false);
   const [improvementJob, setImprovementJob] = React.useState(null);
   const [improvementData, setImprovementData] = React.useState(null);
+  const closeDetail = React.useCallback(() => setDetailJob(null), []);
   const { openApplication, applicationFollowUpModal } = useApplicationFollowUp(
     candidateId,
     onApplied,
     linkedJobId,
+    closeDetail,
   );
   // Keep backend ranking intact within each access group, while presenting the
   // jobs a candidate can open before the subscription-locked placeholders.
@@ -1892,9 +1894,12 @@ function TrackedTab({ jobs, onTrack, onDismissJob, candidateId, onApplied }) {
   const [dismissing, setDismissing] = React.useState(false);
   const [improvementJob, setImprovementJob] = React.useState(null);
   const [improvementData, setImprovementData] = React.useState(null);
+  const closeDetail = React.useCallback(() => setDetailJob(null), []);
   const { openApplication, applicationFollowUpModal } = useApplicationFollowUp(
     candidateId,
     onApplied,
+    null,
+    closeDetail,
   );
 
   const handleApply = React.useCallback(async () => {

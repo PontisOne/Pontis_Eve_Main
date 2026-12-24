@@ -18,6 +18,9 @@ function linkedJobIdFromSession() {
  * The job-link flow: the first time a candidate comes back from applying to
  * the job they came for, ask whether they want help finding other jobs.
  *
+ * A yes also moves that job to Tracked Jobs, then runs `onYes` with it. Cancel
+ * only stores the answer.
+ *
  * `pending` is true until that question is answered. For everyone who did not
  * use a job link this hook makes no request and stays idle.
  */
@@ -75,6 +78,11 @@ export function useJobLinkPrompt(candidateId, onYes) {
     if (saving) return;
     setSaving(true);
     try {
+      // Tracked first: a retry after a failure repeats both calls safely, and
+      // the answer is only stored once the job has moved.
+      if (choice === "yes") {
+        await axios.post(`${API}/candidate/${candidateId}/jobs/${returnedJob.id}/track`);
+      }
       await axios.post(`${API}/candidate/${candidateId}/job-link/choice`, {
         job_id: state.jobId,
         choice,
@@ -82,7 +90,7 @@ export function useJobLinkPrompt(candidateId, onYes) {
       clearPendingApplication(candidateId);
       setReturnedJob(null);
       setState((prev) => ({ ...prev, pending: false, choice }));
-      if (choice === "yes") onYes?.();
+      if (choice === "yes") onYes?.(returnedJob);
     } catch {
       // The shared Axios error handler shows a safe retry message.
     } finally {
