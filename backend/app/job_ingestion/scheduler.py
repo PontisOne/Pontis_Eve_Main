@@ -18,11 +18,11 @@ logger = logging.getLogger(__name__)
 
 PROGRESS_INTERVAL = 25
 MAX_LOGGED_JOB_FAILURES = 3
-FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN = 1000
+FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN = 25
 IST = ZoneInfo("Asia/Kolkata")
 # Run at 00:00, 06:00, 12:00, and 18:00 IST.
 SYNC_HOURS_IST = "0,6,12,18"
-FANTASTIC_SYNC_HOUR_IST = 6
+FANTASTIC_SYNC_HOUR_IST = 18
 
 
 def _scheduler_enabled() -> bool:

@@ -34,9 +34,9 @@ class FantasticAPIError(RuntimeError):
 class FantasticConfig:
     api_key: str
     time_frame: str = "24h"
-    limit: int = 1000
+    limit: int = 25
     max_pages: int = 1
-    max_jobs_per_run: int = 1000
+    max_jobs_per_run: int = 25
     max_requests_per_run: int = 8
     timeout: float = 20.0
     countries: tuple[str, ...] = ("India", "United States", "Canada", "Australia")
@@ -57,7 +57,7 @@ class FantasticConfig:
         return cls(
             api_key=os.getenv("FANTASTIC_JOBS_API_KEY", "").strip(),
             time_frame=os.getenv("FANTASTIC_TIME_FRAME", "24h").strip() or "24h",
-            limit=1000,
+            limit=25,
             # Retained for configuration compatibility; ingestion is always one page.
             max_pages=1,
             # Retained for configuration compatibility; the scheduler owns the
