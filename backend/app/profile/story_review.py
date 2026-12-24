@@ -970,7 +970,16 @@ def ground_answers(items: list[StoryItem], inputs: dict[str, Any]) -> None:
             item.status, item.answer, item.personal = "pending", "", False
         elif item.status == "answered" and _INAUDIBLE.search(item.quote):
             item.status = "unclear"
-        if item.status == "unclear" and quoted(item.quote, source):
+        if item.status == "unclear":
+            if PRIVATE_MATTER.search(item.quote) and quoted(item.quote, said):
+                # Told, however badly recorded: never dug into.
+                item.status, item.personal = "answered", True
+                continue
+            private = item.personal or item.answer.strip() == PERSONAL_ANSWER
+            if private or (item.kind != "search" and not quoted(item.quote, said)):
+                # Not their words, so there is nothing to say back to them.
+                item.status, item.answer, item.personal = "pending", "", False
+                continue
             if _clear_amount(item):
                 item.status = "answered"
                 item.answer = item.answer.strip() or item.quote.strip()
