@@ -159,7 +159,9 @@ async def test_writer_accepts_valid_output_and_normalises_only_enum_spellings():
         == "Finance associate focused on real estate modelling."
     )
     assert calls[0]["temperature"] == 0.2
-    assert calls[0]["response_format"]["type"] == "json_schema"
+    # Plain JSON mode, with the shape it cannot know otherwise in the prompt.
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    assert "Exact output shape" in calls[0]["messages"][0]["content"]
 
 
 @pytest.mark.asyncio
@@ -294,6 +296,7 @@ async def test_writer_retries_a_cut_off_answer_as_compact_json_with_more_room():
     outputs = iter(
         [
             ('{"display": {"headline": "cut', "length"),
+            ('{"profile": {}}', "stop"),
             (json.dumps(_valid_writer_payload()), "stop"),
         ]
     )
@@ -313,9 +316,25 @@ async def test_writer_retries_a_cut_off_answer_as_compact_json_with_more_room():
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
     await eve_ai.run_writer(client, "sarvam-105b", {"RESUME": "r"})
-    # Strict-schema output is whitespace-padded and ran out of room twice in
-    # production, so the retry switches to compact JSON mode.
-    assert calls[0]["response_format"]["type"] == "json_schema"
-    assert calls[1]["response_format"]["type"] == "json_object"
+    # Strict-schema output is whitespace-padded and often runs out of room, so
+    # it is only the last resort after compact JSON mode.
+    assert [call["response_format"]["type"] for call in calls] == [
+        "json_object",
+        "json_object",
+        "json_schema",
+    ]
     assert calls[1]["max_tokens"] > calls[0]["max_tokens"]
 
+
+def test_the_saved_profile_is_shown_in_the_writers_own_key_order() -> None:
+    # Postgres stores "type" last; copied like that, the writer left it out.
+    message = eve_ai.format_writer_message(
+        {
+            "PREVIOUS_PROFILE": {
+                "semantic_documents": [{"ref": None, "text": "x", "type": "skills"}],
+                "display": {"skills": [], "summary": "s"},
+            }
+        }
+    )
+    assert '{"type": "skills", "ref": null, "text": "x"}' in message
+    assert message.index('"summary"') < message.index('"skills": []')

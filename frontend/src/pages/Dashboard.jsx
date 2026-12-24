@@ -773,7 +773,10 @@ function Dashboard() {
   React.useEffect(() => {
     if (!candidateId || jobLink.loading) return;
     const chatSessionId = getChatSessionId();
-    if (jobLink.greetingDue) setEveGreeting(true);
+    // Eve reads a new resume or call before she writes, which can take a few
+    // seconds: show that she is typing instead of an empty chat.
+    let greeting = Boolean(jobLink.greetingDue);
+    if (greeting) setEveGreeting(true);
     axios
       .get(`${API}/candidate/${candidateId}/chat`, {
         params: { session_id: chatSessionId },
@@ -791,6 +794,8 @@ function Dashboard() {
           // Back after a break, or after a voice call made since the chat
           // started: Eve writes first. Best-effort; the restored conversation
           // stays usable if this fails.
+          greeting = true;
+          setEveGreeting(true);
           return axios
             .post(`${API}/candidate/${candidateId}/chat/opening`, null, {
               params: { session_id: chatSessionId },
@@ -808,6 +813,8 @@ function Dashboard() {
         }
         // No conversation yet: Eve writes her own first message from the
         // resume, voice call and profile instead of a fixed questionnaire.
+        greeting = true;
+        setEveGreeting(true);
         return axios
           .post(`${API}/candidate/${candidateId}/chat/opening`, null, {
             params: { session_id: chatSessionId },
@@ -831,7 +838,7 @@ function Dashboard() {
       })
       .catch(() => setOpeningFailed(true))
       .finally(() => {
-        if (jobLink.greetingDue) setEveGreeting(false);
+        if (greeting) setEveGreeting(false);
       });
     axios
       .get(`${API}/candidate/${candidateId}/chat/confirmation`, {
@@ -1684,7 +1691,8 @@ function Dashboard() {
       });
     }
     // Eve says what is new in the resume and asks about it, once.
-    askEveAboutCall();
+    setEveGreeting(true);
+    askEveAboutCall().finally(() => setEveGreeting(false));
   }, [refreshProfile, refreshDocuments, fetchJobs, askEveAboutCall]);
 
   const handleCertUploaded = React.useCallback((cert) => {
@@ -2097,7 +2105,8 @@ function Dashboard() {
                   if (voiceSeq) latest = (await waitForProfileRefresh({ seq: voiceSeq, refresh: refreshProfile })) || latest;
                   const completed = isVoiceIntakeCompleteStatus(latest?.voice_intake_resume?.status);
                   saveOnboardingState({ ...loadOnboardingState(), voiceIntakeCompleted: completed });
-                  askEveAboutCall();
+                  setEveGreeting(true);
+                  askEveAboutCall().finally(() => setEveGreeting(false));
                 }}
               />
             </div>

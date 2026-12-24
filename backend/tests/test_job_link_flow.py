@@ -213,7 +213,9 @@ def _use_chat(monkeypatch, candidate, answers=(), *, question="Which city?"):
         return candidate
 
     async def context(_candidate_id):
-        return SimpleNamespace(candidate_name=candidate["name"], history=[])
+        return eve_v3.ChatContext(
+            "base", [], "", eve_v3.KnownFacts(), candidate_name=candidate["name"]
+        )
 
     async def ask(*_args, **_kwargs):
         return question, set()

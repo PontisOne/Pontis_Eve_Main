@@ -12,6 +12,20 @@ from app.chat import eve_v3
 from app.profile import command_planner, command_service, commands
 from app.profile.command_service import CommandOutcome
 
+
+@pytest.mark.parametrize(
+    ("sent", "saved"),
+    [("false", False), ("no", False), (False, False), ("true", True), (True, True)],
+)
+def test_a_no_to_relocating_is_never_saved_as_a_yes(sent: Any, saved: bool) -> None:
+    planned = {"op": "set_field", "field": "willing_to_relocate", "value": sent}
+    command = commands.resolve(planned, {"willing_to_relocate": None})
+    assert command.op["value"] is saved
+    preferences: dict[str, Any] = {}
+    commands.apply_to_preferences(preferences, command.op)
+    assert preferences["willing_to_relocate"] is saved
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -1493,7 +1507,6 @@ def test_replace_spans_point_at_each_inserted_text() -> None:
     assert text == "Bug Labs and bug Labs"
     assert spans == [[0, "Bug"]]
     assert commands.undo_spans(text, spans, "Bug Labs") == "Bug and bug Labs"
-
 
 
 # ---------------------------------------------------------------------------

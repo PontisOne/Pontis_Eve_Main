@@ -21,7 +21,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any
 
 from sqlalchemy import text
@@ -30,6 +30,8 @@ from app.profile import (
     command_service,
     eve_ai,
     eve_context,
+    eve_memory,
+    private_matters,
     resume_update,
     role_evidence,
     story_review,
@@ -494,6 +496,169 @@ def merge_certifications(
     return output, list(tombstones.values())
 
 
+def sources_read(candidate: dict[str, Any], voice: str) -> dict[str, str]:
+    """Which resume and which calls a planner run has read."""
+    return {
+        "resume": role_evidence.voice_fingerprint(
+            eve_context.resume_identity_text(candidate)
+        ),
+        "voice": role_evidence.voice_fingerprint(voice),
+    }
+
+
+async def _load_memory(candidate_id: str) -> eve_memory.Memory | None:
+    try:
+        return await eve_memory.load(_deps().session_factory, candidate_id)
+    except Exception:
+        logger.warning("[eve-runner] memory unavailable", exc_info=True)
+        return None
+
+
+async def _absorb_plan(
+    candidate_id: str, plan: dict[str, Any], read: dict[str, str]
+) -> eve_memory.Memory | None:
+    """Fold a planner run into Eve's memory; best-effort, never fails the run."""
+    now = datetime.now(UTC)
+    for item in plan.get("items") or []:
+        item.pop("quote", None)  # their words, private ones too, are not kept
+    try:
+        return await eve_memory.update(
+            _deps().session_factory,
+            candidate_id,
+            lambda memory: eve_memory.absorb_plan(memory, plan, read, now),
+        )
+    except Exception:
+        logger.warning(
+            "[eve-runner] memory update failed candidate=%s",
+            candidate_id,
+            exc_info=True,
+        )
+        return None
+
+
+def _review_inputs(
+    candidate: dict[str, Any],
+    *,
+    voice: str,
+    chat_messages: list[dict[str, str]],
+    role_evaluation: dict[str, Any] | None,
+    memory: eve_memory.Memory | None,
+) -> dict[str, Any]:
+    """Everything the question planner reads about a candidate.
+
+    It reads the profile as last saved; after a new resume, the new resume's
+    own dates instead.
+    """
+    raw = _as_dict(candidate.get("raw_data"))
+    resume_is_new = sources_read(candidate, voice)["resume"] != str(
+        _as_dict(raw.get("eve_ai")).get("writer_resume_fingerprint") or ""
+    )
+    writer = None if resume_is_new else _as_dict(raw.get("profile_writer"))
+    return {
+        "TODAY": date.today().isoformat(),
+        "RESUME": {"resume_text": eve_context.resume_text(candidate)},
+        "PROFILE": _as_dict(_as_dict(writer).get("display")),
+        "TIMELINE_FACTS": story_review.candidate_timeline(candidate, writer),
+        # The planner decides which of these are still worth asking, so the
+        # chat has one list of questions instead of several.
+        "WRITER_CHECKS": _as_dict(writer).get("to_confirm") or [],
+        "ROLE_GAPS": {
+            key: value
+            for key, value in (role_evaluation or {}).items()
+            if key in {"role", "missing", "partially_demonstrated", "underrepresented"}
+        },
+        "EVE_MEMORY": eve_memory.for_planner(memory) if memory else {},
+        "VOICE_TRANSCRIPT": eve_context.keep_newest(
+            voice, eve_context.VOICE_TRANSCRIPT_BUDGET
+        ),
+        "CHAT_TRANSCRIPT": eve_context.keep_newest(
+            eve_context.chat_transcript(chat_messages),
+            eve_context.CHAT_TRANSCRIPT_BUDGET,
+        ),
+    }
+
+
+async def _tick_missed_answers(
+    plan: dict[str, Any], voice: str, chat_messages: list[dict[str, str]]
+) -> None:
+    transcript = f"{voice}\n{eve_context.chat_transcript(chat_messages)}"
+    client, model = _deps().client, _deps().model
+    # When it fails, absorb_plan keeps a mark so the next run looks again.
+    plan["incomplete"] = not await story_review.tick_missed_answers(
+        client, model, plan, transcript
+    )
+    await story_review.drop_wrong_answers(client, model, plan, transcript)
+
+
+# One reading per candidate at a time, shared by every request that needs it.
+_readings: dict[str, asyncio.Task[eve_memory.Memory | None]] = {}
+
+
+async def _read_candidate(candidate_id: str) -> eve_memory.Memory | None:
+    """Read the resume, every call and the chat, and write Eve's question sheet."""
+    deps = _deps()
+    candidate = await deps.get_candidate_row(candidate_id)
+    voice = await eve_context.load_voice_transcript(deps.session_factory, candidate_id)
+    chat_messages, _ = await eve_context.load_chat_history(
+        deps.session_factory, candidate_id
+    )
+    plan = await story_review.run_story_review(
+        deps.client,
+        deps.model,
+        _review_inputs(
+            candidate,
+            voice=voice,
+            chat_messages=chat_messages,
+            role_evaluation=None,
+            memory=await _load_memory(candidate_id),
+        ),
+    )
+    await _tick_missed_answers(plan, voice, chat_messages)
+    return await _absorb_plan(candidate_id, plan, sources_read(candidate, voice))
+
+
+def _reading_done(candidate_id: str, task: asyncio.Task[Any]) -> None:
+    _readings.pop(candidate_id, None)
+    if not task.cancelled():
+        # Retrieved here because nobody may be waiting for it any more.
+        task.exception()
+
+
+async def ensure_memory(
+    candidate_id: str, *, wait_seconds: float
+) -> tuple[eve_memory.Memory | None, bool]:
+    """Eve's memory, after she has read the latest resume and call.
+
+    Returns ``(memory, fresh)``. When she has not read them yet this waits for
+    the reading, up to ``wait_seconds``; past that the reading goes on in the
+    background and the last memory, if any, is returned as not fresh.
+    """
+    deps = _deps()
+    memory = await _load_memory(candidate_id)
+    candidate = await deps.get_candidate_row(candidate_id)
+    voice = await eve_context.load_voice_transcript(deps.session_factory, candidate_id)
+    if memory is not None and memory["read"] == sources_read(candidate, voice):
+        return memory, True
+    task = _readings.get(candidate_id)
+    if task is None:
+        task = asyncio.create_task(_read_candidate(candidate_id))
+        _readings[candidate_id] = task
+        task.add_done_callback(lambda done: _reading_done(candidate_id, done))
+    try:
+        read = await asyncio.wait_for(asyncio.shield(task), wait_seconds)
+    except TimeoutError:
+        logger.info("[eve-runner] reading still running candidate=%s", candidate_id)
+        return memory, False
+    except Exception as error:
+        logger.warning(
+            "[eve-runner] reading failed candidate=%s error=%s",
+            candidate_id,
+            type(error).__name__,
+        )
+        return memory, False
+    return (read, True) if read is not None else (memory, False)
+
+
 async def run_latest(candidate_id: str) -> None:
     """Run the analyst and writer for the candidate's newest requested sequence."""
     deps = _deps()
@@ -574,28 +739,14 @@ async def run_latest(candidate_id: str) -> None:
         else None
     )
 
-    # The story reviewer runs alongside the writer, so it reads the profile
-    # as last saved; after a new resume, the new resume's own dates instead.
-    resume_is_new = resume_fingerprint != str(
-        _as_dict(raw.get("eve_ai")).get("writer_resume_fingerprint") or ""
+    memory = await _load_memory(candidate_id)
+    review_inputs = _review_inputs(
+        candidate,
+        voice=voice,
+        chat_messages=chat_messages,
+        role_evaluation=cached_role_evaluation,
+        memory=memory,
     )
-    timeline_writer = None if resume_is_new else previous_writer
-    review_inputs = {
-        "TODAY": date.today().isoformat(),
-        "RESUME": inputs["RESUME"],
-        "PROFILE": _as_dict(_as_dict(timeline_writer).get("display")),
-        "TIMELINE_FACTS": story_review.candidate_timeline(candidate, timeline_writer),
-        # The planner decides which of these are still worth asking, so the
-        # chat has one list of questions instead of several.
-        "WRITER_CHECKS": _as_dict(timeline_writer).get("to_confirm") or [],
-        "ROLE_GAPS": {
-            key: value
-            for key, value in (cached_role_evaluation or {}).items()
-            if key in {"role", "missing", "partially_demonstrated", "underrepresented"}
-        },
-        "VOICE_TRANSCRIPT": inputs["VOICE_TRANSCRIPT"],
-        "CHAT_TRANSCRIPT": inputs["CHAT_TRANSCRIPT"],
-    }
 
     analyst: dict[str, Any] | None = None
     writer: dict[str, Any] | None = None
@@ -623,6 +774,14 @@ async def run_latest(candidate_id: str) -> None:
         )
     else:
         review = review_result
+        if review and (
+            (memory or {}).get("read") != sources_read(candidate, voice)
+            or (memory or {}).get("unread")
+        ):
+            # A new resume or call, or a message that could not be read: look
+            # once more for answers the plan missed.
+            await _tick_missed_answers(review, voice, chat_messages)
+        await _absorb_plan(candidate_id, review or {}, sources_read(candidate, voice))
     if isinstance(analyst_result, BaseException):
         errors.append(f"analyst: {type(analyst_result).__name__}")
         logger.warning(
@@ -672,6 +831,12 @@ async def run_latest(candidate_id: str) -> None:
         # A replaced resume never drops a role or skill on its own: it stays
         # until the candidate tells Eve to remove it.
         resume_update.keep_unconfirmed(writer, previous_writer, raw)
+        chat_said = eve_context.chat_transcript(chat_messages)
+        private_matters.scrub_profile(
+            writer,
+            eve_context.resume_text(candidate),
+            story_review.spoken_by_them(f"{voice}\n{chat_said}").splitlines(),
+        )
     if isinstance(role_evaluation, BaseException):
         role_evaluation = None
 
@@ -1110,7 +1275,8 @@ async def _save(
             if role_evaluation is not None:
                 eve_ai_patch["role_evaluation"] = role_evaluation
             if story_review is not None:
-                eve_ai_patch["story_review"] = story_review
+                # The facts live in Eve's memory, without anything private.
+                eve_ai_patch["story_review"] = {**story_review, "facts": []}
             if analyst is not None:
                 # The analyst guides Eve's questions only. Profile strength is
                 # computed from the saved profile (app.profile.profile_meter).

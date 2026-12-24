@@ -53,6 +53,17 @@ _VERB = re.compile(
     rf"\b(?P<verb>{_ADD_VERBS}|{_REMOVE_VERBS}|{_CHANGE_VERBS})\b", re.IGNORECASE
 )
 
+_REMOVES = re.compile(rf"\b(?:{_REMOVE_VERBS})\b", re.IGNORECASE)
+
+
+def asks_for_edit(message: str) -> bool:
+    return bool(_VERB.search(message))
+
+
+def asks_removal(message: str) -> bool:
+    return bool(_REMOVES.search(message))
+
+
 # (field key, pattern, plural noun, singular noun). Order matters: the first
 # field mentioned in the message is the one asked about.
 _FIELDS: tuple[tuple[str, str, str, str], ...] = (

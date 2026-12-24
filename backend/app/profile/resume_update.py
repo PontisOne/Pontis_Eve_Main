@@ -478,6 +478,12 @@ OPENING_INSTRUCTION = (
     "message about it: in one short line say what is new (name the single most "
     "important new thing), then ask one short question about it."
 )
+# When a question of Eve's is still waiting for an answer.
+OPENING_INSTRUCTION_NO_QUESTION = (
+    "The candidate has just replaced their resume with a new one. Write your "
+    "message about it: in one short line say what is new (name the single most "
+    "important new thing). Ask nothing about the resume yet."
+)
 
 
 # ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ chat turn, and the chat raises the open items one at a time.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -21,7 +22,7 @@ from collections.abc import Callable
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.profile import eve_ai, eve_prompts
 
@@ -34,8 +35,10 @@ MAX_FACTS = 6
 MAX_OWN_ITEMS = 4
 MAX_CHECK_ITEMS = 2
 MAX_ROLE_ITEMS = 2
+# Profile details already on Eve's sheet, sent back with a new status.
+MAX_PROFILE_ITEMS = 8
 MAX_PREPARED_IN_NOTES = 3
-REVIEW_MAX_TOKENS = (3000, 4500)
+REVIEW_MAX_TOKENS = (6000, 8000)
 # A stored review with this version is a full question plan; older ones
 # covered the story only, and the chat then falls back to its own list.
 PLAN_VERSION = 2
@@ -54,13 +57,13 @@ SEARCH_TOPICS: tuple[tuple[str, str, str, int], ...] = (
         "where they are based",
         "the city and country they live in",
         "Which city are you based in right now?",
-        2,
+        1,
     ),
     (
         "work mode",
         "remote, hybrid or on-site",
         "What setup suits you best: remote, hybrid or in the office?",
-        2,
+        1,
     ),
     (
         "work authorization",
@@ -85,13 +88,13 @@ SEARCH_TOPICS: tuple[tuple[str, str, str, int], ...] = (
         "availability",
         "when they could start, or their notice period",
         "How soon could you start something new?",
-        3,
+        1,
     ),
     (
         "pay expectation",
         "the pay they are aiming for",
         "What pay are you aiming for in your next role?",
-        3,
+        1,
     ),
     (
         "employment type",
@@ -126,7 +129,7 @@ FACT_KINDS = (
     "overlap",
     "short_role",
 )
-ITEM_KINDS = (*FACT_KINDS, "own", "search", "check", "role")
+ITEM_KINDS = (*FACT_KINDS, "own", "search", "check", "role", "profile")
 ItemKind = Literal[
     "gap_between_roles",
     "gap_after_education",
@@ -137,8 +140,12 @@ ItemKind = Literal[
     "search",
     "check",
     "role",
+    "profile",
 ]
-ItemStatus = Literal["pending", "answered", "declined"]
+# "unclear" is a detail heard on the call that the transcript left in doubt:
+# Eve checks what she heard instead of asking as if it was never said.
+ItemStatus = Literal["pending", "unclear", "answered", "declined"]
+OPEN_STATUSES = frozenset({"pending", "unclear"})
 
 _MONTH_NUMBERS = {
     name[:3].lower(): index + 1 for index, name in enumerate(eve_ai._MONTHS)
@@ -154,7 +161,24 @@ _IN_PROGRESS = re.compile(r"\b(pursuing|expected|ongoing|present|current|now)\b"
 _DATE_QUESTION = re.compile(
     r"\b(overlap\w*|gaps?|same time|fit(?:ted)? together|concurrent\w*|"
     r"simultaneous\w*|at once|time off|break in|unaccounted|"
-    r"missing (?:time|months|years)|timeline|dates? (?:line|match|add))\b",
+    r"missing (?:time|months|years)|timeline|dates? (?:line|match|add)|"
+    r"(?:end|start|last|finish|joining|exit) (?:date|day)|"
+    r"(?:doing|up to) (?:between|after|before)|"
+    r"(?:exact|which|what) (?:month|year)s?)\b",
+    re.I,
+)
+# Pay, the role they want and the like have one question each, the search
+# topic's own: an extra question about one would ask the same thing twice.
+_SEARCH_QUESTION = re.compile(
+    r"\b(?:salary|ctc|lakhs?|lpa|compensation|pay (?:expectation|range|figure)|"
+    r"notice period|why (?:are )?you(?:'re)? (?:now )?(?:looking|leaving)|"
+    r"(?:are you|you(?:'re| are)) (?:targeting|aiming for)|"
+    r"relocat\w*|hybrid|on-?site|work mode|"
+    r"right to work|work (?:authori[sz]ation|permit)|visa|sponsorship|"
+    r"(?:work|working) (?:abroad|outside|overseas)|"
+    r"when (?:could|can|would) you (?:start|join)|"
+    r"target (?:title|role|track)|aiming for|"
+    r"(?:title|role|track)s? (?:do you want|are you (?:after|looking|targeting)))\b",
     re.I,
 )
 
@@ -164,6 +188,25 @@ def is_date_question(item: Any) -> bool:
     observation = _text(_field(item, "observation"))
     ask = _text(_field(item, "ask"))
     return bool(_DATE_QUESTION.search(f"{observation} {ask}"))
+
+
+def repeats_a_search_question(item: Any) -> bool:
+    return bool(_SEARCH_QUESTION.search(_text(_field(item, "ask"))))
+
+
+# An edit they asked for is done, and how they put something in the chat is
+# not worth a question of its own.
+_ABOUT_THE_CHAT = re.compile(
+    r"\b(?:remov(?:e|ed|ing)|delet(?:e|ed|ing)|you (?:first |earlier )?said)\b", re.I
+)
+
+
+def is_about_the_chat(item: Any) -> bool:
+    return bool(
+        _ABOUT_THE_CHAT.search(
+            f"{_text(_field(item, 'observation'))} {_text(_field(item, 'ask'))}"
+        )
+    )
 
 
 def _field(item: Any, name: str) -> Any:
@@ -376,6 +419,12 @@ def _finished(study: dict[str, Any]) -> str:
     return str(study["end"] // 12 if study["end"] % 12 else study["end"] // 12 - 1)
 
 
+def _fact_key(kind: str, *names: str) -> str:
+    """An id for a date fact that survives a corrected date."""
+    parts = [re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") for name in names]
+    return f"{kind}:{'>'.join(part[:30] for part in parts)}"
+
+
 def _gap_fact(
     previous: dict[str, Any], following: dict[str, Any], start: int, end: int
 ) -> dict[str, Any]:
@@ -423,6 +472,11 @@ def _gap_fact(
             )
     return {
         "id": f"{kind}:{start}:{end}",
+        "key": _fact_key(
+            kind,
+            previous["credential"] if previous.get("is_study") else previous["org"],
+            following["credential"] if following.get("is_study") else following["org"],
+        ),
         "kind": kind,
         "anchor": end,
         "observation": observation,
@@ -489,6 +543,7 @@ def timeline_facts(
             facts.append(
                 {
                     "id": f"not_working_now:{last['end']}",
+                    "key": _fact_key("not_working_now", last["org"]),
                     "kind": "not_working_now",
                     "anchor": now,
                     "observation": observation,
@@ -505,6 +560,9 @@ def timeline_facts(
                 facts.append(
                     {
                         "id": f"overlap:{first['start']}:{second['start']}",
+                        "key": _fact_key(
+                            "overlap", *sorted((first["org"], second["org"]))
+                        ),
                         "kind": "overlap",
                         "anchor": min(first["end"], second["end"]),
                         "observation": (
@@ -556,6 +614,7 @@ def timeline_facts(
             facts.append(
                 {
                     "id": f"short_role:{role['start']}:{role['end']}",
+                    "key": _fact_key("short_role", role["org"]),
                     "kind": "short_role",
                     "anchor": role["end"],
                     "observation": observation,
@@ -606,12 +665,30 @@ class StoryItem(BaseModel):
     ask: str = Field(max_length=300)
     status: ItemStatus
     priority: int = Field(ge=1, le=3)
+    # What they said, when answered: the chat keeps it and never asks again.
+    answer: str = Field(default="", max_length=600)
+    # The words that give the answer, copied from the resume, call or chat.
+    quote: str = Field(default="", max_length=1000)
+    # The answer is a private matter: only "Personal reason" is kept of it.
+    personal: bool = False
+
+
+class StoryFact(BaseModel):
+    """One detail the candidate gave on the call or in the chat."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(max_length=600)
+    topic: str = Field(default="", max_length=120)
+    personal: bool = False
+    source: Literal["call", "chat"] = "call"
 
 
 class StoryReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     items: list[StoryItem]
+    facts: list[StoryFact] = Field(default_factory=list)
 
 
 STORY_REVIEW_SCHEMA = {
@@ -634,9 +711,17 @@ STORY_REVIEW_SCHEMA = {
                             "ask": {"type": "string"},
                             "status": {
                                 "type": "string",
-                                "enum": ["pending", "answered", "declined"],
+                                "enum": [
+                                    "pending",
+                                    "unclear",
+                                    "answered",
+                                    "declined",
+                                ],
                             },
                             "priority": {"type": "integer", "enum": [1, 2, 3]},
+                            "quote": {"type": "string"},
+                            "answer": {"type": "string"},
+                            "personal": {"type": "boolean"},
                         },
                         "required": [
                             "id",
@@ -646,12 +731,29 @@ STORY_REVIEW_SCHEMA = {
                             "ask",
                             "status",
                             "priority",
+                            "quote",
+                            "answer",
+                            "personal",
                         ],
                         "additionalProperties": False,
                     },
-                }
+                },
+                "facts": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string"},
+                            "topic": {"type": "string"},
+                            "personal": {"type": "boolean"},
+                            "source": {"type": "string", "enum": ["call", "chat"]},
+                        },
+                        "required": ["text", "topic", "personal", "source"],
+                        "additionalProperties": False,
+                    },
+                },
             },
-            "required": ["items"],
+            "required": ["items", "facts"],
             "additionalProperties": False,
         },
     },
@@ -677,6 +779,7 @@ def format_review_message(inputs: dict[str, Any]) -> str:
         if isinstance(item, dict) and _text(item.get("ask"))
     ]
     role_gaps = inputs.get("ROLE_GAPS") or {}
+    memory = inputs.get("EVE_MEMORY") or {}
     return (
         f"TODAY:\n{inputs.get('TODAY') or date.today().isoformat()}\n\n"
         f"RESUME:\n{eve_ai._resume_text(inputs.get('RESUME'))}\n\n"
@@ -688,20 +791,216 @@ def format_review_message(inputs: dict[str, Any]) -> str:
         "ROLE_GAPS:\n"
         f"{json.dumps(role_gaps, ensure_ascii=False, default=str) if role_gaps else ''}"
         "\n\n"
+        "EVE_MEMORY:\n"
+        f"{json.dumps(memory, ensure_ascii=False) if memory else ''}\n\n"
         f"VOICE_TRANSCRIPT:\n{eve_ai._text(inputs.get('VOICE_TRANSCRIPT'))}\n\n"
         f"CHAT_TRANSCRIPT:\n{eve_ai._text(inputs.get('CHAT_TRANSCRIPT'))}"
     )
 
 
+PERSONAL_ANSWER = "Personal reason"
+# A second lock on private matters, should the model miss one.
+PRIVATE_MATTER = re.compile(
+    r"\b(?:mother|father|mom|mum|dad|parents?|wife|husband|son|daughter|baby)\b"
+    r"|\bpregnan|\bmiscarriage|\bdivorce|\bpassed away\b|\bfuneral\b"
+    r"|\b(?:was|is|were|fell|been|got|am) (?:ill|sick)\b|\bmy (?:illness|surgery)\b"
+    r"|\b(?:health|medical|family) (?:issue|problem|reason|condition|emergency)"
+    r"|\b(?:had|have|having|diagnosed with|recover\w* from|battl\w+) (?:\w+ )?"
+    r"(?:cancer|depression|anxiety|covid|surgery|illness)\b",
+    re.I,
+)
+
+
+MEDICAL = re.compile(
+    r"\b(?:cancer|depress|anxiety|illness|disease|surgery|hospital|treatment|therapy"
+    r"|disab|religio|caste|marriage|married)",
+    re.I,
+)
+
+
+_YES_OR_NO = re.compile(
+    r"\W*(?:(?P<yes>yes|yeah|yep|sure)|(?P<no>no|nope|nah))\b", re.I
+)
+
+
+def plain_yes_or_no(words: str) -> str:
+    """The yes or no they opened with, without the reason that followed."""
+    found = _YES_OR_NO.match(words)
+    return "" if found is None else "Yes" if found["yes"] else "No"
+
+
+def kept_answer(answer: str, *, kind: str, personal: bool, quote: str = "") -> str:
+    """The answer as Eve remembers it, without anything private.
+
+    A search detail given with a private reason keeps its plain part: "no" to
+    moving still matters for matching, the reason does not. When the model
+    hid such a detail for no reason ("my house is here"), ``quote`` gives it.
+    """
+    answer = answer.strip()
+    if (
+        kind == "search"
+        and quote
+        and answer == PERSONAL_ANSWER
+        and not PRIVATE_MATTER.search(quote)
+        and not MEDICAL.search(quote)
+    ):
+        return " ".join(quote.split())
+    if kind == "search" and (
+        answer == PERSONAL_ANSWER or PRIVATE_MATTER.search(answer)
+    ):
+        return plain_yes_or_no(quote or answer) or PERSONAL_ANSWER
+    if PRIVATE_MATTER.search(answer) or (personal and kind != "search"):
+        return PERSONAL_ANSWER
+    return answer or (PERSONAL_ANSWER if personal else "")
+
+
+def quoted(quote: str, source: str) -> bool:
+    """Whether the words were really said, ignoring case and punctuation."""
+
+    def plain(value: str) -> str:
+        return " ".join(re.findall(r"\w+", value.lower()))
+
+    words = plain(quote)
+    return bool(words) and f" {words} " in f" {plain(source)} "
+
+
+_INAUDIBLE = re.compile(r"[\[(<]\s*(?:inaudible|unclear|unintelligible)", re.I)
+
+
+# What a model writes when there was no answer after all.
+_NO_ANSWER = re.compile(
+    r"^\W*(?:(?:not|none|never|no)\s+(?:\w+\s+)?(?:mentioned|answered|addressed|"
+    r"specified|given|stated|provided|discussed|asked|known|clear)|unknown|"
+    r"(?:did|does|do|has|have)(?:\s+not|n't)\s+(?:\w+\s+)?(?:mention|say|answer|"
+    r"specify|state|address|give|gave)\w*|"
+    r"unspecified|unclear|n/?a)\b",
+    re.I,
+)
+
+
+_UNITS = r"one|two|three|four|five|six|seven|eight|nine"
+_AMOUNT = re.compile(
+    rf"\d[\d,.]*|\b(?:(?:twen|thir|for|fif|six|seven|eigh|nine)ty(?:[ -](?:{_UNITS}))?|"
+    rf"\w*teen|ten|eleven|twelve|{_UNITS})\b",
+    re.I,
+)
+
+
+def _clear_amount(item: Any) -> bool:
+    """One whole number and nothing cut out: "above eighteen lakhs"."""
+    return (
+        _text(item.topic) == "pay expectation"
+        and not _BRACKETS.search(item.quote)
+        and len(_AMOUNT.findall(item.quote)) == 1
+    )
+
+
+MAX_HEARD_CHARS = 80
+_BRACKETS = re.compile(r"\W*[\[(<][^\])>]*[\])>]\W*")
+
+
+# These two are known only from words about them: "senior React roles" says
+# nothing about full-time.
+_NAMES_IT = {
+    "search:employment type": re.compile(
+        r"full|part|permanent|contract|freelanc|intern|temp|consult|gig|any|"
+        r"either|both",
+        re.I,
+    ),
+    "search:work mode": re.compile(
+        r"remote|home|wfh|hybrid|office|site|days|any|flexib|either|both", re.I
+    ),
+}
+
+
+def names_it(question_id: str, quote: str) -> bool:
+    words = _NAMES_IT.get(question_id)
+    return words is None or bool(words.search(quote))
+
+
+def spoken_by_them(transcript: str) -> str:
+    """Only the candidate's own lines of a call or chat transcript."""
+    return "\n".join(
+        line
+        for line in transcript.splitlines()
+        if line.startswith(("Caller:", "Candidate:"))
+    )
+
+
+EMPLOYMENT_ID = "search:employment type"
+
+
+def _says_what_they_want(item: StoryItem, said: str) -> bool:
+    """Whether the quote is about its topic; true for topics not checked here.
+
+    A past job marked "Full-time" on the resume is not what they want next.
+    """
+    if item.kind != "search":
+        return True
+    question_id = search_id(_text(item.topic) or item.id.removeprefix("search:"))
+    if question_id == EMPLOYMENT_ID and not quoted(item.quote, said):
+        return False
+    return names_it(question_id, item.quote)
+
+
+def ground_answers(items: list[StoryItem], inputs: dict[str, Any]) -> None:
+    """Keep an answer only with words that really give it.
+
+    A question the planner ticked without the candidate's own words, or a
+    line of the resume, stays open. Words the recording did not catch are
+    checked with the candidate.
+    """
+    said = "\n".join(
+        spoken_by_them(eve_ai._text(inputs.get(key)))
+        for key in ("VOICE_TRANSCRIPT", "CHAT_TRANSCRIPT")
+    )
+    source = "\n".join(
+        [
+            eve_ai._resume_text(inputs.get("RESUME")),
+            json.dumps(inputs.get("PROFILE") or {}, ensure_ascii=False, default=str),
+            said,
+        ]
+    )
+    for item in items:
+        if item.status in {"answered", "declined"} and (
+            not quoted(item.quote, source) or _NO_ANSWER.search(item.answer)
+        ):
+            item.status, item.answer, item.personal = "pending", "", False
+        elif item.status == "answered" and not _says_what_they_want(item, said):
+            item.status, item.answer, item.personal = "pending", "", False
+        elif item.status == "answered" and _INAUDIBLE.search(item.quote):
+            item.status = "unclear"
+        if item.status == "unclear" and quoted(item.quote, source):
+            if _clear_amount(item):
+                item.status = "answered"
+                item.answer = item.answer.strip() or item.quote.strip()
+                continue
+            # Eve says back what was heard, not the planner's guess at it.
+            heard = " ".join(_BRACKETS.sub(" ... ", item.quote).split())
+            if len(heard) <= MAX_HEARD_CHARS:
+                item.answer = heard
+
+
+def _plain_observation(item: StoryItem) -> str:
+    seen = item.observation.strip()
+    return "" if PRIVATE_MATTER.search(seen) else seen
+
+
 def _entry(item: StoryItem, **overrides: Any) -> dict[str, Any]:
+    answer = kept_answer(
+        item.answer, kind=item.kind, personal=item.personal, quote=item.quote
+    )
     entry = {
         "id": item.id,
         "kind": item.kind,
         "topic": "",
-        "observation": item.observation.strip(),
+        "observation": _plain_observation(item),
         "ask": item.ask.strip(),
         "status": item.status,
         "priority": item.priority,
+        **({"answer": answer} if answer else {}),
+        # Only for ``drop_wrong_answers``, which takes it off again.
+        **({"quote": item.quote} if item.status == "answered" else {}),
     }
     entry.update(overrides)
     return entry
@@ -718,8 +1017,17 @@ def merge_review(
     and from the role gaps are kept up to a cap, never one about dates.
     """
     facts_by_id = {fact["id"]: fact for fact in facts}
+
+    def key_of(fact: dict[str, Any]) -> dict[str, str]:
+        return {"key": fact["key"]} if fact.get("key") else {}
+
     topics = {topic: (ask, priority) for topic, _about, ask, priority in SEARCH_TOPICS}
-    caps = {"own": MAX_OWN_ITEMS, "check": MAX_CHECK_ITEMS, "role": MAX_ROLE_ITEMS}
+    caps = {
+        "own": MAX_OWN_ITEMS,
+        "check": MAX_CHECK_ITEMS,
+        "role": MAX_ROLE_ITEMS,
+        "profile": MAX_PROFILE_ITEMS,
+    }
     counts = dict.fromkeys(caps, 0)
     merged: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -731,8 +1039,9 @@ def merge_review(
             merged.append(
                 _entry(
                     item,
-                    observation=item.observation.strip() or fact["observation"],
+                    observation=_plain_observation(item) or fact["observation"],
                     ask=item.ask.strip() or fact["ask"],
+                    **key_of(fact),
                 )
             )
             seen.add(item.id)
@@ -753,6 +1062,7 @@ def merge_review(
             continue
         if (
             item.kind in caps
+            and (item.kind != "profile" or item.id.startswith("profile:"))
             and counts[item.kind] < caps[item.kind]
             and item.id not in seen
             and item.id not in facts_by_id
@@ -760,6 +1070,8 @@ def merge_review(
             and item.observation.strip()
             and item.ask.strip()
             and not is_date_question(item)
+            and not repeats_a_search_question(item)
+            and not is_about_the_chat(item)
         ):
             merged.append(_entry(item))
             counts[item.kind] += 1
@@ -775,6 +1087,7 @@ def merge_review(
                     "ask": fact["ask"],
                     "status": "pending",
                     "priority": _fallback_priority(fact["kind"]),
+                    **key_of(fact),
                 }
             )
     for topic, about, ask, priority in SEARCH_TOPICS:
@@ -795,6 +1108,204 @@ def merge_review(
     return merged
 
 
+class FoundAnswer(BaseModel):
+    id: str = Field(max_length=120)
+    quote: str = Field(max_length=1000)
+    answer: str = Field(max_length=600)
+    personal: bool = False
+
+
+class FoundAnswers(BaseModel):
+    answers: list[FoundAnswer] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _tolerate(cls, value: Any) -> Any:
+        """One odd entry never costs the answers beside it."""
+        rows = value.get("answers") if isinstance(value, dict) else None
+        found = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or not row.get("id") or not row.get("quote"):
+                continue
+            quote = str(row["quote"])
+            found.append(
+                {
+                    "id": str(row["id"])[:120],
+                    "quote": quote[:1000],
+                    "answer": str(row.get("answer") or quote)[:600],
+                    "personal": row.get("personal") in (True, "true"),
+                }
+            )
+        return {"answers": found}
+
+
+async def tick_missed_answers(
+    client: Any, model: str, plan: dict[str, Any], transcript: str
+) -> bool:
+    """Close plan items the candidate already answered but the planner left open.
+
+    One reading that writes the whole plan misses answers given in passing. A
+    second one, with nothing to do but look for them, finds them. An answer
+    counts only with words the candidate really said. False when it could not
+    be done: the plan is then as it was, and the call has to be read again.
+    """
+    pending = {
+        item["id"]: item for item in plan["items"] if item["status"] == "pending"
+    }
+    spoken = spoken_by_them(transcript)
+    if not pending or not spoken:
+        return True
+    about = {topic: meaning for topic, meaning, _ask, _priority in SEARCH_TOPICS}
+    questions = [
+        {
+            "id": item["id"],
+            # A search question is judged by its topic: the planner may have
+            # worded it to ask for more than the search needs.
+            **(
+                {"about": about[item["topic"]]}
+                if item["topic"] in about
+                else {"about": item["observation"], "ask": item["ask"]}
+            ),
+        }
+        for item in pending.values()
+    ]
+    found: FoundAnswers | None = None
+    for attempt in range(2):
+        try:
+            response = await client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": eve_prompts.ANSWER_CHECK_PROMPT},
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {"QUESTIONS": questions, "TRANSCRIPT": transcript},
+                            ensure_ascii=False,
+                        ),
+                    },
+                ],
+                temperature=0,
+                max_tokens=3000,
+                reasoning_effort=None,
+                response_format={"type": "json_object"},
+            )
+            found = FoundAnswers.model_validate(eve_ai._json_content(response))
+            break
+        except Exception as error:  # provider, parse and validation failures alike
+            logger.warning(
+                "[eve-ai] answer_check_failed attempt=%d error=%s",
+                attempt + 1,
+                type(error).__name__,
+            )
+    if found is None:
+        return False
+    for answer in found.answers:
+        item = pending.get(answer.id)
+        if (
+            item is None
+            or not quoted(answer.quote, spoken)
+            or _INAUDIBLE.search(answer.quote)
+            or _NO_ANSWER.search(answer.answer)
+            or not names_it(answer.id, answer.quote)
+        ):
+            continue
+        item["status"] = "answered"
+        item["answer"] = kept_answer(
+            answer.answer,
+            kind=item["kind"],
+            personal=answer.personal,
+            quote=answer.quote,
+        )
+        item["quote"] = answer.quote
+    return True
+
+
+class AnswerCheck(BaseModel):
+    id: str
+    answers: bool = True
+
+
+class AnswerChecks(BaseModel):
+    checks: list[AnswerCheck] = Field(default_factory=list)
+
+
+def _line_before(quote: str, transcript: str) -> str:
+    """What was asked just before these words, so a short answer makes sense."""
+    lines = [line for line in transcript.splitlines() if line.strip()]
+    for index, line in enumerate(lines):
+        if quoted(quote, line):
+            return lines[index - 1] if index else ""
+    return ""
+
+
+async def drop_wrong_answers(
+    client: Any, model: str, plan: dict[str, Any], transcript: str
+) -> None:
+    """Reopen questions whose quoted words answer something else.
+
+    Real words are not enough: "thirty days notice" says nothing about a gap,
+    and a question ticked by mistake would never be asked. Best-effort: on
+    failure the plan stays as it is.
+    """
+    about = {topic: meaning for topic, meaning, _ask, _priority in SEARCH_TOPICS}
+    ticked = {
+        item["id"]: item
+        for item in plan["items"]
+        if item["status"] == "answered" and item.get("quote")
+    }
+    pairs = [
+        {
+            "id": item["id"],
+            "wants_to_know": about.get(item["topic"]) or item["ask"],
+            "said_before": _line_before(item["quote"], transcript),
+            "words": item["quote"],
+        }
+        for item in ticked.values()
+    ]
+    for item in plan["items"]:
+        item.pop("quote", None)
+    wrong = await _wrong_answers(client, model, pairs)
+    # Asking again for something they said is worse than a missed question, so
+    # one "no" is not enough: each is checked once more on its own.
+    second = await asyncio.gather(
+        *(
+            _wrong_answers(client, model, [pair])
+            for pair in pairs
+            if pair["id"] in wrong
+        )
+    )
+    for question_id in set().union(*second):
+        item = ticked[question_id]
+        item["status"] = "pending"
+        item.pop("answer", None)
+
+
+async def _wrong_answers(
+    client: Any, model: str, pairs: list[dict[str, Any]]
+) -> set[str]:
+    """The ids whose words answer something else; none when the check fails."""
+    if not pairs:
+        return set()
+    try:
+        response = await client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": eve_prompts.ANSWER_PROOF_PROMPT},
+                {"role": "user", "content": json.dumps(pairs, ensure_ascii=False)},
+            ],
+            temperature=0,
+            max_tokens=3000,
+            reasoning_effort=None,
+            response_format={"type": "json_object"},
+        )
+        result = AnswerChecks.model_validate(eve_ai._json_content(response))
+    except Exception as error:  # provider, parse and validation failures alike
+        logger.warning("[eve-ai] answer_proof_failed error=%s", type(error).__name__)
+        return set()
+    known = {pair["id"] for pair in pairs}
+    return {check.id for check in result.checks if not check.answers} & known
+
+
 async def run_story_review(
     client: Any, model: str, inputs: dict[str, Any]
 ) -> dict[str, Any]:
@@ -813,12 +1324,13 @@ async def run_story_review(
     )
     last_error: Exception | None = None
     response_format: dict[str, Any] = STORY_REVIEW_SCHEMA
+    prompt = eve_prompts.STORY_REVIEW_PROMPT
     for attempt, max_tokens in enumerate(REVIEW_MAX_TOKENS):
         try:
             response = await client.chat.completions.create(
                 model=model,
                 messages=[
-                    {"role": "system", "content": eve_prompts.STORY_REVIEW_PROMPT},
+                    {"role": "system", "content": prompt},
                     {"role": "user", "content": message},
                 ],
                 temperature=0.2,
@@ -827,6 +1339,7 @@ async def run_story_review(
                 response_format=response_format,
             )
             review = StoryReview.model_validate(eve_ai._json_content(response))
+            ground_answers(review.items, inputs)
         except Exception as error:  # provider, parse and validation failures alike
             last_error = error
             logger.warning(
@@ -835,6 +1348,9 @@ async def run_story_review(
                 type(error).__name__,
             )
             response_format = {"type": "json_object"}
+            prompt = eve_prompts.STORY_REVIEW_PROMPT + eve_ai.shape_in_words(
+                STORY_REVIEW_SCHEMA
+            )
             continue
         items = merge_review(facts, review.items)
         logger.info(
@@ -842,7 +1358,11 @@ async def run_story_review(
             len(items),
             sum(1 for item in items if item["status"] == "pending"),
         )
-        return {"version": PLAN_VERSION, "items": items}
+        return {
+            "version": PLAN_VERSION,
+            "items": items,
+            "facts": [fact.model_dump() for fact in review.facts],
+        }
     raise ValueError("story reviewer returned no valid result") from last_error
 
 
@@ -898,7 +1418,7 @@ def prepared_questions(
         kind = item.get("kind")
         if (
             kind in kinds
-            and item.get("status") == "pending"
+            and item.get("status") in OPEN_STATUSES
             and not (kind in {"own", "check"} and is_date_question(item))
         ):
             open_items.append(
