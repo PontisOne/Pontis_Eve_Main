@@ -361,3 +361,46 @@ def test_selected_job_actions_http_without_recommendation(monkeypatch, path, exp
         headers={"Authorization": "Bearer test"},
     )
     assert other.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["linkedin", "recruiter_link"])
+async def test_opportunities_lists_recruiter_requests_not_selected_job(
+    monkeypatch, source
+):
+    """A selected job is not recruiter interest, so only real requests appear."""
+    candidate = {
+        "id": "candidate-1",
+        "raw_data": {
+            "linkedin_apply_context": {"source": source, "job_id": "job-selected"}
+        },
+    }
+    request = {
+        **_selected_job("job-requested"),
+        "id": "request-1",
+        "request_status": "interested",
+        "recruiter_message": "Let's talk",
+        "candidate_response": None,
+        "candidate_response_at": None,
+    }
+
+    class _Requests:
+        async def execute(self, _statement, _params=None):
+            return _Result(rows=[request])
+
+    async def candidate_row(_candidate_id):
+        return candidate
+
+    monkeypatch.setattr(jobs_router, "_authorize_candidate", lambda *_args: None)
+    monkeypatch.setattr(jobs_router, "_get_candidate_row", candidate_row)
+    monkeypatch.setattr(jobs_router, "_roles_are_open", lambda _candidate: True)
+    monkeypatch.setattr(
+        jobs_router,
+        "SessionLocal",
+        lambda: _LinkedInSession(_Requests(), _selected_job()),
+    )
+
+    result = await jobs_router.get_opportunities("candidate-1", authorization="test")
+
+    assert [item["id"] for item in result] == ["request-1"]
+    assert result[0]["candidate_response"] is None
