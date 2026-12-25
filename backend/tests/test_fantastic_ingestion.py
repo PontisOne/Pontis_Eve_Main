@@ -445,3 +445,55 @@ def test_fantastic_upsert_error_log_preserves_postgres_diagnostics(caplog):
     assert "column=None" in message
     assert "id=fj-1" in message and "title='Backend Engineer'" in message
     assert "never logged" not in message
+
+
+@pytest.mark.asyncio
+async def test_scheduler_fantastic_title_filter_uses_existing_category_helper(monkeypatch):
+    """The scheduler must resolve the title helper before processing a feed row."""
+    from app.job_ingestion import scheduler
+
+    class Client:
+        config = types.SimpleNamespace(
+            countries=("India", "United States", "Canada", "Australia")
+        )
+        last_fetch_stats = {"fetched": 1, "pages_requested": 1, "requests_made": 1}
+
+        async def fetch_active_ats(self):
+            return [_record(title="AI Engineer")]
+
+        async def fetch_active_job_boards(self):
+            return []
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def rollback(self):
+            pass
+
+    async def lookup(*_args):
+        return None
+
+    async def upsert(*_args, **_kwargs):
+        pass
+
+    monkeypatch.setenv("FANTASTIC_ENABLED", "true")
+    monkeypatch.setattr(
+        "app.job_ingestion.connectors.fantastic.FantasticClient", Client
+    )
+    monkeypatch.setattr(scheduler, "_get_session_local", lambda: Session)
+    monkeypatch.setattr(
+        "app.job_ingestion.job_ingestion_service.find_existing_ats_job_by_id_or_url",
+        lookup,
+    )
+    monkeypatch.setattr(
+        "app.job_ingestion.job_ingestion_service.upsert_ats_job", upsert
+    )
+
+    result = await scheduler.sync_fantastic_jobs()
+
+    assert result["accepted_total"] == 1
+    assert result["rejected_title"] == 0

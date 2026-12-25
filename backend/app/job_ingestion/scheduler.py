@@ -853,7 +853,10 @@ async def _skill_split_backfill_tick() -> None:
 
 async def sync_fantastic_jobs() -> dict:
     """Sync both bounded Fantastic active feeds through the shared persistence path."""
-    from app.job_ingestion.connectors.fantastic import FantasticClient
+    from app.job_ingestion.connectors.fantastic import (
+        FantasticClient,
+        approved_job_title_category,
+    )
     from app.job_ingestion.job_ingestion_service import (
         find_existing_ats_job_by_id_or_url,
         upsert_ats_job,
