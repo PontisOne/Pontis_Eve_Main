@@ -21,7 +21,8 @@ FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN = 1000
 IST = ZoneInfo("Asia/Kolkata")
 # Run at 00:00, 06:00, 12:00, and 18:00 IST.
 SYNC_HOURS_IST = "0,6,12,18"
-FANTASTIC_SYNC_HOUR_IST = 6
+FANTASTIC_SYNC_HOUR_IST = 14
+THEIRSTACK_SYNC_HOUR_IST = 6
 
 
 def _scheduler_enabled() -> bool:
@@ -1226,8 +1227,13 @@ def _ats_sync_trigger() -> CronTrigger:
 
 
 def _fantastic_sync_trigger() -> CronTrigger:
-    """Return the daily Fantastic sync schedule at 06:00 IST."""
+    """Return the daily Fantastic sync schedule at 14:00 IST."""
     return CronTrigger(hour=FANTASTIC_SYNC_HOUR_IST, minute=0, second=0, timezone=IST)
+
+
+def _theirstack_sync_trigger() -> CronTrigger:
+    """Return the unchanged daily TheirStack sync schedule at 06:00 IST."""
+    return CronTrigger(hour=THEIRSTACK_SYNC_HOUR_IST, minute=0, second=0, timezone=IST)
 
 
 async def _durable_indexing_worker_tick() -> None:
@@ -1333,7 +1339,7 @@ def start_scheduler() -> None:
     if provider_enabled("theirstack"):
         _scheduler.add_job(
             _sync_theirstack_guarded,
-            trigger=_fantastic_sync_trigger(),
+            trigger=_theirstack_sync_trigger(),
             id="theirstack_job_sync",
             replace_existing=True,
         )

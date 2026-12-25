@@ -4,7 +4,12 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app.job_ingestion import scheduler
-from app.job_ingestion.scheduler import IST, _ats_sync_trigger, _fantastic_sync_trigger
+from app.job_ingestion.scheduler import (
+    IST,
+    _ats_sync_trigger,
+    _fantastic_sync_trigger,
+    _theirstack_sync_trigger,
+)
 
 
 def _next_run(startup_time: datetime) -> datetime:
@@ -62,7 +67,7 @@ def test_ats_sync_slots_are_exactly_six_hours_apart_in_ist():
     assert second_run - first_run == timedelta(hours=6)
 
 
-def test_fantastic_sync_schedule_runs_daily_at_six_in_ist():
+def test_fantastic_sync_schedule_runs_daily_at_two_pm_in_ist():
     trigger = _fantastic_sync_trigger()
     first_run = trigger.get_next_fire_time(
         None, datetime(2026, 9, 24, 0, 1, tzinfo=IST)
@@ -70,10 +75,17 @@ def test_fantastic_sync_schedule_runs_daily_at_six_in_ist():
     second_run = trigger.get_next_fire_time(first_run, first_run)
 
     assert trigger.timezone == IST
-    assert trigger.fields[5].__str__() == "6"
-    assert first_run == datetime(2026, 9, 24, 6, 0, tzinfo=IST)
-    assert second_run == datetime(2026, 9, 25, 6, 0, tzinfo=IST)
+    assert trigger.fields[5].__str__() == "14"
+    assert first_run == datetime(2026, 9, 24, 14, 0, tzinfo=IST)
+    assert second_run == datetime(2026, 9, 25, 14, 0, tzinfo=IST)
     assert second_run - first_run == timedelta(days=1)
+
+
+def test_theirstack_sync_schedule_remains_daily_at_six_in_ist():
+    trigger = _theirstack_sync_trigger()
+
+    assert trigger.timezone == IST
+    assert trigger.fields[5].__str__() == "6"
 
 
 @pytest.mark.asyncio
