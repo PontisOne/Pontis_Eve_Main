@@ -17,7 +17,8 @@ logger = logging.getLogger(__name__)
 
 PROGRESS_INTERVAL = 25
 MAX_LOGGED_JOB_FAILURES = 3
-FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN = 1000
+FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN = 500
+FANTASTIC_MAX_ACCEPTED_JOBS_PER_FEED = 250
 IST = ZoneInfo("Asia/Kolkata")
 # Run at 00:00, 06:00, 12:00, and 18:00 IST.
 SYNC_HOURS_IST = "0,6,12,18"
@@ -905,6 +906,11 @@ async def sync_fantastic_jobs() -> dict:
             "duplicates": 0,
             "pages_requested": 0,
             "requests_made": 0,
+            "budget_exhausted": False,
+            "rejected": 0,
+            "inserted": 0,
+            "updated": 0,
+            "failed": 0,
         }
         try:
             raw_jobs = await fetch()
@@ -921,20 +927,26 @@ async def sync_fantastic_jobs() -> dict:
             per_feed[feed_key] = feed_stats
             continue
         for raw in raw_jobs:
+            if feed_stats["accepted_total"] >= FANTASTIC_MAX_ACCEPTED_JOBS_PER_FEED:
+                feed_stats["budget_exhausted"] = True
+                break
             title_category = approved_job_title_category(raw.get("title"))
             if title_category is None:
                 feed_stats["rejected_title"] += 1
+                feed_stats["rejected"] += 1
                 continue
             job = normalize_fantastic(raw)
             job.setdefault("structured_data", {})["fantastic_feed"] = feed_name
             if country_code(job.get("country")) not in {"IN", "US", "CA", "AU"}:
                 feed_stats["rejected_country"] += 1
+                feed_stats["rejected"] += 1
                 continue
             valid_through = job.get("valid_through")
             if valid_through is not None and valid_through < datetime.now(
                 valid_through.tzinfo or IST
             ):
                 feed_stats["rejected_expired"] += 1
+                feed_stats["rejected"] += 1
                 continue
             identity = (job.get("ats_job_id") or "").strip()
             url = (job.get("job_url") or "").strip().casefold()
@@ -962,6 +974,8 @@ async def sync_fantastic_jobs() -> dict:
             if country_code(job.get("country")) == "IN":
                 feed_stats["accepted_india"] += 1
             accepted.append((feed_name, job))
+            if feed_stats["accepted_total"] >= FANTASTIC_MAX_ACCEPTED_JOBS_PER_FEED:
+                feed_stats["budget_exhausted"] = True
             if len(accepted) >= FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN:
                 budget_exhausted = True
                 break
@@ -992,6 +1006,7 @@ async def sync_fantastic_jobs() -> dict:
         for feed_name, job in accepted:
             if not job["ats_job_id"] or not job["title"] or not job["job_url"]:
                 stats["skipped"] += 1
+                per_feed[feed_name]["skipped"] = per_feed[feed_name].get("skipped", 0) + 1
                 continue
             try:
                 existing_job = await find_existing_ats_job_by_id_or_url(
@@ -1011,9 +1026,12 @@ async def sync_fantastic_jobs() -> dict:
                 else:
                     stats["skipped"] += 1
                 await upsert_ats_job(db, job, existing_job=existing_job)
-                stats["updated" if existing_job else "inserted"] += 1
+                operation = "updated" if existing_job else "inserted"
+                stats[operation] += 1
+                per_feed[feed_name][operation] += 1
             except Exception as exc:
                 stats["failed"] += 1
+                per_feed[feed_name]["failed"] += 1
                 _log_fantastic_upsert_error(exc, job)
                 await db.rollback()
     for feed_name, feed_stats in per_feed.items():
@@ -1027,6 +1045,12 @@ async def sync_fantastic_jobs() -> dict:
         stats["skipped"],
     )
     logger.info("[fantastic] sync completed stats=%s", stats)
+    logger.info(
+        "[fantastic] combined accepted=%d/%d feeds=%s",
+        stats["accepted_total"],
+        FANTASTIC_MAX_ACCEPTED_JOBS_PER_RUN,
+        per_feed,
+    )
     stats["feeds"] = per_feed
     return stats
 

@@ -11,10 +11,11 @@ import httpx
 
 logger = logging.getLogger(__name__)
 BASE_URL = "https://data.fantastic.jobs/v1"
+FANTASTIC_PER_FEED_LIMIT = 250
 
 # Fantastic's advanced title syntax supports ``|`` OR, quoted phrases, and
-# ``:*`` prefix matching.  Keep this as one query: the daily budget is two
-# requests, one for each active feed.
+# ``:*`` prefix matching. Keep one request per active feed, with a 250-job
+# response limit and a shared 500-job daily acceptance budget in the scheduler.
 APPROVED_TITLE_TERMS = (
     "'ai engineer' | 'machine learning engineer' | 'data scientist' | 'data analyst' | "
     "'bi specialist' | 'bi developer' | 'full stack developer' | 'software engineer' | "
@@ -125,7 +126,7 @@ class FantasticAPIError(RuntimeError):
 class FantasticConfig:
     api_key: str
     time_frame: str = "24h"
-    limit: int = 1000
+    limit: int = FANTASTIC_PER_FEED_LIMIT
     max_pages: int = 1
     max_jobs_per_run: int = 1000
     max_requests_per_run: int = 8
@@ -148,7 +149,7 @@ class FantasticConfig:
         return cls(
             api_key=os.getenv("FANTASTIC_JOBS_API_KEY", "").strip(),
             time_frame=os.getenv("FANTASTIC_TIME_FRAME", "24h").strip() or "24h",
-            limit=1000,
+            limit=FANTASTIC_PER_FEED_LIMIT,
             # Retained for configuration compatibility; ingestion is always one page.
             max_pages=1,
             # Retained for configuration compatibility; the scheduler owns the
@@ -252,15 +253,16 @@ class FantasticClient:
             available_requests = max(
                 0, self.config.max_requests_per_run - self._requests_used
             )
-            # Exactly one initial request per feed-country combination. A bounded
-            # 429 retry below may repeat this same request, but is not pagination.
+            # Exactly one initial request per feed using the combined country
+            # filter. A bounded 429 retry below may repeat this same request,
+            # but is not pagination.
             for page in range(min(1, available_requests)):
                 remaining = self.config.max_jobs_per_run - len(jobs)
                 if remaining <= 0:
                     break
                 params = {
                     "time_frame": self.config.time_frame,
-                    "limit": 1000,
+                    "limit": FANTASTIC_PER_FEED_LIMIT,
                     "offset": 0,
                     "description_format": "text",
                     "location": country or " OR ".join(self.config.countries),

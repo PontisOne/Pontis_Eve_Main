@@ -167,7 +167,7 @@ def test_client_makes_one_request_per_country_and_ignores_page_overrides():
 
     assert len(asyncio.run(run())) == 1 and len(calls) == 1
     assert [int(call.url.params["offset"]) for call in calls] == [0]
-    assert [call.url.params["limit"] for call in calls] == ["1000"]
+    assert [call.url.params["limit"] for call in calls] == ["250"]
     assert [call.url.params["location"] for call in calls] == [
         "India OR United States OR Canada OR Australia"
     ]
@@ -185,7 +185,7 @@ def test_environment_cannot_change_request_or_page_budget(monkeypatch):
 
     assert config.max_requests_per_run == 2
     assert config.max_pages == 1
-    assert config.limit == 1000
+    assert config.limit == 250
 
 
 def test_environment_cannot_change_shared_job_budget(monkeypatch):
@@ -219,7 +219,7 @@ def test_active_job_boards_uses_one_request_per_country_and_filters():
     assert [call.url.params["location"] for call in calls] == [
         "India OR United States OR Canada OR Australia"
     ]
-    assert all(call.url.params["limit"] == "1000" for call in calls)
+    assert all(call.url.params["limit"] == "250" for call in calls)
     assert all(call.url.params["offset"] == "0" for call in calls)
     assert all(call.url.params["ai_experience_level"] == "0-2,2-5,5-10" for call in calls)
     assert all(call.url.params["title_advanced"] == IT_TITLE_SEARCH for call in calls)
@@ -497,3 +497,86 @@ async def test_scheduler_fantastic_title_filter_uses_existing_category_helper(mo
 
     assert result["accepted_total"] == 1
     assert result["rejected_title"] == 0
+
+
+@pytest.mark.asyncio
+async def test_scheduler_enforces_independent_500_job_feed_budgets(monkeypatch):
+    """Both feeds retain independent 500-job allocations and run once."""
+    from app.job_ingestion import scheduler
+
+    calls = []
+
+    class Client:
+        config = types.SimpleNamespace(
+            countries=("India", "United States", "Canada", "Australia")
+        )
+        last_fetch_stats = {"fetched": 501, "pages_requested": 1, "requests_made": 1}
+
+        async def fetch_active_ats(self):
+            calls.append("active-ats")
+            return [
+                _record(
+                    id=f"ats-{index}",
+                    organization=f"Acme ATS {index}",
+                    title="AI Engineer",
+                    url=f"https://jobs.example/ats-{index}",
+                )
+                for index in range(251)
+            ]
+
+        async def fetch_active_job_boards(self):
+            calls.append("active-jb")
+            return [
+                _record(
+                    id=f"jb-{index}",
+                    organization=f"Acme JB {index}",
+                    title="AI Engineer",
+                    url=f"https://jobs.example/jb-{index}",
+                )
+                for index in range(251)
+            ]
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def rollback(self):
+            pass
+
+    async def lookup(*_args):
+        return None
+
+    async def extract(job):
+        return job
+
+    async def upsert(*_args, **_kwargs):
+        pass
+
+    monkeypatch.setenv("FANTASTIC_ENABLED", "true")
+    monkeypatch.setattr(
+        "app.job_ingestion.connectors.fantastic.FantasticClient", Client
+    )
+    monkeypatch.setattr(scheduler, "_get_session_local", lambda: Session)
+    monkeypatch.setattr(
+        "app.job_ingestion.job_ingestion_service.find_existing_ats_job_by_id_or_url",
+        lookup,
+    )
+    monkeypatch.setattr(
+        "app.job_ingestion.job_ingestion_service.upsert_ats_job", upsert
+    )
+    monkeypatch.setattr(
+        "app.job_ingestion.job_skill_extraction.extract_missing_job_skills", extract
+    )
+
+    result = await scheduler.sync_fantastic_jobs()
+
+    assert calls == ["active-ats", "active-jb"]
+    assert result["accepted_total"] == 500
+    assert result["accepted_budget"] == 500
+    assert result["feeds"]["active-ats"]["accepted_total"] == 250
+    assert result["feeds"]["active-jb"]["accepted_total"] == 250
+    assert result["feeds"]["active-ats"]["budget_exhausted"] is True
+    assert result["feeds"]["active-jb"]["budget_exhausted"] is True
